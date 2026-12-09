@@ -1,0 +1,29 @@
+[package]
+name = "paperclip-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Paperclip control-plane CLI (`paperclipai`, `pc` alias): lifecycle commands (run/onboard/doctor/env) and core client verbs."
+
+[[bin]]
+name = "paperclipai"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+dotenvy.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+# Unix signal delivery for `run` forwarding (SIGINT/SIGTERM to the server child).
+# Not in the workspace table; kept crate-local so the root workspace file is untouched.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
