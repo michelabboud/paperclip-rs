@@ -1,0 +1,22 @@
+[package]
+name = "paperclip-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Paperclip agent execution adapters: process and HTTP substrates plus the adapter registry."
+
+[dependencies]
+tokio = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+time = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio-util = { workspace = true }
+paperclip-domain = { path = "../paperclip-domain" }
+nix = { version = "0.31", features = ["signal", "process"] }
