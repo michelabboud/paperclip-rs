@@ -34,6 +34,18 @@ pub fn routes() -> Router<AppState> {
         .route("/api/plugins/{id}/start", post(start_plugin))
         .route("/api/plugins/{id}/stop", post(stop_plugin))
         .route("/api/plugins/{id}/restart", post(restart_plugin))
+        .route(
+            "/api/plugins/{id}/companies/{cid}/start",
+            post(start_plugin_for_company),
+        )
+        .route(
+            "/api/plugins/{id}/companies/{cid}/stop",
+            post(stop_plugin_for_company),
+        )
+        .route(
+            "/api/plugins/{id}/companies/{cid}/restart",
+            post(restart_plugin_for_company),
+        )
         .route("/api/plugins/{id}/config", put(set_plugin_config))
         .route(
             "/api/plugins/{id}/api/{*path}",
@@ -119,6 +131,61 @@ async fn restart_plugin(
     lifecycle(&state, &actor, &id, "restart").await
 }
 
+/// Per-company lifecycle (Phase 9 section 3.1): the ONLY HTTP
+/// path that spawns or revives a company-bound incarnation.
+/// Same gates as the config PUT (board +
+/// `require_company`); malformed `cid` answers 404 like the
+/// routines siblings, and an unknown plugin answers 404 via
+/// `plugin_error`. Instance incarnation is untouched.
+async fn lifecycle_for_company(
+    state: &AppState,
+    actor: &Actor,
+    id: &str,
+    cid: &str,
+    action: &str,
+) -> Result<Json<Value>, ApiError> {
+    actor.require_board()?;
+    let company_id =
+        uuid::Uuid::parse_str(cid).map_err(|_| ApiError::not_found("resource not found"))?;
+    actor.require_company(company_id)?;
+    let result = match action {
+        "start" => state.plugins.start_for_company(id, company_id).await,
+        "stop" => state.plugins.stop_for_company(id, company_id).await,
+        _ => state.plugins.restart_for_company(id, company_id).await,
+    };
+    result.map_err(plugin_error)?;
+    let worker_state = state.plugins.state_for_company(id, company_id).await;
+    Ok(Json(json!({
+        "id": id,
+        "companyId": company_id.to_string(),
+        "state": worker_state.map(|s| s.as_str()),
+    })))
+}
+
+async fn start_plugin_for_company(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, cid)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    lifecycle_for_company(&state, &actor, &id, &cid, "start").await
+}
+
+async fn stop_plugin_for_company(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, cid)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    lifecycle_for_company(&state, &actor, &id, &cid, "stop").await
+}
+
+async fn restart_plugin_for_company(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, cid)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    lifecycle_for_company(&state, &actor, &id, &cid, "restart").await
+}
+
 /// `PUT /api/plugins/{id}/config` (Phase 7 S4, contract section
 /// 7.2): board-gated per-company plugin config write. Body is
 /// `{companyId, config}`; the manifest must be
@@ -157,12 +224,32 @@ async fn set_plugin_config(
         .set_plugin_config(&id, company_id, &config)
         .await
         .map_err(ApiError::internal)?;
-    // Phase 8 section 6.2: after the row is persisted, notify
-    // the company-bound incarnation (`configChanged`, with a
-    // restart of that incarnation when the worker answers
-    // `METHOD_NOT_IMPLEMENTED`). Delivery failure never undoes
-    // the persisted write or fails this response; it is logged.
-    if let Err(err) = state
+    // Phase 9 section 3.1: with the row persisted, a company
+    // with NO incarnation record is newly configured — spawn
+    // its bound incarnation now (it reads this row at
+    // `initialize`). A present record (Running, Stopped, or
+    // Crashed) takes the Phase 8 notify path only
+    // (`configChanged`, with a restart of that incarnation
+    // when the worker answers `METHOD_NOT_IMPLEMENTED`):
+    // PUT never revives a crashed incarnation — the explicit
+    // per-company restart route does. Spawn/delivery failure
+    // never undoes the persisted write or fails this response;
+    // it is logged.
+    if state
+        .plugins
+        .state_for_company(&id, company_id)
+        .await
+        .is_none()
+    {
+        if let Err(err) = state.plugins.start_for_company(&id, company_id).await {
+            tracing::warn!(
+                plugin = %id,
+                company = %company_id,
+                error = %err,
+                "config PUT spawn for newly configured company failed after config persist"
+            );
+        }
+    } else if let Err(err) = state
         .plugins
         .notify_config_changed(&id, company_id, &config)
         .await
@@ -431,4 +518,497 @@ async fn serve_plugin_ui(
         .header(axum::http::header::ETAG, etag)
         .body(Body::from(bytes))
         .map_err(|_| ApiError::internal("failed to build plugin response"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, SocketAddr};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use paperclip_db::Store;
+    use tower::ServiceExt as _;
+
+    use crate::plugin_host::PluginHost;
+    use crate::plugin_worker::{PluginManager, SupervisorConfig, WorkerState};
+
+    /// Minimal fake NDJSON worker: answers `initialize` storing
+    /// its params, echoes them (plus any `configChanged`) on
+    /// `handleApiRequest`. Mode `crash-always` exits at startup.
+    const FAKE_WORKER: &str = r#"#!/usr/bin/env python3
+import json, sys
+MODE = "__MODE__"
+if MODE == "crash-always":
+    sys.exit(3)
+init = {}
+config_changed = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "method" not in msg:
+        continue
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        init = msg.get("params", {}) or {}
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True, "supportedMethods": ["initialize", "health", "shutdown", "configChanged", "handleApiRequest"]}}), flush=True)
+    elif m == "configChanged":
+        config_changed = msg.get("params")
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}), flush=True)
+    elif m == "handleApiRequest":
+        body = {"params": msg.get("params"), "initCompanyId": init.get("companyId"), "initConfig": init.get("config"), "configChanged": config_changed}
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"status": 200, "headers": {}, "body": body}}), flush=True)
+    elif m == "shutdown":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}), flush=True)
+        break
+    elif m == "health":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32004, "message": "no such method"}}), flush=True)
+"#;
+
+    fn test_cfg() -> SupervisorConfig {
+        SupervisorConfig {
+            backoff_base: Duration::from_millis(20),
+            backoff_cap: Duration::from_millis(100),
+            max_restarts: 2,
+            restart_window: Duration::from_secs(60),
+            initialize_timeout: Duration::from_secs(3),
+            shutdown_drain: Duration::from_millis(200),
+            term_grace: Duration::from_millis(200),
+            call_timeout: Duration::from_secs(3),
+        }
+    }
+
+    fn write_plugin(parent: &Path, dir_name: &str, id: &str, mode: &str) -> PathBuf {
+        let root = parent.join(dir_name);
+        std::fs::create_dir_all(&root).expect("plugin root");
+        let script = root.join("worker.py");
+        std::fs::write(&script, FAKE_WORKER.replace("__MODE__", mode)).expect("worker script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod worker");
+        let manifest = json!({
+            "id": id,
+            "apiVersion": 1,
+            "capabilities": [],
+            "entrypoints": { "worker": "worker.py" },
+            "apiRoutes": true,
+        });
+        std::fs::write(
+            root.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("manifest json"),
+        )
+        .expect("manifest file");
+        root
+    }
+
+    async fn send(router: axum::Router, req: Request<Body>) -> (StatusCode, Value) {
+        let response = router.oneshot(req).await.expect("oneshot");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    fn peered(req: Request<Body>) -> Request<Body> {
+        let mut req = req;
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::from([127, 0, 0, 1]),
+            49152,
+        )));
+        req
+    }
+
+    fn post_req(peer: bool, uri: String) -> Request<Body> {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", "localhost")
+            .body(Body::empty())
+            .expect("request");
+        if peer { peered(req) } else { req }
+    }
+
+    /// AppState over a memory store with a fast-test plugin
+    /// manager rooted at `dir` (the `plugins` field is pub).
+    async fn test_state(dir: &Path) -> (AppState, Store) {
+        let store = Store::connect_memory().await.expect("memory store");
+        let dir_string = dir.to_string_lossy().into_owned();
+        let config = crate::config::Config::from_getter(move |key| {
+            (key == "PAPERCLIP_PLUGIN_DIR").then(|| dir_string.clone())
+        })
+        .expect("local config");
+        let mut state = AppState::new(store.clone(), config);
+        state.plugins = std::sync::Arc::new(PluginManager::with_config(
+            Some(dir.to_path_buf()),
+            test_cfg(),
+            std::sync::Arc::new(PluginHost::with_store(json!({}), Some(store.clone()))),
+        ));
+        (state, store)
+    }
+
+    fn echo_request(company_id: Option<uuid::Uuid>) -> PluginApiRequest {
+        PluginApiRequest {
+            method: "GET".to_owned(),
+            path: "echo".to_owned(),
+            query: Vec::new(),
+            body: json!({}),
+            headers: Vec::new(),
+            company_id,
+        }
+    }
+
+    async fn wait_for_company_state(
+        state: &AppState,
+        id: &str,
+        company: uuid::Uuid,
+        want: WorkerState,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if state.plugins.state_for_company(id, company).await == Some(want) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "incarnation {id}@{company} did not reach {want:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn temp_plugins_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "paperclip-route-plugin-test-{name}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp plugin dir");
+        dir
+    }
+
+    /// Phase 9 section 3.1 (public path): the per-company HTTP
+    /// routes spawn/stop/restart ONLY that company's bound
+    /// incarnation; unknown plugin and malformed company answer
+    /// 404; unauthenticated answers 401.
+    #[tokio::test]
+    async fn company_lifecycle_routes_spawn_bound_incarnation() {
+        let dir = temp_plugins_dir("lifecycle");
+        write_plugin(&dir, "good", "acme.good", "normal");
+        let (state, store) = test_state(&dir).await;
+        let company_a = store
+            .create_company("A Co", "ACA")
+            .await
+            .expect("company A");
+        let company_b = store
+            .create_company("B Co", "BCB")
+            .await
+            .expect("company B");
+        let router = routes().with_state(state.clone());
+        let base_a = format!("/api/plugins/acme.good/companies/{}/start", company_a.id);
+
+        // Unauthenticated (no peer): 401 before anything spawns.
+        let (status, _) = send(router.clone(), post_req(false, base_a.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            state
+                .plugins
+                .state_for_company("acme.good", company_a.id)
+                .await,
+            None
+        );
+
+        // Malformed company id: 404.
+        let (status, _) = send(
+            router.clone(),
+            post_req(
+                true,
+                "/api/plugins/acme.good/companies/nope/start".to_owned(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Unknown plugin: 404 via plugin_error.
+        let (status, _) = send(
+            router.clone(),
+            post_req(
+                true,
+                format!("/api/plugins/acme.unknown/companies/{}/start", company_a.id),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Public start spawns the bound incarnation only.
+        let (status, body) = send(router.clone(), post_req(true, base_a)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["companyId"], json!(company_a.id.to_string()));
+        assert_eq!(body["state"], json!("running"));
+        assert_eq!(
+            state
+                .plugins
+                .state_for_company("acme.good", company_a.id)
+                .await,
+            Some(WorkerState::Running)
+        );
+        assert_eq!(
+            state
+                .plugins
+                .state_for_company("acme.good", company_b.id)
+                .await,
+            None
+        );
+        assert_eq!(state.plugins.state("acme.good").await, None);
+        let resp = state
+            .plugins
+            .call_api("acme.good", echo_request(Some(company_a.id)))
+            .await
+            .expect("bound incarnation serves");
+        assert_eq!(
+            resp.body["initCompanyId"],
+            json!(company_a.id.to_string()),
+            "spawned via HTTP route must be bound to company A: {resp:?}"
+        );
+
+        // Start sibling B, then restart A via HTTP: B untouched.
+        let (status, _) = send(
+            router.clone(),
+            post_req(
+                true,
+                format!("/api/plugins/acme.good/companies/{}/start", company_b.id),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = send(
+            router.clone(),
+            post_req(
+                true,
+                format!("/api/plugins/acme.good/companies/{}/restart", company_a.id),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], json!("running"));
+        assert_eq!(
+            state
+                .plugins
+                .state_for_company("acme.good", company_b.id)
+                .await,
+            Some(WorkerState::Running)
+        );
+
+        // Stop A via HTTP: B keeps running.
+        let (status, body) = send(
+            router.clone(),
+            post_req(
+                true,
+                format!("/api/plugins/acme.good/companies/{}/stop", company_a.id),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], json!("stopped"));
+        assert_eq!(
+            state
+                .plugins
+                .state_for_company("acme.good", company_b.id)
+                .await,
+            Some(WorkerState::Running)
+        );
+
+        state
+            .plugins
+            .stop_for_company("acme.good", company_b.id)
+            .await
+            .expect("stop B cleanup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 9 section 3.1 (public path): a config PUT for a
+    /// company with no incarnation record spawns it bound to
+    /// that company reading the just-persisted row; a second PUT
+    /// (record present, Running) notifies only; after an HTTP
+    /// stop (record present, Stopped) PUT no longer spawns.
+    #[tokio::test]
+    async fn config_put_spawns_absent_record_only() {
+        let dir = temp_plugins_dir("config-put");
+        write_plugin(&dir, "good", "acme.good", "normal");
+        let (state, store) = test_state(&dir).await;
+        let company_a = store
+            .create_company("A Co", "ACA")
+            .await
+            .expect("company A");
+        let router = routes().with_state(state.clone());
+        let put = |config: Value| {
+            peered(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/plugins/acme.good/config")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "companyId": company_a.id.to_string(), "config": config })
+                            .to_string(),
+                    ))
+                    .expect("request"),
+            )
+        };
+
+        let (status, _) = send(router.clone(), put(json!({ "theme": "a" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            state
+                .plugins
+                .state_for_company("acme.good", company_a.id)
+                .await,
+            Some(WorkerState::Running),
+            "PUT on absent record must spawn"
+        );
+        let resp = state
+            .plugins
+            .call_api("acme.good", echo_request(Some(company_a.id)))
+            .await
+            .expect("call A");
+        assert_eq!(resp.body["initConfig"], json!({ "theme": "a" }));
+        assert_eq!(resp.body["initCompanyId"], json!(company_a.id.to_string()));
+
+        // Record present + Running: notify path delivers
+        // configChanged to the same incarnation.
+        let (status, _) = send(router.clone(), put(json!({ "theme": "b" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp = state
+            .plugins
+            .call_api("acme.good", echo_request(Some(company_a.id)))
+            .await
+            .expect("call A after second PUT");
+        assert_eq!(
+            resp.body["configChanged"]["config"],
+            json!({ "theme": "b" })
+        );
+
+        // Record present + Stopped (via the public stop route):
+        // PUT must not respawn.
+        let (status, _) = send(
+            router.clone(),
+            post_req(
+                true,
+                format!("/api/plugins/acme.good/companies/{}/stop", company_a.id),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(router, put(json!({ "theme": "c" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            state
+                .plugins
+                .state_for_company("acme.good", company_a.id)
+                .await,
+            Some(WorkerState::Stopped),
+            "PUT on present record must not spawn"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 9 section 3.1 crash guard (public path): a config
+    /// PUT against a present-but-Crashed record notifies only —
+    /// revival stays with the explicit restart route.
+    #[tokio::test]
+    async fn config_put_does_not_revive_crashed_incarnation() {
+        let dir = temp_plugins_dir("config-put-crashed");
+        write_plugin(&dir, "bad", "acme.bad", "crash-always");
+        let (state, store) = test_state(&dir).await;
+        let company_a = store
+            .create_company("A Co", "ACA")
+            .await
+            .expect("company A");
+        // Drive the bound incarnation to Crashed (result ignored:
+        // the crash-always handshake may fail fast).
+        let _ = state
+            .plugins
+            .start_for_company("acme.bad", company_a.id)
+            .await;
+        wait_for_company_state(&state, "acme.bad", company_a.id, WorkerState::Crashed).await;
+
+        let router = routes().with_state(state.clone());
+        let (status, _) = send(
+            router,
+            peered(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/plugins/acme.bad/config")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "companyId": company_a.id.to_string(),
+                            "config": { "theme": "revive-me-not" }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Give any (buggy) auto-start a window to appear, then
+        // require the record is still Crashed, never Running.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            state
+                .plugins
+                .state_for_company("acme.bad", company_a.id)
+                .await,
+            Some(WorkerState::Crashed),
+            "PUT must not auto-start a crashed incarnation"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 9 section 3.1: `call_api` never auto-starts — the
+    /// public proxy answers 404 and no incarnation record
+    /// appears.
+    #[tokio::test]
+    async fn proxy_never_auto_starts_incarnation() {
+        let dir = temp_plugins_dir("proxy-no-spawn");
+        write_plugin(&dir, "good", "acme.good", "normal");
+        let (state, store) = test_state(&dir).await;
+        let company_a = store
+            .create_company("A Co", "ACA")
+            .await
+            .expect("company A");
+        let router = routes().with_state(state.clone());
+        let (status, _) = send(
+            router,
+            peered(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/plugins/acme.good/api/echo")
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(state.plugins.state("acme.good").await, None);
+        assert_eq!(
+            state
+                .plugins
+                .state_for_company("acme.good", company_a.id)
+                .await,
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

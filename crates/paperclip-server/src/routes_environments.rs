@@ -35,6 +35,12 @@
 //!    still shows null for restricted readers).
 //! 10. Managed-sandbox-only (`instance_settings.experimental.
 //!     enableManagedSandboxOnly`): list hides `local`, get -> 404.
+//! 11. Instance settings setters (Phase 9 contract 6.1):
+//!     `GET|PATCH /api/instance/settings` (read gate / instance
+//!     admin; strict `defaultEnvironmentId` only, upstream
+//!     422 messages) and `GET|PATCH
+//!     /api/instance/settings/experimental` (strict single-key
+//!     `enableManagedSandboxOnly` bool).
 //!
 //! The stored row is never mutated by presentation. A non-UUID
 //! `{cid}` answers 400; a non-UUID `{id}` answers 404 (crate
@@ -113,6 +119,14 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/environments/{id}/blast-radius",
             get(get_environment_blast_radius),
+        )
+        .route(
+            "/api/instance/settings",
+            get(get_instance_settings).patch(patch_instance_settings),
+        )
+        .route(
+            "/api/instance/settings/experimental",
+            get(get_instance_experimental).patch(patch_instance_experimental),
         )
 }
 
@@ -761,4 +775,122 @@ async fn get_environment_blast_radius(
             "deleteBlockedReasons": reasons,
         }),
     )
+}
+
+// -- instance settings (Phase 9 contract section 6.1) --------------------------
+//
+// Reads sit behind the item-3 read gate; writes behind the item-2
+// instance-admin gate. The settings body is
+// `{defaultEnvironmentId, general, experimental}` verbatim from
+// the store (no fabricated id/timestamps). PATCH settings
+// accepts ONLY `defaultEnvironmentId` (GUID string | null |
+// absent); PATCH experimental accepts ONLY
+// `{enableManagedSandboxOnly: bool}` (bounded single-key slice;
+// the ~50-key upstream partial and the agents-ready 409 stay
+// deferred per contract sections 6.1/10).
+
+fn reject_only_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
+    if let Some(object) = body.as_object() {
+        for key in object.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(ApiError::validation(format!("unknown field: {key}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn get_instance_settings(State(state): State<AppState>, actor: Actor) -> HandlerResult {
+    actor.require_board()?;
+    require_read_access(&actor)?;
+    json_response(StatusCode::OK, state.store.get_instance_settings().await?)
+}
+
+/// Pre-validation for a new default (upstream
+/// `environment-selection.ts` messages, pinned by contract
+/// section 6.1): missing/archived/fake-sandbox-provider -> 422
+/// before anything is written.
+async fn validate_default_environment(state: &AppState, id: Uuid) -> Result<(), ApiError> {
+    let env = state
+        .store
+        .get_environment(id)
+        .await?
+        .ok_or_else(|| ApiError::validation("Environment not found."))?;
+    if env.status == "archived" {
+        return Err(ApiError::validation("Environment is archived."));
+    }
+    if env.driver == "sandbox" && env.config.get("provider").and_then(Value::as_str) == Some("fake")
+    {
+        return Err(ApiError::validation(
+            "Environment sandbox provider \"fake\" is not allowed here. \
+             The built-in fake provider is probe-only and cannot execute runs.",
+        ));
+    }
+    Ok(())
+}
+
+async fn patch_instance_settings(
+    State(state): State<AppState>,
+    actor: Actor,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    require_instance_admin(&actor)?;
+    object(&body)?;
+    reject_only_keys(&body, &["defaultEnvironmentId"])?;
+    match body.get("defaultEnvironmentId") {
+        None => {}
+        Some(Value::Null) => {
+            state.store.set_instance_default_environment(None).await?;
+        }
+        Some(Value::String(raw)) => {
+            let id = Uuid::parse_str(raw).map_err(|_| {
+                ApiError::validation("field defaultEnvironmentId must be a UUID string or null")
+            })?;
+            validate_default_environment(&state, id).await?;
+            state
+                .store
+                .set_instance_default_environment(Some(id))
+                .await?;
+        }
+        Some(_) => {
+            return Err(ApiError::validation(
+                "field defaultEnvironmentId must be a UUID string or null",
+            ));
+        }
+    }
+    json_response(StatusCode::OK, state.store.get_instance_settings().await?)
+}
+
+async fn get_instance_experimental(State(state): State<AppState>, actor: Actor) -> HandlerResult {
+    actor.require_board()?;
+    require_read_access(&actor)?;
+    let settings = state.store.get_instance_settings().await?;
+    let experimental = settings
+        .get("experimental")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    json_response(StatusCode::OK, experimental)
+}
+
+async fn patch_instance_experimental(
+    State(state): State<AppState>,
+    actor: Actor,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    require_instance_admin(&actor)?;
+    object(&body)?;
+    reject_only_keys(&body, &["enableManagedSandboxOnly"])?;
+    let enabled = match body.get("enableManagedSandboxOnly") {
+        Some(Value::Bool(value)) => *value,
+        _ => {
+            return Err(ApiError::validation(
+                "field enableManagedSandboxOnly must be a boolean",
+            ));
+        }
+    };
+    let merged = state
+        .store
+        .set_instance_experimental(&json!({ "enableManagedSandboxOnly": enabled }))
+        .await?;
+    json_response(StatusCode::OK, merged)
 }

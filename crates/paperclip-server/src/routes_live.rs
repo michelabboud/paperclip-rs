@@ -921,6 +921,7 @@ mod tests {
             company_id: cid,
             responsible_user_id: "user-1".to_owned(),
             run_id: None,
+            relayed_human_user_id: None,
         };
 
         // Agent bearer key: retained only as its SHA-256 hash.

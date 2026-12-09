@@ -178,3 +178,23 @@
   vulnerabilities (1 unmaintained warning: chrono via rmcp),
   both live smokes PASS. See
   docs/reviews/2026-12-09-phase8-review.md.
+- 2026-12-09 — Phase 9 built via Workflow max fan-out (16 agents):
+  plugin per-company explicit spawn trigger (boot seed +
+  start/stop/restart routes; secrets.resolve DEFER-LOUD, audit
+  proved no bindings substrate), evaluator E1 pure-fn widening
+  (producers deferred, fail-closed), document annotations AV1
+  (0019, anchor verify/remap) + reference sync RS1 (0020,
+  related-work read), sourceTrust FIRM-DEFER with re-entry
+  terms, env instance setters + webhook bearer/github/app
+  modes with receipts (none mode deliberately not shipped),
+  skills detail/categories + skills/teams catalog reads,
+  CLI service core (byte-pinned unit renderers, dry-run,
+  run --instance) + JSON config compat (TOML premise corrected)
+  + Budget B1 breakdowns, paperclip_runner NO-GO reaffirmed
+  with loud coordinator-required fallback fix. Security: no
+  blockers; correctness HEAD-archive partials superseded by WT
+  bodies; env-setter IN defect cured by gap-fix. Zero new deps.
+  691 workspace tests green, clippy `-D warnings` clean, cargo
+  audit 0 vulnerabilities (1 unmaintained warning: chrono via
+  rmcp), both live smokes PASS. See
+  docs/reviews/2026-12-09-phase9-review.md.

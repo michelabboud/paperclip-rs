@@ -6,6 +6,7 @@
 mod client;
 mod config;
 mod mcp;
+mod service;
 
 use anyhow::{Context as _, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -63,6 +64,43 @@ enum Command {
         /// Skip the pre-flight doctor checks.
         #[arg(long)]
         force: bool,
+        /// Instance id (default: `default`); selects
+        /// `$PAPERCLIP_HOME/instances/<id>` unless -d is given.
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Manage the OS service (systemd user unit / launchd agent).
+    Service {
+        /// Instance id (default: `default`).
+        #[arg(short = 'i', long = "instance")]
+        instance: Option<String>,
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Install the managed paperclipai payload. DEFERRED loud: the
+    /// install/update payload machinery (download/build) is not
+    /// implemented; this verb never fabricates success.
+    Install,
+    /// Check for a recorded managed update (offline manifest compare
+    /// only; applying payloads is deferred loud).
+    Update {
+        /// Report update availability without applying anything.
+        #[arg(long = "check")]
+        check: bool,
+        /// Dry run (same offline report; nothing is applied).
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Cost breakdowns (legacy summary/by-agent + B1 reads).
+    Cost {
+        #[command(subcommand)]
+        action: CostAction,
+    },
+    /// Budgets: overview, policy upsert, company/agent updates,
+    /// incident resolve.
+    Budget {
+        #[command(subcommand)]
+        action: BudgetAction,
     },
     /// Quickstart onboarding: write default instance config and secrets.
     Onboard {
@@ -215,6 +253,168 @@ enum ApprovalAction {
         /// Company id (overrides -C/--company-id).
         #[arg(long = "company", value_name = "ID")]
         company: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceAction {
+    /// Write the service definition (+ managed shim) and enable/start
+    /// it via the supervisor. `--dry-run` prints the plan, writes
+    /// nothing.
+    Install {
+        /// Do not start the service now.
+        #[arg(long = "no-start-now")]
+        no_start_now: bool,
+        /// Do not enable start-on-login.
+        #[arg(long = "no-start-on-login")]
+        no_start_on_login: bool,
+        /// Enable lingering user manager (systemd only).
+        #[arg(long = "enable-linger")]
+        enable_linger: bool,
+        /// Print definitionPath, definition and planned argv; write
+        /// nothing and run nothing.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Stop/disable the service, remove the definition and the
+    /// marker-verified managed shim. The PATH block is PRINTED for
+    /// manual removal, never edited.
+    Uninstall,
+    /// Start the service.
+    Start,
+    /// Stop the service.
+    Stop,
+    /// Restart the service (plain supervisor restart).
+    Restart,
+    /// Show service status.
+    Status,
+    /// Tail service logs (journalctl / service log files).
+    Logs {
+        /// Follow new log lines.
+        #[arg(short = 'f', long = "follow")]
+        follow: bool,
+        /// Number of trailing lines to show.
+        #[arg(long = "lines", default_value_t = 100)]
+        lines: u32,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+struct CostRangeArgs {
+    /// `all` or `month` (upstream cost range period).
+    #[arg(long)]
+    period: Option<String>,
+    /// ISO date/datetime lower bound.
+    #[arg(long)]
+    from: Option<String>,
+    /// ISO date/datetime upper bound.
+    #[arg(long)]
+    to: Option<String>,
+    /// Max rows (1..=500, default 100 on list reads).
+    #[arg(long)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Subcommand)]
+enum CostAction {
+    /// Legacy company cost summary (GET .../costs/summary).
+    Summary {
+        #[command(flatten)]
+        range: CostRangeArgs,
+    },
+    /// Legacy costs grouped by agent (GET .../costs/by-agent).
+    ByAgent {
+        #[command(flatten)]
+        range: CostRangeArgs,
+    },
+    /// Costs grouped by agent + model (GET .../costs/by-agent-model).
+    ByAgentModel {
+        #[command(flatten)]
+        range: CostRangeArgs,
+    },
+    /// Costs grouped by provider (GET .../costs/by-provider).
+    ByProvider {
+        #[command(flatten)]
+        range: CostRangeArgs,
+    },
+    /// Costs grouped by biller (GET .../costs/by-biller).
+    ByBiller {
+        #[command(flatten)]
+        range: CostRangeArgs,
+    },
+    /// Costs grouped by project (GET .../costs/by-project).
+    ByProject {
+        #[command(flatten)]
+        range: CostRangeArgs,
+    },
+    /// Per-scope window spend (GET .../costs/window-spend).
+    WindowSpend,
+    /// Direct issue cost summary (GET .../issues/{id}/cost-summary).
+    Issue {
+        /// Issue id.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Exclude the root issue (subtree summary is deferred loud
+        /// server-side).
+        #[arg(long = "exclude-root")]
+        exclude_root: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BudgetAction {
+    /// Budget overview (GET .../budgets/overview).
+    Overview,
+    /// Upsert a budget policy (POST .../budgets/policies). Body from
+    /// --payload-json, else from the flags.
+    PolicyUpsert {
+        /// Full JSON request body.
+        #[arg(long = "payload-json", value_name = "JSON")]
+        payload_json: Option<String>,
+        /// Scope type: company, agent or project.
+        #[arg(long = "scope-type")]
+        scope_type: Option<String>,
+        /// Scope id (company/agent/project id).
+        #[arg(long = "scope-id")]
+        scope_id: Option<String>,
+        /// Window kind (default `calendar_month_utc` upstream).
+        #[arg(long = "window-kind")]
+        window_kind: Option<String>,
+        /// Budget amount in cents.
+        #[arg(long = "amount-cents")]
+        amount_cents: Option<i64>,
+        /// Warn threshold percent (1..=99).
+        #[arg(long = "warn-percent")]
+        warn_percent: Option<i64>,
+        /// Hard-stop enabled (default: amount > 0).
+        #[arg(long = "hard-stop")]
+        hard_stop: bool,
+    },
+    /// PATCH company budget (also upserts the company policy row
+    /// server-side; response unchanged).
+    CompanyUpdate {
+        /// Monthly budget in cents.
+        #[arg(long = "monthly-cents")]
+        monthly_cents: i64,
+    },
+    /// PATCH agent budget.
+    AgentUpdate {
+        /// Agent id.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Monthly budget in cents.
+        #[arg(long = "monthly-cents")]
+        monthly_cents: i64,
+    },
+    /// Resolve a budget incident (status flip only; approval and
+    /// attention side-effects are deferred).
+    IncidentResolve {
+        /// Budget incident id.
+        #[arg(value_name = "ID")]
+        incident_id: String,
+        /// Full JSON request body (optional; default `{}`).
+        #[arg(long = "payload-json", value_name = "JSON")]
+        payload_json: Option<String>,
     },
 }
 
@@ -483,7 +683,7 @@ fn cmd_onboard(global: &Global, yes: bool, bind: Option<String>) -> anyhow::Resu
     let home = config::home_dir();
     let instance = config::instance_dir(global.data_dir.as_deref());
     if !yes {
-        let defaults = config::quickstart_config(bind.as_deref());
+        let defaults = config::quickstart_config(&instance, bind.as_deref());
         println!("Dry run — nothing will be written.");
         println!("Instance directory: {}", instance.display());
         println!("Default config.json would be:");
@@ -530,9 +730,11 @@ async fn cmd_run(
     bind: Option<String>,
     port: Option<u16>,
     force: bool,
+    instance_flag: Option<String>,
 ) -> anyhow::Result<i32> {
     let home = config::home_dir();
-    let instance = config::instance_dir(global.data_dir.as_deref());
+    let instance_id = service::validate_instance_id(instance_flag.as_deref().unwrap_or("default"))?;
+    let instance = config::instance_dir_for(global.data_dir.as_deref(), &instance_id);
     let cfg_path = config::config_path(global.config.as_deref(), &instance);
     let config_value = config::read_config_file(&cfg_path).ok().flatten();
 
@@ -568,20 +770,37 @@ async fn cmd_run(
     command
         .env("PORT", server_port.to_string())
         .env("HOST", &server_host)
-        .env("PAPERCLIP_HOME", &home);
+        .env("PAPERCLIP_HOME", &home)
+        .env("PAPERCLIP_INSTANCE_ID", &instance_id);
     let mut child = command
         .spawn()
         .with_context(|| format!("cannot spawn server {}", server_bin.display()))?;
-    let pid = child.id().unwrap_or(0);
 
+    // runtime-info.json schemaVersion 1 (upstream `runtime-info.ts`):
+    // written atomically 0600. RECORDED DIVERGENCE: pid is the CLI
+    // pid (upstream hosts the server in-process; the Rust CLI spawns
+    // the sibling binary and stays in the foreground).
     let runtime_info = instance.join("runtime-info.json");
-    let info = json!({"pid": pid, "port": server_port});
-    if let Ok(text) = serde_json::to_string_pretty(&info) {
-        let _ = std::fs::write(&runtime_info, format!("{text}\n"));
-    }
+    let cli_pid = std::process::id();
+    let info = json!({
+        "schemaVersion": 1,
+        "instanceId": instance_id,
+        "pid": cli_pid,
+        "host": server_host,
+        "port": server_port,
+        "dashboardUrl": format!("http://{server_host}:{server_port}"),
+        "startedAt": config::rfc3339_now(),
+    });
+    write_runtime_info(&runtime_info, &info);
 
     let status = wait_forwarding_signals(&mut child).await;
-    let _ = std::fs::remove_file(&runtime_info);
+    // Pid-checked removal (upstream `removeRuntimeInfoForPid`).
+    if let Ok(text) = std::fs::read_to_string(&runtime_info)
+        && let Ok(current) = serde_json::from_str::<Value>(&text)
+        && current.get("pid").and_then(|p| p.as_u64()) == Some(cli_pid as u64)
+    {
+        let _ = std::fs::remove_file(&runtime_info);
+    }
     Ok(match status.code() {
         Some(code) => code,
         #[cfg(unix)]
@@ -637,6 +856,342 @@ fn forward_signal(child: &tokio::process::Child, sig: libc::c_int) {
         unsafe {
             libc::kill(pid as libc::pid_t, sig);
         }
+    }
+}
+
+/// Atomic 0600 runtime-info write (tmp+rename, upstream
+/// `writeRuntimeInfo`). Best-effort: `run` must not fail because the
+/// info file could not be written.
+fn write_runtime_info(path: &Path, info: &Value) {
+    let Ok(text) = serde_json::to_string_pretty(info) else {
+        return;
+    };
+    let tmp_path = path.with_file_name(format!(".runtime-info.json.tmp-{}", std::process::id()));
+    let write_tmp = (|| -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(format!("{text}\n").as_bytes())?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp_path, format!("{text}\n"))?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_tmp.is_err() && tmp_path.exists() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+fn user_home_dir() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn print_service_envelope(global: &Global, envelope: Value, human: &[String]) {
+    if global.json {
+        print_value(&envelope);
+    } else {
+        for line in human {
+            println!("{line}");
+        }
+    }
+}
+
+fn unsupported_service(reason: &str) -> i32 {
+    print_value(&json!({"supported": false, "reason": reason}));
+    1
+}
+
+fn cmd_service(
+    global: &Global,
+    instance: Option<String>,
+    action: &ServiceAction,
+) -> anyhow::Result<i32> {
+    let instance_id = service::validate_instance_id(instance.as_deref().unwrap_or("default"))?;
+    let user_home = user_home_dir();
+    let home = config::home_dir();
+    let shim_path = service::resolve_shim_path(&user_home);
+    let runner = service::ProcessRunner;
+
+    // Dry-run install never probes the supervisor and writes nothing.
+    if let ServiceAction::Install {
+        no_start_now,
+        no_start_on_login,
+        enable_linger,
+        dry_run: true,
+    } = action
+    {
+        let Some(platform) = service::platform_for_os(std::env::consts::OS) else {
+            return Ok(unsupported_service(&format!(
+                "Service management is not supported on {}. Use paperclipai run instead.",
+                std::env::consts::OS
+            )));
+        };
+        let mgr = service::ServiceManager::new(
+            platform,
+            &instance_id,
+            &user_home,
+            &home,
+            shim_path.clone(),
+            &runner,
+        );
+        let definition = mgr.render_definition()?;
+        let planned = mgr.install_plan(!no_start_now, !no_start_on_login, *enable_linger);
+        let envelope = json!({
+            "supported": true,
+            "platform": platform.as_str(),
+            "serviceName": mgr.service_name,
+            "instanceId": instance_id,
+            "definitionPath": mgr.definition_path.display().to_string(),
+            "shimPath": shim_path.display().to_string(),
+            "dryRun": true,
+            "definition": definition,
+            "plannedArgv": planned,
+        });
+        print_value(&envelope);
+        return Ok(0);
+    }
+
+    let platform = match service::detect_platform(std::env::consts::OS, &runner) {
+        Ok(platform) => platform,
+        Err(reason) => return Ok(unsupported_service(&reason)),
+    };
+    let mgr = service::ServiceManager::new(
+        platform,
+        &instance_id,
+        &user_home,
+        &home,
+        shim_path.clone(),
+        &runner,
+    );
+
+    match action {
+        ServiceAction::Install {
+            no_start_now,
+            no_start_on_login,
+            enable_linger,
+            dry_run: false,
+        } => {
+            let exe = std::env::current_exe()
+                .context("cannot resolve current executable for managed shim")?;
+            service::ensure_shim(&shim_path, &exe)?;
+            let changed = mgr.install(!no_start_now, !no_start_on_login)?;
+            if *enable_linger {
+                match platform {
+                    service::ServicePlatform::Systemd => mgr.enable_linger()?,
+                    service::ServicePlatform::Launchd => {
+                        eprintln!("warning: --enable-linger is systemd-only; ignored on launchd");
+                    }
+                }
+            }
+            let envelope = json!({
+                "supported": true,
+                "platform": platform.as_str(),
+                "serviceName": mgr.service_name,
+                "instanceId": instance_id,
+                "definitionPath": mgr.definition_path.display().to_string(),
+                "shimPath": shim_path.display().to_string(),
+                "changed": changed,
+            });
+            print_service_envelope(
+                global,
+                envelope,
+                &[
+                    format!(
+                        "installed {} ({})",
+                        mgr.service_name,
+                        mgr.definition_path.display()
+                    ),
+                    format!("shim: {}", shim_path.display()),
+                ],
+            );
+            Ok(0)
+        }
+        ServiceAction::Uninstall => {
+            mgr.uninstall()?;
+            let shim_removed = service::remove_managed_shim(&shim_path);
+            // PATH-block editing is PRINTED, never edited without
+            // --yes + TTY confirmation (not implemented here).
+            println!(
+                "To remove the managed PATH block manually, delete it from your shell startup file:"
+            );
+            println!("export PATH=\"$HOME/.local/bin:$PATH\"");
+            let envelope = json!({
+                "supported": true,
+                "platform": platform.as_str(),
+                "serviceName": mgr.service_name,
+                "instanceId": instance_id,
+                "uninstalled": true,
+                "shimRemoved": shim_removed,
+                "pathBlockPrintedOnly": true,
+            });
+            print_service_envelope(
+                global,
+                envelope,
+                &[format!("uninstalled {}", mgr.service_name)],
+            );
+            Ok(0)
+        }
+        ServiceAction::Start | ServiceAction::Stop | ServiceAction::Restart => {
+            let verb = match action {
+                ServiceAction::Start => "start",
+                ServiceAction::Stop => "stop",
+                _ => "restart",
+            };
+            match verb {
+                "start" => mgr.start()?,
+                "stop" => mgr.stop()?,
+                _ => mgr.restart()?,
+            }
+            let envelope = json!({
+                "supported": true,
+                "platform": platform.as_str(),
+                "serviceName": mgr.service_name,
+                "instanceId": instance_id,
+                "action": verb,
+            });
+            print_service_envelope(global, envelope, &[format!("{verb} {}", mgr.service_name)]);
+            Ok(0)
+        }
+        ServiceAction::Status => {
+            let status = mgr.status();
+            let mut envelope = status.to_json();
+            envelope["supported"] = json!(true);
+            envelope["instanceId"] = json!(instance_id);
+            envelope["definitionPath"] = json!(mgr.definition_path.display().to_string());
+            print_service_envelope(
+                global,
+                envelope,
+                &[
+                    format!("service: {}", status.service_name),
+                    format!("platform: {}", status.platform.as_str()),
+                    format!("installed: {}", status.installed),
+                    format!("active: {}", status.active),
+                    format!("enabled: {}", status.enabled),
+                ],
+            );
+            Ok(0)
+        }
+        ServiceAction::Logs { follow, lines } => {
+            if platform == service::ServicePlatform::Launchd
+                && let Some(parent) = mgr.stdout_path.parent()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            mgr.logs(*follow, *lines)?;
+            Ok(0)
+        }
+        ServiceAction::Install { dry_run: true, .. } => unreachable!("dry-run handled above"),
+    }
+}
+
+fn install_manifest_path() -> PathBuf {
+    config::home_dir().join("cli").join("install.json")
+}
+
+/// `paperclipai install`: payload machinery is DEFERRED loud. With no
+/// verified managed store it refuses naming the missing manifest;
+/// with one it still refuses — downloading/building payloads is not
+/// implemented and must never fake success.
+fn cmd_install_top() -> anyhow::Result<i32> {
+    let manifest = install_manifest_path();
+    if !manifest.is_file() {
+        bail!(
+            "no managed install recorded at {}: the install payload machinery is deferred; \
+             install refuses loud instead of fabricating a managed install",
+            manifest.display()
+        );
+    }
+    bail!(
+        "managed install recorded at {} but the install payload machinery \
+         (download/build/prune/rollback) is deferred; refusing loud instead of fabricating success",
+        manifest.display()
+    );
+}
+
+/// `paperclipai update --check|--dry-run`: offline manifest compare
+/// only. Exit 10 = update available (upstream parity); applying a
+/// payload is deferred loud and never happens here.
+fn cmd_update(_check: bool, _dry_run: bool) -> anyhow::Result<i32> {
+    let manifest = install_manifest_path();
+    if !manifest.is_file() {
+        print_value(&json!({
+            "error": "no managed install recorded",
+            "manifestPath": manifest.display().to_string(),
+        }));
+        return Ok(1);
+    }
+    let text = std::fs::read_to_string(&manifest)
+        .with_context(|| format!("cannot read {}", manifest.display()))?;
+    let parsed: Value = serde_json::from_str(&text).with_context(|| {
+        format!(
+            "managed install manifest {} does not parse",
+            manifest.display()
+        )
+    })?;
+    let recorded = parsed
+        .get("version")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "managed install manifest {} has no version string",
+                manifest.display()
+            )
+        })?;
+    let current = env!("CARGO_PKG_VERSION");
+    if recorded != current {
+        print_value(&json!({
+            "updateAvailable": true,
+            "currentVersion": current,
+            "recordedVersion": recorded,
+            "note": "offline manifest compare only; payload update machinery is deferred and was not applied",
+        }));
+        return Ok(10);
+    }
+    print_value(&json!({
+        "updateAvailable": false,
+        "currentVersion": current,
+        "recordedVersion": recorded,
+    }));
+    Ok(0)
+}
+
+fn cost_query(range: &CostRangeArgs) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(period) = &range.period {
+        parts.push(format!("period={period}"));
+    }
+    if let Some(from) = &range.from {
+        parts.push(format!("from={from}"));
+    }
+    if let Some(to) = &range.to {
+        parts.push(format!("to={to}"));
+    }
+    if let Some(limit) = range.limit {
+        parts.push(format!("limit={limit}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    }
+}
+
+fn parse_payload_json(raw: &Option<String>) -> anyhow::Result<Value> {
+    match raw {
+        Some(text) => serde_json::from_str(text).context("--payload-json does not parse as JSON"),
+        None => Ok(json!({})),
     }
 }
 
@@ -751,6 +1306,133 @@ async fn cmd_client(global: &Global, command: &Command) -> anyhow::Result<i32> {
                 .post_json(&format!("/api/agents/{agent_id}/wakeup"), json!({}))
                 .await?,
         ),
+        Command::Cost { action } => {
+            let cid = resolve_company(global, None)?;
+            let ranged = |seg: &str, range: &CostRangeArgs| {
+                format!("/api/companies/{cid}/costs/{seg}{}", cost_query(range))
+            };
+            match action {
+                // `summary` prints the LEGACY route shape (recorded
+                // contract divergence; full-summary fields ride the
+                // by-* breakdown reads).
+                CostAction::Summary { range } => {
+                    print_value(&client.get(&ranged("summary", range)).await?)
+                }
+                CostAction::ByAgent { range } => {
+                    print_value(&client.get(&ranged("by-agent", range)).await?)
+                }
+                CostAction::ByAgentModel { range } => {
+                    print_value(&client.get(&ranged("by-agent-model", range)).await?)
+                }
+                CostAction::ByProvider { range } => {
+                    print_value(&client.get(&ranged("by-provider", range)).await?)
+                }
+                CostAction::ByBiller { range } => {
+                    print_value(&client.get(&ranged("by-biller", range)).await?)
+                }
+                CostAction::ByProject { range } => {
+                    print_value(&client.get(&ranged("by-project", range)).await?)
+                }
+                CostAction::WindowSpend => print_value(
+                    &client
+                        .get(&format!("/api/companies/{cid}/costs/window-spend"))
+                        .await?,
+                ),
+                CostAction::Issue { id, exclude_root } => {
+                    let suffix = if *exclude_root {
+                        "?excludeRoot=true"
+                    } else {
+                        ""
+                    };
+                    print_value(
+                        &client
+                            .get(&format!(
+                                "/api/companies/{cid}/issues/{id}/cost-summary{suffix}"
+                            ))
+                            .await?,
+                    )
+                }
+            }
+        }
+        Command::Budget { action } => match action {
+            BudgetAction::Overview => {
+                let cid = resolve_company(global, None)?;
+                print_value(
+                    &client
+                        .get(&format!("/api/companies/{cid}/budgets/overview"))
+                        .await?,
+                )
+            }
+            BudgetAction::PolicyUpsert {
+                payload_json,
+                scope_type,
+                scope_id,
+                window_kind,
+                amount_cents,
+                warn_percent,
+                hard_stop,
+            } => {
+                let cid = resolve_company(global, None)?;
+                let body = if payload_json.is_some() {
+                    parse_payload_json(payload_json)?
+                } else {
+                    let scope_type = scope_type.clone().with_context(|| {
+                        "--scope-type is required without --payload-json (company|agent|project)"
+                    })?;
+                    let scope_id = scope_id
+                        .clone()
+                        .with_context(|| "--scope-id is required without --payload-json")?;
+                    let amount = amount_cents.unwrap_or(0);
+                    json!({
+                        "scopeType": scope_type,
+                        "scopeId": scope_id,
+                        "windowKind": window_kind.clone().unwrap_or_else(|| "calendar_month_utc".to_owned()),
+                        "amount": amount,
+                        "warnPercent": warn_percent.unwrap_or(80),
+                        "hardStopEnabled": *hard_stop || amount > 0,
+                    })
+                };
+                print_value(
+                    &client
+                        .post_json(&format!("/api/companies/{cid}/budgets/policies"), body)
+                        .await?,
+                )
+            }
+            BudgetAction::CompanyUpdate { monthly_cents } => {
+                let cid = resolve_company(global, None)?;
+                print_value(
+                    &client
+                        .patch_json(
+                            &format!("/api/companies/{cid}/budgets"),
+                            json!({"monthlyCents": monthly_cents}),
+                        )
+                        .await?,
+                )
+            }
+            BudgetAction::AgentUpdate { id, monthly_cents } => print_value(
+                &client
+                    .patch_json(
+                        &format!("/api/agents/{id}/budgets"),
+                        json!({"monthlyCents": monthly_cents}),
+                    )
+                    .await?,
+            ),
+            BudgetAction::IncidentResolve {
+                incident_id,
+                payload_json,
+            } => {
+                let cid = resolve_company(global, None)?;
+                let body = parse_payload_json(payload_json)?;
+                print_value(
+                    &client
+                        .post_json(
+                            &format!("/api/companies/{cid}/budget-incidents/{incident_id}/resolve"),
+                            body,
+                        )
+                        .await?,
+                )
+            }
+        },
         _ => bail!("internal error: non-client command reached the client dispatcher"),
     }
     Ok(0)
@@ -818,7 +1500,15 @@ async fn cmd_mcp(global: &Global) -> anyhow::Result<i32> {
 async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
     let global = cli.global;
     match &cli.command {
-        Command::Run { bind, port, force } => cmd_run(&global, bind.clone(), *port, *force).await,
+        Command::Run {
+            bind,
+            port,
+            force,
+            instance,
+        } => cmd_run(&global, bind.clone(), *port, *force, instance.clone()).await,
+        Command::Service { instance, action } => cmd_service(&global, instance.clone(), action),
+        Command::Install => cmd_install_top(),
+        Command::Update { check, dry_run } => cmd_update(*check, *dry_run),
         Command::Onboard { yes, bind } => cmd_onboard(&global, *yes, bind.clone()),
         Command::Doctor => Ok(cmd_doctor(&global)),
         Command::Env => cmd_env(&global),

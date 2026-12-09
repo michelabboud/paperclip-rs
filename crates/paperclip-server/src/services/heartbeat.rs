@@ -430,6 +430,16 @@ async fn record_run_cost(store: &Store, run: &HeartbeatRun, usage: Option<&Value
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        // Phase 9 contract 8.3 widening defaults (mechanical
+        // cross-lane compile fix by Lane M; heartbeat records no
+        // breakdown dimensions).
+        biller: None,
+        billing_type: None,
+        goal_id: None,
+        responsible_user_id: None,
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        output_tokens: 0,
         occurred_at: now(),
         created_at: now(),
     };

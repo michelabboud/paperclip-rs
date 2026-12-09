@@ -1384,9 +1384,11 @@ impl Adapter for HttpAdapter {
 /// `kimi_local`, `pi_local`, `hermes_gateway`), and the Phase-4 types
 /// (`hermes_local`, `openclaw_gateway`, the `acpx_local` tombstone,
 /// and `cursor_cloud`) map to their typed adapters. Every other
-/// built-in type (`BUILT_IN_ADAPTER_TYPES` — e.g. the deferred
-/// `paperclip_runner`) falls back to a [`ProcessAdapter`] built from
-/// the same config, unchanged. Unknown non-built-in types are
+/// built-in type (`BUILT_IN_ADAPTER_TYPES`) falls back to a
+/// [`ProcessAdapter`] built from the same config, unchanged.
+/// `paperclip_runner` never falls back: it errors loud with
+/// `paperclip_runner_coordinator_required` (Phase 9 contract 9.2).
+/// Unknown non-built-in types are
 /// an error; register a custom adapter for them instead.
 pub fn adapter_from_config(type_id: &str, config: Value) -> Result<Arc<dyn Adapter>, AdapterError> {
     match type_id {
@@ -1405,6 +1407,9 @@ pub fn adapter_from_config(type_id: &str, config: Value) -> Result<Arc<dyn Adapt
         "hermes_local" => Ok(Arc::new(HermesLocalAdapter::new(config)?)),
         "openclaw_gateway" => Ok(Arc::new(OpenClawGatewayAdapter::new(config)?)),
         "acpx_local" => Ok(Arc::new(AcpxLocalAdapter::new(config)?)),
+        "paperclip_runner" => Err(AdapterError::Config(
+            "paperclip_runner_coordinator_required: paperclip_runner requires the native runner coordinator, which is not available in this build".to_owned(),
+        )),
         other if BUILT_IN_ADAPTER_TYPES.contains(&other) => {
             tracing::warn!(
                 adapter_type = other,

@@ -100,6 +100,19 @@ async fn main() -> Result<()> {
     );
 
     let state = AppState::new(store, config);
+
+    // Plugin boot seed (Phase 9 contract 3.1): spawn a detached task
+    // that starts every configured per-company plugin incarnation.
+    // Never-reject: per-plugin failures are logged, boot never fails.
+    let boot_plugins = std::sync::Arc::clone(&state.plugins);
+    tokio::spawn(async move {
+        for plugin_id in boot_plugins.discovered_plugin_ids().await {
+            if let Err(err) = boot_plugins.start_configured_companies(&plugin_id).await {
+                tracing::error!(%err, %plugin_id, "plugin boot seed failed");
+            }
+        }
+    });
+
     axum::serve(
         listener,
         app(state).into_make_service_with_connect_info::<SocketAddr>(),

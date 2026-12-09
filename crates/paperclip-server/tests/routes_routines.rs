@@ -84,8 +84,8 @@ async fn send_json(
 
 #[tokio::test]
 async fn routine_lifecycle_and_manual_fire() {
-    let (state, _store, company_id, agent_id) = seeded().await;
-    let app_router = router(state);
+    let (state, store, company_id, agent_id) = seeded().await;
+    let app_router = router(state.clone());
 
     // Create -> 201 with the routine shape.
     let (status, created) = send_json(
@@ -170,11 +170,21 @@ async fn routine_lifecycle_and_manual_fire() {
     );
     assert!(body["nextRunAt"].as_str().is_some_and(|s| s.ends_with('Z')));
 
+    // Webhook create requires a secretId (Phase 9 contract 6.2 flip:
+    // secret-less create now 422s instead of 201).
+    let ciphertext = paperclip_server::services::secrets::global_provider(&state.config)
+        .expect("provider")
+        .encrypt(&company_id.to_string(), "whsec_test")
+        .expect("encrypt");
+    let secret_id = store
+        .create_secret(company_id, "wh", "company", &ciphertext, Some("user-1"))
+        .await
+        .expect("secret");
     let (status, body) = send_json(
         app_router.clone(),
         "POST",
         &format!("/api/routines/{routine_id}/triggers"),
-        json!({ "kind": "webhook" }),
+        json!({ "kind": "webhook", "secretId": secret_id.to_string() }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");

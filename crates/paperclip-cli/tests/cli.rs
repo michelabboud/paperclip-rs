@@ -28,6 +28,7 @@ fn run_bin(bin: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(bin)
         .args(args)
         .env("PAPERCLIP_HOME", home)
+        .env("HOME", home)
         .env_remove("PAPERCLIP_API_URL")
         .env_remove("PAPERCLIP_API_KEY")
         .env_remove("PAPERCLIP_SERVER_BIN")
@@ -70,10 +71,32 @@ fn onboard_yes_writes_config_env_and_secret_key() {
     let config: serde_json::Value = serde_json::from_str(&config_text).expect("config.json parses");
     assert_eq!(config["server"]["port"], 3100);
     assert_eq!(config["server"]["bind"], "loopback");
-    assert_eq!(config["database"]["mode"], "sqlite");
+    // Full upstream-shaped config (Phase 9 flip): never writes the
+    // invalid `database.mode: "sqlite"` claim.
+    assert!(
+        config["database"].get("mode").is_none(),
+        "sqlite mode must not be written: {config}"
+    );
+    assert_eq!(config["$meta"]["version"], 1);
+    assert_eq!(config["$meta"]["source"], "onboard");
+    assert_eq!(config["secrets"]["provider"], "local_encrypted");
 
     let dotenv = std::fs::read_to_string(instance.join(".env")).expect(".env written");
     assert!(dotenv.contains("PORT=3100"), ".env lacks PORT: {dotenv}");
+    for key in [
+        "PAPERCLIP_AGENT_JWT_SECRET",
+        "PAPERCLIP_TOOL_ACTION_SIGNING_SECRET",
+    ] {
+        let value = dotenv
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!(".env lacks {key}: {dotenv}"));
+        assert_eq!(value.len(), 64, "{key} must be 32-byte hex: {value}");
+        assert!(
+            value.chars().all(|c| c.is_ascii_hexdigit()),
+            "{key} hex: {value}"
+        );
+    }
 
     let key_path = instance.join("secrets").join("master.key");
     assert!(key_path.is_file(), "master.key written");
@@ -214,6 +237,93 @@ fn pc_persona_uses_pc_as_program_name() {
     assert!(
         text.contains("Usage: pc"),
         "pc persona must show `Usage: pc`: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn service_install_dry_run_prints_definition_and_writes_nothing() {
+    let home = temp_home("service-dry-run");
+    let out = run(&home, &["service", "install", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "service install --dry-run failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).expect("dry-run prints a JSON envelope");
+    assert_eq!(parsed["dryRun"], true);
+    let definition = parsed["definition"].as_str().expect("definition printed");
+    let definition_path = parsed["definitionPath"].as_str().expect("definitionPath");
+    assert!(!definition_path.trim().is_empty());
+    // Golden unit/plist body (byte-identical templates, unit-tested
+    // in service.rs; here assert the ExecStart wiring end to end).
+    assert!(
+        definition.contains("run --instance"),
+        "definition must wire `run --instance`: {definition}"
+    );
+    assert!(
+        parsed["plannedArgv"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "planned argv printed: {text}"
+    );
+    // Writes nothing: no service definition dir, no shim.
+    assert!(
+        !home.join(".config").join("systemd").exists(),
+        "dry-run must not create systemd dir"
+    );
+    assert!(
+        !home.join(".local").join("bin").join("paperclipai").exists(),
+        "dry-run must not write the shim"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn update_without_manifest_is_loud_and_install_refuses() {
+    let home = temp_home("update-none");
+    let out = run(&home, &["update", "--check"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "update --check exit: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("no managed install recorded"),
+        "loud envelope: {}",
+        stdout(&out)
+    );
+    let out = run(&home, &["install"]);
+    assert!(!out.status.success(), "install must refuse loud");
+    assert!(
+        stderr(&out).contains("no managed install recorded"),
+        "install refusal: {}",
+        stderr(&out)
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn onboard_refuses_invalid_existing_config() {
+    let home = temp_home("onboard-invalid");
+    let instance = home.join("instances").join("default");
+    std::fs::create_dir_all(&instance).expect("instance dir");
+    std::fs::write(
+        instance.join("config.json"),
+        "{\"database\": {\"mode\": \"sqlite\"}}\n",
+    )
+    .expect("seed invalid config");
+    let out = run(&home, &["onboard", "-y"]);
+    assert!(!out.status.success(), "onboard must refuse invalid config");
+    assert!(
+        stderr(&out).contains("unsupported database.mode"),
+        "loud sqlite refusal: {}",
+        stderr(&out)
     );
     let _ = std::fs::remove_dir_all(&home);
 }

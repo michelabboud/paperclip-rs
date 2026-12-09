@@ -148,6 +148,14 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   plugin per-company production spawn trigger, document
   annotations/reference-sync, remaining UI groups,
   paperclip_runner.
+- **Phase 9 (done):** plugin per-company spawn trigger,
+  evaluator parity widening, document annotations +
+  reference sync, environment instance setters, webhook
+  signing modes (bearer/github/app) with receipts, skills/
+  teams catalog reads, CLI service core + JSON config compat,
+  Budget B1 breakdowns. Still deferred: responsibilities,
+  decisions, cases, import/export, finance tier B2, plugin
+  secrets.resolve bindings, paperclip_runner (NO-GO).
 - **Later:** full UI parity and the deferred slices above.
 
 ## Credits and license

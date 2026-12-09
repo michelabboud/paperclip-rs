@@ -1151,6 +1151,66 @@ impl PluginManager {
         supervisor.restart(&key).await
     }
 
+    /// Restart only the company-bound incarnation (Phase 9
+    /// section 3.1), mirroring [`Self::restart`]: an unknown
+    /// plugin with no record answers `NotFound`; a known plugin
+    /// with no record yet spawns fresh.
+    pub async fn restart_for_company(
+        &self,
+        plugin_id: &str,
+        company_id: uuid::Uuid,
+    ) -> Result<(), PluginError> {
+        let key = WorkerKey::company(plugin_id, company_id);
+        let supervisor = self.supervisor();
+        if supervisor.state_for(&key).await.is_none()
+            && !supervisor
+                .discover_full()
+                .await?
+                .iter()
+                .any(|d| d.manifest.id == plugin_id)
+        {
+            return Err(PluginError::NotFound(plugin_id.to_owned()));
+        }
+        supervisor.restart(&key).await
+    }
+
+    /// Plugin ids present in the configured dir (Phase 9 section
+    /// 3.1 boot-seed input for INT `main.rs`). Discovery failure
+    /// logs loud and yields none — boot must never fail on it.
+    pub async fn discovered_plugin_ids(&self) -> Vec<String> {
+        match self.discover().await {
+            Ok(manifests) => manifests.into_iter().map(|manifest| manifest.id).collect(),
+            Err(err) => {
+                tracing::warn!(error = %err, "plugin discovery failed; boot seed skipped");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Start the bound incarnation of every company holding a
+    /// persisted config row for this plugin (Phase 9 section
+    /// 3.1). Per-company failures are logged and siblings are
+    /// still attempted; `Err` only when enumeration itself
+    /// fails.
+    pub async fn start_configured_companies(&self, plugin_id: &str) -> Result<(), PluginError> {
+        let companies = self
+            .host
+            .list_plugin_config_companies(plugin_id)
+            .await
+            .map_err(PluginError::WorkerUnavailable)?;
+        for company_id in companies {
+            if let Err(err) = self.start_for_company(plugin_id, company_id).await {
+                tracing::warn!(
+                    plugin = %plugin_id,
+                    company = %company_id,
+                    error = %err,
+                    "configured-company start failed; siblings still attempted"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub async fn state(&self, plugin_id: &str) -> Option<WorkerState> {
         self.supervisor()
             .state_for(&WorkerKey::instance(plugin_id))
@@ -2034,6 +2094,163 @@ for line in sys.stdin:
         mgr.stop_for_company("acme.good", company_a)
             .await
             .expect("stop A");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn manager_with_store(
+        dir: &Path,
+        cfg: SupervisorConfig,
+        store: paperclip_db::Store,
+    ) -> PluginManager {
+        PluginManager::with_config(
+            Some(dir.to_path_buf()),
+            cfg,
+            Arc::new(PluginHost::with_store(json!({}), Some(store))),
+        )
+    }
+
+    /// Phase 9 section 3.1: `restart_for_company` respawns only
+    /// the named company's incarnation; siblings keep serving,
+    /// and an unknown plugin answers `NotFound`.
+    #[tokio::test]
+    async fn restart_for_company_isolates_siblings() {
+        let dir = temp_plugins_dir("restart-company");
+        write_plugin(&dir, "good", manifest("acme.good", true), "normal");
+        let mgr = manager(&dir, test_cfg());
+        let company_a = uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let company_b = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        mgr.start_for_company("acme.good", company_a)
+            .await
+            .expect("start A");
+        mgr.start_for_company("acme.good", company_b)
+            .await
+            .expect("start B");
+
+        mgr.restart_for_company("acme.good", company_a)
+            .await
+            .expect("restart A");
+        assert_eq!(
+            mgr.state_for_company("acme.good", company_a).await,
+            Some(WorkerState::Running)
+        );
+        assert_eq!(
+            mgr.state_for_company("acme.good", company_b).await,
+            Some(WorkerState::Running)
+        );
+        let resp_a = mgr
+            .call_api("acme.good", api_request(Some(company_a)))
+            .await
+            .expect("call A after restart");
+        assert_eq!(resp_a.body["initCompanyId"], json!(company_a.to_string()));
+        let resp_b = mgr
+            .call_api("acme.good", api_request(Some(company_b)))
+            .await
+            .expect("call B after A restart");
+        assert_eq!(resp_b.body["initCompanyId"], json!(company_b.to_string()));
+
+        // Known plugin, company with no record yet: spawns fresh
+        // (mirrors the instance `restart` guard).
+        let company_c = uuid::Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+        mgr.restart_for_company("acme.good", company_c)
+            .await
+            .expect("restart absent record spawns");
+        assert_eq!(
+            mgr.state_for_company("acme.good", company_c).await,
+            Some(WorkerState::Running)
+        );
+
+        let err = mgr
+            .restart_for_company("acme.unknown", company_a)
+            .await
+            .expect_err("unknown plugin restart must fail");
+        assert!(matches!(err, PluginError::NotFound(_)), "{err:?}");
+
+        for company in [company_a, company_b, company_c] {
+            mgr.stop_for_company("acme.good", company)
+                .await
+                .expect("stop");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 9 section 3.1: boot-seed enumeration spawns every
+    /// company holding a config row, each reading its own row at
+    /// `initialize`; without a store, enumeration itself fails.
+    #[tokio::test]
+    async fn start_configured_companies_spawns_seeded_rows() {
+        let dir = temp_plugins_dir("configured-companies");
+        write_plugin(&dir, "good", manifest("acme.good", true), "normal");
+        let store = paperclip_db::Store::connect_memory().await.expect("store");
+        let company_a = store
+            .create_company("A Co", "ACA")
+            .await
+            .expect("company A");
+        let company_b = store
+            .create_company("B Co", "BCB")
+            .await
+            .expect("company B");
+        store
+            .set_plugin_config("acme.good", company_a.id, &json!({ "theme": "a" }))
+            .await
+            .expect("seed A");
+        store
+            .set_plugin_config("acme.good", company_b.id, &json!({ "theme": "b" }))
+            .await
+            .expect("seed B");
+        let mgr = manager_with_store(&dir, test_cfg(), store);
+
+        mgr.start_configured_companies("acme.good")
+            .await
+            .expect("seeded start");
+        assert_eq!(
+            mgr.state_for_company("acme.good", company_a.id).await,
+            Some(WorkerState::Running)
+        );
+        assert_eq!(
+            mgr.state_for_company("acme.good", company_b.id).await,
+            Some(WorkerState::Running)
+        );
+        let resp_a = mgr
+            .call_api("acme.good", api_request(Some(company_a.id)))
+            .await
+            .expect("call A");
+        assert_eq!(
+            resp_a.body["initCompanyId"],
+            json!(company_a.id.to_string())
+        );
+        assert_eq!(resp_a.body["initConfig"], json!({ "theme": "a" }));
+        let resp_b = mgr
+            .call_api("acme.good", api_request(Some(company_b.id)))
+            .await
+            .expect("call B");
+        assert_eq!(resp_b.body["initConfig"], json!({ "theme": "b" }));
+        mgr.stop_for_company("acme.good", company_a.id)
+            .await
+            .expect("stop A");
+        mgr.stop_for_company("acme.good", company_b.id)
+            .await
+            .expect("stop B");
+
+        // No store: enumeration fails loud (Err), never fake-Ok.
+        let storeless = manager(&dir, test_cfg());
+        let err = storeless
+            .start_configured_companies("acme.good")
+            .await
+            .expect_err("storeless enumeration must fail");
+        assert!(matches!(err, PluginError::WorkerUnavailable(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 9 section 3.1: discovery feeds the INT boot seed.
+    #[tokio::test]
+    async fn discovered_plugin_ids_lists_manifests() {
+        let dir = temp_plugins_dir("discovered-ids");
+        write_plugin(&dir, "one", manifest("acme.one", true), "normal");
+        write_plugin(&dir, "two", manifest("acme.two", false), "normal");
+        let mgr = manager(&dir, test_cfg());
+        let mut ids = mgr.discovered_plugin_ids().await;
+        ids.sort();
+        assert_eq!(ids, vec!["acme.one".to_owned(), "acme.two".to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

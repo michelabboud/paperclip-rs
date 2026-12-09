@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.10 — 2026-12-09
+
+- Plugin per-company production spawn: explicit start/stop/
+  restart routes, boot seed for configured companies, config
+  PUT auto-start only for absent records.
+- Document annotations (migration 0019: threads/comments/
+  reactions, anchor verify + remap on document PUT/restore)
+  and reference-mention sync with related-work read (0020).
+  Interaction evaluator widened (pure-fn; review-restriction
+  and relayed-human branches, producers deferred).
+- Environment instance settings + experimental setter routes;
+  routine webhook modes bearer/github_hmac/app_webhook with
+  delivery receipts and anonymous-fire auth exemption.
+- Skills detail + categories; skills/teams catalog
+  list/detail reads over vendored manifests.
+- CLI `service` core (byte-pinned systemd/launchd units,
+  dry-run, `run --instance`), JSON config compat subset,
+  schemaVersion-1 runtime-info; Budget B1 cost breakdowns
+  (by-agent-model/provider/biller/project, window spend,
+  budget overview/policies/incident resolve).
+- `paperclip_runner` adapter type now fails loud
+  (coordinator required) instead of process fallback.
 ## 0.1.9 — 2026-12-09
 
 - MCP tranche 5 (7 tools, 44 total): heartbeat-context tier-1

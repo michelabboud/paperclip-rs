@@ -651,6 +651,22 @@ impl PluginHost {
             .map_err(|err| err.to_string())
     }
 
+    /// Companies holding a persisted config row for one plugin
+    /// (Phase 9 section 3.1 boot-seed enumeration) via the pinned
+    /// store op; the manager spawns each returned company.
+    pub async fn list_plugin_config_companies(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<uuid::Uuid>, String> {
+        let Some(store) = self.store.as_ref() else {
+            return Err("no plugin config store configured".to_owned());
+        };
+        store
+            .list_plugin_config_companies(plugin_id)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
     /// Per-company config upsert (board write path, Phase 7 S4)
     /// via Lane D's pinned store op: inserts or replaces the row
     /// and bumps `updated_at`.

@@ -1952,11 +1952,18 @@ async fn deferred_types_keep_generic_process_fallback() {
     // non-built-in deferred names stay Config errors. Nothing here
     // spawns a process: construction only.
     let registry = Registry::new();
+    // Phase 9 contract 9.2 flip: `paperclip_runner` no longer falls
+    // back to ProcessAdapter (which silently executed its config);
+    // it is a loud coordinator-required Config error.
     let type_id = "paperclip_runner";
-    let adapter = registry
-        .from_config(type_id, json!({ "command": "/bin/true" }))
-        .unwrap_or_else(|e| panic!("{type_id} fallback must build, got: {e:?}"));
-    assert_eq!(adapter.type_id(), type_id, "{type_id} fallback type id");
+    match registry.from_config(type_id, json!({ "command": "/bin/true" })) {
+        Ok(_) => panic!("{type_id} must be a Config error (coordinator required)"),
+        Err(AdapterError::Config(message)) => assert!(
+            message.contains("paperclip_runner_coordinator_required"),
+            "{type_id} error must name the coordinator requirement, got: {message:?}"
+        ),
+        Err(err) => panic!("{type_id} expected Config error, got: {err:?}"),
+    }
     for type_id in ["headless"] {
         match registry.from_config(type_id, json!({ "command": "/bin/true" })) {
             Ok(_) => panic!("{type_id} must be a Config error"),

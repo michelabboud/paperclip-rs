@@ -108,6 +108,11 @@ pub enum Actor {
         /// API-key agents carry `None` and therefore cannot resolve
         /// issue-thread interactions.
         run_id: Option<Uuid>,
+        /// Verified relayed human user id (Phase 9 contract 4.2):
+        /// set only by a future confirmation-comment flow. The
+        /// extractor ALWAYS sets `None` this phase; the evaluator
+        /// branch consuming it is inert over HTTP.
+        relayed_human_user_id: Option<String>,
     },
     None,
 }
@@ -369,6 +374,7 @@ async fn agent_actor(
         company_id,
         responsible_user_id,
         run_id,
+        relayed_human_user_id: None,
     })
 }
 

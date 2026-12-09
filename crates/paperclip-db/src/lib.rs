@@ -97,6 +97,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0018_plugin_lifecycle_inbox",
         include_str!("../migrations/0018_plugin_lifecycle_inbox.sql"),
     ),
+    (
+        "0019_document_annotations",
+        include_str!("../migrations/0019_document_annotations.sql"),
+    ),
+    (
+        "0020_issue_reference_mentions",
+        include_str!("../migrations/0020_issue_reference_mentions.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -397,6 +405,66 @@ pub struct NewIssue {
     pub priority: IssuePriority,
     pub assignee_agent_id: Option<Uuid>,
     pub assignee_user_id: Option<String>,
+}
+
+/// Exact decimal rendering of a sub-cent sum: cents with exactly
+/// 7 fractional digits (Phase 9 contract section 8.3 pin; sums
+/// stay i64 — this is formatting only).
+fn cost_exact_cents(amount_sub_cents: i64) -> String {
+    let sign = if amount_sub_cents < 0 { "-" } else { "" };
+    let magnitude = amount_sub_cents.unsigned_abs();
+    format!(
+        "{}{}.{:07}",
+        sign,
+        magnitude / 10_000_000,
+        magnitude % 10_000_000
+    )
+}
+
+/// Display parse of the exact string (never used for storage).
+fn cost_spend_cents(amount_sub_cents: i64) -> f64 {
+    cost_exact_cents(amount_sub_cents)
+        .parse::<f64>()
+        .unwrap_or(0.0)
+}
+
+/// Canonicalize RFC3339 range bounds to stored-stamp form so
+/// lexical comparison is chronological on both engines.
+fn cost_range_bounds(
+    from: Option<&str>,
+    to: Option<&str>,
+) -> StoreResult<(Option<String>, Option<String>)> {
+    let from = match from {
+        Some(v) => Some(fmt_time(parse_time("from", v)?)),
+        None => None,
+    };
+    let to = match to {
+        Some(v) => Some(fmt_time(parse_time("to", v)?)),
+        None => None,
+    };
+    Ok((from, to))
+}
+
+fn budget_incident_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "policyId": text(row, "policy_id")?,
+        "scopeType": text(row, "scope_type")?,
+        "scopeId": text(row, "scope_id")?,
+        "windowKind": text(row, "window_kind")?,
+        "windowStart": text(row, "window_start")?,
+        "windowEnd": text(row, "window_end")?,
+        "thresholdType": text(row, "threshold_type")?,
+        "amountLimitCents": int(row, "amount_limit")?,
+        "amountObservedSubCents": int(row, "amount_observed_sub_cents")?,
+        "status": text(row, "status")?,
+        "approvalId": opt_text(row, "approval_id")?,
+        "approvalStatus": opt_text(row, "approval_status")?,
+        "resolvedAt": opt_text(row, "resolved_at")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
 }
 
 fn company_from(row: &sqlx::any::AnyRow) -> StoreResult<Company> {
@@ -2137,10 +2205,13 @@ impl Store {
             event.company_id,
         )
         .await?;
+        self.validate_same_company_ref("goals", "goal", event.goal_id, event.company_id)
+            .await?;
         sqlx::query(
-            "INSERT INTO cost_events (id, company_id, agent_id, issue_id, project_id, heartbeat_run_id, \
-             idempotency_key, provider, cost_status, model, amount_sub_cents, occurred_at, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO cost_events (id, company_id, agent_id, issue_id, project_id, heartbeat_run_id, goal_id, \
+             responsible_user_id, idempotency_key, provider, biller, billing_type, cost_status, model, \
+             input_tokens, cached_input_tokens, output_tokens, amount_sub_cents, occurred_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(event.id.to_string())
         .bind(event.company_id.to_string())
@@ -2148,10 +2219,17 @@ impl Store {
         .bind(event.issue_id.map(|u| u.to_string()))
         .bind(event.project_id.map(|u| u.to_string()))
         .bind(event.heartbeat_run_id.map(|u| u.to_string()))
+        .bind(event.goal_id.map(|u| u.to_string()))
+        .bind(event.responsible_user_id.as_deref())
         .bind(&event.idempotency_key)
         .bind(event.provider.as_deref().unwrap_or("unknown"))
+        .bind(event.biller.as_deref().unwrap_or("unknown"))
+        .bind(event.billing_type.as_deref().unwrap_or("unknown"))
         .bind(event.status.as_str())
         .bind(event.model.as_deref().unwrap_or("unknown"))
+        .bind(event.input_tokens)
+        .bind(event.cached_input_tokens)
+        .bind(event.output_tokens)
         .bind(event.amount_sub_cents)
         .bind(fmt_time(event.occurred_at))
         .bind(fmt_time(event.created_at))
@@ -2163,7 +2241,7 @@ impl Store {
             }
             other => constraint_conflict(
                 other,
-                "referenced agent, issue, project or heartbeat run belongs to another company or does not exist"
+                "referenced agent, issue, project, goal or heartbeat run belongs to another company or does not exist"
                     .to_owned(),
             ),
         })?;
@@ -2214,6 +2292,319 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         int(&row, "total")
+    }
+
+    // -- budget breakdowns Tier B1 (Phase 9 contract section 8.3) ---------
+    //
+    // Additive reads over `cost_events`; the legacy `cost_summary`
+    // shape above is unchanged. Money rows carry the i64 sub-cent
+    // sum plus the pinned exact rendering (`spendCentsExact`, 7
+    // fractional digits) and its f64 display parse (`spendCents`).
+    // Range bounds arrive as RFC3339 strings (route layer owns the
+    // period/from/to contract) and are canonicalized here so lexical
+    // comparison matches stored stamps on both engines. Token sums
+    // use the upstream ordinary-input CASE (pre-receipt openai rows
+    // stored cache reads inside `input`), inlined as literal SQL.
+
+    pub async fn costs_by_agent_model(
+        &self,
+        company_id: Uuid,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> StoreResult<Vec<Value>> {
+        let (from, to) = cost_range_bounds(from, to)?;
+        let rows = sqlx::query(
+            "SELECT ce.agent_id AS agent_id, a.name AS agent_name, ce.provider AS provider, \
+             ce.biller AS biller, ce.billing_type AS billing_type, ce.model AS model, \
+             COUNT(*) AS event_count, \
+             COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
+             COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS unpriced_count, \
+             COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
+             AND ce.model NOT LIKE 'openai/_%' \
+             THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
+             ELSE ce.input_tokens - ce.cached_input_tokens END ELSE ce.input_tokens END), 0) AS input_tokens, \
+             COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
+             COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
+             COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
+             FROM cost_events ce LEFT JOIN agents a ON a.id = ce.agent_id \
+             WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
+             GROUP BY ce.agent_id, a.name, ce.provider, ce.biller, ce.billing_type, ce.model \
+             ORDER BY ce.provider ASC, ce.biller ASC, ce.billing_type ASC, ce.model ASC, ce.agent_id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(from.clone())
+        .bind(from)
+        .bind(to.clone())
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let amount = int(row, "amount")?;
+            out.push(serde_json::json!({
+                "agentId": opt_text(row, "agent_id")?,
+                "agentName": opt_text(row, "agent_name")?,
+                "provider": text(row, "provider")?,
+                "biller": text(row, "biller")?,
+                "billingType": text(row, "billing_type")?,
+                "model": text(row, "model")?,
+                "eventCount": int(row, "event_count")?,
+                "estimatedEventCount": int(row, "estimated_count")?,
+                "unpricedEventCount": int(row, "unpriced_count")?,
+                "inputTokens": int(row, "input_tokens")?,
+                "cachedInputTokens": int(row, "cached_tokens")?,
+                "outputTokens": int(row, "output_tokens")?,
+                "amountSubCents": amount,
+                "spendCentsExact": cost_exact_cents(amount),
+                "spendCents": cost_spend_cents(amount),
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn costs_by_provider(
+        &self,
+        company_id: Uuid,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> StoreResult<Vec<Value>> {
+        let (from, to) = cost_range_bounds(from, to)?;
+        let rows = sqlx::query(
+            "SELECT ce.provider AS provider, ce.biller AS biller, ce.billing_type AS billing_type, ce.model AS model, \
+             COUNT(*) AS event_count, \
+             COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
+             COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS unpriced_count, \
+             COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
+             AND ce.model NOT LIKE 'openai/_%' \
+             THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
+             ELSE ce.input_tokens - ce.cached_input_tokens END ELSE ce.input_tokens END), 0) AS input_tokens, \
+             COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
+             COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
+             COUNT(DISTINCT CASE WHEN ce.billing_type = 'metered_api' THEN ce.heartbeat_run_id END) AS api_runs, \
+             COUNT(DISTINCT CASE WHEN ce.billing_type IN ('subscription_included', 'subscription_overage') THEN ce.heartbeat_run_id END) AS sub_runs, \
+             COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
+             FROM cost_events ce \
+             WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
+             GROUP BY ce.provider, ce.biller, ce.billing_type, ce.model \
+             ORDER BY amount DESC, ce.provider ASC, ce.biller ASC, ce.billing_type ASC, ce.model ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(from.clone())
+        .bind(from)
+        .bind(to.clone())
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let amount = int(row, "amount")?;
+            out.push(serde_json::json!({
+                "provider": text(row, "provider")?,
+                "biller": text(row, "biller")?,
+                "billingType": text(row, "billing_type")?,
+                "model": text(row, "model")?,
+                "eventCount": int(row, "event_count")?,
+                "estimatedEventCount": int(row, "estimated_count")?,
+                "unpricedEventCount": int(row, "unpriced_count")?,
+                "inputTokens": int(row, "input_tokens")?,
+                "cachedInputTokens": int(row, "cached_tokens")?,
+                "outputTokens": int(row, "output_tokens")?,
+                "apiRunCount": int(row, "api_runs")?,
+                "subscriptionRunCount": int(row, "sub_runs")?,
+                "amountSubCents": amount,
+                "spendCentsExact": cost_exact_cents(amount),
+                "spendCents": cost_spend_cents(amount),
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn costs_by_biller(
+        &self,
+        company_id: Uuid,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> StoreResult<Vec<Value>> {
+        let (from, to) = cost_range_bounds(from, to)?;
+        let rows = sqlx::query(
+            "SELECT ce.biller AS biller, COUNT(*) AS event_count, \
+             COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
+             COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS unpriced_count, \
+             COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
+             AND ce.model NOT LIKE 'openai/_%' \
+             THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
+             ELSE ce.input_tokens - ce.cached_input_tokens END ELSE ce.input_tokens END), 0) AS input_tokens, \
+             COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
+             COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
+             COUNT(DISTINCT CASE WHEN ce.billing_type = 'metered_api' THEN ce.heartbeat_run_id END) AS api_runs, \
+             COUNT(DISTINCT CASE WHEN ce.billing_type IN ('subscription_included', 'subscription_overage') THEN ce.heartbeat_run_id END) AS sub_runs, \
+             COUNT(DISTINCT ce.provider) AS provider_count, \
+             COUNT(DISTINCT ce.model) AS model_count, \
+             COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
+             FROM cost_events ce \
+             WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
+             GROUP BY ce.biller ORDER BY amount DESC, ce.biller ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(from.clone())
+        .bind(from)
+        .bind(to.clone())
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let amount = int(row, "amount")?;
+            out.push(serde_json::json!({
+                "biller": text(row, "biller")?,
+                "eventCount": int(row, "event_count")?,
+                "estimatedEventCount": int(row, "estimated_count")?,
+                "unpricedEventCount": int(row, "unpriced_count")?,
+                "inputTokens": int(row, "input_tokens")?,
+                "cachedInputTokens": int(row, "cached_tokens")?,
+                "outputTokens": int(row, "output_tokens")?,
+                "apiRunCount": int(row, "api_runs")?,
+                "subscriptionRunCount": int(row, "sub_runs")?,
+                "providerCount": int(row, "provider_count")?,
+                "modelCount": int(row, "model_count")?,
+                "amountSubCents": amount,
+                "spendCentsExact": cost_exact_cents(amount),
+                "spendCents": cost_spend_cents(amount),
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Direct `project_id` grouping only; the run→activity→issue
+    /// fallback is deferred loud (contract section 8.3).
+    pub async fn costs_by_project(
+        &self,
+        company_id: Uuid,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> StoreResult<Vec<Value>> {
+        let (from, to) = cost_range_bounds(from, to)?;
+        let rows = sqlx::query(
+            "SELECT ce.project_id AS project_id, p.name AS project_name, COUNT(*) AS event_count, \
+             COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
+             COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS unpriced_count, \
+             COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
+             AND ce.model NOT LIKE 'openai/_%' \
+             THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
+             ELSE ce.input_tokens - ce.cached_input_tokens END ELSE ce.input_tokens END), 0) AS input_tokens, \
+             COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
+             COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
+             COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
+             FROM cost_events ce LEFT JOIN projects p ON p.id = ce.project_id AND p.company_id = ce.company_id \
+             WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
+             GROUP BY ce.project_id, p.name ORDER BY amount DESC, ce.project_id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(from.clone())
+        .bind(from)
+        .bind(to.clone())
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let amount = int(row, "amount")?;
+            out.push(serde_json::json!({
+                "projectId": opt_text(row, "project_id")?,
+                "projectName": opt_text(row, "project_name")?,
+                "eventCount": int(row, "event_count")?,
+                "estimatedEventCount": int(row, "estimated_count")?,
+                "unpricedEventCount": int(row, "unpriced_count")?,
+                "inputTokens": int(row, "input_tokens")?,
+                "cachedInputTokens": int(row, "cached_tokens")?,
+                "outputTokens": int(row, "output_tokens")?,
+                "amountSubCents": amount,
+                "spendCentsExact": cost_exact_cents(amount),
+                "spendCents": cost_spend_cents(amount),
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Rolling-window spend per provider over the last 5h / 24h /
+    /// 7d (upstream `windowSpend`; flattened in window order).
+    pub async fn window_spend(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        const WINDOWS: [(&str, i64); 3] = [("5h", 5), ("24h", 24), ("7d", 168)];
+        let now_dt = now();
+        let until = fmt_time(now_dt);
+        let mut out = Vec::new();
+        for (label, hours) in WINDOWS {
+            let since = fmt_time(now_dt - time::Duration::hours(hours));
+            let rows = sqlx::query(
+                "SELECT ce.provider AS provider, \
+                 CASE WHEN COUNT(DISTINCT ce.biller) = 1 THEN MIN(ce.biller) ELSE 'mixed' END AS biller, \
+                 COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
+                 AND ce.model NOT LIKE 'openai/_%' \
+                 THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
+                 ELSE ce.input_tokens - ce.cached_input_tokens END ELSE ce.input_tokens END), 0) AS input_tokens, \
+                 COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
+                 COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
+                 COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
+                 FROM cost_events ce \
+                 WHERE ce.company_id = ? AND ce.occurred_at >= ? AND ce.occurred_at <= ? \
+                 GROUP BY ce.provider ORDER BY amount DESC, ce.provider ASC",
+            )
+            .bind(company_id.to_string())
+            .bind(&since)
+            .bind(&until)
+            .fetch_all(&self.pool)
+            .await?;
+            for row in &rows {
+                let amount = int(row, "amount")?;
+                out.push(serde_json::json!({
+                    "provider": text(row, "provider")?,
+                    "biller": text(row, "biller")?,
+                    "window": label,
+                    "windowHours": hours,
+                    "inputTokens": int(row, "input_tokens")?,
+                    "cachedInputTokens": int(row, "cached_tokens")?,
+                    "outputTokens": int(row, "output_tokens")?,
+                    "amountSubCents": amount,
+                    "spendCentsExact": cost_exact_cents(amount),
+                    "spendCents": cost_spend_cents(amount),
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Direct issue charge sums only (no descendant rollup; the
+    /// subtree summary stays deferred, contract section 8.3).
+    pub async fn issue_cost_summary(&self, company_id: Uuid, issue_id: Uuid) -> StoreResult<Value> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS event_count, \
+             COALESCE(SUM(CASE WHEN receipt_hash IS NULL AND provider = 'openai' \
+             AND model NOT LIKE 'openai/_%' \
+             THEN CASE WHEN input_tokens - cached_input_tokens < 0 THEN 0 \
+             ELSE input_tokens - cached_input_tokens END ELSE input_tokens END), 0) AS input_tokens, \
+             COALESCE(SUM(cached_input_tokens), 0) AS cached_tokens, \
+             COALESCE(SUM(output_tokens), 0) AS output_tokens, \
+             COALESCE(SUM(amount_sub_cents), 0) AS amount \
+             FROM cost_events \
+             WHERE company_id = ? AND issue_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        let amount = int(&row, "amount")?;
+        Ok(serde_json::json!({
+            "issueId": issue_id.to_string(),
+            "issueCount": 1,
+            "includeDescendants": false,
+            "eventCount": int(&row, "event_count")?,
+            "inputTokens": int(&row, "input_tokens")?,
+            "cachedInputTokens": int(&row, "cached_tokens")?,
+            "outputTokens": int(&row, "output_tokens")?,
+            "amountSubCents": amount,
+            "spendCentsExact": cost_exact_cents(amount),
+            "spendCents": cost_spend_cents(amount),
+        }))
     }
 
     // -- activity & keys -----------------------------------------------------
@@ -2595,22 +2986,53 @@ impl Store {
         }))
     }
 
-    /// Attach (or clear, with `None`) the HMAC secret reference and
-    /// replay window a webhook trigger verifies fire requests
-    /// against (Phase 8 contract section 9). Unknown trigger →
-    /// `NotFound`.
+    /// Attach (or clear, with `None`) the HMAC secret reference,
+    /// replay window, and signing mode a webhook trigger verifies
+    /// fire requests against (Phase 8 contract section 9; mode
+    /// extended Phase 9 contract section 2.5 — `None` clears the
+    /// mode, and legacy NULL dispatches as timestamped HMAC).
+    /// Unknown trigger → `NotFound`.
     pub async fn set_routine_trigger_webhook_secret(
         &self,
         trigger_id: Uuid,
         secret_id: Option<Uuid>,
         replay_window_sec: Option<i64>,
+        signing_mode: Option<&str>,
     ) -> StoreResult<()> {
         let result = sqlx::query(
-            "UPDATE routine_triggers SET secret_id = ?, replay_window_sec = ?, updated_at = ? \
+            "UPDATE routine_triggers SET secret_id = ?, replay_window_sec = ?, signing_mode = ?, updated_at = ? \
              WHERE id = ?",
         )
         .bind(secret_id.map(|id| id.to_string()))
         .bind(replay_window_sec)
+        .bind(signing_mode)
+        .bind(fmt_time(now()))
+        .bind(trigger_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!(
+                "routine trigger {trigger_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record the latest public-fire delivery receipt on the
+    /// trigger row (Phase 9 contract section 6.3):
+    /// `{status, receivedAt, test}` JSON. Unknown trigger →
+    /// `NotFound`.
+    pub async fn set_trigger_last_webhook_delivery(
+        &self,
+        trigger_id: Uuid,
+        delivery: &Value,
+    ) -> StoreResult<()> {
+        let encoded = serde_json::to_string(delivery)
+            .map_err(|e| StoreError::InvalidData("delivery".to_owned(), e.to_string()))?;
+        let result = sqlx::query(
+            "UPDATE routine_triggers SET last_webhook_delivery = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&encoded)
         .bind(fmt_time(now()))
         .bind(trigger_id.to_string())
         .execute(&self.pool)
@@ -2810,6 +3232,117 @@ impl Store {
         .await?
         .ok_or_else(|| StoreError::NotFound("budget incident just opened".to_owned()))?;
         parse_uuid("id", &text(&row, "id")?)
+    }
+
+    /// Open incidents for a company, oldest first (Phase 9
+    /// contract section 8.3). `approvalStatus` is the joined
+    /// approval's status (`null` with no approval).
+    pub async fn list_open_budget_incidents(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT bi.*, a.status AS approval_status FROM budget_incidents bi \
+             LEFT JOIN approvals a ON a.id = bi.approval_id \
+             WHERE bi.company_id = ? AND bi.status = 'open' \
+             ORDER BY bi.created_at ASC, bi.id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(budget_incident_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Resolve one open incident (status flip only; approval and
+    /// attention side-effects stay deferred, contract section
+    /// 8.3). Absent or cross-company → `NotFound`; present but not
+    /// open → `Conflict`.
+    pub async fn resolve_budget_incident(
+        &self,
+        company_id: Uuid,
+        incident_id: Uuid,
+    ) -> StoreResult<Value> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE budget_incidents SET status = 'resolved', resolved_at = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ? AND status = 'open'",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(incident_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            let existing =
+                sqlx::query("SELECT status FROM budget_incidents WHERE id = ? AND company_id = ?")
+                    .bind(incident_id.to_string())
+                    .bind(company_id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?;
+            return Err(match existing {
+                Some(_) => {
+                    StoreError::Conflict(format!("budget incident {incident_id} is not open"))
+                }
+                None => StoreError::NotFound(format!("budget incident {incident_id}")),
+            });
+        }
+        let row = sqlx::query(
+            "SELECT bi.*, a.status AS approval_status FROM budget_incidents bi \
+             LEFT JOIN approvals a ON a.id = bi.approval_id \
+             WHERE bi.id = ? AND bi.company_id = ?",
+        )
+        .bind(incident_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        budget_incident_from(&row)
+    }
+
+    /// Bounded overview (Phase 9 contract sections 2.5/8.3):
+    /// policies and open incidents verbatim, plus paused-scope
+    /// and pending-approval counts. Paused means the policy's
+    /// scope record is currently paused (agent `status='paused'`;
+    /// projects carry no pause substrate in Rust today, so that
+    /// join reads zero until a writer exists — never invented).
+    /// Budget enforcement evaluation itself stays deferred.
+    pub async fn budget_overview(&self, company_id: Uuid) -> StoreResult<Value> {
+        let company_text = company_id.to_string();
+        let policies = self.list_budget_policies(company_id).await?;
+        let active_incidents = self.list_open_budget_incidents(company_id).await?;
+        let paused_agents = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(DISTINCT bp.scope_id) FROM budget_policies bp \
+             JOIN agents a ON a.id = bp.scope_id AND a.company_id = bp.company_id \
+             WHERE bp.company_id = ? AND bp.scope_type = 'agent' AND a.status = 'paused'",
+        )
+        .bind(&company_text)
+        .fetch_one(&self.pool)
+        .await?;
+        let paused_projects = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(DISTINCT bp.scope_id) FROM budget_policies bp \
+             JOIN projects p ON p.id = bp.scope_id AND p.company_id = bp.company_id \
+             WHERE bp.company_id = ? AND bp.scope_type = 'project' AND p.status = 'paused'",
+        )
+        .bind(&company_text)
+        .fetch_one(&self.pool)
+        .await?;
+        let pending_approvals = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM budget_incidents bi \
+             JOIN approvals a ON a.id = bi.approval_id \
+             WHERE bi.company_id = ? AND bi.status = 'open' AND a.status = 'pending'",
+        )
+        .bind(&company_text)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(serde_json::json!({
+            "companyId": company_text,
+            "policies": policies,
+            "activeIncidents": active_incidents,
+            "pausedAgentCount": paused_agents,
+            "pausedProjectCount": paused_projects,
+            "pendingApprovalCount": pending_approvals,
+        }))
     }
 }
 
@@ -3773,6 +4306,77 @@ impl Store {
         company_skill_from(&row)
     }
 
+    /// Category tallies over `categories_json` (Phase 9 contract
+    /// section 7): `[{slug, count}]`, count DESC then slug ASC.
+    /// A skill listing the same slug twice counts once; entries
+    /// may be strings or objects carrying `slug` (defensive read).
+    pub async fn skill_category_counts(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query("SELECT categories_json FROM company_skills WHERE company_id = ?")
+            .bind(company_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut counts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        for row in &rows {
+            let categories = json_text(row, "categories_json")?;
+            let Some(items) = categories.as_array() else {
+                continue;
+            };
+            let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for item in items {
+                let slug = match item.as_str() {
+                    Some(slug) => Some(slug.to_owned()),
+                    None => item.get("slug").and_then(Value::as_str).map(str::to_owned),
+                };
+                if let Some(slug) = slug.filter(|s| !s.is_empty()) {
+                    seen.insert(slug);
+                }
+            }
+            for slug in seen {
+                *counts.entry(slug).or_insert(0) += 1;
+            }
+        }
+        let mut pairs: Vec<(String, i64)> = counts.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(pairs
+            .into_iter()
+            .map(|(slug, count)| serde_json::json!({ "slug": slug, "count": count }))
+            .collect())
+    }
+
+    /// Resolve `reference` as skill id-UUID, else key, else slug,
+    /// company-scoped (Phase 9 contract sections 2.5/7). `None`
+    /// when nothing matches in this company.
+    pub async fn get_company_skill_by_ref(
+        &self,
+        company_id: Uuid,
+        reference: &str,
+    ) -> StoreResult<Option<Value>> {
+        let company_text = company_id.to_string();
+        if let Ok(skill_uuid) = Uuid::parse_str(reference) {
+            let row = sqlx::query("SELECT * FROM company_skills WHERE company_id = ? AND id = ?")
+                .bind(&company_text)
+                .bind(skill_uuid.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+            if let Some(row) = row {
+                return Ok(Some(company_skill_from(&row)?));
+            }
+        }
+        let row = sqlx::query(
+            "SELECT * FROM company_skills WHERE company_id = ? AND (key = ? OR slug = ?) \
+             ORDER BY key ASC, id ASC",
+        )
+        .bind(&company_text)
+        .bind(reference)
+        .bind(reference)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(company_skill_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     // -- execution workspaces (Phase 8 contract section 3.6,
     //    migration 0015; read tier only) ---------------------------
 
@@ -4352,8 +4956,8 @@ impl Store {
     /// Upsert the singleton default environment (`None` clears).
     /// A `Some` id that names no environment row is `NotFound`;
     /// the handler gate is instance-admin (contract item 2, at
-    /// the route layer — no route exposes this op this phase
-    /// beyond the blast-radius read of the stored default).
+    /// the route layer; exposed via PATCH
+    /// `/api/instance/settings`, Phase 9 contract 6.1).
     pub async fn set_instance_default_environment(
         &self,
         environment_id: Option<Uuid>,
@@ -4378,6 +4982,62 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Shallow-merge `patch` into the singleton experimental
+    /// object (Phase 9 contract section 6.1): a `null` value
+    /// deletes its key, any other value sets it. Returns the
+    /// merged experimental object. Non-object patch →
+    /// `InvalidData`. Key-level validation is the route layer's
+    /// (the bounded single-key slice lives in L3's handler).
+    pub async fn set_instance_experimental(&self, patch: &Value) -> StoreResult<Value> {
+        let Some(patch_obj) = patch.as_object() else {
+            return Err(StoreError::InvalidData(
+                "experimental patch".to_owned(),
+                "must be a JSON object".to_owned(),
+            ));
+        };
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT experimental_json FROM instance_settings WHERE singleton_key = 'default'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut merged = match row {
+            Some(row) => json_text(&row, "experimental_json")?,
+            None => serde_json::json!({}),
+        };
+        let Some(merged_obj) = merged.as_object_mut() else {
+            return Err(StoreError::InvalidData(
+                "experimental_json".to_owned(),
+                "stored experimental value is not an object".to_owned(),
+            ));
+        };
+        for (key, value) in patch_obj {
+            if value.is_null() {
+                merged_obj.remove(key);
+            } else {
+                merged_obj.insert(key.clone(), value.clone());
+            }
+        }
+        let encoded = serde_json::to_string(&merged)
+            .map_err(|e| StoreError::InvalidData("experimental".to_owned(), e.to_string()))?;
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO instance_settings \
+                 (id, singleton_key, default_environment_id, general_json, experimental_json, created_at, updated_at) \
+             VALUES (1, 'default', NULL, '{}', ?, ?, ?) \
+             ON CONFLICT (singleton_key) DO UPDATE SET \
+                 experimental_json = excluded.experimental_json, \
+                 updated_at = excluded.updated_at",
+        )
+        .bind(&encoded)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(merged)
     }
 
     // -- plugin configs (Phase 7 contract section 7.2, migration 0013) ---
@@ -4432,6 +5092,22 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Every company holding a config row for `plugin_id`,
+    /// ascending (Phase 9 contract section 3.1 boot-seed input).
+    pub async fn list_plugin_config_companies(&self, plugin_id: &str) -> StoreResult<Vec<Uuid>> {
+        let rows = sqlx::query(
+            "SELECT company_id FROM plugin_configs WHERE plugin_id = ? ORDER BY company_id ASC",
+        )
+        .bind(plugin_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(parse_uuid("company_id", &text(row, "company_id")?)?);
+        }
+        Ok(out)
     }
 
     // -- workspace preferences (Phase 7 contract section 8.1, migration
@@ -4862,6 +5538,614 @@ impl Store {
     }
 }
 
+// -- document annotations (Phase 9 contract section 5.1, migration
+//    0019) + reference mentions (section 5.2, migration 0020) --------
+//
+// Thread/comment inputs and outputs are Value JSON (pinned
+// signatures carry no row structs). Accepted thread keys:
+// `companyId, issueId, documentId` (required uuid strings),
+// `baseRevisionId?`, `baseRevisionNumber` (required),
+// `anchorSelector` (or `selector` / `anchorSelectorJson`),
+// `quote?`, `position?`, `prefix?`, `suffix?`, `status?`,
+// `anchorState?`, `anchorConfidence?`, `anchorReason?`,
+// `createdByAgentId?`, `createdByUserId?`, `createdByRunId?`.
+// Derived quote/position/prefix/suffix columns fall back to the
+// selector (`quote.exact/prefix/suffix`, `position`). Comment
+// keys: `companyId, threadId, body` (+ optional author/run/
+// issue-comment ids); a body-supplied `sourceTrust` is IGNORED
+// and always stored NULL (contract section 5.3).
+
+impl Store {
+    async fn annotation_document_company(
+        &self,
+        document_id: Uuid,
+        company_id: Uuid,
+    ) -> StoreResult<()> {
+        let row = sqlx::query("SELECT company_id FROM documents WHERE id = ?")
+            .bind(document_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        let conflict = || {
+            StoreError::Conflict(format!(
+                "referenced document {document_id} belongs to another company or does not exist"
+            ))
+        };
+        let Some(row) = row else {
+            return Err(conflict());
+        };
+        let owner = parse_uuid("company_id", &text(&row, "company_id")?)?;
+        if owner != company_id {
+            Err(conflict())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn annotation_comments_for(
+        &self,
+        company_id: Uuid,
+        thread_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM document_annotation_comments \
+             WHERE company_id = ? AND thread_id = ? ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(thread_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let comment_id = parse_uuid("id", &text(row, "id")?)?;
+            let mut comment = annotation_comment_from(row)?;
+            let reactions = sqlx::query(
+                "SELECT reaction, actor_type, actor_id FROM document_annotation_comment_reactions \
+                 WHERE company_id = ? AND comment_id = ? AND removed_at IS NULL \
+                 ORDER BY reaction ASC, actor_type ASC, actor_id ASC",
+            )
+            .bind(company_id.to_string())
+            .bind(comment_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+            let mut reaction_values = Vec::with_capacity(reactions.len());
+            for reaction in &reactions {
+                reaction_values.push(serde_json::json!({
+                    "reaction": text(reaction, "reaction")?,
+                    "actorType": text(reaction, "actor_type")?,
+                    "actorId": text(reaction, "actor_id")?,
+                }));
+            }
+            comment["reactions"] = Value::Array(reaction_values);
+            out.push(comment);
+        }
+        Ok(out)
+    }
+
+    pub async fn create_annotation_thread(&self, thread: &Value) -> StoreResult<Value> {
+        let company_id = ann_required_uuid(thread, "companyId")?;
+        let issue_id = ann_required_uuid(thread, "issueId")?;
+        let document_id = ann_required_uuid(thread, "documentId")?;
+        let base_revision_number = thread
+            .get("baseRevisionNumber")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                StoreError::InvalidData(
+                    "baseRevisionNumber".to_owned(),
+                    "required integer".to_owned(),
+                )
+            })?;
+        self.validate_same_company_ref("issues", "issue", Some(issue_id), company_id)
+            .await?;
+        self.annotation_document_company(document_id, company_id)
+            .await?;
+        let selector = ann_selector(thread);
+        let status = thread
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("open");
+        if status != "open" && status != "resolved" {
+            return Err(StoreError::InvalidData(
+                "status".to_owned(),
+                format!("unknown annotation thread status {status:?}"),
+            ));
+        }
+        let id = match ann_opt_uuid(thread, "id")? {
+            Some(id) => id,
+            None => new_id(),
+        };
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO document_annotation_threads \
+                 (id, company_id, issue_id, document_id, base_revision_id, base_revision_number, \
+                  anchor_selector_json, quote, position_json, prefix, suffix, anchor_state, \
+                  anchor_confidence, anchor_reason, status, created_by_agent_id, \
+                  created_by_user_id, created_by_run_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(document_id.to_string())
+        .bind(ann_opt_uuid(thread, "baseRevisionId")?.map(|u| u.to_string()))
+        .bind(base_revision_number)
+        .bind(
+            serde_json::to_string(&selector)
+                .map_err(|e| StoreError::InvalidData("anchorSelector".to_owned(), e.to_string()))?,
+        )
+        .bind(ann_quote(thread, &selector))
+        .bind(
+            serde_json::to_string(&ann_position(thread, &selector))
+                .map_err(|e| StoreError::InvalidData("position".to_owned(), e.to_string()))?,
+        )
+        .bind(ann_prefix(thread, &selector))
+        .bind(ann_suffix(thread, &selector))
+        .bind(
+            thread
+                .get("anchorState")
+                .and_then(Value::as_str)
+                .unwrap_or("matched"),
+        )
+        .bind(
+            thread
+                .get("anchorConfidence")
+                .and_then(Value::as_str)
+                .unwrap_or("exact"),
+        )
+        .bind(thread.get("anchorReason").and_then(Value::as_str))
+        .bind(status)
+        .bind(thread.get("createdByAgentId").and_then(Value::as_str))
+        .bind(thread.get("createdByUserId").and_then(Value::as_str))
+        .bind(thread.get("createdByRunId").and_then(Value::as_str))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_annotation_thread_row(company_id, id).await
+    }
+
+    async fn get_annotation_thread_row(
+        &self,
+        company_id: Uuid,
+        thread_id: Uuid,
+    ) -> StoreResult<Value> {
+        let row = sqlx::query(
+            "SELECT * FROM document_annotation_threads WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(thread_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("annotation thread {thread_id}")))?;
+        annotation_thread_from(&row)
+    }
+
+    pub async fn list_annotation_threads(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        document_id: Uuid,
+        status: Option<&str>,
+        include_comments: bool,
+    ) -> StoreResult<Vec<Value>> {
+        let status_filter = match status {
+            None | Some("all") => None,
+            Some(s @ ("open" | "resolved")) => Some(s),
+            Some(other) => {
+                return Err(StoreError::InvalidData(
+                    "status".to_owned(),
+                    format!("unknown annotation thread status {other:?}"),
+                ));
+            }
+        };
+        let rows = sqlx::query(
+            "SELECT * FROM document_annotation_threads \
+             WHERE company_id = ? AND issue_id = ? AND document_id = ? \
+               AND (? IS NULL OR status = ?) \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(document_id.to_string())
+        .bind(status_filter)
+        .bind(status_filter)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut thread = annotation_thread_from(row)?;
+            if include_comments {
+                let thread_id = parse_uuid("id", &text(row, "id")?)?;
+                let comments = self.annotation_comments_for(company_id, thread_id).await?;
+                thread["comments"] = Value::Array(comments);
+            }
+            out.push(thread);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_annotation_thread(
+        &self,
+        company_id: Uuid,
+        thread_id: Uuid,
+    ) -> StoreResult<Value> {
+        let mut thread = self
+            .get_annotation_thread_row(company_id, thread_id)
+            .await?;
+        let comments = self.annotation_comments_for(company_id, thread_id).await?;
+        thread["comments"] = Value::Array(comments);
+        Ok(thread)
+    }
+
+    /// Open threads for `(issue, document)` — the rows the L2
+    /// remap wiring recomputes anchors for on document PUT.
+    pub async fn list_open_annotation_threads(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        document_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM document_annotation_threads \
+             WHERE company_id = ? AND issue_id = ? AND document_id = ? AND status = 'open' \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(document_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(annotation_thread_from(row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn add_annotation_comment(&self, comment: &Value) -> StoreResult<Value> {
+        let company_id = ann_required_uuid(comment, "companyId")?;
+        let thread_id = ann_required_uuid(comment, "threadId")?;
+        let body = comment.get("body").and_then(Value::as_str).ok_or_else(|| {
+            StoreError::InvalidData("body".to_owned(), "required string".to_owned())
+        })?;
+        // Thread must exist in this company (cross-company reads
+        // as NotFound, never a raw FK error).
+        self.get_annotation_thread_row(company_id, thread_id)
+            .await?;
+        let id = match ann_opt_uuid(comment, "id")? {
+            Some(id) => id,
+            None => new_id(),
+        };
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO document_annotation_comments \
+                 (id, company_id, thread_id, body, author_agent_id, author_user_id, \
+                  created_by_run_id, issue_comment_id, source_trust, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(thread_id.to_string())
+        .bind(body)
+        .bind(comment.get("authorAgentId").and_then(Value::as_str))
+        .bind(comment.get("authorUserId").and_then(Value::as_str))
+        .bind(comment.get("createdByRunId").and_then(Value::as_str))
+        .bind(ann_opt_uuid(comment, "issueCommentId")?.map(|u| u.to_string()))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(
+            "SELECT * FROM document_annotation_comments WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        let mut stored = annotation_comment_from(&row)?;
+        stored["reactions"] = serde_json::json!([]);
+        Ok(stored)
+    }
+
+    pub async fn set_annotation_reaction(
+        &self,
+        company_id: Uuid,
+        comment_id: Uuid,
+        reaction: &str,
+        actor_type: &str,
+        actor_id: &str,
+        present: bool,
+    ) -> StoreResult<()> {
+        if !matches!(reaction, "done" | "check" | "thumbs_up" | "question") {
+            return Err(StoreError::InvalidData(
+                "reaction".to_owned(),
+                format!("unknown annotation reaction {reaction:?}"),
+            ));
+        }
+        if actor_type != "agent" && actor_type != "user" {
+            return Err(StoreError::InvalidData(
+                "actorType".to_owned(),
+                format!("unknown annotation actor type {actor_type:?}"),
+            ));
+        }
+        let comment = sqlx::query(
+            "SELECT id FROM document_annotation_comments WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(comment_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        if comment.is_none() {
+            return Err(StoreError::NotFound(format!(
+                "annotation comment {comment_id}"
+            )));
+        }
+        let stamp = fmt_time(now());
+        if present {
+            sqlx::query(
+                "INSERT INTO document_annotation_comment_reactions \
+                     (id, company_id, comment_id, reaction, actor_type, actor_id, created_at, removed_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL) \
+                 ON CONFLICT (comment_id, reaction, actor_type, actor_id) \
+                 DO UPDATE SET removed_at = NULL",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(comment_id.to_string())
+            .bind(reaction)
+            .bind(actor_type)
+            .bind(actor_id)
+            .bind(&stamp)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE document_annotation_comment_reactions SET removed_at = ? \
+                 WHERE company_id = ? AND comment_id = ? AND reaction = ? \
+                   AND actor_type = ? AND actor_id = ? AND removed_at IS NULL",
+            )
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(comment_id.to_string())
+            .bind(reaction)
+            .bind(actor_type)
+            .bind(actor_id)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn update_annotation_thread_status(
+        &self,
+        company_id: Uuid,
+        thread_id: Uuid,
+        status: &str,
+        actor_id: &str,
+    ) -> StoreResult<Value> {
+        if status != "open" && status != "resolved" {
+            return Err(StoreError::InvalidData(
+                "status".to_owned(),
+                format!("unknown annotation thread status {status:?}"),
+            ));
+        }
+        let stamp = fmt_time(now());
+        let (resolved_by, resolved_at): (Option<&str>, Option<&str>) = if status == "resolved" {
+            (Some(actor_id), Some(stamp.as_str()))
+        } else {
+            (None, None)
+        };
+        let result = sqlx::query(
+            "UPDATE document_annotation_threads \
+             SET status = ?, resolved_by_actor_id = ?, resolved_at = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(status)
+        .bind(resolved_by)
+        .bind(resolved_at)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(thread_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!(
+                "annotation thread {thread_id}"
+            )));
+        }
+        self.get_annotation_thread_row(company_id, thread_id).await
+    }
+
+    /// Persist precomputed anchor updates (`{threadId, anchor,
+    /// anchorState, anchorConfidence, anchorReason}` per tuple,
+    /// anchor logic stays in the caller's pure module). Missing
+    /// or cross-company threads are skipped (remap races a
+    /// delete); returns the updated rows in input order.
+    pub async fn remap_open_annotation_threads(
+        &self,
+        company_id: Uuid,
+        updates: &[(Uuid, Value)],
+    ) -> StoreResult<Vec<Value>> {
+        let mut tx = self.pool.begin().await?;
+        let stamp = fmt_time(now());
+        for (thread_id, update) in updates {
+            let anchor = update
+                .get("anchor")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let quote = ann_quote(update, &anchor);
+            let prefix = ann_prefix(update, &anchor);
+            let suffix = ann_suffix(update, &anchor);
+            sqlx::query(
+                "UPDATE document_annotation_threads \
+                 SET anchor_selector_json = ?, quote = ?, position_json = ?, prefix = ?, suffix = ?, \
+                     anchor_state = ?, anchor_confidence = ?, anchor_reason = ?, updated_at = ? \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(serde_json::to_string(&anchor).map_err(|e| {
+                StoreError::InvalidData("anchor".to_owned(), e.to_string())
+            })?)
+            .bind(&quote)
+            .bind(
+                serde_json::to_string(&ann_position(update, &anchor)).map_err(|e| {
+                    StoreError::InvalidData("position".to_owned(), e.to_string())
+                })?,
+            )
+            .bind(&prefix)
+            .bind(&suffix)
+            .bind(update.get("anchorState").and_then(Value::as_str).unwrap_or("matched"))
+            .bind(update.get("anchorConfidence").and_then(Value::as_str).unwrap_or("exact"))
+            .bind(update.get("anchorReason").and_then(Value::as_str))
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(thread_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        let mut out = Vec::with_capacity(updates.len());
+        for (thread_id, _) in updates {
+            if let Ok(row) = self.get_annotation_thread_row(company_id, *thread_id).await {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replace every mention row for one source tuple
+    /// `(company, source issue, kind, record id, document key)`
+    /// with `targets` (`(target issue, matched text)` pairs the
+    /// caller resolved — this op never invents targets). Empty
+    /// `targets` deletes the tuple's rows (document/comment
+    /// delete sync). Duplicate and self targets are dropped.
+    pub async fn replace_issue_reference_mentions(
+        &self,
+        company_id: Uuid,
+        source_issue_id: Uuid,
+        source_kind: &str,
+        source_record_id: &str,
+        document_key: Option<&str>,
+        targets: &[(Uuid, String)],
+    ) -> StoreResult<()> {
+        if !matches!(
+            source_kind,
+            "title" | "description" | "comment" | "document"
+        ) {
+            return Err(StoreError::InvalidData(
+                "sourceKind".to_owned(),
+                format!("unknown reference source kind {source_kind:?}"),
+            ));
+        }
+        self.validate_same_company_ref("issues", "source issue", Some(source_issue_id), company_id)
+            .await?;
+        let mut seen: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+        let mut deduped: Vec<(Uuid, String)> = Vec::with_capacity(targets.len());
+        for (target_id, matched_text) in targets {
+            if *target_id == source_issue_id {
+                continue;
+            }
+            if seen.insert(*target_id) {
+                self.validate_same_company_ref(
+                    "issues",
+                    "target issue",
+                    Some(*target_id),
+                    company_id,
+                )
+                .await?;
+                deduped.push((*target_id, matched_text.clone()));
+            }
+        }
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM issue_reference_mentions \
+             WHERE company_id = ? AND source_issue_id = ? AND source_kind = ? \
+               AND coalesce(source_record_id, '') = coalesce(?, '') \
+               AND coalesce(document_key, '') = coalesce(?, '')",
+        )
+        .bind(company_id.to_string())
+        .bind(source_issue_id.to_string())
+        .bind(source_kind)
+        .bind(source_record_id)
+        .bind(document_key)
+        .execute(&mut *tx)
+        .await?;
+        for (target_id, matched_text) in &deduped {
+            sqlx::query(
+                "INSERT INTO issue_reference_mentions \
+                     (id, company_id, source_issue_id, target_issue_id, source_kind, \
+                      source_record_id, document_key, matched_text, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(source_issue_id.to_string())
+            .bind(target_id.to_string())
+            .bind(source_kind)
+            .bind(source_record_id)
+            .bind(document_key)
+            .bind(matched_text)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// `{outbound, inbound}` mention tallies for one issue:
+    /// `[{issueId, label, mentionCount}]` sorted mentionCount
+    /// DESC then label ASC (label = related issue identifier,
+    /// falling back to title, then id). Unknown issue reads as
+    /// two empty lists; the caller loads the issue first.
+    pub async fn list_issue_reference_summary(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Value> {
+        let outbound = sqlx::query(
+            "SELECT m.target_issue_id AS issue_id, COUNT(*) AS mention_count, \
+                    COALESCE(NULLIF(i.identifier, ''), i.title, i.id) AS label \
+             FROM issue_reference_mentions m \
+             JOIN issues i ON i.id = m.target_issue_id AND i.company_id = m.company_id \
+             WHERE m.company_id = ? AND m.source_issue_id = ? \
+             GROUP BY m.target_issue_id, i.identifier, i.title, i.id \
+             ORDER BY mention_count DESC, label ASC, issue_id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let inbound = sqlx::query(
+            "SELECT m.source_issue_id AS issue_id, COUNT(*) AS mention_count, \
+                    COALESCE(NULLIF(i.identifier, ''), i.title, i.id) AS label \
+             FROM issue_reference_mentions m \
+             JOIN issues i ON i.id = m.source_issue_id AND i.company_id = m.company_id \
+             WHERE m.company_id = ? AND m.target_issue_id = ? \
+             GROUP BY m.source_issue_id, i.identifier, i.title, i.id \
+             ORDER BY mention_count DESC, label ASC, issue_id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let summarize = |rows: &[sqlx::any::AnyRow]| -> StoreResult<Vec<Value>> {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(serde_json::json!({
+                    "issueId": text(row, "issue_id")?,
+                    "label": text(row, "label")?,
+                    "mentionCount": int(row, "mention_count")?,
+                }));
+            }
+            Ok(out)
+        };
+        Ok(serde_json::json!({
+            "outbound": summarize(&outbound)?,
+            "inbound": summarize(&inbound)?,
+        }))
+    }
+}
+
 /// One plugin-entity registry row (Phase 5 contract section 6B).
 /// Timestamps are the store's canonical RFC3339 TEXT stamps.
 #[derive(Debug, Clone)]
@@ -4918,6 +6202,130 @@ fn approval_comment_from(row: &sqlx::any::AnyRow) -> StoreResult<ApprovalComment
         body: text(row, "body")?,
         created_at: text(row, "created_at")?,
     })
+}
+
+fn ann_opt_uuid(value: &Value, key: &str) -> StoreResult<Option<Uuid>> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                StoreError::InvalidData(key.to_owned(), "must be a uuid string".to_owned())
+            })?;
+            Ok(Some(Uuid::parse_str(raw).map_err(|_| {
+                StoreError::InvalidData(key.to_owned(), raw.to_owned())
+            })?))
+        }
+    }
+}
+
+fn ann_required_uuid(value: &Value, key: &str) -> StoreResult<Uuid> {
+    ann_opt_uuid(value, key)?
+        .ok_or_else(|| StoreError::InvalidData(key.to_owned(), "required uuid".to_owned()))
+}
+
+fn ann_selector(value: &Value) -> Value {
+    value
+        .get("anchorSelector")
+        .or_else(|| value.get("selector"))
+        .or_else(|| value.get("anchorSelectorJson"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn ann_quote(value: &Value, selector: &Value) -> String {
+    if let Some(quote) = value.get("quote").and_then(Value::as_str) {
+        return quote.to_owned();
+    }
+    match selector.get("quote") {
+        Some(Value::String(quote)) => quote.clone(),
+        Some(quote) => quote
+            .get("exact")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        None => String::new(),
+    }
+}
+
+fn ann_position(value: &Value, selector: &Value) -> Value {
+    value
+        .get("position")
+        .or_else(|| selector.get("position"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn ann_prefix(value: &Value, selector: &Value) -> String {
+    value
+        .get("prefix")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            selector
+                .get("quote")
+                .and_then(|q| q.get("prefix"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+fn ann_suffix(value: &Value, selector: &Value) -> String {
+    value
+        .get("suffix")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            selector
+                .get("quote")
+                .and_then(|q| q.get("suffix"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+fn annotation_thread_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "issueId": text(row, "issue_id")?,
+        "documentId": text(row, "document_id")?,
+        "baseRevisionId": opt_text(row, "base_revision_id")?,
+        "baseRevisionNumber": int(row, "base_revision_number")?,
+        "anchorSelector": json_text(row, "anchor_selector_json")?,
+        "quote": text(row, "quote")?,
+        "position": json_text(row, "position_json")?,
+        "prefix": text(row, "prefix")?,
+        "suffix": text(row, "suffix")?,
+        "anchorState": text(row, "anchor_state")?,
+        "anchorConfidence": text(row, "anchor_confidence")?,
+        "anchorReason": opt_text(row, "anchor_reason")?,
+        "status": text(row, "status")?,
+        "createdByAgentId": opt_text(row, "created_by_agent_id")?,
+        "createdByUserId": opt_text(row, "created_by_user_id")?,
+        "createdByRunId": opt_text(row, "created_by_run_id")?,
+        "resolvedByActorId": opt_text(row, "resolved_by_actor_id")?,
+        "resolvedAt": opt_text(row, "resolved_at")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn annotation_comment_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "threadId": text(row, "thread_id")?,
+        "body": text(row, "body")?,
+        "authorAgentId": opt_text(row, "author_agent_id")?,
+        "authorUserId": opt_text(row, "author_user_id")?,
+        "createdByRunId": opt_text(row, "created_by_run_id")?,
+        "issueCommentId": opt_text(row, "issue_comment_id")?,
+        "sourceTrust": opt_text(row, "source_trust")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
 }
 
 fn company_skill_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {

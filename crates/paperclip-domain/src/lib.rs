@@ -762,6 +762,22 @@ pub struct CostEvent {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Breakdown dimensions (Phase 9 contract section 8.3): persisted
+    /// by `record_cost` into the pre-existing `cost_events` columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responsible_user_id: Option<String>,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub cached_input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
     #[serde(with = "rfc3339")]
     pub occurred_at: OffsetDateTime,
     #[serde(with = "rfc3339")]

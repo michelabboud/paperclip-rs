@@ -6,11 +6,14 @@
 
 pub mod auth;
 pub mod config;
+pub mod document_anchors;
 pub mod error;
+pub mod issue_references;
 pub mod plugin_host;
 pub mod plugin_worker;
 pub mod routes_adapters;
 pub mod routes_auth;
+pub mod routes_catalog;
 pub mod routes_core;
 pub mod routes_environments;
 pub mod routes_issues;
@@ -104,7 +107,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_mcp4::routes())
         .merge(routes_mcp5::routes())
         .merge(routes_workspace_preferences::routes())
-        .merge(routes_plugins::routes());
+        .merge(routes_plugins::routes())
+        .merge(routes_catalog::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
     // auth middleware also covers the fallback: unknown /api paths get
@@ -184,7 +188,8 @@ async fn require_auth(
 /// authentication entry points (sign-up, sign-in, sign-out, get-session),
 /// the pre-authentication board-claim lookup/redeem pair, and the
 /// live-events upgrade (whose handler authenticates itself, including
-/// `?token=` credentials). The claim
+/// `?token=` credentials), and the public routine-webhook fire
+/// (whose handler self-authenticates per signing mode). The claim
 /// pair is method- and shape-exact: `GET /api/board-claim/{token}` and
 /// `POST /api/board-claim/{token}/claim` with a single-segment token;
 /// anything deeper stays authenticated.
@@ -205,6 +210,17 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             // handshake is exempt here and nowhere else.
             if *method == Method::GET && is_live_events_path(path) {
                 return true;
+            }
+            // Public routine webhook fire (Phase 9 contract 6.4): the
+            // handler self-authenticates per signing mode, so this
+            // exact shape is exempt from the actor middleware; the
+            // host-origin guard still applies above it.
+            if *method == Method::POST
+                && let Some(rest) = path
+                    .strip_prefix("/api/routine-triggers/public/")
+                    .and_then(|r| r.strip_suffix("/fire"))
+            {
+                return !rest.is_empty() && !rest.contains('/');
             }
             let Some(rest) = path.strip_prefix("/api/board-claim/") else {
                 return false;
@@ -569,6 +585,51 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Company costs grouped by agent",
     ),
     (
+        "/api/companies/{cid}/costs/by-agent-model",
+        &["get"],
+        "Company costs grouped by agent and model",
+    ),
+    (
+        "/api/companies/{cid}/costs/by-provider",
+        &["get"],
+        "Company costs grouped by provider",
+    ),
+    (
+        "/api/companies/{cid}/costs/by-biller",
+        &["get"],
+        "Company costs grouped by biller",
+    ),
+    (
+        "/api/companies/{cid}/costs/by-project",
+        &["get"],
+        "Company costs grouped by project",
+    ),
+    (
+        "/api/companies/{cid}/costs/window-spend",
+        &["get"],
+        "Company spend in the 5h, 24h, and 7d windows",
+    ),
+    (
+        "/api/companies/{cid}/issues/{issueId}/cost-summary",
+        &["get"],
+        "Direct cost summary for an issue",
+    ),
+    (
+        "/api/companies/{cid}/budgets/overview",
+        &["get"],
+        "Company budget policies and open incidents",
+    ),
+    (
+        "/api/companies/{cid}/budgets/policies",
+        &["post"],
+        "Upsert a budget policy",
+    ),
+    (
+        "/api/companies/{cid}/budget-incidents/{incidentId}/resolve",
+        &["post"],
+        "Resolve a budget incident",
+    ),
+    (
         "/api/companies/{cid}/budgets",
         &["patch"],
         "Update a company's monthly budget",
@@ -671,6 +732,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get an environment's blast radius for deletion",
     ),
     (
+        "/api/instance/settings",
+        &["get", "patch"],
+        "Get or update instance settings",
+    ),
+    (
+        "/api/instance/settings/experimental",
+        &["get", "patch"],
+        "Get or update experimental instance settings",
+    ),
+    (
         "/api/issues/{id}/approvals",
         &["get", "post"],
         "List or link approvals for an issue",
@@ -726,6 +797,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Unlock an issue document",
     ),
     (
+        "/api/issues/{id}/documents/{key}/annotations",
+        &["get", "post"],
+        "List or create document annotation threads",
+    ),
+    (
+        "/api/issues/{id}/documents/{key}/annotations/{threadId}",
+        &["get", "patch"],
+        "Get or update a document annotation thread",
+    ),
+    (
+        "/api/issues/{id}/documents/{key}/annotations/{threadId}/comments",
+        &["post"],
+        "Add a comment to a document annotation thread",
+    ),
+    (
+        "/api/issues/{id}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}",
+        &["put", "delete"],
+        "Set or remove an annotation comment reaction",
+    ),
+    (
+        "/api/issues/{id}/related-work",
+        &["get"],
+        "Inbound and outbound issue references",
+    ),
+    (
         "/api/issues/{id}/interactions",
         &["get", "post"],
         "List or create issue thread interactions",
@@ -776,6 +872,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List the company skill library",
     ),
     (
+        "/api/companies/{cid}/skills/categories",
+        &["get"],
+        "Company skill category counts",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}",
+        &["get"],
+        "Get a company skill by id, key, or slug",
+    ),
+    (
+        "/api/skills/catalog",
+        &["get"],
+        "List the embedded skills catalog",
+    ),
+    (
+        "/api/skills/catalog/{catalogId}",
+        &["get"],
+        "Get a skills catalog entry by id, key, or slug",
+    ),
+    (
+        "/api/teams/catalog",
+        &["get"],
+        "List the embedded teams catalog",
+    ),
+    (
+        "/api/teams/catalog/{catalogId}",
+        &["get"],
+        "Get a teams catalog entry by id, key, or slug",
+    ),
+    (
         "/api/execution-workspaces/{id}",
         &["get"],
         "Get an execution workspace with runtime services",
@@ -811,6 +937,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/plugins/{id}/restart",
         &["post"],
         "Restart a plugin worker",
+    ),
+    (
+        "/api/plugins/{id}/companies/{cid}/start",
+        &["post"],
+        "Start a plugin worker for a company",
+    ),
+    (
+        "/api/plugins/{id}/companies/{cid}/stop",
+        &["post"],
+        "Stop a plugin worker for a company",
+    ),
+    (
+        "/api/plugins/{id}/companies/{cid}/restart",
+        &["post"],
+        "Restart a plugin worker for a company",
     ),
     (
         "/api/plugins/{id}/api",

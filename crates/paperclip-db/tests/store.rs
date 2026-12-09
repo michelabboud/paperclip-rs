@@ -20,7 +20,7 @@ use paperclip_domain::{
     AdapterType, Agent, AgentRole, ApprovalStatus, ApprovalType, Company, CostEvent, CostStatus,
     HeartbeatRunStatus, Issue, IssuePriority, now,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Drive one async scenario to completion on a real Tokio runtime.
@@ -614,6 +614,13 @@ fn costs_are_idempotent_by_key_and_counted_once() {
             amount_sub_cents: AMOUNT,
             provider: Some("test-provider".to_owned()),
             model: Some("test-model".to_owned()),
+            biller: None,
+            billing_type: None,
+            goal_id: None,
+            responsible_user_id: None,
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
             occurred_at: now(),
             created_at: now(),
         };
@@ -879,5 +886,882 @@ fn list_activity_since_pages_forward_from_cursor() {
             .await
             .expect("since last");
         assert!(empty.is_empty());
+    });
+}
+
+// -- Phase 9 contract (Lane D / L1 DB) ---------------------------------------
+
+fn stamp(t: time::OffsetDateTime) -> String {
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    t.format(&fmt).expect("canonical stamp")
+}
+
+fn base_cost(company_id: Uuid) -> CostEvent {
+    CostEvent {
+        id: Uuid::now_v7(),
+        company_id,
+        agent_id: None,
+        issue_id: None,
+        heartbeat_run_id: None,
+        project_id: None,
+        idempotency_key: None,
+        status: CostStatus::Reported,
+        amount_sub_cents: 0,
+        provider: None,
+        model: None,
+        biller: None,
+        billing_type: None,
+        goal_id: None,
+        responsible_user_id: None,
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+        occurred_at: now(),
+        created_at: now(),
+    }
+}
+
+async fn seed_document(store: &Store, company_id: Uuid, issue_id: Uuid) -> Uuid {
+    let id = Uuid::now_v7();
+    let stamp = stamp(now());
+    sqlx::query(
+        "INSERT INTO documents (id, company_id, latest_body, created_at, updated_at) \
+         VALUES (?, ?, 'body', ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(store.pool())
+    .await
+    .expect("seed document");
+    sqlx::query(
+        "INSERT INTO issue_documents (id, company_id, issue_id, document_id, key, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 'plan', ?, ?)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(company_id.to_string())
+    .bind(issue_id.to_string())
+    .bind(id.to_string())
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(store.pool())
+    .await
+    .expect("seed issue document");
+    id
+}
+
+#[test]
+fn fresh_migrate_applies_0001_through_0020() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
+            .fetch_one(store.pool())
+            .await
+            .expect("migration count");
+        assert_eq!(count, 20);
+        let latest: String =
+            sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version LIKE '0020%'")
+                .fetch_one(store.pool())
+                .await
+                .expect("0020 ledger row");
+        assert_eq!(latest, "0020_issue_reference_mentions");
+    });
+}
+
+#[test]
+fn plugin_config_companies_lists_only_that_plugin() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let a = make_company(&store, "PA").await;
+        let b = make_company(&store, "PB").await;
+        store
+            .set_plugin_config("plugin-a", a.id, &json!({ "x": 1 }))
+            .await
+            .expect("config a");
+        store
+            .set_plugin_config("plugin-a", b.id, &json!({}))
+            .await
+            .expect("config b");
+        store
+            .set_plugin_config("plugin-b", a.id, &json!({}))
+            .await
+            .expect("config other plugin");
+        let listed = store
+            .list_plugin_config_companies("plugin-a")
+            .await
+            .expect("list companies");
+        let mut expected = vec![a.id, b.id];
+        expected.sort();
+        assert_eq!(listed, expected);
+        assert_eq!(
+            store
+                .list_plugin_config_companies("plugin-b")
+                .await
+                .expect("list b"),
+            vec![a.id]
+        );
+        assert!(
+            store
+                .list_plugin_config_companies("plugin-absent")
+                .await
+                .expect("list absent")
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn instance_experimental_merges_and_null_deletes() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let merged = store
+            .set_instance_experimental(&json!({ "enableManagedSandboxOnly": true }))
+            .await
+            .expect("set one");
+        assert_eq!(merged, json!({ "enableManagedSandboxOnly": true }));
+        let merged = store
+            .set_instance_experimental(&json!({ "otherKey": 1 }))
+            .await
+            .expect("set second");
+        assert_eq!(
+            merged,
+            json!({ "enableManagedSandboxOnly": true, "otherKey": 1 })
+        );
+        let merged = store
+            .set_instance_experimental(&json!({ "enableManagedSandboxOnly": null }))
+            .await
+            .expect("delete key");
+        assert_eq!(merged, json!({ "otherKey": 1 }));
+        let settings = store.get_instance_settings().await.expect("settings");
+        assert_eq!(settings["experimental"], json!({ "otherKey": 1 }));
+        let err = store
+            .set_instance_experimental(&json!(["not-an-object"]))
+            .await
+            .expect_err("non-object patch rejected");
+        assert!(matches!(err, StoreError::InvalidData(_, _)), "{err:?}");
+    });
+}
+
+#[test]
+fn webhook_secret_writes_signing_mode_and_delivery_receipt() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let company = make_company(&store, "WH").await;
+        let routine = store
+            .create_routine(
+                company.id,
+                "Hooked",
+                None,
+                None,
+                None,
+                IssuePriority::Medium,
+            )
+            .await
+            .expect("routine");
+        let routine_id: Uuid = routine["id"]
+            .as_str()
+            .expect("routine id")
+            .parse()
+            .expect("uuid");
+        let secret_id = Uuid::now_v7();
+        let trigger_id = store
+            .create_routine_trigger(
+                company.id,
+                routine_id,
+                "webhook",
+                None,
+                None,
+                None,
+                Some("pub-9test"),
+            )
+            .await
+            .expect("trigger");
+        store
+            .set_routine_trigger_webhook_secret(
+                trigger_id,
+                Some(secret_id),
+                Some(300),
+                Some("bearer"),
+            )
+            .await
+            .expect("set secret bearer");
+        let trigger = store
+            .trigger_by_public_id("pub-9test")
+            .await
+            .expect("trigger row");
+        assert_eq!(trigger["signingMode"], json!("bearer"));
+        assert_eq!(trigger["secretId"], json!(secret_id.to_string()));
+        assert_eq!(trigger["replayWindowSec"], json!(300));
+        store
+            .set_routine_trigger_webhook_secret(trigger_id, Some(secret_id), Some(300), None)
+            .await
+            .expect("clear mode");
+        let trigger = store
+            .trigger_by_public_id("pub-9test")
+            .await
+            .expect("trigger row cleared");
+        assert_eq!(trigger["signingMode"], Value::Null);
+        store
+            .set_trigger_last_webhook_delivery(
+                trigger_id,
+                &json!({
+                    "status": "received",
+                    "receivedAt": "2026-12-09T00:00:00.000Z",
+                    "test": false,
+                }),
+            )
+            .await
+            .expect("delivery receipt");
+        let trigger = store
+            .trigger_by_public_id("pub-9test")
+            .await
+            .expect("trigger row receipt");
+        let stored = trigger["lastWebhookDelivery"]
+            .as_str()
+            .expect("receipt text");
+        assert!(stored.contains("\"received\""), "{stored}");
+        let err = store
+            .set_trigger_last_webhook_delivery(Uuid::now_v7(), &json!({}))
+            .await
+            .expect_err("unknown trigger receipt");
+        assert!(matches!(err, StoreError::NotFound(_)), "{err:?}");
+    });
+}
+
+#[test]
+fn skill_category_counts_and_ref_resolution() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let company = make_company(&store, "SK").await;
+        let other = make_company(&store, "SO").await;
+        let k1 = store
+            .insert_company_skill(company.id, "k1", "One", "md1")
+            .await
+            .expect("k1");
+        let k2 = store
+            .insert_company_skill(company.id, "k2", "Two", "md2")
+            .await
+            .expect("k2");
+        store
+            .insert_company_skill(company.id, "k3", "Three", "md3")
+            .await
+            .expect("k3");
+        sqlx::query("UPDATE company_skills SET categories_json = ? WHERE id = ?")
+            .bind(json!(["b", "a"]).to_string())
+            .bind(k1.to_string())
+            .execute(store.pool())
+            .await
+            .expect("categories k1");
+        sqlx::query(
+            "UPDATE company_skills SET categories_json = ?, slug = 'custom-slug' WHERE id = ?",
+        )
+        .bind(json!(["a", "a", "c"]).to_string())
+        .bind(k2.to_string())
+        .execute(store.pool())
+        .await
+        .expect("categories k2");
+        let counts = store
+            .skill_category_counts(company.id)
+            .await
+            .expect("counts");
+        assert_eq!(
+            counts,
+            vec![
+                json!({ "slug": "a", "count": 2 }),
+                json!({ "slug": "b", "count": 1 }),
+                json!({ "slug": "c", "count": 1 }),
+            ]
+        );
+        let by_id = store
+            .get_company_skill_by_ref(company.id, &k1.to_string())
+            .await
+            .expect("by id")
+            .expect("row by id");
+        assert_eq!(by_id["key"], json!("k1"));
+        let by_key = store
+            .get_company_skill_by_ref(company.id, "k2")
+            .await
+            .expect("by key")
+            .expect("row by key");
+        assert_eq!(by_key["id"], json!(k2.to_string()));
+        let by_slug = store
+            .get_company_skill_by_ref(company.id, "custom-slug")
+            .await
+            .expect("by slug")
+            .expect("row by slug");
+        assert_eq!(by_slug["id"], json!(k2.to_string()));
+        assert!(
+            store
+                .get_company_skill_by_ref(other.id, "k1")
+                .await
+                .expect("cross company")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_company_skill_by_ref(company.id, "absent")
+                .await
+                .expect("absent")
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn annotation_thread_comment_reaction_vertical() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let company = make_company(&store, "AN").await;
+        let other = make_company(&store, "AO").await;
+        let agent = make_agent(&store, company.id, "Author").await;
+        let issue = make_issue(&store, company.id, "Doc issue", Some(agent.id)).await;
+        let document_id = seed_document(&store, company.id, issue.id).await;
+        let other_issue = make_issue(&store, other.id, "Other issue", None).await;
+        let other_doc = seed_document(&store, other.id, other_issue.id).await;
+
+        let thread = store
+            .create_annotation_thread(&json!({
+                "companyId": company.id.to_string(),
+                "issueId": issue.id.to_string(),
+                "documentId": document_id.to_string(),
+                "baseRevisionId": Uuid::now_v7().to_string(),
+                "baseRevisionNumber": 1,
+                "anchorSelector": {
+                    "quote": { "exact": "hello", "prefix": "pre", "suffix": "post" },
+                    "position": { "normalizedStart": 0, "normalizedEnd": 5 },
+                },
+                "createdByAgentId": agent.id.to_string(),
+            }))
+            .await
+            .expect("create thread");
+        let thread_id: Uuid = thread["id"]
+            .as_str()
+            .expect("thread id")
+            .parse()
+            .expect("uuid");
+        assert_eq!(thread["quote"], json!("hello"));
+        assert_eq!(thread["prefix"], json!("pre"));
+        assert_eq!(thread["status"], json!("open"));
+        assert_eq!(thread["anchorState"], json!("matched"));
+
+        let cross = store
+            .create_annotation_thread(&json!({
+                "companyId": company.id.to_string(),
+                "issueId": issue.id.to_string(),
+                "documentId": other_doc.to_string(),
+                "baseRevisionNumber": 1,
+            }))
+            .await
+            .expect_err("cross-company document rejected");
+        assert!(matches!(cross, StoreError::Conflict(_)), "{cross:?}");
+
+        let comment = store
+            .add_annotation_comment(&json!({
+                "companyId": company.id.to_string(),
+                "threadId": thread_id.to_string(),
+                "body": "first note",
+                "authorAgentId": agent.id.to_string(),
+                "sourceTrust": { "forged": true },
+            }))
+            .await
+            .expect("add comment");
+        let comment_id: Uuid = comment["id"]
+            .as_str()
+            .expect("comment id")
+            .parse()
+            .expect("uuid");
+        assert_eq!(comment["sourceTrust"], Value::Null);
+        assert_eq!(comment["body"], json!("first note"));
+
+        store
+            .set_annotation_reaction(company.id, comment_id, "done", "agent", "agent-1", true)
+            .await
+            .expect("reaction on");
+        store
+            .set_annotation_reaction(company.id, comment_id, "done", "agent", "agent-1", true)
+            .await
+            .expect("reaction on again idempotent");
+        let fetched = store
+            .get_annotation_thread(company.id, thread_id)
+            .await
+            .expect("get thread");
+        assert_eq!(
+            fetched["comments"][0]["reactions"]
+                .as_array()
+                .expect("reactions")
+                .len(),
+            1
+        );
+        store
+            .set_annotation_reaction(company.id, comment_id, "done", "agent", "agent-1", false)
+            .await
+            .expect("reaction off");
+        let fetched = store
+            .get_annotation_thread(company.id, thread_id)
+            .await
+            .expect("get thread removed");
+        assert_eq!(
+            fetched["comments"][0]["reactions"]
+                .as_array()
+                .expect("reactions")
+                .len(),
+            0
+        );
+        let bad = store
+            .set_annotation_reaction(company.id, comment_id, "bogus", "agent", "a", true)
+            .await
+            .expect_err("bogus reaction");
+        assert!(matches!(bad, StoreError::InvalidData(_, _)), "{bad:?}");
+        let missing = store
+            .set_annotation_reaction(company.id, Uuid::now_v7(), "done", "agent", "a", true)
+            .await
+            .expect_err("unknown comment reaction");
+        assert!(matches!(missing, StoreError::NotFound(_)), "{missing:?}");
+
+        let resolved = store
+            .update_annotation_thread_status(company.id, thread_id, "resolved", "user-9")
+            .await
+            .expect("resolve");
+        assert_eq!(resolved["status"], json!("resolved"));
+        assert_eq!(resolved["resolvedByActorId"], json!("user-9"));
+        assert!(resolved["resolvedAt"].is_string());
+        assert!(
+            store
+                .list_open_annotation_threads(company.id, issue.id, document_id)
+                .await
+                .expect("open list")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .list_annotation_threads(company.id, issue.id, document_id, Some("open"), false)
+                .await
+                .expect("list open filter")
+                .len(),
+            0
+        );
+        let reopened = store
+            .update_annotation_thread_status(company.id, thread_id, "open", "user-9")
+            .await
+            .expect("reopen");
+        assert_eq!(reopened["resolvedAt"], Value::Null);
+
+        let remapped = store
+            .remap_open_annotation_threads(
+                company.id,
+                &[
+                    (
+                        thread_id,
+                        json!({
+                            "threadId": thread_id.to_string(),
+                            "anchor": {
+                                "quote": { "exact": "world", "prefix": "p2", "suffix": "s2" },
+                                "position": { "normalizedStart": 5 },
+                            },
+                            "anchorState": "moved",
+                            "anchorConfidence": "fuzzy",
+                            "anchorReason": "shifted",
+                        }),
+                    ),
+                    (Uuid::now_v7(), json!({ "anchorState": "orphaned" })),
+                ],
+            )
+            .await
+            .expect("remap");
+        assert_eq!(remapped.len(), 1);
+        assert_eq!(remapped[0]["quote"], json!("world"));
+        assert_eq!(remapped[0]["anchorState"], json!("moved"));
+        assert_eq!(remapped[0]["anchorReason"], json!("shifted"));
+
+        let cross_get = store
+            .get_annotation_thread(other.id, thread_id)
+            .await
+            .expect_err("cross-company get hidden");
+        assert!(
+            matches!(cross_get, StoreError::NotFound(_)),
+            "{cross_get:?}"
+        );
+    });
+}
+
+#[test]
+fn reference_mentions_replace_summary_and_delete() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let company = make_company(&store, "RF").await;
+        let other = make_company(&store, "RO").await;
+        let a = make_issue(&store, company.id, "Alpha", None).await;
+        let b = make_issue(&store, company.id, "Beta", None).await;
+        let c = make_issue(&store, company.id, "Gamma", None).await;
+        let labels = |s: &Value| -> Vec<(String, i64)> {
+            s.as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| {
+                    (
+                        r["label"].as_str().expect("label").to_owned(),
+                        r["mentionCount"].as_i64().expect("count"),
+                    )
+                })
+                .collect()
+        };
+        store
+            .replace_issue_reference_mentions(
+                company.id,
+                a.id,
+                "title",
+                &a.id.to_string(),
+                None,
+                &[
+                    (b.id, "RF-2".to_owned()),
+                    (c.id, "RF-3".to_owned()),
+                    (b.id, "dup".to_owned()),
+                    (a.id, "self".to_owned()),
+                ],
+            )
+            .await
+            .expect("seed title mentions");
+        let summary = store
+            .list_issue_reference_summary(company.id, a.id)
+            .await
+            .expect("summary a");
+        assert_eq!(
+            labels(&summary["outbound"]),
+            vec![("RF-2".to_owned(), 1), ("RF-3".to_owned(), 1)]
+        );
+        let inbound_b = store
+            .list_issue_reference_summary(company.id, b.id)
+            .await
+            .expect("summary b");
+        assert_eq!(labels(&inbound_b["inbound"]), vec![("RF-1".to_owned(), 1)]);
+
+        store
+            .replace_issue_reference_mentions(
+                company.id,
+                a.id,
+                "document",
+                "doc-1",
+                Some("plan"),
+                &[(c.id, "RF-3".to_owned())],
+            )
+            .await
+            .expect("seed document mentions");
+        let summary = store
+            .list_issue_reference_summary(company.id, a.id)
+            .await
+            .expect("summary both sources");
+        assert_eq!(
+            labels(&summary["outbound"]),
+            vec![("RF-3".to_owned(), 2), ("RF-2".to_owned(), 1)]
+        );
+
+        store
+            .replace_issue_reference_mentions(
+                company.id,
+                a.id,
+                "document",
+                "doc-1",
+                Some("plan"),
+                &[],
+            )
+            .await
+            .expect("delete document mentions");
+        let summary = store
+            .list_issue_reference_summary(company.id, a.id)
+            .await
+            .expect("summary after delete");
+        assert_eq!(
+            labels(&summary["outbound"]),
+            vec![("RF-2".to_owned(), 1), ("RF-3".to_owned(), 1)]
+        );
+
+        let cross = store
+            .replace_issue_reference_mentions(
+                other.id,
+                a.id,
+                "title",
+                &a.id.to_string(),
+                None,
+                &[(b.id, "x".to_owned())],
+            )
+            .await
+            .expect_err("cross-company source rejected");
+        assert!(matches!(cross, StoreError::Conflict(_)), "{cross:?}");
+        let bad_kind = store
+            .replace_issue_reference_mentions(company.id, a.id, "bogus", "r", None, &[])
+            .await
+            .expect_err("bogus kind rejected");
+        assert!(
+            matches!(bad_kind, StoreError::InvalidData(_, _)),
+            "{bad_kind:?}"
+        );
+    });
+}
+
+#[test]
+fn cost_breakdowns_group_range_and_money_pin() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let company = make_company(&store, "CB").await;
+        let agent = make_agent(&store, company.id, "Spender").await;
+        let project = store
+            .create_project(company.id, None, "Proj", None)
+            .await
+            .expect("project");
+        let goal = store
+            .create_goal(
+                company.id,
+                "Goal",
+                paperclip_domain::GoalLevel::Task,
+                None,
+                None,
+            )
+            .await
+            .expect("goal");
+        let issue = make_issue(&store, company.id, "Costed", Some(agent.id)).await;
+        let child = make_issue(&store, company.id, "Child", Some(agent.id)).await;
+        let now_dt = now();
+
+        let mut e1 = base_cost(company.id);
+        e1.agent_id = Some(agent.id);
+        e1.project_id = Some(project.id);
+        e1.goal_id = Some(goal.id);
+        e1.issue_id = Some(issue.id);
+        e1.provider = Some("openai".to_owned());
+        e1.model = Some("gpt-x".to_owned());
+        e1.biller = Some("acme".to_owned());
+        e1.billing_type = Some("metered_api".to_owned());
+        e1.responsible_user_id = Some("user-1".to_owned());
+        e1.input_tokens = 100;
+        e1.cached_input_tokens = 30;
+        e1.output_tokens = 10;
+        e1.amount_sub_cents = 15_000_000;
+        store.record_cost(&e1).await.expect("e1");
+
+        let mut e2 = base_cost(company.id);
+        e2.agent_id = Some(agent.id);
+        e2.provider = Some("anthropic".to_owned());
+        e2.model = Some("claude-x".to_owned());
+        e2.biller = Some("acme".to_owned());
+        e2.billing_type = Some("subscription_included".to_owned());
+        e2.status = CostStatus::Estimated;
+        e2.input_tokens = 50;
+        e2.output_tokens = 5;
+        e2.amount_sub_cents = 5_000_000;
+        store.record_cost(&e2).await.expect("e2");
+
+        let mut e3 = base_cost(company.id);
+        e3.agent_id = Some(agent.id);
+        e3.provider = Some("openai".to_owned());
+        e3.model = Some("gpt-x".to_owned());
+        e3.biller = Some("acme".to_owned());
+        e3.billing_type = Some("metered_api".to_owned());
+        e3.amount_sub_cents = 7_000_000;
+        e3.occurred_at = now_dt - time::Duration::days(30);
+        e3.created_at = e3.occurred_at;
+        store.record_cost(&e3).await.expect("e3 old");
+
+        let mut e4 = base_cost(company.id);
+        e4.agent_id = Some(agent.id);
+        e4.issue_id = Some(child.id);
+        e4.provider = Some("legacy".to_owned());
+        e4.model = Some("m".to_owned());
+        e4.amount_sub_cents = 9_000_000;
+        e4.occurred_at = now_dt - time::Duration::days(8);
+        e4.created_at = e4.occurred_at;
+        store.record_cost(&e4).await.expect("e4 old provider");
+
+        let by_agent_model = store
+            .costs_by_agent_model(company.id, None, None)
+            .await
+            .expect("by agent model");
+        let openai_row = by_agent_model
+            .iter()
+            .find(|r| r["provider"] == json!("openai"))
+            .expect("openai row");
+        assert_eq!(openai_row["agentName"], json!("Spender"));
+        assert_eq!(openai_row["inputTokens"], json!(70));
+        assert_eq!(openai_row["cachedInputTokens"], json!(30));
+        assert_eq!(openai_row["amountSubCents"], json!(22_000_000));
+        assert_eq!(openai_row["spendCentsExact"], json!("2.2000000"));
+        assert_eq!(openai_row["spendCents"], json!(2.2));
+        let anthropic_row = by_agent_model
+            .iter()
+            .find(|r| r["provider"] == json!("anthropic"))
+            .expect("anthropic row");
+        assert_eq!(anthropic_row["estimatedEventCount"], json!(1));
+
+        let since = stamp(now_dt - time::Duration::days(1));
+        let ranged = store
+            .costs_by_agent_model(company.id, Some(&since), None)
+            .await
+            .expect("ranged by agent model");
+        let ranged_openai = ranged
+            .iter()
+            .find(|r| r["provider"] == json!("openai"))
+            .expect("ranged openai row");
+        assert_eq!(ranged_openai["amountSubCents"], json!(15_000_000));
+        assert_eq!(ranged_openai["spendCentsExact"], json!("1.5000000"));
+
+        let by_biller = store
+            .costs_by_biller(company.id, None, None)
+            .await
+            .expect("by biller");
+        let acme = by_biller
+            .iter()
+            .find(|r| r["biller"] == json!("acme"))
+            .expect("acme row");
+        assert_eq!(acme["providerCount"], json!(2));
+        assert_eq!(acme["modelCount"], json!(2));
+
+        let by_project = store
+            .costs_by_project(company.id, None, None)
+            .await
+            .expect("by project");
+        let proj_row = by_project
+            .iter()
+            .find(|r| r["projectId"] == json!(project.id.to_string()))
+            .expect("project row");
+        assert_eq!(proj_row["projectName"], json!("Proj"));
+        assert_eq!(proj_row["amountSubCents"], json!(15_000_000));
+        assert!(
+            by_project.iter().any(|r| r["projectId"] == Value::Null),
+            "null project group present: {by_project:?}"
+        );
+
+        let issue_summary = store
+            .issue_cost_summary(company.id, issue.id)
+            .await
+            .expect("issue summary");
+        assert_eq!(issue_summary["amountSubCents"], json!(15_000_000));
+        assert_eq!(issue_summary["includeDescendants"], json!(false));
+        assert_eq!(issue_summary["eventCount"], json!(1));
+
+        let windows = store.window_spend(company.id).await.expect("window spend");
+        assert!(
+            windows
+                .iter()
+                .any(|r| r["provider"] == json!("openai") && r["window"] == json!("5h")),
+            "recent openai in 5h: {windows:?}"
+        );
+        assert!(
+            windows.iter().all(|r| r["provider"] != json!("legacy")),
+            "8-day-old provider in no window: {windows:?}"
+        );
+
+        let mut bad_goal = base_cost(company.id);
+        bad_goal.goal_id = Some(Uuid::now_v7());
+        let err = store
+            .record_cost(&bad_goal)
+            .await
+            .expect_err("unknown goal rejected");
+        assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
+    });
+}
+
+#[test]
+fn budget_overview_counts_and_resolve_lifecycle() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let company = make_company(&store, "BO").await;
+        let agent = make_agent(&store, company.id, "Holder").await;
+        store
+            .set_agent_status(agent.id, paperclip_domain::AgentStatus::Paused)
+            .await
+            .expect("pause agent");
+        let policy = store
+            .upsert_budget_policy(
+                company.id,
+                "agent",
+                &agent.id.to_string(),
+                "month",
+                1000,
+                80,
+                true,
+            )
+            .await
+            .expect("policy");
+        let policy_id: Uuid = policy["id"]
+            .as_str()
+            .expect("policy id")
+            .parse()
+            .expect("uuid");
+        let overview = store.budget_overview(company.id).await.expect("overview");
+        assert_eq!(overview["policies"].as_array().expect("policies").len(), 1);
+        assert_eq!(overview["pausedAgentCount"], json!(1));
+        assert_eq!(overview["pausedProjectCount"], json!(0));
+        assert_eq!(overview["pendingApprovalCount"], json!(0));
+
+        let approval = store
+            .create_approval(
+                company.id,
+                ApprovalType::BudgetOverrideRequired,
+                None,
+                Some("user-1"),
+                &json!({}),
+            )
+            .await
+            .expect("approval");
+        let start = now();
+        let end = start + time::Duration::days(30);
+        let incident_id = store
+            .open_budget_incident(
+                company.id,
+                policy_id,
+                "agent",
+                &agent.id.to_string(),
+                "month",
+                start,
+                end,
+                "hard_stop",
+                1000,
+                1500,
+                Some(approval.id),
+            )
+            .await
+            .expect("open incident");
+        let overview = store
+            .budget_overview(company.id)
+            .await
+            .expect("overview open");
+        assert_eq!(
+            overview["activeIncidents"]
+                .as_array()
+                .expect("incidents")
+                .len(),
+            1
+        );
+        assert_eq!(
+            overview["activeIncidents"][0]["approvalStatus"],
+            json!("pending")
+        );
+        assert_eq!(overview["pendingApprovalCount"], json!(1));
+
+        let resolved = store
+            .resolve_budget_incident(company.id, incident_id)
+            .await
+            .expect("resolve");
+        assert_eq!(resolved["status"], json!("resolved"));
+        assert!(resolved["resolvedAt"].is_string());
+        assert!(
+            store
+                .list_open_budget_incidents(company.id)
+                .await
+                .expect("open after resolve")
+                .is_empty()
+        );
+        let again = store
+            .resolve_budget_incident(company.id, incident_id)
+            .await
+            .expect_err("double resolve rejected");
+        assert!(matches!(again, StoreError::Conflict(_)), "{again:?}");
+        let absent = store
+            .resolve_budget_incident(company.id, Uuid::now_v7())
+            .await
+            .expect_err("absent resolve rejected");
+        assert!(matches!(absent, StoreError::NotFound(_)), "{absent:?}");
     });
 }

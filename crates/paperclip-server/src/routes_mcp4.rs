@@ -2,7 +2,10 @@
 //! issue documents (full read/write core + board locks IN-LITE)
 //! and issue-thread interactions (create + list), plus Phase 8
 //! S2 resolve/wake endpoints and S3 document follow-ups
-//! (DELETE + agent locked-redirect; contract sections 4/5).
+//! (DELETE + agent locked-redirect; contract sections 4/5), plus
+//! Phase 9 S2 evaluator pure widening and S3 annotation
+//! vertical + reference sync (contract sections 4/5; store ops
+//! per contract 2.5, migrations 0019/0020 from the DB lane).
 //!
 //! Integration: wired by INT in `lib.rs` (`pub mod routes_mcp4;`,
 //! `app()` merge, `ROUTE_CATALOG` rows) over migrations
@@ -36,7 +39,7 @@ use std::collections::HashMap;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use paperclip_domain::{Issue, new_id, now};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -46,6 +49,14 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+
+/// Phase 9 pure modules (contract 5.1/5.2): registered as
+/// crate-root modules by INT (contract 2.1) and re-exported here
+/// so existing `routes_mcp4::document_anchors` /
+/// `routes_mcp4::issue_references` paths keep resolving.
+pub use crate::document_anchors;
+pub use crate::issue_references;
+pub use crate::routes_catalog;
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -75,6 +86,23 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/issues/{id}/documents/{key}/unlock",
             post(unlock_document),
         )
+        .route(
+            "/api/issues/{id}/documents/{key}/annotations",
+            get(list_annotations).post(create_annotation_thread),
+        )
+        .route(
+            "/api/issues/{id}/documents/{key}/annotations/{threadId}",
+            get(get_annotation_thread).patch(patch_annotation_thread),
+        )
+        .route(
+            "/api/issues/{id}/documents/{key}/annotations/{threadId}/comments",
+            post(add_annotation_comment),
+        )
+        .route(
+            "/api/issues/{id}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}",
+            put(set_annotation_reaction_present).delete(set_annotation_reaction_absent),
+        )
+        .route("/api/issues/{id}/related-work", get(get_related_work))
         .route(
             "/api/issues/{id}/interactions",
             get(list_interactions).post(create_interaction),
@@ -885,6 +913,9 @@ async fn upsert_document(
     let stamp = fmt_time(now());
     let mut tx = state.store.pool().begin().await.map_err(db_err)?;
     let existing = fetch_document(&mut *tx, issue.company_id, issue.id, &key).await?;
+    // Previous body for annotation remap (Phase 9 contract
+    // 5.1); stays None on create, where remap is skipped.
+    let mut previous_body: Option<String> = None;
     // Tuple: (document_id, revision_number, is_create,
     // effective_key, redirected_from_locked_key).
     let (document_id, revision_number, is_create, effective_key, redirected_from) = match &existing
@@ -972,6 +1003,7 @@ async fn upsert_document(
                         "document was updated by someone else; re-GET before writing",
                     ));
                 }
+                previous_body = Some(document.latest_body.clone());
                 let revision_id = new_id();
                 let revision_number = document.latest_revision_number + 1;
                 insert_revision_row(
@@ -1028,6 +1060,22 @@ async fn upsert_document(
     tx.commit().await.map_err(db_err)?;
     let document = fetch_document_required(&state, &issue, &effective_key).await?;
     debug_assert_eq!(document.id, document_id);
+    // Phase 9 contract 5.1/5.2 hooks (post-commit, loud on
+    // failure): remap open annotation anchors on update only,
+    // and sync document references on every PUT.
+    if !is_create && let Some(previous) = &previous_body {
+        remap_open_annotations(&state, &issue, document_id, previous, &input.body).await?;
+    }
+    sync_reference_source(
+        &state,
+        issue.company_id,
+        issue.id,
+        "document",
+        &document_id.to_string(),
+        Some(&effective_key),
+        &input.body,
+    )
+    .await?;
     let mut activity_details = json!({
         "key": effective_key,
         "documentId": document_id,
@@ -1165,6 +1213,7 @@ async fn restore_document_revision(
             "revision is already the latest revision",
         ));
     }
+    let previous_body = current.latest_body.clone();
     let revision_number = current.latest_revision_number + 1;
     insert_revision_row(
         &mut tx,
@@ -1211,6 +1260,19 @@ async fn restore_document_revision(
     flip_stale_targets(&mut tx, &issue, &key, Some(new_revision_id), &actor, &stamp).await?;
     tx.commit().await.map_err(db_err)?;
     let restored = fetch_document_required(&state, &issue, &key).await?;
+    // Phase 9 contract 5.1/5.2 hooks: remap open anchors onto
+    // the restored body and sync document references.
+    remap_open_annotations(&state, &issue, document.id, &previous_body, &source.body).await?;
+    sync_reference_source(
+        &state,
+        issue.company_id,
+        issue.id,
+        "document",
+        &document.id.to_string(),
+        Some(&key),
+        &source.body,
+    )
+    .await?;
     log_activity_best_effort(
         &state,
         &actor,
@@ -1339,6 +1401,18 @@ async fn delete_document(
         .map_err(db_err)?;
     flip_stale_targets(&mut tx, &issue, &key, None, &actor, &stamp).await?;
     tx.commit().await.map_err(db_err)?;
+    // Phase 9 contract 5.2: delete this document's reference
+    // source rows (empty-text replace for the same tuple).
+    sync_reference_source(
+        &state,
+        issue.company_id,
+        issue.id,
+        "document",
+        &document.id.to_string(),
+        Some(&key),
+        "",
+    )
+    .await?;
     log_activity_best_effort(
         &state,
         &actor,
@@ -1350,6 +1424,889 @@ async fn delete_document(
     )
     .await;
     ok(json!({ "ok": true }))
+}
+
+// -- document annotations (Phase 9 AV1, contract 5.1) -------------------------
+//
+// Issue-owner only. Authorship is server-derived; body author
+// fields are unknown keys (422). Comment `source_trust` is
+// always written NULL (contract 5.1/5.3 — resolver deferred).
+
+const ANNOTATION_REACTIONS: [&str; 4] = ["done", "check", "thumbs_up", "question"];
+
+fn reject_unknown_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
+    if let Some(object) = body.as_object() {
+        for key in object.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(validation(format!("unknown field: {key}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Annotation comment body (upstream `multilineTextSchema` +
+/// 1..=20000): escaped line breaks normalized, then length in
+/// characters (house `char_count` convention).
+fn parse_annotation_body(body: &Value) -> Result<String, ApiError> {
+    let raw = match body.get("body") {
+        Some(Value::String(text)) => text.clone(),
+        _ => return Err(validation("missing or invalid required field: body")),
+    };
+    let normalized = normalize_multiline(&raw);
+    let count = char_count(&normalized);
+    if count == 0 || count > 20_000 {
+        return Err(validation("field body must be 1..20000 characters"));
+    }
+    Ok(normalized)
+}
+
+fn parse_annotation_position(value: &Value) -> Result<Value, ApiError> {
+    let invalid = || validation("invalid anchor selector position");
+    let object = value.as_object().ok_or_else(invalid)?;
+    reject_unknown_keys(
+        value,
+        &[
+            "normalizedStart",
+            "normalizedEnd",
+            "markdownStart",
+            "markdownEnd",
+        ],
+    )?;
+    let mut numbers = Vec::new();
+    for field in [
+        "normalizedStart",
+        "normalizedEnd",
+        "markdownStart",
+        "markdownEnd",
+    ] {
+        let number = object
+            .get(field)
+            .and_then(Value::as_i64)
+            .filter(|number| *number >= 0)
+            .ok_or_else(invalid)?;
+        numbers.push(number);
+    }
+    let _ = object;
+    if numbers[1] <= numbers[0] || numbers[3] <= numbers[2] {
+        return Err(invalid());
+    }
+    Ok(json!({
+        "normalizedStart": numbers[0],
+        "normalizedEnd": numbers[1],
+        "markdownStart": numbers[2],
+        "markdownEnd": numbers[3],
+    }))
+}
+
+/// Strict selector parse (upstream zod schemas): quote exact
+/// 1..=10000 chars, prefix/suffix <=1000 (default ""), position
+/// four non-negative integers with end > start.
+fn parse_annotation_selector(body: &Value) -> Result<Value, ApiError> {
+    let selector = body
+        .get("selector")
+        .ok_or_else(|| validation("missing or invalid required field: selector"))?;
+    reject_unknown_keys(selector, &["quote", "position"])?;
+    let quote = selector
+        .get("quote")
+        .ok_or_else(|| validation("invalid anchor selector quote"))?;
+    reject_unknown_keys(quote, &["exact", "prefix", "suffix"])?;
+    let exact = quote
+        .get("exact")
+        .and_then(Value::as_str)
+        .ok_or_else(|| validation("invalid anchor selector quote"))?;
+    if exact.is_empty() || char_count(exact) > 10_000 {
+        return Err(validation("invalid anchor selector quote"));
+    }
+    let bounded = |field: &str| -> Result<String, ApiError> {
+        match quote.get(field) {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(text)) if char_count(text) <= 1_000 => Ok(text.clone()),
+            _ => Err(validation("invalid anchor selector quote")),
+        }
+    };
+    let position = selector
+        .get("position")
+        .ok_or_else(|| validation("invalid anchor selector position"))?;
+    Ok(json!({
+        "quote": {
+            "exact": exact,
+            "prefix": bounded("prefix")?,
+            "suffix": bounded("suffix")?,
+        },
+        "position": parse_annotation_position(position)?,
+    }))
+}
+
+fn parse_linked_comment_id(body: &Value) -> Result<Option<Uuid>, ApiError> {
+    opt_uuid_field(body, "issueCommentId")
+}
+
+/// @upstream `assertLinkedIssueComment`: a supplied link must be
+/// a live comment on this issue, else 422.
+async fn assert_linked_issue_comment(
+    state: &AppState,
+    company_id: Uuid,
+    issue_id: Uuid,
+    linked: Option<Uuid>,
+) -> Result<Option<Uuid>, ApiError> {
+    let Some(comment_id) = linked else {
+        return Ok(None);
+    };
+    let row = sqlx::query(
+        "SELECT issue_id AS issue_id FROM issue_comments \
+         WHERE id = ? AND company_id = ? AND deleted_at IS NULL",
+    )
+    .bind(comment_id.to_string())
+    .bind(company_id.to_string())
+    .fetch_optional(state.store.pool())
+    .await
+    .map_err(db_err)?;
+    let Some(row) = row else {
+        return Err(validation("Linked issue comment must belong to this issue"));
+    };
+    if row_uuid(&row, "issue_id")? != issue_id {
+        return Err(validation("Linked issue comment must belong to this issue"));
+    }
+    Ok(Some(comment_id))
+}
+
+fn actor_run_id(actor: &Actor) -> Option<Uuid> {
+    match actor {
+        Actor::Agent { run_id, .. } => *run_id,
+        _ => None,
+    }
+}
+
+/// `(agent_id, user_id, actor_type, actor_id)` for annotation
+/// writes; board user id uses the house `board_user_id` form.
+fn annotation_actor_fields(actor: &Actor) -> (Option<Uuid>, Option<String>, &'static str, String) {
+    match actor {
+        Actor::Agent { agent_id, .. } => (Some(*agent_id), None, "agent", agent_id.to_string()),
+        Actor::Board { .. } => (
+            None,
+            Some(board_user_id(actor)),
+            "user",
+            board_user_id(actor),
+        ),
+        Actor::None => (None, None, "user", String::new()),
+    }
+}
+
+fn value_uuid(value: &Value, field: &str) -> Option<Uuid> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text.trim()).ok())
+}
+
+/// Fetch one thread scoped to this issue+document. The store op
+/// is company-scoped; mismatched issue/document ids (when the
+/// projection carries them) answer 404 like cross-company.
+async fn load_annotation_thread(
+    state: &AppState,
+    issue: &Issue,
+    document: &DocumentRow,
+    thread_raw: &str,
+) -> Result<Value, ApiError> {
+    let thread_id = path_uuid(thread_raw)?;
+    let thread = state
+        .store
+        .get_annotation_thread(issue.company_id, thread_id)
+        .await
+        .map_err(ApiError::from)?;
+    if let Some(scoped) = value_uuid(&thread, "issueId")
+        && scoped != issue.id
+    {
+        return Err(ApiError::not_found("Annotation thread not found"));
+    }
+    if let Some(scoped) = value_uuid(&thread, "documentId")
+        && scoped != document.id
+    {
+        return Err(ApiError::not_found("Annotation thread not found"));
+    }
+    Ok(thread)
+}
+
+async fn load_issue_and_document(
+    state: &AppState,
+    actor: &Actor,
+    issue_raw: &str,
+    key_raw: &str,
+) -> Result<(Issue, DocumentRow), ApiError> {
+    let issue = load_issue(state, actor, path_uuid(issue_raw)?).await?;
+    let key = normalize_key(key_raw)?;
+    let document = fetch_document_required(state, &issue, &key).await?;
+    Ok((issue, document))
+}
+
+/// Reference-sync one source through the pure extractor + the
+/// pinned replace op (contract 5.2). Resolution of identifiers
+/// to issue ids is server-side SQL here; the op never invents
+/// targets. Empty text deletes prior rows for the tuple.
+#[allow(clippy::too_many_arguments)]
+async fn sync_reference_source(
+    state: &AppState,
+    company_id: Uuid,
+    source_issue_id: Uuid,
+    source_kind: &str,
+    source_record_id: &str,
+    document_key: Option<&str>,
+    text: &str,
+) -> Result<(), ApiError> {
+    let rows = sqlx::query(
+        "SELECT id AS id, identifier AS identifier FROM issues \
+         WHERE company_id = ? AND identifier IS NOT NULL AND identifier <> '' \
+         ORDER BY id ASC",
+    )
+    .bind(company_id.to_string())
+    .fetch_all(state.store.pool())
+    .await
+    .map_err(db_err)?;
+    let mut company_issues: Vec<(Uuid, String)> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        company_issues.push((row_uuid(row, "id")?, row_text(row, "identifier")?));
+    }
+    let targets =
+        issue_references::extract_reference_targets(text, &company_issues, source_issue_id);
+    state
+        .store
+        .replace_issue_reference_mentions(
+            company_id,
+            source_issue_id,
+            source_kind,
+            source_record_id,
+            document_key,
+            &targets,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// Recompute open-thread anchors after a document write
+/// (contract 5.1): pure remap per thread, then one pinned
+/// remap op. Skipped by callers when the document was created.
+async fn remap_open_annotations(
+    state: &AppState,
+    issue: &Issue,
+    document_id: Uuid,
+    previous_body: &str,
+    next_body: &str,
+) -> Result<(), ApiError> {
+    let threads = state
+        .store
+        .list_open_annotation_threads(issue.company_id, issue.id, document_id)
+        .await
+        .map_err(ApiError::from)?;
+    if threads.is_empty() {
+        return Ok(());
+    }
+    let mut updates: Vec<(Uuid, Value)> = Vec::with_capacity(threads.len());
+    for thread in &threads {
+        let thread_id = value_uuid(thread, "id")
+            .ok_or_else(|| ApiError::internal("annotation thread row missing id"))?;
+        let previous_anchor = match thread.get("anchorSelector") {
+            Some(value @ Value::Object(_)) => value.clone(),
+            _ => match thread.get("anchorSelectorJson").and_then(Value::as_str) {
+                Some(text) => serde_json::from_str(text).unwrap_or_else(|_| thread.clone()),
+                None => thread.clone(),
+            },
+        };
+        let remapped = document_anchors::remap_anchor(previous_body, &previous_anchor, next_body);
+        // The store remap op reads selector-shaped anchors
+        // (`quote.exact` / `position`); convert the pure
+        // module's snapshot shape at this boundary. On orphan
+        // the previous selector is preserved (upstream keeps
+        // the thread's quote/context columns unchanged).
+        let anchor_value = if remapped["anchor"].is_null() {
+            previous_anchor.clone()
+        } else {
+            let anchor = &remapped["anchor"];
+            json!({
+                "quote": {
+                    "exact": anchor["selectedText"],
+                    "prefix": anchor["prefixText"],
+                    "suffix": anchor["suffixText"],
+                },
+                "position": {
+                    "normalizedStart": anchor["normalizedStart"],
+                    "normalizedEnd": anchor["normalizedEnd"],
+                    "markdownStart": anchor["markdownStart"],
+                    "markdownEnd": anchor["markdownEnd"],
+                },
+            })
+        };
+        updates.push((
+            thread_id,
+            json!({
+                "threadId": thread_id,
+                "anchor": anchor_value,
+                "anchorState": remapped["anchorState"],
+                "anchorConfidence": remapped["anchorConfidence"],
+                "anchorReason": remapped["anchorReason"],
+            }),
+        ));
+    }
+    state
+        .store
+        .remap_open_annotation_threads(issue.company_id, &updates)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(())
+}
+
+async fn list_annotations(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> JsonResult {
+    let (issue, document) = load_issue_and_document(&state, &actor, &id, &key).await?;
+    let status = match query.get("status").map(String::as_str) {
+        Some("resolved") => Some("resolved"),
+        Some("all") => None,
+        _ => Some("open"),
+    };
+    let include_comments = matches!(
+        query.get("includeComments").map(String::as_str),
+        Some("true" | "1")
+    );
+    let threads = state
+        .store
+        .list_annotation_threads(
+            issue.company_id,
+            issue.id,
+            document.id,
+            status,
+            include_comments,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    ok(Value::Array(threads))
+}
+
+async fn get_annotation_thread_handler(
+    state: &AppState,
+    actor: &Actor,
+    id: &str,
+    key: &str,
+    thread_raw: &str,
+) -> Result<Value, ApiError> {
+    let (issue, document) = load_issue_and_document(state, actor, id, key).await?;
+    load_annotation_thread(state, &issue, &document, thread_raw).await
+}
+
+async fn get_annotation_thread(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key, thread_id)): Path<(String, String, String)>,
+) -> JsonResult {
+    let thread = get_annotation_thread_handler(&state, &actor, &id, &key, &thread_id).await?;
+    ok(thread)
+}
+
+fn annotation_comment_value(
+    company_id: Uuid,
+    thread_id: Uuid,
+    body_text: &str,
+    actor: &Actor,
+    linked_issue_comment_id: Option<Uuid>,
+    stamp: &str,
+) -> Value {
+    let (agent_id, user_id, actor_type, _actor_id) = annotation_actor_fields(actor);
+    json!({
+        "id": new_id(),
+        "companyId": company_id,
+        "threadId": thread_id,
+        "body": body_text,
+        "authorType": actor_type,
+        "authorAgentId": agent_id,
+        "authorUserId": user_id,
+        "createdByRunId": actor_run_id(actor),
+        "issueCommentId": linked_issue_comment_id,
+        "sourceTrust": Value::Null,
+        "createdAt": stamp,
+        "updatedAt": stamp,
+    })
+}
+
+async fn create_annotation_thread(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    if body.as_object().is_none() {
+        return Err(validation("request body must be a JSON object"));
+    }
+    reject_unknown_keys(
+        &body,
+        &[
+            "baseRevisionId",
+            "baseRevisionNumber",
+            "selector",
+            "body",
+            "issueCommentId",
+        ],
+    )?;
+    let base_revision_id = match body.get("baseRevisionId") {
+        Some(Value::String(text)) => Uuid::parse_str(text.trim())
+            .map_err(|_| validation("field baseRevisionId must be a UUID"))?,
+        _ => {
+            return Err(validation(
+                "missing or invalid required field: baseRevisionId",
+            ));
+        }
+    };
+    let base_revision_number = body
+        .get("baseRevisionNumber")
+        .and_then(Value::as_i64)
+        .filter(|number| *number > 0)
+        .ok_or_else(|| validation("field baseRevisionNumber must be a positive integer"))?;
+    let selector = parse_annotation_selector(&body)?;
+    let comment_body = parse_annotation_body(&body)?;
+    let linked = parse_linked_comment_id(&body)?;
+    require_write_access(&actor, &issue)?;
+    let document = fetch_document_required(&state, &issue, &key).await?;
+    if document.latest_revision_id != Some(base_revision_id)
+        || document.latest_revision_number != base_revision_number
+    {
+        return Err(ApiError::conflict(
+            "Annotation anchor requires the current document revision",
+        ));
+    }
+    let snapshot = document_anchors::verify_anchor(&document.latest_body, &selector)?;
+    let linked = assert_linked_issue_comment(&state, issue.company_id, issue.id, linked).await?;
+    let (agent_id, user_id, _actor_type, _actor_id) = annotation_actor_fields(&actor);
+    let stamp = fmt_time(now());
+    let thread_id = new_id();
+    let thread_value = json!({
+        "id": thread_id,
+        "companyId": issue.company_id,
+        "issueId": issue.id,
+        "documentId": document.id,
+        "documentKey": key,
+        "status": "open",
+        "anchorState": "active",
+        "anchorConfidence": "exact",
+        "baseRevisionId": base_revision_id,
+        "baseRevisionNumber": base_revision_number,
+        "originalRevisionId": document.latest_revision_id,
+        "originalRevisionNumber": document.latest_revision_number,
+        "currentRevisionId": document.latest_revision_id,
+        "currentRevisionNumber": document.latest_revision_number,
+        "anchorSelector": selector,
+        "anchorSelectorJson": selector.to_string(),
+        "selectedText": snapshot["selectedText"],
+        "quote": snapshot["selectedText"],
+        "prefixText": snapshot["prefixText"],
+        "prefix": snapshot["prefixText"],
+        "suffixText": snapshot["suffixText"],
+        "suffix": snapshot["suffixText"],
+        "normalizedStart": snapshot["normalizedStart"],
+        "normalizedEnd": snapshot["normalizedEnd"],
+        "markdownStart": snapshot["markdownStart"],
+        "markdownEnd": snapshot["markdownEnd"],
+        "position": {
+            "normalizedStart": snapshot["normalizedStart"],
+            "normalizedEnd": snapshot["normalizedEnd"],
+            "markdownStart": snapshot["markdownStart"],
+            "markdownEnd": snapshot["markdownEnd"],
+        },
+        "createdByAgentId": agent_id,
+        "createdByUserId": user_id,
+        "createdByRunId": actor_run_id(&actor),
+        "resolvedByAgentId": Value::Null,
+        "resolvedByUserId": Value::Null,
+        "resolvedAt": Value::Null,
+        "createdAt": stamp,
+        "updatedAt": stamp,
+    });
+    let thread = state
+        .store
+        .create_annotation_thread(&thread_value)
+        .await
+        .map_err(ApiError::from)?;
+    let comment_value = annotation_comment_value(
+        issue.company_id,
+        thread_id,
+        &comment_body,
+        &actor,
+        linked,
+        &stamp,
+    );
+    let comment = state
+        .store
+        .add_annotation_comment(&comment_value)
+        .await
+        .map_err(ApiError::from)?;
+    let comment_id = value_uuid(&comment, "id").unwrap_or_else(|| {
+        Uuid::parse_str(comment_value["id"].as_str().expect("generated comment id"))
+            .expect("generated comment id uuid")
+    });
+    sync_reference_source(
+        &state,
+        issue.company_id,
+        issue.id,
+        "comment",
+        &comment_id.to_string(),
+        None,
+        &comment_body,
+    )
+    .await?;
+    log_activity_best_effort(
+        &state,
+        &actor,
+        issue.company_id,
+        "issue.document_annotation_thread_created",
+        "issue",
+        issue.id,
+        json!({
+            "key": key,
+            "documentId": document.id,
+            "threadId": thread_id,
+            "commentId": comment_id,
+        }),
+    )
+    .await;
+    let mut response = thread;
+    if let Some(object) = response.as_object_mut() {
+        object.insert("comments".to_owned(), json!([comment]));
+    }
+    created(response)
+}
+
+async fn add_annotation_comment(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key, thread_id)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    if body.as_object().is_none() {
+        return Err(validation("request body must be a JSON object"));
+    }
+    reject_unknown_keys(&body, &["body", "issueCommentId"])?;
+    let comment_body = parse_annotation_body(&body)?;
+    let linked = parse_linked_comment_id(&body)?;
+    require_write_access(&actor, &issue)?;
+    let document = fetch_document_required(&state, &issue, &key).await?;
+    load_annotation_thread(&state, &issue, &document, &thread_id).await?;
+    let linked = assert_linked_issue_comment(&state, issue.company_id, issue.id, linked).await?;
+    let stamp = fmt_time(now());
+    let comment_value = annotation_comment_value(
+        issue.company_id,
+        path_uuid(&thread_id)?,
+        &comment_body,
+        &actor,
+        linked,
+        &stamp,
+    );
+    let comment = state
+        .store
+        .add_annotation_comment(&comment_value)
+        .await
+        .map_err(ApiError::from)?;
+    let comment_id = value_uuid(&comment, "id").unwrap_or_else(|| {
+        Uuid::parse_str(comment_value["id"].as_str().expect("generated comment id"))
+            .expect("generated comment id uuid")
+    });
+    sync_reference_source(
+        &state,
+        issue.company_id,
+        issue.id,
+        "comment",
+        &comment_id.to_string(),
+        None,
+        &comment_body,
+    )
+    .await?;
+    log_activity_best_effort(
+        &state,
+        &actor,
+        issue.company_id,
+        "issue.document_annotation_comment_added",
+        "issue",
+        issue.id,
+        json!({
+            "key": key,
+            "documentId": document.id,
+            "threadId": path_uuid(&thread_id)?,
+            "commentId": comment_id,
+        }),
+    )
+    .await;
+    created(comment)
+}
+
+async fn patch_annotation_thread(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key, thread_id)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    if body.as_object().is_none() {
+        return Err(validation("request body must be a JSON object"));
+    }
+    reject_unknown_keys(&body, &["status"])?;
+    let status = match body.get("status") {
+        Some(Value::String(text)) if text == "open" || text == "resolved" => text.clone(),
+        Some(Value::Null) | None => {
+            return Err(validation("At least one field must be provided"));
+        }
+        _ => return Err(validation("field status must be open or resolved")),
+    };
+    require_write_access(&actor, &issue)?;
+    let document = fetch_document_required(&state, &issue, &key).await?;
+    let thread_id = path_uuid(&thread_id)?;
+    load_annotation_thread(&state, &issue, &document, &thread_id.to_string()).await?;
+    let (_agent, _user, _kind, actor_id) = annotation_actor_fields(&actor);
+    let updated = state
+        .store
+        .update_annotation_thread_status(issue.company_id, thread_id, &status, &actor_id)
+        .await
+        .map_err(ApiError::from)?;
+    log_activity_best_effort(
+        &state,
+        &actor,
+        issue.company_id,
+        if status == "resolved" {
+            "issue.document_annotation_thread_resolved"
+        } else {
+            "issue.document_annotation_thread_reopened"
+        },
+        "issue",
+        issue.id,
+        json!({
+            "key": key,
+            "documentId": document.id,
+            "threadId": thread_id,
+            "status": status,
+        }),
+    )
+    .await;
+    ok(updated)
+}
+
+/// Fetch one annotation comment scoped to thread+company and
+/// rebuild it with its reaction summary (upstream
+/// `withReactions` shape), for reaction responses. Tables per
+/// contract 5.1 DDL; a shape mismatch surfaces as a loud 500.
+async fn fetch_annotation_comment_with_reactions(
+    state: &AppState,
+    company_id: Uuid,
+    thread_id: Uuid,
+    comment_id: Uuid,
+    viewer_type: &str,
+    viewer_id: &str,
+) -> Result<Value, ApiError> {
+    let row = sqlx::query(
+        "SELECT id AS id, company_id AS company_id, thread_id AS thread_id, \
+         body AS body, author_agent_id AS author_agent_id, \
+         author_user_id AS author_user_id, created_by_run_id AS created_by_run_id, \
+         issue_comment_id AS issue_comment_id, source_trust AS source_trust, \
+         created_at AS created_at, updated_at AS updated_at \
+         FROM document_annotation_comments \
+         WHERE id = ? AND thread_id = ? AND company_id = ?",
+    )
+    .bind(comment_id.to_string())
+    .bind(thread_id.to_string())
+    .bind(company_id.to_string())
+    .fetch_optional(state.store.pool())
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| ApiError::not_found("Annotation comment not found"))?;
+    let reaction_rows = sqlx::query(
+        "SELECT reaction AS reaction, actor_type AS actor_type, actor_id AS actor_id \
+         FROM document_annotation_comment_reactions \
+         WHERE comment_id = ? AND company_id = ? AND removed_at IS NULL \
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(comment_id.to_string())
+    .bind(company_id.to_string())
+    .fetch_all(state.store.pool())
+    .await
+    .map_err(db_err)?;
+    let mut summaries: Vec<Value> = Vec::new();
+    for reaction in ANNOTATION_REACTIONS {
+        let mut count = 0i64;
+        let mut reacted_by_me = false;
+        let mut actors: Vec<Value> = Vec::new();
+        for reaction_row in &reaction_rows {
+            if row_text(reaction_row, "reaction")?.as_str() != reaction {
+                continue;
+            }
+            count += 1;
+            let actor_type = row_text(reaction_row, "actor_type")?;
+            let actor_id = row_text(reaction_row, "actor_id")?;
+            if actor_type == viewer_type && actor_id == viewer_id {
+                reacted_by_me = true;
+            }
+            actors.push(json!({
+                "actorType": actor_type,
+                "agentId": if actor_type == "agent" { Value::String(actor_id.clone()) } else { Value::Null },
+                "userId": if actor_type == "user" { Value::String(actor_id.clone()) } else { Value::Null },
+            }));
+        }
+        if count > 0 {
+            summaries.push(json!({
+                "reaction": reaction,
+                "count": count,
+                "reactedByMe": reacted_by_me,
+                "actors": actors,
+            }));
+        }
+    }
+    let source_trust = match row_opt_text(&row, "source_trust")? {
+        Some(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
+        None => Value::Null,
+    };
+    Ok(json!({
+        "id": row_uuid(&row, "id")?,
+        "companyId": row_uuid(&row, "company_id")?,
+        "threadId": row_uuid(&row, "thread_id")?,
+        "body": row_text(&row, "body")?,
+        "authorAgentId": row_opt_uuid(&row, "author_agent_id")?,
+        "authorUserId": row_opt_text(&row, "author_user_id")?,
+        "createdByRunId": row_opt_uuid(&row, "created_by_run_id")?,
+        "issueCommentId": row_opt_uuid(&row, "issue_comment_id")?,
+        "sourceTrust": source_trust,
+        "reactions": summaries,
+        "createdAt": row_text(&row, "created_at")?,
+        "updatedAt": row_text(&row, "updated_at")?,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn set_annotation_reaction(
+    state: AppState,
+    actor: Actor,
+    id: String,
+    key: String,
+    thread_raw: String,
+    comment_raw: String,
+    reaction_raw: String,
+    present: bool,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    if !ANNOTATION_REACTIONS.contains(&reaction_raw.as_str()) {
+        return Err(validation("Invalid reaction"));
+    }
+    require_write_access(&actor, &issue)?;
+    let document = fetch_document_required(&state, &issue, &key).await?;
+    let thread_id = path_uuid(&thread_raw)?;
+    load_annotation_thread(&state, &issue, &document, &thread_raw).await?;
+    let comment_id = path_uuid(&comment_raw)?;
+    // Scoped existence check (comment must sit on this thread);
+    // the reaction op itself is keyed by comment id.
+    let _ = fetch_annotation_comment_with_reactions(
+        &state,
+        issue.company_id,
+        thread_id,
+        comment_id,
+        "",
+        "",
+    )
+    .await?;
+    let (_agent, _user, actor_type, actor_id) = annotation_actor_fields(&actor);
+    state
+        .store
+        .set_annotation_reaction(
+            issue.company_id,
+            comment_id,
+            &reaction_raw,
+            actor_type,
+            &actor_id,
+            present,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    log_activity_best_effort(
+        &state,
+        &actor,
+        issue.company_id,
+        if present {
+            "issue.document_annotation_comment_reaction_added"
+        } else {
+            "issue.document_annotation_comment_reaction_removed"
+        },
+        "issue",
+        issue.id,
+        json!({
+            "key": key,
+            "documentId": document.id,
+            "threadId": thread_id,
+            "commentId": comment_id,
+            "reaction": reaction_raw,
+        }),
+    )
+    .await;
+    let comment = fetch_annotation_comment_with_reactions(
+        &state,
+        issue.company_id,
+        thread_id,
+        comment_id,
+        actor_type,
+        &actor_id,
+    )
+    .await?;
+    ok(comment)
+}
+
+async fn set_annotation_reaction_present(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key, thread_id, comment_id, reaction)): Path<(
+        String,
+        String,
+        String,
+        String,
+        String,
+    )>,
+) -> JsonResult {
+    set_annotation_reaction(state, actor, id, key, thread_id, comment_id, reaction, true).await
+}
+
+async fn set_annotation_reaction_absent(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key, thread_id, comment_id, reaction)): Path<(
+        String,
+        String,
+        String,
+        String,
+        String,
+    )>,
+) -> JsonResult {
+    set_annotation_reaction(
+        state, actor, id, key, thread_id, comment_id, reaction, false,
+    )
+    .await
+}
+
+/// `GET /api/issues/{id}/related-work` (contract 5.2): the
+/// pinned summary op verbatim. Recorded deviation: upstream
+/// embeds `relatedWork` in the issue read; Rust adds a route
+/// instead of changing the issue shape.
+async fn get_related_work(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let summary = state
+        .store
+        .list_issue_reference_summary(issue.company_id, issue.id)
+        .await
+        .map_err(ApiError::from)?;
+    ok(summary)
 }
 
 // -- interactions --------------------------------------------------------------
@@ -2582,23 +3539,117 @@ fn canonical_stored_policy(policy: &str, provenance: &str) -> String {
     }
 }
 
-/// Pure resolver-audience evaluator (Phase 8 contract 4.2, porting
-/// upstream `evaluateIssueThreadInteractionResolverAudience` minus
-/// the system actor, review restrictions, and the relayed-human
-/// exception, which have no Rust actor shape — an agent relay can
-/// therefore never satisfy `human_only` here). Denial messages carry
-/// the upstream denial code token for API consumers.
+/// Server-derived review restriction (Phase 9 contract 4.1,
+/// upstream `IssueThreadInteractionResolverRestriction`): may
+/// only narrow the persisted audience. `unresolvable` means the
+/// binding flow required an identity it could not resolve, so
+/// the evaluator fails closed for every actor. HTTP call sites
+/// pass `None` this phase (no producer — contract 4.3).
+pub struct ResolverRestriction {
+    pub policy: String,
+    pub excluded_actor: Option<ExcludedActor>,
+    pub unresolvable: bool,
+}
+
+pub struct ExcludedActor {
+    pub is_agent: bool,
+    pub id: String,
+}
+
+fn review_policy_denied(requester_known: bool) -> ApiError {
+    if requester_known {
+        ApiError::forbidden(
+            "review_policy_denied: Whoever sent this task for review cannot also approve or reject it; someone else must submit the verdict",
+        )
+    } else {
+        ApiError::forbidden(
+            "review_policy_denied: Someone other than whoever sent this task for review must decide it, and Paperclip could not tell who sent it",
+        )
+    }
+}
+
+/// Whether the restriction excludes this actor: unresolvable
+/// excludes everyone; otherwise the resolved excluded identity
+/// must match kind and id (upstream
+/// `reviewRestrictionExcludesActor`, minus its `issue_review`
+/// source gate which the pinned Rust shape does not carry).
+fn review_excludes_actor(restriction: &ResolverRestriction, is_agent: bool, id: &str) -> bool {
+    restriction.unresolvable
+        || matches!(&restriction.excluded_actor, Some(excluded)
+            if excluded.is_agent == is_agent && excluded.id == id)
+}
+
+/// Relayed-human exception (Phase 9 contract 4.2, upstream
+/// resolution.ts relayed branch): an agent may resolve a
+/// `human_only` card only as the relay of a verified human
+/// decision on its OWN explicitly-requested card. Inert over
+/// HTTP until the minting flow exists (extractor always sets
+/// `relayed_human_user_id: None`).
+fn relayed_human_decision_allowed(
+    actor: &Actor,
+    row: &InteractionRow,
+    governed_action: bool,
+    persisted_policy: &str,
+    restriction: Option<&ResolverRestriction>,
+) -> bool {
+    let Actor::Agent {
+        agent_id,
+        relayed_human_user_id,
+        ..
+    } = actor
+    else {
+        return false;
+    };
+    let Some(user_id) = relayed_human_user_id else {
+        return false;
+    };
+    !user_id.is_empty()
+        && !governed_action
+        && persisted_policy == "human_only"
+        && row.created_by_agent_id == Some(*agent_id)
+        && row.resolver_policy_provenance == "explicit"
+        && row.effective_resolver_policy_source == "requested"
+        && restriction.is_none()
+        && row
+            .addressee_user_id
+            .as_deref()
+            .is_none_or(|addressee| addressee == user_id)
+}
+
+/// Pure resolver-audience evaluator (Phase 8 contract 4.2 +
+/// Phase 9 contract 4.1 pure widening, porting upstream
+/// `evaluateIssueThreadInteractionResolverAudience` minus the
+/// system actor, which has no Rust producer and no
+/// HTTP-constructible shape). All HTTP call sites pass
+/// `restriction: None` and `governed_action: false`, so HTTP
+/// behavior is unchanged this phase; the new branches are
+/// pure-function parity only. Denial messages carry the
+/// upstream denial code token; the human-only addressee detail
+/// is appended to the message text (no structured detail field
+/// exists on `ApiError`).
 fn evaluate_resolver_audience(
     actor: &Actor,
     row: &InteractionRow,
     governed_action: bool,
+    restriction: Option<&ResolverRestriction>,
 ) -> Result<(), ApiError> {
+    if matches!(actor, Actor::None) {
+        return Err(ApiError::unauthorized("authentication required"));
+    }
+    if let Some(restriction) = restriction
+        && restriction.unresolvable
+    {
+        return Err(review_policy_denied(false));
+    }
     let persisted = canonical_stored_policy(
         &row.effective_resolver_policy,
         &row.resolver_policy_provenance,
     );
-    let creator_excluded = persisted == "not_creator";
-    let human_only = governed_action || persisted == "human_only";
+    let creator_excluded =
+        persisted == "not_creator" || restriction.is_some_and(|item| item.policy == "not_creator");
+    let human_only = governed_action
+        || persisted == "human_only"
+        || restriction.is_some_and(|item| item.policy == "human_only");
     match actor {
         Actor::Board { .. } => {
             let user_id = board_user_id(actor);
@@ -2614,10 +3665,18 @@ fn evaluate_resolver_audience(
                     "interaction_creator_excluded: This issue-thread interaction requires a resolver other than its creator",
                 ));
             }
+            if let Some(restriction) = restriction
+                && review_excludes_actor(restriction, false, &user_id)
+            {
+                return Err(review_policy_denied(restriction.excluded_actor.is_some()));
+            }
             Ok(())
         }
         Actor::Agent {
-            agent_id, run_id, ..
+            agent_id,
+            run_id,
+            relayed_human_user_id,
+            ..
         } => {
             let Some(run) = run_id else {
                 return Err(ApiError::validation(
@@ -2630,6 +3689,23 @@ fn evaluate_resolver_audience(
                 ));
             }
             if human_only {
+                if relayed_human_decision_allowed(
+                    actor,
+                    row,
+                    governed_action,
+                    &persisted,
+                    restriction,
+                ) {
+                    return Ok(());
+                }
+                if let Some(addressee) = &row.addressee_user_id {
+                    let asker_is_not_addressee = relayed_human_user_id
+                        .as_deref()
+                        .is_some_and(|user_id| user_id != addressee);
+                    return Err(ApiError::forbidden(format!(
+                        "interaction_human_only: This issue-thread interaction is human-only (addresseeUserId: {addressee}, askerIsNotAddressee: {asker_is_not_addressee})"
+                    )));
+                }
                 return Err(ApiError::forbidden(
                     "interaction_human_only: This issue-thread interaction is human-only",
                 ));
@@ -2653,6 +3729,11 @@ fn evaluate_resolver_audience(
                 return Err(ApiError::forbidden(
                     "interaction_creator_excluded: This issue-thread interaction requires a resolver other than its creator or creating run",
                 ));
+            }
+            if let Some(restriction) = restriction
+                && review_excludes_actor(restriction, true, &agent_id.to_string())
+            {
+                return Err(review_policy_denied(restriction.excluded_actor.is_some()));
             }
             Ok(())
         }
@@ -2973,7 +4054,7 @@ async fn accept_interaction(
     Json(body): Json<Value>,
 ) -> JsonResult {
     let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
-    evaluate_resolver_audience(&actor, &row, false)?;
+    evaluate_resolver_audience(&actor, &row, false, None)?;
     if row.kind == "suggest_tasks" {
         return Err(validation(
             "suggest_tasks accept effects are deferred: task creation on accept is not implemented",
@@ -3025,7 +4106,7 @@ async fn reject_interaction(
     Json(body): Json<Value>,
 ) -> JsonResult {
     let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
-    evaluate_resolver_audience(&actor, &row, false)?;
+    evaluate_resolver_audience(&actor, &row, false, None)?;
     if row.kind != "request_confirmation" && row.kind != "request_checkbox_confirmation" {
         return Err(validation(format!(
             "reject is not supported for interaction kind {}",
@@ -3131,7 +4212,7 @@ async fn respond_interaction(
     Json(body): Json<Value>,
 ) -> JsonResult {
     let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
-    evaluate_resolver_audience(&actor, &row, false)?;
+    evaluate_resolver_audience(&actor, &row, false, None)?;
     if row.kind != "ask_user_questions" {
         return Err(validation(format!(
             "respond is not supported for interaction kind {}",
@@ -3312,7 +4393,7 @@ async fn skip_interaction(
     // applies (addressee / creator-exclusion for the board user).
     actor.require_board()?;
     let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
-    evaluate_resolver_audience(&actor, &row, false)?;
+    evaluate_resolver_audience(&actor, &row, false, None)?;
     if row.kind != "ask_user_questions" {
         return Err(validation(
             "skip is supported only for ask_user_questions interactions",
@@ -3356,7 +4437,7 @@ async fn cancel_interaction(
     // Board-only route (upstream parity), ask_user_questions only.
     actor.require_board()?;
     let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
-    evaluate_resolver_audience(&actor, &row, false)?;
+    evaluate_resolver_audience(&actor, &row, false, None)?;
     if row.kind != "ask_user_questions" {
         return Err(validation(
             "Only ask_user_questions interactions can be cancelled",
@@ -5134,6 +6215,24 @@ mod tests {
             company_id: Uuid::new_v4(),
             responsible_user_id: "user-1".to_owned(),
             run_id,
+            relayed_human_user_id: None,
+        }
+    }
+
+    fn relayed_agent_actor(run_id: Uuid, relayed_user: &str) -> Actor {
+        Actor::Agent {
+            agent_id: Uuid::new_v4(),
+            company_id: Uuid::new_v4(),
+            responsible_user_id: "user-1".to_owned(),
+            run_id: Some(run_id),
+            relayed_human_user_id: Some(relayed_user.to_owned()),
+        }
+    }
+
+    fn agent_id_of(actor: &Actor) -> Uuid {
+        match actor {
+            Actor::Agent { agent_id, .. } => *agent_id,
+            _ => unreachable!(),
         }
     }
 
@@ -5145,7 +6244,7 @@ mod tests {
         // User addressee mismatch -> 403 code.
         let mut row = evaluator_row();
         row.addressee_user_id = Some("someone-else".to_owned());
-        let err = evaluate_resolver_audience(&board, &row, false).expect_err("addressee");
+        let err = evaluate_resolver_audience(&board, &row, false, None).expect_err("addressee");
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
         assert!(
             err.to_string().contains("interaction_addressee_mismatch"),
@@ -5156,7 +6255,7 @@ mod tests {
         let mut row = evaluator_row();
         row.effective_resolver_policy = "not_creator".to_owned();
         row.created_by_user_id = Some("local-board".to_owned());
-        let err = evaluate_resolver_audience(&board, &row, false).expect_err("creator");
+        let err = evaluate_resolver_audience(&board, &row, false, None).expect_err("creator");
         assert!(
             err.to_string().contains("interaction_creator_excluded"),
             "{err}"
@@ -5164,8 +6263,8 @@ mod tests {
 
         // Agent without run attribution -> 422 code.
         let row = evaluator_row();
-        let err =
-            evaluate_resolver_audience(&agent_actor(None), &row, false).expect_err("missing run");
+        let err = evaluate_resolver_audience(&agent_actor(None), &row, false, None)
+            .expect_err("missing run");
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
             err.to_string()
@@ -5176,7 +6275,7 @@ mod tests {
         // Human-only card denies agents even with a run.
         let mut row = evaluator_row();
         row.effective_resolver_policy = "human_only".to_owned();
-        let err = evaluate_resolver_audience(&agent_actor(Some(run)), &row, false)
+        let err = evaluate_resolver_audience(&agent_actor(Some(run)), &row, false, None)
             .expect_err("human only");
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
         assert!(err.to_string().contains("interaction_human_only"), "{err}");
@@ -5184,8 +6283,8 @@ mod tests {
         // Governed action denies agents (pure evaluator pin; the
         // HTTP handlers answer the deferred 422 before this).
         let row = evaluator_row();
-        let err =
-            evaluate_resolver_audience(&agent_actor(Some(run)), &row, true).expect_err("governed");
+        let err = evaluate_resolver_audience(&agent_actor(Some(run)), &row, true, None)
+            .expect_err("governed");
         assert!(
             err.to_string()
                 .contains("interaction_governed_action_denied"),
@@ -5202,7 +6301,8 @@ mod tests {
         row.effective_resolver_policy = "not_creator".to_owned();
         row.created_by_agent_id = Some(Uuid::new_v4());
         row.source_run_id = Some(run);
-        let err = evaluate_resolver_audience(&actor_for_run, &row, false).expect_err("source run");
+        let err =
+            evaluate_resolver_audience(&actor_for_run, &row, false, None).expect_err("source run");
         assert!(
             err.to_string().contains("interaction_creator_excluded"),
             "{err}"
@@ -5212,10 +6312,131 @@ mod tests {
         // Addressed agent with a run resolves; anyone resolves.
         let mut row = evaluator_row();
         row.addressee_agent_id = Some(agent_id);
-        evaluate_resolver_audience(&actor_for_run, &row, false).expect("addressee agent");
+        evaluate_resolver_audience(&actor_for_run, &row, false, None).expect("addressee agent");
         let row = evaluator_row();
-        evaluate_resolver_audience(&agent_actor(Some(run)), &row, false).expect("anyone");
-        evaluate_resolver_audience(&board, &row, false).expect("board anyone");
+        evaluate_resolver_audience(&agent_actor(Some(run)), &row, false, None).expect("anyone");
+        evaluate_resolver_audience(&board, &row, false, None).expect("board anyone");
+    }
+
+    #[test]
+    fn resolver_evaluator_relayed_matrix() {
+        let run = Uuid::new_v4();
+        let actor = relayed_agent_actor(run, "human-1");
+        let agent_id = agent_id_of(&actor);
+
+        // Explicit + requested + creator-match allows.
+        let mut row = evaluator_row();
+        row.effective_resolver_policy = "human_only".to_owned();
+        row.created_by_agent_id = Some(agent_id);
+        evaluate_resolver_audience(&actor, &row, false, None).expect("relayed allowed");
+
+        // Wrong creator denies.
+        let mut row = evaluator_row();
+        row.effective_resolver_policy = "human_only".to_owned();
+        row.created_by_agent_id = Some(Uuid::new_v4());
+        let err = evaluate_resolver_audience(&actor, &row, false, None).expect_err("creator");
+        assert!(err.to_string().contains("interaction_human_only"), "{err}");
+
+        // Cap-source (not requested) denies.
+        let mut row = evaluator_row();
+        row.effective_resolver_policy = "human_only".to_owned();
+        row.created_by_agent_id = Some(agent_id);
+        row.effective_resolver_policy_source = "company_default".to_owned();
+        let err = evaluate_resolver_audience(&actor, &row, false, None).expect_err("cap source");
+        assert!(err.to_string().contains("interaction_human_only"), "{err}");
+
+        // Governed denies before the relayed branch.
+        let mut row = evaluator_row();
+        row.effective_resolver_policy = "human_only".to_owned();
+        row.created_by_agent_id = Some(agent_id);
+        let err = evaluate_resolver_audience(&actor, &row, true, None).expect_err("governed");
+        assert!(
+            err.to_string()
+                .contains("interaction_governed_action_denied"),
+            "{err}"
+        );
+
+        // Any restriction (even non-excluding) denies the relay.
+        let mut row = evaluator_row();
+        row.effective_resolver_policy = "human_only".to_owned();
+        row.created_by_agent_id = Some(agent_id);
+        let restriction = ResolverRestriction {
+            policy: "not_creator".to_owned(),
+            excluded_actor: Some(ExcludedActor {
+                is_agent: true,
+                id: Uuid::new_v4().to_string(),
+            }),
+            unresolvable: false,
+        };
+        let err = evaluate_resolver_audience(&actor, &row, false, Some(&restriction))
+            .expect_err("restriction blocks relay");
+        assert!(err.to_string().contains("interaction_human_only"), "{err}");
+
+        // Addressee mismatch denies with the detail suffix.
+        let mut row = evaluator_row();
+        row.effective_resolver_policy = "human_only".to_owned();
+        row.created_by_agent_id = Some(agent_id);
+        row.addressee_user_id = Some("someone-else".to_owned());
+        let err = evaluate_resolver_audience(&actor, &row, false, None).expect_err("addressee");
+        let message = err.to_string();
+        assert!(message.contains("interaction_human_only"), "{message}");
+        assert!(
+            message.contains("addresseeUserId: someone-else"),
+            "{message}"
+        );
+        assert!(message.contains("askerIsNotAddressee: true"), "{message}");
+    }
+
+    #[test]
+    fn resolver_evaluator_review_matrix() {
+        let board = board_actor();
+        let run = Uuid::new_v4();
+        let agent = agent_actor(Some(run));
+        let agent_id = agent_id_of(&agent);
+
+        // Unresolvable denies board and agent alike.
+        let restriction = ResolverRestriction {
+            policy: "not_creator".to_owned(),
+            excluded_actor: None,
+            unresolvable: true,
+        };
+        let row = evaluator_row();
+        let err = evaluate_resolver_audience(&board, &row, false, Some(&restriction))
+            .expect_err("unresolvable board");
+        assert!(err.to_string().contains("review_policy_denied"), "{err}");
+        let err = evaluate_resolver_audience(&agent, &row, false, Some(&restriction))
+            .expect_err("unresolvable agent");
+        assert!(err.to_string().contains("review_policy_denied"), "{err}");
+
+        // Excluded agent denies; non-match allows.
+        let restriction = ResolverRestriction {
+            policy: "not_creator".to_owned(),
+            excluded_actor: Some(ExcludedActor {
+                is_agent: true,
+                id: agent_id.to_string(),
+            }),
+            unresolvable: false,
+        };
+        let err = evaluate_resolver_audience(&agent, &row, false, Some(&restriction))
+            .expect_err("excluded agent");
+        assert!(err.to_string().contains("review_policy_denied"), "{err}");
+        evaluate_resolver_audience(&board, &row, false, Some(&restriction))
+            .expect("board not excluded by agent entry");
+
+        // Excluded board user denies; agent entry does not match.
+        let restriction = ResolverRestriction {
+            policy: "not_creator".to_owned(),
+            excluded_actor: Some(ExcludedActor {
+                is_agent: false,
+                id: "local-board".to_owned(),
+            }),
+            unresolvable: false,
+        };
+        let err = evaluate_resolver_audience(&board, &row, false, Some(&restriction))
+            .expect_err("excluded board");
+        assert!(err.to_string().contains("review_policy_denied"), "{err}");
+        evaluate_resolver_audience(&agent, &row, false, Some(&restriction))
+            .expect("agent not excluded by user entry");
     }
 
     #[tokio::test]
@@ -5901,5 +7122,291 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{original}");
         assert_eq!(original["body"], json!("locked v1"));
         assert!(original["lockedAt"].is_string(), "{original}");
+    }
+
+    fn gamma_selector() -> Value {
+        json!({
+            "quote": {"exact": "gamma", "prefix": "alpha beta ", "suffix": " delta"},
+            "position": {
+                "normalizedStart": 11,
+                "normalizedEnd": 16,
+                "markdownStart": 11,
+                "markdownEnd": 16,
+            },
+        })
+    }
+
+    async fn issue_identifier(store: &paperclip_db::Store, issue_id: Uuid) -> String {
+        let row = sqlx::query("SELECT identifier AS identifier FROM issues WHERE id = ?")
+            .bind(issue_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("issue row");
+        row_text(&row, "identifier").expect("identifier text")
+    }
+
+    #[tokio::test]
+    async fn annotation_vertical_and_reference_sync() {
+        let (router, store, seed) = setup().await;
+        let doc_uri = format!("/api/issues/{}/documents/plan", seed.issue_a);
+        let annotations_uri = format!("{doc_uri}/annotations");
+
+        // Create the document at revision 1.
+        let (status, doc) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &doc_uri,
+                Some(json!({"format": "markdown", "body": "alpha beta gamma delta"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{doc}");
+        let revision_id = doc["latestRevisionId"]
+            .as_str()
+            .expect("revision id")
+            .to_owned();
+
+        // Create thread + first comment (201, sourceTrust null).
+        let (status, thread) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &annotations_uri,
+                Some(json!({
+                    "baseRevisionId": revision_id,
+                    "baseRevisionNumber": 1,
+                    "selector": gamma_selector(),
+                    "body": "please check this",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{thread}");
+        let thread_id = thread["id"].as_str().expect("thread id").to_owned();
+        let first_comment = thread["comments"][0].clone();
+        assert_eq!(first_comment["body"], json!("please check this"));
+        assert_eq!(first_comment["sourceTrust"], Value::Null);
+        assert_eq!(thread["quote"], json!("gamma"));
+
+        // List with comments; status filter defaults to open.
+        let (status, listed) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{annotations_uri}?includeComments=true"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed.as_array().expect("array").len(), 1);
+        assert_eq!(listed[0]["comments"].as_array().expect("comments").len(), 1);
+
+        // Add a comment (201).
+        let thread_uri = format!("{annotations_uri}/{thread_id}");
+        let (status, comment) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{thread_uri}/comments"),
+                Some(json!({"body": "second note"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{comment}");
+        let comment_id = comment["id"].as_str().expect("comment id").to_owned();
+
+        // Reaction PUT records summary; DELETE soft-removes it.
+        let reaction_uri = format!("{thread_uri}/comments/{comment_id}/reactions/done");
+        let (status, reacted) = send(
+            router.clone(),
+            board_request(Method::PUT, &reaction_uri, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reacted}");
+        assert_eq!(reacted["reactions"][0]["reaction"], json!("done"));
+        assert_eq!(reacted["reactions"][0]["count"], json!(1));
+        assert_eq!(reacted["reactions"][0]["reactedByMe"], json!(true));
+        let (status, cleared) = send(
+            router.clone(),
+            board_request(Method::DELETE, &reaction_uri, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert_eq!(cleared["reactions"], json!([]));
+
+        // Unknown reaction is 422.
+        let bad_reaction_uri = format!("{thread_uri}/comments/{comment_id}/reactions/bogus");
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::PUT, &bad_reaction_uri, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // PATCH status only; extra keys 422.
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &thread_uri,
+                Some(json!({"status": "resolved", "extra": 1})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, patched) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &thread_uri,
+                Some(json!({"status": "resolved"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["status"], json!("resolved"));
+
+        // Stale base revision is 409; bad quote is 422; a
+        // body-supplied sourceTrust key is rejected 422 (strict).
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &annotations_uri,
+                Some(json!({
+                    "baseRevisionId": Uuid::new_v4(),
+                    "baseRevisionNumber": 9,
+                    "selector": gamma_selector(),
+                    "body": "stale",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let mut bad_quote = gamma_selector();
+        bad_quote["quote"]["exact"] = json!("omega");
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &annotations_uri,
+                Some(json!({
+                    "baseRevisionId": revision_id,
+                    "baseRevisionNumber": 1,
+                    "selector": bad_quote,
+                    "body": "bad quote",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &annotations_uri,
+                Some(json!({
+                    "baseRevisionId": revision_id,
+                    "baseRevisionNumber": 1,
+                    "selector": gamma_selector(),
+                    "body": "trust me",
+                    "sourceTrust": {"level": "trusted"},
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Linked issue comment must belong to this issue.
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &annotations_uri,
+                Some(json!({
+                    "baseRevisionId": revision_id,
+                    "baseRevisionNumber": 1,
+                    "selector": gamma_selector(),
+                    "body": "linked elsewhere",
+                    "issueCommentId": Uuid::new_v4(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Document update remaps the (reopened below) open thread
+        // and syncs references to the other issue.
+        let reopen_uri = thread_uri.clone();
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::PATCH, &reopen_uri, Some(json!({"status": "open"}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let other_identifier = issue_identifier(&store, seed.issue_unassigned).await;
+        let (status, updated) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &doc_uri,
+                Some(json!({
+                    "format": "markdown",
+                    "body": format!("alpha beta gamma delta see {other_identifier}"),
+                    "baseRevisionId": revision_id,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["latestRevisionNumber"], json!(2));
+
+        let (status, after) = send(
+            router.clone(),
+            board_request(Method::GET, &thread_uri, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after["quote"], json!("gamma"));
+        assert_eq!(after["anchorState"], json!("active"));
+
+        let (status, related) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("/api/issues/{}/related-work", seed.issue_a),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{related}");
+        let outbound = related["outbound"].as_array().expect("outbound");
+        assert_eq!(outbound.len(), 1, "{related}");
+        assert_eq!(
+            outbound[0]["issueId"],
+            json!(seed.issue_unassigned.to_string())
+        );
+
+        // Document DELETE clears the reference source rows (and
+        // cascades the threads).
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::DELETE, &doc_uri, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, related) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("/api/issues/{}/related-work", seed.issue_a),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{related}");
+        assert_eq!(related["outbound"], json!([]));
     }
 }

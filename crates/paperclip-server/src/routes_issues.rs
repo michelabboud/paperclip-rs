@@ -52,6 +52,41 @@ pub fn routes() -> axum::Router<AppState> {
         )
         .route("/api/companies/{cid}/costs/summary", get(cost_summary))
         .route("/api/companies/{cid}/costs/by-agent", get(costs_by_agent))
+        // Phase 9 Tier B1 breakdown reads (board-only; legacy routes
+        // above keep their exact gates/shapes).
+        .route(
+            "/api/companies/{cid}/costs/by-agent-model",
+            get(costs_by_agent_model),
+        )
+        .route(
+            "/api/companies/{cid}/costs/by-provider",
+            get(costs_by_provider),
+        )
+        .route("/api/companies/{cid}/costs/by-biller", get(costs_by_biller))
+        .route(
+            "/api/companies/{cid}/costs/by-project",
+            get(costs_by_project),
+        )
+        .route(
+            "/api/companies/{cid}/costs/window-spend",
+            get(cost_window_spend),
+        )
+        .route(
+            "/api/companies/{cid}/issues/{issueId}/cost-summary",
+            get(issue_cost_summary),
+        )
+        .route(
+            "/api/companies/{cid}/budgets/overview",
+            get(budget_overview),
+        )
+        .route(
+            "/api/companies/{cid}/budgets/policies",
+            post(upsert_budget_policy),
+        )
+        .route(
+            "/api/companies/{cid}/budget-incidents/{incidentId}/resolve",
+            post(resolve_budget_incident),
+        )
         .route("/api/companies/{cid}/budgets", patch(patch_company_budget))
         .route("/api/companies/{cid}/cost-events", post(create_cost_event))
         .route(
@@ -211,6 +246,13 @@ struct CostEventBody {
     amount_cents: Option<f64>,
     provider: Option<String>,
     model: Option<String>,
+    biller: Option<String>,
+    billing_type: Option<String>,
+    goal_id: Option<String>,
+    responsible_user_id: Option<String>,
+    input_tokens: Option<i64>,
+    cached_input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
     agent_id: Option<String>,
     issue_id: Option<String>,
     project_id: Option<String>,
@@ -268,6 +310,75 @@ async fn list_issues(
 
 /// Shared create path for company issues and children. `parent_id` in the
 /// body is overridden by the caller when creating a child.
+/// RS1 reference sync (Phase 9 contract section 5.2, L4 hooks):
+/// resolve company identifiers server-side, extract targets with
+/// L2's pure extractor, persist via the L1 replace op. Errors
+/// propagate loud (mirrors the L2 document-hook posture).
+async fn sync_issue_references(
+    state: &AppState,
+    company_id: Uuid,
+    source_issue_id: Uuid,
+    source_kind: &str,
+    source_record_id: &str,
+    text: &str,
+) -> Result<(), ApiError> {
+    let issues = state
+        .store
+        .list_issues(company_id, None, None)
+        .await
+        .map_err(ApiError::from)?;
+    let company_issues: Vec<(Uuid, String)> = issues
+        .iter()
+        .filter_map(|issue| {
+            issue
+                .identifier
+                .as_ref()
+                .filter(|identifier| !identifier.is_empty())
+                .map(|identifier| (issue.id, identifier.clone()))
+        })
+        .collect();
+    let targets = crate::routes_mcp4::issue_references::extract_reference_targets(
+        text,
+        &company_issues,
+        source_issue_id,
+    );
+    state
+        .store
+        .replace_issue_reference_mentions(
+            company_id,
+            source_issue_id,
+            source_kind,
+            source_record_id,
+            None,
+            &targets,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    Ok(())
+}
+
+async fn sync_issue_title_description(state: &AppState, issue: &Issue) -> Result<(), ApiError> {
+    let record_id = issue.id.to_string();
+    sync_issue_references(
+        state,
+        issue.company_id,
+        issue.id,
+        "title",
+        &record_id,
+        &issue.title,
+    )
+    .await?;
+    sync_issue_references(
+        state,
+        issue.company_id,
+        issue.id,
+        "description",
+        &record_id,
+        issue.description.as_deref().unwrap_or_default(),
+    )
+    .await
+}
+
 async fn create_issue_inner(
     state: &AppState,
     actor: &Actor,
@@ -316,7 +427,7 @@ async fn create_issue_inner(
             Err(err) => return Err(ApiError::from(err)),
         }
     }
-    state
+    let issue = state
         .store
         .create_issue(
             company_id,
@@ -332,7 +443,10 @@ async fn create_issue_inner(
             },
         )
         .await
-        .map_err(ApiError::from)
+        .map_err(ApiError::from)?;
+    // RS1: sync title + description references for the new issue.
+    sync_issue_title_description(state, &issue).await?;
+    Ok(issue)
 }
 
 async fn create_issue(
@@ -452,6 +566,8 @@ async fn patch_issue(
             .map_err(ApiError::from)?;
     }
     let updated = state.store.get_issue(id).await.map_err(ApiError::from)?;
+    // RS1: re-sync title + description references after update.
+    sync_issue_title_description(&state, &updated).await?;
     issue_response(StatusCode::OK, &updated)
 }
 
@@ -479,6 +595,16 @@ async fn put_issue_title(
         )
         .await
         .map_err(ApiError::from)?;
+    // RS1: title changed via PUT — re-sync its references.
+    sync_issue_references(
+        &state,
+        updated.company_id,
+        updated.id,
+        "title",
+        &updated.id.to_string(),
+        &updated.title,
+    )
+    .await?;
     issue_response(StatusCode::OK, &updated)
 }
 
@@ -662,6 +788,16 @@ async fn create_comment(
         )
         .await
         .map_err(ApiError::from)?;
+    // RS1: sync this comment's references.
+    sync_issue_references(
+        &state,
+        issue.company_id,
+        issue.id,
+        "comment",
+        &comment_id.to_string(),
+        &text,
+    )
+    .await?;
     let comments = state
         .store
         .list_comments(issue.id)
@@ -752,6 +888,16 @@ async fn delete_comment(
         .soft_delete_comment(comment_id, deleted_by_agent, deleted_by_user.as_deref())
         .await
         .map_err(ApiError::from)?;
+    // RS1: comment deleted — clear its reference rows (empty text).
+    sync_issue_references(
+        &state,
+        issue.company_id,
+        issue.id,
+        "comment",
+        &comment_id.to_string(),
+        "",
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -812,6 +958,21 @@ async fn patch_company_budget(
     let company = state
         .store
         .set_company_budget(cid, monthly_cents)
+        .await
+        .map_err(ApiError::from)?;
+    // Phase 9 B1 additive side-write: also upsert the company policy
+    // row. Response is unchanged; a failed side-write is loud.
+    state
+        .store
+        .upsert_budget_policy(
+            cid,
+            "company",
+            &cid.to_string(),
+            "month",
+            monthly_cents,
+            80,
+            monthly_cents > 0,
+        )
         .await
         .map_err(ApiError::from)?;
     let value = serde_json::to_value(&company)
@@ -907,6 +1068,13 @@ async fn create_cost_event(
             .map_err(|_| validation(format!("invalid status {raw:?}")))?,
         _ => CostStatus::Reported,
     };
+    let goal_id = parse_opt_uuid(&body.goal_id, "goalId")?;
+    let input_tokens = body.input_tokens.unwrap_or(0);
+    let cached_input_tokens = body.cached_input_tokens.unwrap_or(0);
+    let output_tokens = body.output_tokens.unwrap_or(0);
+    if input_tokens < 0 || cached_input_tokens < 0 || output_tokens < 0 {
+        return Err(validation("token counts must not be negative"));
+    }
     let event = CostEvent {
         id: new_id(),
         company_id: cid,
@@ -919,6 +1087,13 @@ async fn create_cost_event(
         amount_sub_cents,
         provider: body.provider.filter(|s| !s.is_empty()),
         model: body.model.filter(|s| !s.is_empty()),
+        biller: body.biller.filter(|s| !s.is_empty()),
+        billing_type: body.billing_type.filter(|s| !s.is_empty()),
+        goal_id,
+        responsible_user_id: body.responsible_user_id.filter(|s| !s.is_empty()),
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
         occurred_at: now(),
         created_at: now(),
     };
@@ -931,6 +1106,353 @@ async fn create_cost_event(
         StatusCode::CREATED,
         json!({ "id": id.to_string() }),
     ))
+}
+
+// -- Phase 9 Tier B1 budget breakdowns (board-only reads) ------------------
+//
+// Range contract (upstream `costs.ts:42`–`:68` `parseCostDateRange` /
+// `parseCostLimit`): `?period=all|month&from=&to=`; `all` forbids
+// bounds; date-only bounds normalize to day start/end;
+/// Canonical stamp format shared with the store (UTC, ms, `Z`):
+/// lexical order equals chronological order.
+fn fmt_cost_ts(value: time::OffsetDateTime) -> String {
+    value
+        .format(&time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .unwrap_or_default()
+}
+
+fn normalize_cost_bound(raw: &str, is_from: bool, field: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    // Date-only: normalize to T00:00:00Z / T23:59:59.999Z.
+    if trimmed.len() == 10
+        && let Ok(date) = time::Date::parse(
+            trimmed,
+            &time::macros::format_description!("[year]-[month]-[day]"),
+        )
+    {
+        let suffix = if is_from {
+            "T00:00:00.000Z"
+        } else {
+            "T23:59:59.999Z"
+        };
+        return Ok(format!(
+            "{}{suffix}",
+            date.format(&time::macros::format_description!("[year]-[month]-[day]"))
+                .map_err(|_| validation(format!("invalid '{field}' date")))?
+        ));
+    }
+    let parsed =
+        time::OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc3339)
+            .map_err(|_| validation(format!("invalid '{field}' date")))?;
+    Ok(fmt_cost_ts(parsed))
+}
+
+fn parse_cost_range(
+    query: &HashMap<String, String>,
+) -> Result<(Option<String>, Option<String>), ApiError> {
+    let period = query.get("period").map(|s| s.as_str());
+    match period {
+        None | Some("all") | Some("month") => {}
+        Some(_) => return Err(validation("invalid 'period'")),
+    }
+    let from_raw = query.get("from").filter(|s| !s.trim().is_empty());
+    let to_raw = query.get("to").filter(|s| !s.trim().is_empty());
+    if period == Some("all") {
+        if from_raw.is_some() || to_raw.is_some() {
+            return Err(validation("all-time period cannot have date bounds"));
+        }
+        return Ok((None, None));
+    }
+    if period == Some("month") {
+        let now = time::OffsetDateTime::now_utc();
+        let (year, month) = (now.year(), now.month());
+        let first = time::Date::from_calendar_date(year, month, 1)
+            .map_err(|_| validation("invalid 'period'"))?;
+        let (next_year, next_month) = if month == time::Month::December {
+            (year + 1, time::Month::January)
+        } else {
+            (year, month.next())
+        };
+        let next_first = time::Date::from_calendar_date(next_year, next_month, 1)
+            .map_err(|_| validation("invalid 'period'"))?;
+        let start = first.with_time(time::Time::MIDNIGHT).assume_utc();
+        let end = next_first.with_time(time::Time::MIDNIGHT).assume_utc()
+            - time::Duration::milliseconds(1);
+        return Ok((Some(fmt_cost_ts(start)), Some(fmt_cost_ts(end))));
+    }
+    let from = match from_raw {
+        Some(raw) => Some(normalize_cost_bound(raw, true, "from")?),
+        None => None,
+    };
+    let to = match to_raw {
+        Some(raw) => Some(normalize_cost_bound(raw, false, "to")?),
+        None => None,
+    };
+    if let (Some(f), Some(t)) = (&from, &to) {
+        let parse = |s: &str| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        };
+        if let (Ok(fp), Ok(tp)) = (parse(f), parse(t))
+            && fp > tp
+        {
+            return Err(validation("from must not be after to"));
+        }
+    }
+    Ok((from, to))
+}
+
+fn parse_cost_limit(query: &HashMap<String, String>) -> Result<usize, ApiError> {
+    match query.get("limit") {
+        None => Ok(100),
+        Some(raw) if raw.trim().is_empty() => Ok(100),
+        Some(raw) => {
+            let parsed: i64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| validation("invalid 'limit' value"))?;
+            if !(1..=500).contains(&parsed) {
+                return Err(validation("invalid 'limit' value"));
+            }
+            Ok(parsed as usize)
+        }
+    }
+}
+
+fn require_board_company(actor: &Actor, cid: Uuid) -> Result<(), ApiError> {
+    actor.require_board()?;
+    actor.require_company(cid)
+}
+
+async fn costs_by_agent_model(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let (from, to) = parse_cost_range(&query)?;
+    let limit = parse_cost_limit(&query)?;
+    let mut rows = state
+        .store
+        .costs_by_agent_model(cid, from.as_deref(), to.as_deref())
+        .await
+        .map_err(ApiError::from)?;
+    rows.truncate(limit);
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
+}
+
+async fn costs_by_provider(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let (from, to) = parse_cost_range(&query)?;
+    let limit = parse_cost_limit(&query)?;
+    let mut rows = state
+        .store
+        .costs_by_provider(cid, from.as_deref(), to.as_deref())
+        .await
+        .map_err(ApiError::from)?;
+    rows.truncate(limit);
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
+}
+
+async fn costs_by_biller(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let (from, to) = parse_cost_range(&query)?;
+    let limit = parse_cost_limit(&query)?;
+    let mut rows = state
+        .store
+        .costs_by_biller(cid, from.as_deref(), to.as_deref())
+        .await
+        .map_err(ApiError::from)?;
+    rows.truncate(limit);
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
+}
+
+async fn costs_by_project(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let (from, to) = parse_cost_range(&query)?;
+    let limit = parse_cost_limit(&query)?;
+    let mut rows = state
+        .store
+        .costs_by_project(cid, from.as_deref(), to.as_deref())
+        .await
+        .map_err(ApiError::from)?;
+    rows.truncate(limit);
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
+}
+
+async fn cost_window_spend(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let rows = state
+        .store
+        .window_spend(cid)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
+}
+
+async fn issue_cost_summary(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, issue_id)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let iid = path_uuid(&issue_id)?;
+    if query
+        .get("excludeRoot")
+        .is_some_and(|v| v == "true" || v == "1")
+    {
+        return Err(validation("subtree cost summary deferred"));
+    }
+    match state.store.get_issue(iid).await {
+        Ok(found) if found.company_id == cid => {}
+        Ok(_) => return Err(ApiError::not_found("issue not found")),
+        Err(paperclip_db::StoreError::NotFound(_)) => {
+            return Err(ApiError::not_found("issue not found"));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    }
+    let summary = state
+        .store
+        .issue_cost_summary(cid, iid)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(json_response(StatusCode::OK, summary))
+}
+
+async fn budget_overview(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let overview = state
+        .store
+        .budget_overview(cid)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(json_response(StatusCode::OK, overview))
+}
+
+async fn upsert_budget_policy(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let scope_type = body
+        .get("scopeType")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| validation("scopeType is required"))?;
+    if !matches!(scope_type, "company" | "agent" | "project") {
+        return Err(validation(format!(
+            "invalid scopeType {scope_type:?} (expected company, agent or project)"
+        )));
+    }
+    let scope_id = body
+        .get("scopeId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| validation("scopeId is required"))?;
+    if Uuid::parse_str(scope_id).is_err() {
+        return Err(validation("scopeId must be a UUID"));
+    }
+    if let Some(metric) = body.get("metric").and_then(|v| v.as_str())
+        && metric != "billed_cents"
+    {
+        return Err(validation(format!(
+            "invalid metric {metric:?} (expected billed_cents)"
+        )));
+    }
+    let window_kind = body
+        .get("windowKind")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("calendar_month_utc");
+    let amount_cents = body
+        .get("amountCents")
+        .or_else(|| body.get("amount"))
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| validation("amountCents is required"))?;
+    if amount_cents < 0 {
+        return Err(validation("amountCents must not be negative"));
+    }
+    let warn_percent = match body.get("warnPercent") {
+        None => 80,
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (1..=99).contains(n))
+            .ok_or_else(|| validation("warnPercent must be an integer in 1..=99"))?,
+    };
+    let hard_stop = body
+        .get("hardStopEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(amount_cents > 0);
+    let policy = state
+        .store
+        .upsert_budget_policy(
+            cid,
+            scope_type,
+            scope_id,
+            window_kind,
+            amount_cents,
+            warn_percent,
+            hard_stop,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    Ok(json_response(StatusCode::OK, policy))
+}
+
+async fn resolve_budget_incident(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, incident_id)): Path<(String, String)>,
+    Json(_body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let incident_id = path_uuid(&incident_id)?;
+    // Status flip only: approval/attention side-effects are deferred
+    // loud (contract section 8.3); body fields beyond this endpoint
+    // are accepted and ignored this phase.
+    let incident = state
+        .store
+        .resolve_budget_incident(cid, incident_id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(json_response(StatusCode::OK, incident))
 }
 
 // -- activity ----------------------------------------------------------------
@@ -1046,4 +1568,49 @@ async fn dashboard(
             "budgetMonthlyCents": company.budget_monthly_cents,
         }),
     ))
+}
+
+#[cfg(test)]
+mod budget_range_tests {
+    use super::*;
+
+    fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn date_only_bounds_normalize_to_day_edges() {
+        let (from, to) = parse_cost_range(&query(&[("from", "2026-01-05"), ("to", "2026-01-07")]))
+            .expect("range parses");
+        assert_eq!(from.as_deref(), Some("2026-01-05T00:00:00.000Z"));
+        assert_eq!(to.as_deref(), Some("2026-01-07T23:59:59.999Z"));
+    }
+
+    #[test]
+    fn all_period_forbids_bounds_and_bad_values_fail() {
+        let err = parse_cost_range(&query(&[("period", "all"), ("from", "2026-01-01")]))
+            .expect_err("all+from refused");
+        assert!(err.to_string().contains("all-time"), "{err}");
+        assert!(parse_cost_range(&query(&[("period", "week")])).is_err());
+        assert!(parse_cost_range(&query(&[("from", "not-a-date")])).is_err());
+        assert!(
+            parse_cost_range(&query(&[("from", "2026-02-01"), ("to", "2026-01-01")])).is_err(),
+            "from after to refused"
+        );
+    }
+
+    #[test]
+    fn limit_defaults_and_bounds() {
+        assert_eq!(parse_cost_limit(&query(&[])).expect("default"), 100);
+        assert_eq!(
+            parse_cost_limit(&query(&[("limit", "500")])).expect("max"),
+            500
+        );
+        assert!(parse_cost_limit(&query(&[("limit", "0")])).is_err());
+        assert!(parse_cost_limit(&query(&[("limit", "501")])).is_err());
+        assert!(parse_cost_limit(&query(&[("limit", "abc")])).is_err());
+    }
 }

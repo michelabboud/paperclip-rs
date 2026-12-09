@@ -1251,3 +1251,262 @@ async fn managed_sandbox_only_hides_local_from_reads_only() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["description"], "still writable");
 }
+
+// -- Phase 9 contract 6.1 instance-settings setters ---------------------------
+
+#[tokio::test]
+async fn instance_settings_default_environment_set_clear_and_validation() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let ssh_id = seed_env(&store, "remote", "ssh", json!({}), json!({}), json!({})).await;
+    let fake_id = seed_env(
+        &store,
+        "fake-sandbox",
+        "sandbox",
+        json!({ "provider": "fake" }),
+        json!({}),
+        json!({}),
+    )
+    .await;
+    let real_id = seed_env(
+        &store,
+        "real-sandbox",
+        "sandbox",
+        json!({ "provider": "docker" }),
+        json!({}),
+        json!({}),
+    )
+    .await;
+    let archived_id = store
+        .create_environment(
+            "old-env",
+            None,
+            "ssh",
+            Some("archived"),
+            &json!({}),
+            &json!({}),
+            &json!({}),
+        )
+        .await
+        .expect("seed archived env")
+        .id
+        .to_string();
+
+    // GET defaults: null default, empty general/experimental.
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, "/api/instance/settings", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["defaultEnvironmentId"], Value::Null);
+    assert_eq!(body["general"], json!({}));
+    assert_eq!(body["experimental"], json!({}));
+
+    // Set then read back; absent key is a no-op 200.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings",
+            Some(json!({ "defaultEnvironmentId": ssh_id })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["defaultEnvironmentId"], ssh_id);
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::PATCH, "/api/instance/settings", Some(json!({}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["defaultEnvironmentId"], ssh_id,
+        "absent key is a no-op"
+    );
+
+    // Strict body: unknown key, non-GUID, and wrong type all 422,
+    // and the stored default survives every rejection.
+    for payload in [
+        json!({ "defaultEnvironmentId": ssh_id, "general": {} }),
+        json!({ "defaultEnvironmentId": "not-a-guid" }),
+        json!({ "defaultEnvironmentId": 42 }),
+    ] {
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::PATCH, "/api/instance/settings", Some(payload)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            store.get_instance_settings().await.expect("settings")["defaultEnvironmentId"],
+            ssh_id,
+            "rejected patch must not rewrite the default"
+        );
+    }
+
+    // Upstream-pinned 422 messages: missing, archived, fake provider.
+    let missing = Uuid::new_v4().to_string();
+    for (candidate, message) in [
+        (missing.as_str(), "Environment not found."),
+        (archived_id.as_str(), "Environment is archived."),
+        (
+            fake_id.as_str(),
+            "Environment sandbox provider \"fake\" is not allowed here. \
+             The built-in fake provider is probe-only and cannot execute runs.",
+        ),
+    ] {
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                "/api/instance/settings",
+                Some(json!({ "defaultEnvironmentId": candidate })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], message, "{body}");
+    }
+    assert_eq!(
+        store.get_instance_settings().await.expect("settings")["defaultEnvironmentId"],
+        ssh_id,
+        "validation failures happen before any write"
+    );
+
+    // A real sandbox provider is accepted; null clears.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings",
+            Some(json!({ "defaultEnvironmentId": real_id })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["defaultEnvironmentId"], real_id);
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings",
+            Some(json!({ "defaultEnvironmentId": null })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["defaultEnvironmentId"], Value::Null);
+}
+
+#[tokio::test]
+async fn instance_settings_experimental_single_key_patch_and_effect() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let cid = create_company(&router, "EXP").await;
+    let local_id = seed_env(&store, "home", "local", json!({}), json!({}), json!({})).await;
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, "/api/instance/settings/experimental", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({}));
+
+    // Non-bool, unknown key, and mixed bodies all 422.
+    for payload in [
+        json!({ "enableManagedSandboxOnly": "yes" }),
+        json!({ "cloudTenant": true }),
+        json!({ "enableManagedSandboxOnly": true, "other": 1 }),
+        json!({}),
+    ] {
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                "/api/instance/settings/experimental",
+                Some(payload),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    // Enable via HTTP: merged object returned, GET reflects, and
+    // the flag takes effect on environment reads end-to-end.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/experimental",
+            Some(json!({ "enableManagedSandboxOnly": true })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "enableManagedSandboxOnly": true }));
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, "/api/instance/settings/experimental", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enableManagedSandboxOnly"], true);
+    let (status, _) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("/api/environments/{local_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "HTTP-set flag hides local");
+
+    // Disable again and confirm the local row is visible.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/experimental",
+            Some(json!({ "enableManagedSandboxOnly": false })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enableManagedSandboxOnly"], false);
+    let (status, _) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("/api/environments/{local_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = cid;
+}
+
+#[tokio::test]
+async fn instance_settings_gates_agent_403_anonymous_401() {
+    let router = local_router().await;
+    let cid = create_company(&router, "GAT").await;
+    let key = agent_key(&router, &cid).await;
+    for (method, uri, body) in [
+        (Method::GET, "/api/instance/settings", None),
+        (
+            Method::PATCH,
+            "/api/instance/settings",
+            Some(json!({ "defaultEnvironmentId": null })),
+        ),
+        (Method::GET, "/api/instance/settings/experimental", None),
+        (
+            Method::PATCH,
+            "/api/instance/settings/experimental",
+            Some(json!({ "enableManagedSandboxOnly": true })),
+        ),
+    ] {
+        let (status, resp) = send(router.clone(), agent_request(method, uri, &key, body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
+    }
+    for (method, uri) in [
+        (Method::GET, "/api/instance/settings"),
+        (Method::GET, "/api/instance/settings/experimental"),
+    ] {
+        let (status, resp) = send(router.clone(), anonymous_request(method, uri)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{resp}");
+    }
+}

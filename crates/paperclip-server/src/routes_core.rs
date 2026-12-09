@@ -681,6 +681,20 @@ async fn patch_agent_budget(
             },
         )
         .await?;
+    // Phase 9 B1 additive side-write: also upsert the agent policy
+    // row. Response is unchanged; a failed side-write is loud.
+    state
+        .store
+        .upsert_budget_policy(
+            agent.company_id,
+            "agent",
+            &id.to_string(),
+            "month",
+            monthly_cents,
+            80,
+            monthly_cents > 0,
+        )
+        .await?;
     ok(to_json(&updated)?)
 }
 

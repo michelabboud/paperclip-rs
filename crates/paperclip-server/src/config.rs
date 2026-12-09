@@ -49,6 +49,14 @@ pub enum ConfigError {
     /// configured secrets master key into logs.
     #[error("invalid PAPERCLIP_SECRETS_MASTER_KEY: {0}")]
     InvalidSecretsMasterKey(&'static str),
+    /// File `database.mode` the Rust runtime cannot act on. The
+    /// pinned `sqlite` message matches the CLI validator exactly.
+    #[error("unsupported database.mode {0:?}: use DATABASE_URL")]
+    UnsupportedDatabaseMode(String),
+    /// Instance config file present but unparseable. Carries the path
+    /// and the parser reason only — never file contents.
+    #[error("invalid instance config file {path}: {reason}")]
+    InvalidConfigFile { path: String, reason: String },
 }
 
 /// The known placeholder from example configs. Refused in every mode: a
@@ -117,7 +125,12 @@ impl Config {
             let _ = dotenvy::from_path(PathBuf::from(&home).join(".env"));
         }
         let _ = dotenvy::dotenv();
-        Self::from_getter(|key| std::env::var(key).ok())
+        // Instance config file merge (Phase 9 contract section 8.2):
+        // env > file > default per consumed key. Discovery precedence:
+        // PAPERCLIP_CONFIG > ancestor `.paperclip/config.json` >
+        // `<PAPERCLIP_HOME>/instances/default/config.json`.
+        let file = load_instance_config_file()?;
+        Self::from_getter_and_file(|key| std::env::var(key).ok(), file.as_ref())
     }
 
     /// Resolve configuration through a getter instead of the process
@@ -127,6 +140,27 @@ impl Config {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::from_getter_and_file(get, None)
+    }
+
+    /// [`Config::from_getter`] with an optional parsed instance
+    /// config file merged underneath the environment (env > file >
+    /// default for `server.port`/`server.host`; unrecognized file
+    /// keys are preserved unread, never acted on).
+    pub fn from_getter_with_file<F>(get: F, file: Option<&serde_json::Value>) -> ConfigResult<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_getter_and_file(get, file)
+    }
+
+    fn from_getter_and_file<F>(get: F, file: Option<&serde_json::Value>) -> ConfigResult<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(file) = file {
+            validate_file_config(file)?;
+        }
         // `get_raw` preserves present-but-empty values: a few keys
         // (instance id) must error on those instead of treating them
         // as unset. `get` is the usual empty-means-unset view.
@@ -140,11 +174,17 @@ impl Config {
                 .ok()
                 .filter(|p| *p > 0)
                 .ok_or(ConfigError::InvalidPort(raw))?,
-            None => 3100,
+            None => file
+                .and_then(|f| f.get("server").and_then(|s| s.get("port")))
+                .and_then(|p| p.as_u64())
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|p| *p > 0)
+                .unwrap_or(3100),
         };
 
         let host = get("HOST")
             .or_else(|| get("PAPERCLIP_BIND"))
+            .or_else(|| file.and_then(file_bind_host))
             .unwrap_or_else(|| "127.0.0.1".to_owned());
 
         let paperclip_home = match get("PAPERCLIP_HOME") {
@@ -316,6 +356,144 @@ impl Config {
         }
         Some(PathBuf::from(path))
     }
+}
+
+/// Loud subset validation for a merged instance config file:
+/// `database.mode` must be absent, `embedded-postgres`, `postgres`
+/// (or legacy `pglite`, migrated before this runs) — anything else,
+/// `sqlite` included, is refused with the pinned message. A present
+/// `server.port` must be an integer in 1..=65535. Unknown keys pass
+/// (preserved unread). RECORDED DIVERGENCE: a valid `database.mode`
+/// is validated+preserved only; the runtime still uses
+/// `DATABASE_URL`, never the file value.
+fn validate_file_config(file: &serde_json::Value) -> ConfigResult<()> {
+    if let Some(mode) = file
+        .get("database")
+        .and_then(|d| d.get("mode"))
+        .and_then(|m| m.as_str())
+        && !matches!(mode, "embedded-postgres" | "postgres" | "pglite")
+    {
+        return Err(ConfigError::UnsupportedDatabaseMode(mode.to_owned()));
+    }
+    if let Some(port) = file.get("server").and_then(|s| s.get("port"))
+        && port.as_u64().is_none_or(|n| !(1..=65535).contains(&n))
+    {
+        return Err(ConfigError::InvalidPort(
+            port.to_string().trim_matches('"').to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// File-side host derivation: explicit `server.host` wins; otherwise
+/// `server.bind` maps loopback->127.0.0.1, lan->0.0.0.0,
+/// custom->`customBindHost`, tailnet->explicit host only (no address
+/// invented).
+fn file_bind_host(file: &serde_json::Value) -> Option<String> {
+    let server = file.get("server")?;
+    if let Some(host) = server
+        .get("host")
+        .and_then(|h| h.as_str())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        return Some(host.to_owned());
+    }
+    match server.get("bind").and_then(|b| b.as_str()) {
+        Some("loopback") => Some("127.0.0.1".to_owned()),
+        Some("lan") => Some("0.0.0.0".to_owned()),
+        Some("custom") => server
+            .get("customBindHost")
+            .and_then(|h| h.as_str())
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Legacy `pglite` -> `embedded-postgres` remap for file values
+/// (mirrors the CLI migration; server-local copy).
+fn migrate_legacy_file_config(value: &mut serde_json::Value) {
+    if let Some(db) = value.get_mut("database").and_then(|d| d.as_object_mut())
+        && db.get("mode").and_then(|m| m.as_str()) == Some("pglite")
+    {
+        db.insert(
+            "mode".to_owned(),
+            serde_json::Value::String("embedded-postgres".to_owned()),
+        );
+        if !db.contains_key("embeddedPostgresDataDir")
+            && let Some(dir) = db.get("pgliteDataDir").cloned()
+        {
+            db.insert("embeddedPostgresDataDir".to_owned(), dir);
+        }
+        if !db.contains_key("embeddedPostgresPort")
+            && let Some(port) = db.get("pglitePort").cloned()
+            && port.is_number()
+        {
+            db.insert("embeddedPostgresPort".to_owned(), port);
+        }
+    }
+}
+
+/// Ancestor `.paperclip/config.json` discovery from `start` upward.
+fn find_ancestor_config_file(start: &std::path::Path) -> Option<PathBuf> {
+    let mut current = Some(start.to_path_buf());
+    while let Some(dir) = current {
+        let candidate = dir.join(".paperclip").join("config.json");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        current = dir.parent().map(|p| p.to_path_buf());
+    }
+    None
+}
+
+/// Discover + parse the instance config file for `from_env`.
+/// Precedence: `PAPERCLIP_CONFIG` > ancestor walk from cwd >
+/// `<PAPERCLIP_HOME>/instances/default/config.json` > none.
+fn load_instance_config_file() -> ConfigResult<Option<serde_json::Value>> {
+    let path = if let Ok(value) = std::env::var("PAPERCLIP_CONFIG")
+        && !value.trim().is_empty()
+    {
+        Some(PathBuf::from(value.trim()))
+    } else if let Some(found) = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| find_ancestor_config_file(&cwd))
+    {
+        Some(found)
+    } else if let Ok(home) = std::env::var("PAPERCLIP_HOME")
+        && !home.trim().is_empty()
+    {
+        Some(
+            PathBuf::from(home.trim())
+                .join("instances")
+                .join("default")
+                .join("config.json"),
+        )
+    } else {
+        None
+    };
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ConfigError::InvalidConfigFile {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            });
+        }
+    };
+    let mut value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| ConfigError::InvalidConfigFile {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    migrate_legacy_file_config(&mut value);
+    Ok(Some(value))
 }
 
 /// Strict boolean env parsing: `true`/`false`/`1`/`0`, case-insensitive
@@ -511,5 +689,49 @@ mod tests {
                 .contains(SECRETS_MASTER_KEY_PLACEHOLDER),
             "error must never echo the key value: {placeholder}"
         );
+    }
+
+    #[test]
+    fn file_merge_env_wins_then_file_then_default() {
+        let file = serde_json::json!({
+            "server": {"port": 4100, "bind": "loopback", "host": "127.0.0.2"},
+            "database": {"mode": "embedded-postgres"},
+        });
+        let from_file = Config::from_getter_with_file(|_| None, Some(&file)).expect("file config");
+        assert_eq!(from_file.port, 4100);
+        assert_eq!(from_file.host, "127.0.0.2");
+        // database.mode is validated+preserved only: the runtime
+        // still derives DATABASE_URL itself.
+        assert!(from_file.database_url.starts_with("sqlite://"));
+
+        let env_wins = Config::from_getter_with_file(
+            |k| match k {
+                "PORT" => Some("4200".to_owned()),
+                _ => None,
+            },
+            Some(&file),
+        )
+        .expect("env wins");
+        assert_eq!(env_wins.port, 4200);
+    }
+
+    #[test]
+    fn file_merge_sqlite_mode_is_loud_and_pglite_migrates() {
+        let sqlite = serde_json::json!({"database": {"mode": "sqlite"}});
+        let err =
+            Config::from_getter_with_file(|_| None, Some(&sqlite)).expect_err("sqlite refused");
+        assert_eq!(
+            err.to_string(),
+            "unsupported database.mode \"sqlite\": use DATABASE_URL"
+        );
+
+        let mut pglite = serde_json::json!({
+            "database": {"mode": "pglite", "pgliteDataDir": "/tmp/pg", "pglitePort": 54330},
+            "server": {"port": 3101},
+        });
+        migrate_legacy_file_config(&mut pglite);
+        assert_eq!(pglite["database"]["mode"], "embedded-postgres");
+        let config = Config::from_getter_with_file(|_| None, Some(&pglite)).expect("migrated ok");
+        assert_eq!(config.port, 3101);
     }
 }

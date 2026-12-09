@@ -1,0 +1,376 @@
+//! Pure issue-reference extraction (Phase 9 contract 5.2),
+//! porting upstream `packages/shared/src/issue-references.ts`:
+//! markdown code (fences and spans) is scrubbed to spaces, then
+//! tokens are scanned for issue identifiers directly or inside
+//! URLs/paths (`/issues/{identifier}`). Matches are deduped by
+//! identifier preserving first-seen order.
+//!
+//! Wiring: declared from `routes_mcp4` via `#[path]` until INT
+//! registers the crate-root module (contract 2.1).
+
+use std::collections::{HashMap, HashSet};
+
+use uuid::Uuid;
+
+/// One extracted reference: normalized identifier plus the
+/// cleaned token text it came from (upstream
+/// `IssueReferenceMatch` without offsets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceMatch {
+    pub identifier: String,
+    pub matched_text: String,
+}
+
+fn preserve_newlines_as_whitespace(value: &[char]) -> String {
+    value
+        .iter()
+        .map(|char| if *char == '\n' { '\n' } else { ' ' })
+        .collect()
+}
+
+/// Replace fenced blocks and inline code spans with spaces
+/// (upstream `stripMarkdownCode`), preserving newlines so line
+/// structure survives for fence detection.
+fn strip_markdown_code(markdown: &str) -> String {
+    let chars: Vec<char> = markdown.chars().collect();
+    let mut output: Vec<char> = Vec::with_capacity(chars.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let at_line_start = index == 0 || chars[index - 1] == '\n';
+        // Fenced block opener at line start: ``` or ~~~ run.
+        if at_line_start && (chars[index] == '`' || chars[index] == '~') {
+            let marker = chars[index];
+            let mut run = 0;
+            while index + run < chars.len() && chars[index + run] == marker {
+                run += 1;
+            }
+            if run >= 3 {
+                let fence: String = std::iter::repeat_n(marker, run).collect();
+                let block_start = index;
+                index += run;
+                while index < chars.len() && chars[index] != '\n' {
+                    index += 1;
+                }
+                if index < chars.len() {
+                    index += 1;
+                }
+                while index < chars.len() {
+                    let line_start = index == 0 || chars[index - 1] == '\n';
+                    if line_start && string_starts_with(&chars, index, &fence) {
+                        index += run;
+                        while index < chars.len() && chars[index] != '\n' {
+                            index += 1;
+                        }
+                        if index < chars.len() {
+                            index += 1;
+                        }
+                        break;
+                    }
+                    index += 1;
+                }
+                output.extend(preserve_newlines_as_whitespace(&chars[block_start..index]).chars());
+                continue;
+            }
+        }
+        // Inline code span: a backtick run closed by the same run.
+        if chars[index] == '`' {
+            let mut tick_count = 1;
+            while index + tick_count < chars.len() && chars[index + tick_count] == '`' {
+                tick_count += 1;
+            }
+            let inline_start = index;
+            index += tick_count;
+            let fence: String = std::iter::repeat_n('`', tick_count).collect();
+            match find_substring(&chars, index, &fence) {
+                Some(close_index) => {
+                    index = close_index + tick_count;
+                    output.extend(
+                        preserve_newlines_as_whitespace(&chars[inline_start..index]).chars(),
+                    );
+                }
+                None => {
+                    output.extend(&chars[inline_start..inline_start + tick_count]);
+                    index = inline_start + tick_count;
+                }
+            }
+            continue;
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+    output.iter().collect()
+}
+
+fn string_starts_with(chars: &[char], start: usize, prefix: &str) -> bool {
+    let prefix_chars: Vec<char> = prefix.chars().collect();
+    start + prefix_chars.len() <= chars.len()
+        && chars[start..start + prefix_chars.len()] == prefix_chars[..]
+}
+
+fn find_substring(chars: &[char], from: usize, needle: &str) -> Option<usize> {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() || needle_chars.len() > chars.len().saturating_sub(from) {
+        return None;
+    }
+    (from..=chars.len() - needle_chars.len())
+        .find(|&start| chars[start..start + needle_chars.len()] == needle_chars[..])
+}
+
+/// Trim trailing punctuation and unbalanced closers (upstream
+/// `trimTrailingPunctuation`).
+fn trim_trailing_punctuation(token: &str) -> &str {
+    let mut trimmed = token;
+    while let Some(last) = trimmed.chars().last() {
+        if !matches!(last, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']') {
+            break;
+        }
+        if last == ')' {
+            let opens = trimmed.matches('(').count();
+            let closes = trimmed.matches(')').count();
+            if opens >= closes {
+                break;
+            }
+        }
+        if last == ']' {
+            let opens = trimmed.matches('[').count();
+            let closes = trimmed.matches(']').count();
+            if opens >= closes {
+                break;
+            }
+        }
+        trimmed = &trimmed[..trimmed.len() - last.len_utf8()];
+    }
+    trimmed
+}
+
+/// `^[A-Z][A-Z0-9]*-\d+$` after trim+uppercase (upstream
+/// `normalizeIssueIdentifier`).
+fn normalize_issue_identifier(value: &str) -> Option<String> {
+    let trimmed = value.trim().to_uppercase();
+    let mut parts = trimmed.splitn(2, '-');
+    let prefix = parts.next()?;
+    let number = parts.next()?;
+    if parts.next().is_some() || prefix.is_empty() || number.is_empty() {
+        return None;
+    }
+    let mut chars = prefix.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|char| char.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if !number.chars().all(|char| char.is_ascii_digit()) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Find an `/issues/{identifier}` segment pair in a URL or path
+/// token (upstream `parseIssueReferenceHref`, http/https only).
+fn parse_issue_reference_href(token: &str) -> Option<String> {
+    let raw = token.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .or_else(|| raw.strip_prefix("HTTP://"))
+        .or_else(|| raw.strip_prefix("HTTPS://"))
+    {
+        // Drop scheme authority up to the first path slash.
+        let slash = rest.find('/')?;
+        &rest[slash..]
+    } else if raw.starts_with('/') {
+        raw
+    } else {
+        return None;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.trim().is_empty())
+        .collect();
+    for index in 0..segments.len().saturating_sub(1) {
+        if segments[index].trim().eq_ignore_ascii_case("issues")
+            && let Some(identifier) = normalize_issue_identifier(segments[index + 1])
+        {
+            return Some(identifier);
+        }
+    }
+    None
+}
+
+fn is_token_break(char: char) -> bool {
+    char.is_whitespace() || char == '<' || char == '>' || char == '(' || char == ')'
+}
+
+/// Scan one token `[A-Za-z][A-Za-z0-9]*-\d+` starting at `start`
+/// (case-insensitive upstream regex). Returns the exclusive end.
+fn scan_identifier_token(chars: &[char], start: usize) -> Option<usize> {
+    if start >= chars.len() || !chars[start].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut index = start + 1;
+    while index < chars.len() && chars[index].is_ascii_alphanumeric() {
+        index += 1;
+    }
+    if index >= chars.len() || chars[index] != '-' {
+        return None;
+    }
+    index += 1;
+    let digits_start = index;
+    while index < chars.len() && chars[index].is_ascii_digit() {
+        index += 1;
+    }
+    (index > digits_start).then_some(index)
+}
+
+/// All reference matches in already-scrubbed text, in scan order
+/// (upstream `findIssueReferenceMatches` token grammar:
+/// URL | absolute path | identifier).
+fn find_issue_reference_matches(text: &str) -> Vec<ReferenceMatch> {
+    let chars: Vec<char> = text.chars().collect();
+    let lowered: Vec<char> = text.to_lowercase().chars().collect();
+    let mut matches = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        // URL token: http:// or https:// (case-insensitive).
+        let is_url = string_starts_with(&lowered, index, "http://")
+            || string_starts_with(&lowered, index, "https://");
+        let token_end = if is_url {
+            let mut end = index;
+            while end < chars.len() && !is_token_break(chars[end]) {
+                end += 1;
+            }
+            Some(end)
+        } else if chars[index] == '/' {
+            // Absolute path token with at least one more char.
+            let mut end = index + 1;
+            while end < chars.len() && !is_token_break(chars[end]) {
+                end += 1;
+            }
+            (end > index + 1).then_some(end)
+        } else {
+            scan_identifier_token(&chars, index)
+        };
+        let Some(end) = token_end else {
+            index += 1;
+            continue;
+        };
+        let raw_token: String = chars[index..end].iter().collect();
+        let cleaned = trim_trailing_punctuation(&raw_token);
+        if !cleaned.is_empty() {
+            let identifier =
+                normalize_issue_identifier(cleaned).or_else(|| parse_issue_reference_href(cleaned));
+            if let Some(identifier) = identifier {
+                matches.push(ReferenceMatch {
+                    identifier,
+                    matched_text: cleaned.to_owned(),
+                });
+            }
+        }
+        index = end;
+    }
+    matches
+}
+
+/// Extract deduped reference matches from markdown (code
+/// scrubbed first), preserving first-seen order.
+pub fn extract_reference_matches(markdown: &str) -> Vec<ReferenceMatch> {
+    let scrubbed = strip_markdown_code(markdown);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ordered = Vec::new();
+    for reference_match in find_issue_reference_matches(&scrubbed) {
+        if seen.insert(reference_match.identifier.clone()) {
+            ordered.push(reference_match);
+        }
+    }
+    ordered
+}
+
+/// Resolve extracted identifiers against a company's
+/// `(issue_id, identifier)` rows: deduped `(issue_id,
+/// matched_text)` pairs in first-seen order, self-references
+/// excluded (upstream `replaceSourceMentions` resolution).
+///
+/// Contract 5.2 pins `(&[Uuid])` here, but UUIDs alone cannot
+/// resolve identifiers; this widened pair form is the usable
+/// signature (recorded deviation for INT/L4).
+pub fn extract_reference_targets(
+    text: &str,
+    company_issues: &[(Uuid, String)],
+    source_issue_id: Uuid,
+) -> Vec<(Uuid, String)> {
+    let by_identifier: HashMap<String, Uuid> = company_issues
+        .iter()
+        .filter_map(|(id, identifier)| normalize_issue_identifier(identifier).map(|key| (key, *id)))
+        .collect();
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    let mut targets = Vec::new();
+    for reference_match in extract_reference_matches(text) {
+        let Some(target_id) = by_identifier.get(&reference_match.identifier) else {
+            continue;
+        };
+        if *target_id == source_issue_id || !seen.insert(*target_id) {
+            continue;
+        }
+        targets.push((*target_id, reference_match.matched_text));
+    }
+    targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identifiers(markdown: &str) -> Vec<String> {
+        extract_reference_matches(markdown)
+            .iter()
+            .map(|reference_match| reference_match.identifier.clone())
+            .collect()
+    }
+
+    #[test]
+    fn extracts_plain_identifiers_deduped_in_order() {
+        assert_eq!(
+            identifiers("See PAP-12 and pap-3, then PAP-12 again."),
+            vec!["PAP-12".to_owned(), "PAP-3".to_owned()]
+        );
+    }
+
+    #[test]
+    fn ignores_code_fences_and_spans() {
+        let markdown = "Real PAP-1 here.\n```\nPAP-2 in fence\n```\nInline `PAP-3` code.";
+        assert_eq!(identifiers(markdown), vec!["PAP-1".to_owned()]);
+    }
+
+    #[test]
+    fn extracts_from_urls_and_paths() {
+        let markdown = "Link https://example.com/issues/PAP-9 and path /issues/PAP-10 done.";
+        assert_eq!(
+            identifiers(markdown),
+            vec!["PAP-9".to_owned(), "PAP-10".to_owned()]
+        );
+    }
+
+    #[test]
+    fn trims_trailing_punctuation() {
+        assert_eq!(
+            identifiers("(see PAP-4). Next PAP-5,"),
+            vec!["PAP-4".to_owned(), "PAP-5".to_owned()]
+        );
+    }
+
+    #[test]
+    fn resolves_targets_excluding_self_and_unknown() {
+        let source = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let company = vec![(source, "PAP-1".to_owned()), (other, "PAP-2".to_owned())];
+        let targets =
+            extract_reference_targets("PAP-1 refers to PAP-2 and PAP-99 misses", &company, source);
+        assert_eq!(targets, vec![(other, "PAP-2".to_owned())]);
+    }
+}
