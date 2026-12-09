@@ -89,8 +89,11 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
 - **Phase 1 (done):** core parity slice — domain, store, adapters, server,
   CLI. 130 workspace tests, clippy and `cargo audit` clean, live
   end-to-end smoke (company → agent → issue → wake → settled run).
-- **Phase 1.5 (in progress):** authenticated mode (browser sessions, board
-  claim, run JWTs), `local_encrypted` secrets, redaction at every egress.
+- **Phase 1.5 (done):** authenticated mode (browser sessions, board
+  claim, first-admin claim, auth rate limiting), per-run HS256 JWTs
+  minted into agent environments and bound to run rows,
+  `local_encrypted` secrets (AES-256-GCM, one blob per secret), and
+  the credential redaction walker applied to audit/activity writes.
 - **Later:** vendor CLI adapters, WebSocket live events, MCP (`rmcp`),
   plugin subprocess host, full UI parity. See the phased plan.
 

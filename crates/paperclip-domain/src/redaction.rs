@@ -1,0 +1,447 @@
+//! Credential redaction for values and free text (upstream parity:
+//! `server/src/redaction.ts`).
+//!
+//! # Rules
+//!
+//! [`redact_value`] walks a `serde_json::Value` recursively:
+//!
+//! - **Objects**: a key whose lowercase form contains any of
+//!   `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`,
+//!   `api-key`, `authorization`, `credential`, `private_key`,
+//!   `access_key`, `client_secret`, or `cookie` is a credential key.
+//!   Its value is replaced with `"***REDACTED***"`, whatever its type,
+//!   with two exemptions below. Non-credential values recurse.
+//! - **Number exemption**: number values are *never* redacted, even
+//!   under a credential key. Upstream exempts finite-number audit
+//!   counts, and this port takes the simpler, stricter-to-spec form:
+//!   numeric usage (`token_count`, `input_tokens`, `output_tokens`,
+//!   cached-token counts) and money amounts stay intact.
+//! - **Null exemption**: `null` values stay `null` (key presence is
+//!   kept, no secret material is present to hide).
+//! - **Arrays**: elements recurse.
+//! - **Strings**: free-text redaction ([`redact_text`]) applies, so a
+//!   JWT-shaped string becomes `"***REDACTED***"` and embedded
+//!   `Bearer …` tokens become `Bearer ***REDACTED***`.
+//! - Booleans and numbers outside credential keys pass through.
+//!
+//! [`redact_text`] applies three hand-scanned replacements, in order:
+//!
+//! 1. `Bearer <token>` (the word `bearer`, case-insensitive, followed
+//!    by spaces/tabs and a non-whitespace token) becomes
+//!    `Bearer ***REDACTED***`. A preceding `Authorization:` is
+//!    outside the matched span and survives untouched.
+//! 2. `key=value` / `key: value` pairs whose key (lowercased) contains
+//!    `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, or
+//!    `api-key`: a value (non-whitespace run) of at least 4 characters
+//!    becomes `***REDACTED***`. The key, delimiter, and spacing before
+//!    the value are preserved verbatim.
+//! 3. JWT-shaped substrings: three base64url segments
+//!    (`[A-Za-z0-9_-]{8,}`) separated by dots become `***REDACTED***`.
+//!
+//! # Limits
+//!
+//! - Heuristic, not a parser: secrets split across lines, quoted or
+//!   encoded payloads, `Basic …` credentials in free text, and values
+//!   shorter than 4 characters in `key=value` text are not caught.
+//!   JWTs with a signature segment under 8 characters are missed.
+//! - Key matching is substring-based and over-redacts by design:
+//!   `"token_type": "Bearer"` is redacted, as is any non-number value
+//!   under a key merely containing `secret` (e.g. `secretSanta`).
+//! - The number exemption means a genuinely secret *numeric* value
+//!   under a credential key would pass through; accepted because
+//!   token/money counts sharing those key shapes must survive.
+//! - Over-redaction in the safe direction is preferred throughout:
+//!   when in doubt, the credential-shaped thing is replaced.
+
+use serde_json::{Map, Value};
+
+/// Replacement marker written wherever a secret was redacted.
+pub const REDACTED: &str = "***REDACTED***";
+
+/// Substrings (matched against the lowercased key) that mark a value
+/// as credential material in [`redact_value`].
+const CREDENTIAL_KEY_PARTS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "authorization",
+    "credential",
+    "private_key",
+    "access_key",
+    "client_secret",
+    "cookie",
+];
+
+/// Substrings that mark a `key=value` / `key: value` pair in free text
+/// for [`redact_text`].
+const TEXT_KEY_PARTS: &[&str] = &[
+    "password", "passwd", "secret", "token", "api_key", "apikey", "api-key",
+];
+
+/// Whether `key` names credential material (case-insensitive substring
+/// match against [`CREDENTIAL_KEY_PARTS`]).
+fn is_credential_key(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    CREDENTIAL_KEY_PARTS.iter().any(|part| lower.contains(part))
+}
+
+/// Whether `key` names credential material in free text
+/// (case-insensitive substring match against [`TEXT_KEY_PARTS`]).
+fn is_text_credential_key(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    TEXT_KEY_PARTS.iter().any(|part| lower.contains(part))
+}
+
+/// Return a redacted deep copy of `value`; see the module docs for the
+/// full rule set.
+pub fn redact_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (key, val) in map {
+                let redacted = if matches!(val, Value::Number(_) | Value::Null) {
+                    // Numbers (token/money counts) and null are never
+                    // redacted, even under a credential key.
+                    val.clone()
+                } else if is_credential_key(key) {
+                    Value::String(REDACTED.to_owned())
+                } else {
+                    redact_value(val)
+                };
+                out.insert(key.clone(), redacted);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
+        Value::String(text) => Value::String(redact_text(text)),
+        other => other.clone(),
+    }
+}
+
+/// Redact credential material from free text; see the module docs for
+/// the three replacements and their order.
+pub fn redact_text(text: &str) -> String {
+    let after_bearer = redact_bearer_tokens(text);
+    let after_key_values = redact_key_values(&after_bearer);
+    redact_jwt_substrings(&after_key_values)
+}
+
+fn is_jwt_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.'
+}
+
+fn is_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn is_inline_space(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t'
+}
+
+fn is_whitespace_byte(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Replace every `Bearer <token>` span with `Bearer ***REDACTED***`.
+fn redact_bearer_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 6 <= bytes.len() {
+        let word_boundary_before = i == 0 || !is_word_byte(bytes[i - 1]);
+        if word_boundary_before && &lower_bytes[i..i + 6] == b"bearer" {
+            let mut token_start = i + 6;
+            while token_start < bytes.len() && is_inline_space(bytes[token_start]) {
+                token_start += 1;
+            }
+            if token_start > i + 6 && token_start < bytes.len() {
+                let mut token_end = token_start;
+                while token_end < bytes.len() && !is_whitespace_byte(bytes[token_end]) {
+                    token_end += 1;
+                }
+                if token_end > token_start {
+                    out.push_str(&text[last..i]);
+                    out.push_str("Bearer ");
+                    out.push_str(REDACTED);
+                    last = token_end;
+                    i = token_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Replace the value of every credential-shaped `key=value` /
+/// `key: value` pair (value at least 4 characters) with the marker,
+/// preserving the key, delimiter, and spacing verbatim.
+fn redact_key_values(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_key_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let key_start = i;
+        while i < bytes.len() && is_key_byte(bytes[i]) {
+            i += 1;
+        }
+        let key_end = i;
+        let mut pos = key_end;
+        while pos < bytes.len() && is_inline_space(bytes[pos]) {
+            pos += 1;
+        }
+        if pos >= bytes.len() || (bytes[pos] != b'=' && bytes[pos] != b':') {
+            continue;
+        }
+        pos += 1;
+        while pos < bytes.len() && is_inline_space(bytes[pos]) {
+            pos += 1;
+        }
+        let value_start = pos;
+        let mut value_end = value_start;
+        while value_end < bytes.len() && !is_whitespace_byte(bytes[value_end]) {
+            value_end += 1;
+        }
+        // Trailing sentence punctuation stays outside the redaction.
+        let mut core_end = value_end;
+        while core_end > value_start && matches!(bytes[core_end - 1], b',' | b';') {
+            core_end -= 1;
+        }
+        let key = &text[key_start..key_end];
+        let value_len = text[value_start..core_end].chars().count();
+        if is_text_credential_key(key) && value_len >= 4 {
+            out.push_str(&text[last..value_start]);
+            out.push_str(REDACTED);
+            last = core_end;
+        }
+        i = value_end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Replace JWT-shaped substrings (three base64url segments of at
+/// least 8 characters, dot-separated) with the marker.
+fn redact_jwt_substrings(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_jwt_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < bytes.len() && is_jwt_byte(bytes[i]) {
+            i += 1;
+        }
+        // A trailing dot is sentence punctuation, not a separator.
+        let mut core_end = i;
+        while core_end > run_start && bytes[core_end - 1] == b'.' {
+            core_end -= 1;
+        }
+        let core = &text[run_start..core_end];
+        let mut segments = core.split('.');
+        let is_jwt = segments.clone().count() == 3
+            && segments.all(|segment| {
+                segment.len() >= 8
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            });
+        if is_jwt {
+            out.push_str(&text[last..run_start]);
+            out.push_str(REDACTED);
+            last = core_end;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{redact_text, redact_value};
+
+    /// A syntactically JWT-shaped token: three base64url segments,
+    /// each at least 8 characters.
+    const JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+                       eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.\
+                       SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+
+    #[test]
+    fn nested_object_redacts_credential_values() {
+        let value = json!({
+            "user": {
+                "name": "ada",
+                "password": "hunter2",
+                "profile": { "api_key": "sk-live-123", "note": "hi" }
+            },
+            "tags": ["ok"]
+        });
+        let expected = json!({
+            "user": {
+                "name": "ada",
+                "password": "***REDACTED***",
+                "profile": { "api_key": "***REDACTED***", "note": "hi" }
+            },
+            "tags": ["ok"]
+        });
+        assert_eq!(redact_value(&value), expected);
+    }
+
+    #[test]
+    fn token_count_number_is_kept() {
+        let value = json!({
+            "token_count": 42,
+            "tokenCount": 7,
+            "input_tokens": 100,
+            "output_tokens": 25,
+            "cached_tokens": 3,
+            "token": 1234,
+            "cost_cents": 99
+        });
+        assert_eq!(redact_value(&value), value);
+    }
+
+    #[test]
+    fn null_under_credential_key_stays_null() {
+        let value = json!({ "password": null, "cookie": null, "name": "x" });
+        assert_eq!(redact_value(&value), value);
+        assert_eq!(redact_value(&Value::Null), Value::Null);
+    }
+
+    #[test]
+    fn jwt_string_is_redacted() {
+        let value = json!({ "session": JWT });
+        assert_eq!(redact_value(&value), json!({ "session": "***REDACTED***" }));
+        assert_eq!(redact_text(JWT), "***REDACTED***");
+    }
+
+    #[test]
+    fn bearer_token_in_sentence_is_redacted() {
+        assert_eq!(
+            redact_text("Authorization: Bearer abc.def.ghi token"),
+            "Authorization: Bearer ***REDACTED*** token"
+        );
+        assert_eq!(
+            redact_text("she sent bearer XYZ123 along"),
+            "she sent Bearer ***REDACTED*** along"
+        );
+        assert_eq!(
+            redact_value(&json!("header: BEARER tok12345 end")),
+            json!("header: Bearer ***REDACTED*** end")
+        );
+    }
+
+    #[test]
+    fn password_assignment_in_text_is_redacted() {
+        assert_eq!(
+            redact_text("login password=hunter2 failed"),
+            "login password=***REDACTED*** failed"
+        );
+        assert_eq!(
+            redact_text("API_KEY: sk-live-123 rest"),
+            "API_KEY: ***REDACTED*** rest"
+        );
+        assert_eq!(
+            redact_text("client_secret=shhh42, ok"),
+            "client_secret=***REDACTED***, ok"
+        );
+    }
+
+    #[test]
+    fn array_elements_recurse() {
+        let value = json!([
+            { "secret": "s1" },
+            "note Bearer tok9999",
+            ["nested", { "cookie": "a=b" }],
+            5,
+            null
+        ]);
+        let expected = json!([
+            { "secret": "***REDACTED***" },
+            "note Bearer ***REDACTED***",
+            ["nested", { "cookie": "***REDACTED***" }],
+            5,
+            null
+        ]);
+        assert_eq!(redact_value(&value), expected);
+    }
+
+    #[test]
+    fn normal_strings_are_untouched() {
+        assert_eq!(redact_text("hello world"), "hello world");
+        assert_eq!(redact_value(&json!("hello world")), json!("hello world"));
+        let value = json!({ "greeting": "hello world", "count": 3, "ok": true });
+        assert_eq!(redact_value(&value), value);
+        // Short values and non-credential keys in text survive.
+        assert_eq!(redact_text("password=abc"), "password=abc");
+        assert_eq!(redact_text("note: hello there"), "note: hello there");
+    }
+
+    #[test]
+    fn credential_key_matching_is_case_insensitive() {
+        let value = json!({
+            "Password": "hunter2",
+            "API_KEY": "sk-1",
+            "Api-Key": "sk-2",
+            "AUTHORIZATION": "Bearer tok",
+            "Client_Secret": "shh",
+            "PRIVATE_KEY": "-----BEGIN-----",
+            "apiKey": "sk-3"
+        });
+        let redacted = redact_value(&value);
+        let obj = redacted.as_object().expect("object");
+        for (key, val) in obj {
+            assert_eq!(val, "***REDACTED***", "key {key}");
+        }
+    }
+
+    #[test]
+    fn non_string_credential_values_become_marker_string() {
+        let value = json!({
+            "token": ["a", "b"],
+            "secret": { "inner": 1 },
+            "password": true
+        });
+        assert_eq!(
+            redact_value(&value),
+            json!({
+                "token": "***REDACTED***",
+                "secret": "***REDACTED***",
+                "password": "***REDACTED***"
+            })
+        );
+    }
+
+    #[test]
+    fn jwt_substring_in_sentence_is_redacted() {
+        let text = format!("leaked {JWT} yesterday");
+        assert_eq!(redact_text(&text), "leaked ***REDACTED*** yesterday");
+        // Trailing sentence period survives.
+        let text = format!("leaked {JWT}.");
+        assert_eq!(redact_text(&text), "leaked ***REDACTED***.");
+    }
+}

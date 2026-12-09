@@ -11,7 +11,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "MIT"
-version = "0.1.0"
+version = "0.1.1"
 rust-version = "1.94"
 
 [workspace.dependencies]
@@ -36,6 +36,9 @@ tokio-util = { version = "0.7.20", features = ["rt", "time"] }
 dotenvy = "0.15.7"
 base64 = "0.23.1"
 sha2 = "0.11.3"
+hmac = "0.13.0"
+subtle = "2.6.1"
+aes-gcm = "0.11.1"
 rand = "0.10.4"
 getrandom = "0.4.4"
 dirs = "7.0.0"

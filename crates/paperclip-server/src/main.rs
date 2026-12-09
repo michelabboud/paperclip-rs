@@ -48,6 +48,12 @@ async fn main() -> Result<()> {
     // runs stuck beyond the watchdog horizon (max execute timeout 3600s
     // plus grace), so a crashed execution cannot wedge its agent queue.
     let dispatch_store = store.clone();
+    // Per-run JWT minting context; None when no signing secret is set
+    // (runs then execute without a run token, as in Phase 1).
+    let run_auth_ctx = paperclip_server::services::heartbeat::RunAuthContext::from_signing_secret(
+        config.signing_secret.as_deref(),
+        &config.instance_id,
+    );
     let dispatcher = tokio::spawn(async move {
         let registry = std::sync::Arc::new(paperclip_adapters::Registry::new());
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
@@ -67,12 +73,14 @@ async fn main() -> Result<()> {
                         };
                         let task_store = dispatch_store.clone();
                         let task_registry = std::sync::Arc::clone(&registry);
+                        let task_run_auth = run_auth_ctx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             if let Err(err) = paperclip_server::services::heartbeat::run_once(
                                 &task_store,
                                 &task_registry,
                                 agent_id,
+                                task_run_auth,
                             )
                             .await
                             {

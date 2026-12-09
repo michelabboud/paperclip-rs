@@ -30,6 +30,32 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::services::run_token;
+
+/// Signing context for minting per-run JWTs in [`run_once`].
+///
+/// `master` is the raw signing-secret bytes. It must never be logged;
+/// note there is deliberately no `Debug` derive, so the secret cannot
+/// leak through a stray `{:?}`. Build with
+/// [`RunAuthContext::from_signing_secret`], which yields `None` for an
+/// absent or empty secret (no token is minted without a real secret).
+#[derive(Clone)]
+pub struct RunAuthContext {
+    pub master: Vec<u8>,
+    pub instance_id: String,
+}
+
+impl RunAuthContext {
+    /// `Some` context iff `secret` is present and non-empty.
+    pub fn from_signing_secret(secret: Option<&str>, instance_id: &str) -> Option<Self> {
+        let secret = secret.filter(|s| !s.is_empty())?;
+        Some(Self {
+            master: secret.as_bytes().to_vec(),
+            instance_id: instance_id.to_owned(),
+        })
+    }
+}
+
 /// Default execute timeout when `adapter_config.timeoutSec` is absent.
 const DEFAULT_TIMEOUT_SECS: f64 = 300.0;
 /// Bounded event channel between an adapter and the store pump.
@@ -200,6 +226,40 @@ async fn context_snapshot_json(store: &Store, run_id: Uuid) -> Option<Value> {
     raw.and_then(|text| serde_json::from_str(&text).ok())
 }
 
+/// The run's `responsible_user_id` column, read through the pool:
+/// the domain `HeartbeatRun` has no such field (same gap as
+/// [`context_snapshot_json`]). Falls back to `"unknown"` when the
+/// column is NULL or the read fails — the token still names a
+/// responsible party rather than carrying an empty claim.
+async fn responsible_user_id(store: &Store, run_id: Uuid) -> String {
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT responsible_user_id FROM heartbeat_runs WHERE id = ?")
+            .bind(run_id.to_string())
+            .fetch_optional(store.pool())
+            .await
+            .ok();
+    match stored {
+        Some(Some(id)) if !id.is_empty() => id,
+        _ => "unknown".to_owned(),
+    }
+}
+
+/// Persist the run-token hash and expiry for `run_id` via
+/// `Store::set_run_token`. Warn-only on failure: a store hiccup here
+/// must never fail the run itself, because the token already in the
+/// child environment remains valid.
+async fn persist_run_token_hash(
+    store: &Store,
+    run_id: Uuid,
+    token: &str,
+    expires: time::OffsetDateTime,
+) {
+    let hash = run_token::token_hash(token);
+    if let Err(err) = store.set_run_token(run_id, &hash, expires).await {
+        tracing::warn!(run_id = %run_id, error = %err, "failed to persist run token hash");
+    }
+}
+
 /// Prompt = context-snapshot JSON, then issue title/description if any.
 fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -342,6 +402,13 @@ async fn record_run_cost(store: &Store, run: &HeartbeatRun, usage: Option<&Value
 
 /// Claim and execute at most one queued run for `agent_id`.
 ///
+/// `run_auth` carries the JWT signing context: when `Some`, a run
+/// token is minted after checkout and injected into the child
+/// environment as `PAPERCLIP_RUN_TOKEN` (plus `PAPERCLIP_RUN_ID`),
+/// and only its SHA-256 hash is persisted on the run row. When
+/// `None` (no signing secret configured), execution is unchanged
+/// and no token env vars are set.
+///
 /// Returns `Ok(None)` when no run is queued. A claimed run always ends
 /// settled (succeeded/failed/cancelled/timed_out) on every path below
 /// except a non-conflict store error during checkout, which propagates
@@ -350,6 +417,7 @@ pub async fn run_once(
     store: &Store,
     registry: &Registry,
     agent_id: Uuid,
+    run_auth: Option<RunAuthContext>,
 ) -> Result<Option<RunOutcome>, ServiceError> {
     let Some(run) = store.claim_next_run(agent_id).await? else {
         return Ok(None);
@@ -470,6 +538,35 @@ pub async fn run_once(
             }
         };
 
+    // Mint the run token after checkout, before execute: it binds
+    // this run to its agent/company/responsible user. Only the hash
+    // is stored; the plaintext goes to the child env below (adapters
+    // redact env values from logs). Minting cannot fail; a hash-store
+    // failure is logged inside persist_run_token_hash, never fatal.
+    let mut minted_token: Option<String> = None;
+    if let Some(auth) = &run_auth {
+        let responsible = responsible_user_id(store, run.id).await;
+        let token = run_token::mint_run_token(
+            &auth.master,
+            &auth.instance_id,
+            agent_id,
+            run.company_id,
+            run.id,
+            &responsible,
+        );
+        // Self-verify to learn the exact expiry for the stored row.
+        let expires = match run_token::verify_run_token(&token, &auth.master, &auth.instance_id) {
+            Ok(claims) => time::OffsetDateTime::from_unix_timestamp(claims.exp)
+                .unwrap_or_else(|_| now() + time::Duration::seconds(run_token::TOKEN_TTL_SECS)),
+            Err(err) => {
+                tracing::warn!(run_id = %run.id, error = %err, "minted run token failed self-verify");
+                now() + time::Duration::seconds(run_token::TOKEN_TTL_SECS)
+            }
+        };
+        persist_run_token_hash(store, run.id, &token, expires).await;
+        minted_token = Some(token);
+    }
+
     let snapshot = context_snapshot_json(store, run.id).await;
     let cancellation = CancellationToken::new();
     let mut ctx = ExecCtx::new(
@@ -480,6 +577,13 @@ pub async fn run_once(
         config_cwd(&agent.adapter_config),
     );
     ctx.env = config_env(&agent.adapter_config);
+    if let Some(token) = &minted_token {
+        // Inserted after config env so agent config cannot spoof them.
+        ctx.env
+            .insert("PAPERCLIP_RUN_TOKEN".to_owned(), token.clone());
+        ctx.env
+            .insert("PAPERCLIP_RUN_ID".to_owned(), run.id.to_string());
+    }
     ctx.timeout = config_timeout(&agent.adapter_config);
     ctx.prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
     ctx.cancellation = cancellation.clone();
@@ -655,7 +759,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = run_once(&store, &Registry::new(), agent_id)
+        let outcome = run_once(&store, &Registry::new(), agent_id, None)
             .await
             .unwrap()
             .expect("one queued run");
@@ -698,7 +802,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = run_once(&store, &Registry::new(), agent_id)
+        let outcome = run_once(&store, &Registry::new(), agent_id, None)
             .await
             .unwrap()
             .expect("one queued run");
@@ -738,7 +842,7 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = run_once(&store, &Registry::new(), agent_id)
+        let outcome = run_once(&store, &Registry::new(), agent_id, None)
             .await
             .unwrap()
             .expect("one queued run");
@@ -800,10 +904,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_token_minted_injected_and_hashed() {
+        let capture = std::env::temp_dir().join(format!(
+            "paperclip-hb-token-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        let script = format!(
+            "printf '%s\\n%s' \"$PAPERCLIP_RUN_TOKEN\" \"$PAPERCLIP_RUN_ID\" > {}",
+            capture.display()
+        );
+        let config = json!({ "command": "sh", "args": ["-c", script] });
+        let (store, company_id, agent_id) = seeded(config).await;
+
+        wake(
+            &store,
+            company_id,
+            agent_id,
+            None,
+            "test",
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let auth = RunAuthContext::from_signing_secret(
+            Some("test-master-key-0123456789abcdef"),
+            "default",
+        )
+        .expect("non-empty secret yields a context");
+        assert!(RunAuthContext::from_signing_secret(None, "default").is_none());
+        assert!(RunAuthContext::from_signing_secret(Some(""), "default").is_none());
+
+        let outcome = run_once(&store, &Registry::new(), agent_id, Some(auth))
+            .await
+            .unwrap()
+            .expect("one queued run");
+        assert_eq!(
+            outcome.run.status,
+            HeartbeatRunStatus::Succeeded,
+            "{outcome:?}"
+        );
+
+        let captured = std::fs::read_to_string(&capture).unwrap();
+        let _ = std::fs::remove_file(&capture);
+        let mut lines = captured.lines();
+        let token = lines.next().expect("token line captured").trim();
+        let run_id_env = lines.next().expect("run id line captured").trim();
+        assert_eq!(run_id_env, outcome.run.id.to_string());
+
+        let claims =
+            run_token::verify_run_token(token, b"test-master-key-0123456789abcdef", "default")
+                .expect("injected token verifies");
+        assert_eq!(claims.sub, agent_id.to_string());
+        assert_eq!(claims.company_id, company_id.to_string());
+        assert_eq!(claims.run_id, outcome.run.id.to_string());
+        // Seeded wake carries no responsible user: documented fallback.
+        assert_eq!(claims.responsible_user_id, "unknown");
+
+        // The plaintext token must not appear in persisted run logs.
+        let events = store.list_run_events(outcome.run.id).await.unwrap();
+        let logged = serde_json::to_string(&events).unwrap();
+        assert!(!logged.contains(token), "token leaked into run logs");
+
+        // Hash + expiry persisted on the run row (db-lane seam).
+        let (_company, _agent, _status, stored_hash, stored_expires) = store
+            .get_run_token_row(outcome.run.id)
+            .await
+            .unwrap()
+            .expect("run token row stored");
+        assert_eq!(stored_hash, run_token::token_hash(token));
+        assert!(!stored_expires.is_empty(), "expiry stored alongside hash");
+    }
+
+    #[tokio::test]
     async fn empty_queue_returns_none() {
         let (_store, _company_id, agent_id) =
             seeded(json!({ "command": "printf", "args": ["hello"] })).await;
-        let outcome = run_once(&_store, &Registry::new(), agent_id).await.unwrap();
+        let outcome = run_once(&_store, &Registry::new(), agent_id, None)
+            .await
+            .unwrap();
         assert!(outcome.is_none());
     }
 }

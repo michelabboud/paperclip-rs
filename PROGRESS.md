@@ -22,3 +22,18 @@
   (see docs/reviews/2026-12-09-phase1-review.md). 130 tests green.
 - Ports: troll claims PORT_SERVER=3100, PORT_UI=10000. Databases: never
   an existing PG/Redis without owner consent (embedded SQLite default).
+- 2026-12-09 — Phase 1.5 built: migrations 0002–0004 (users/sessions/
+  board claims, secrets, run tokens) + store ops; browser-session and
+  board-key auth in the actor extractor with run-JWT branch (run-row
+  binding, constant-time hash compare, `X-Paperclip-Run-Id` check);
+  auth routes (sign-up/sign-in/sign-out/get-session/profile/board-claim)
+  with per-IP rate limiting and first-admin claim; hand-rolled HS256
+  run tokens minted in heartbeat, injected as `PAPERCLIP_RUN_TOKEN`
+  after config env, hash stored per run; `local_encrypted` secret
+  provider (HKDF-SHA256 + AES-256-GCM) and secrets routes
+  (CRUD/resolve, reveal board-only, audited); domain redaction walker
+  applied to audit/activity writes. 173 workspace tests green, clippy
+  `-D warnings` clean, `cargo audit` clean (319 deps), live TCP smokes
+  PASS (anonymous Phase 1 flow + authenticated sign-up → secret →
+  wake → run-token API access → tamper rejected). Review pending at
+  commit time; see docs/reviews/ for the Phase 1.5 review file.

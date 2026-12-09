@@ -7,9 +7,11 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod routes_auth;
 pub mod routes_core;
 pub mod routes_issues;
 pub mod routes_routines;
+pub mod routes_secrets;
 pub mod services;
 
 use axum::Json;
@@ -76,7 +78,9 @@ pub fn app(state: AppState) -> Router {
         .route("/api/openapi.json", get(openapi_json))
         .merge(routes_core::routes())
         .merge(routes_issues::routes())
-        .merge(routes_routines::routes());
+        .merge(routes_routines::routes())
+        .merge(routes_auth::routes())
+        .merge(routes_secrets::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
     // auth middleware also covers the fallback: unknown /api paths get
@@ -107,9 +111,10 @@ fn is_api_path(path: &str) -> bool {
     path == "/api" || path.starts_with("/api/")
 }
 
-/// Auth-before-routing middleware: for `/api/*` paths outside the probe
-/// exemptions (liveness/ready/health) and `/api/auth/me` (which refuses
-/// `Actor::None` itself), an unauthenticated request gets 401 before any
+/// Auth-before-routing middleware: for `/api/*` paths outside the
+/// exemptions in [`is_auth_exempt`] (probes, `/api/auth/me`, the auth
+/// entry points, and the board-claim pair), an unauthenticated
+/// request gets 401 before any
 /// handler runs — so an unknown path answers identically to a known one
 /// and no route-existence oracle leaks to anonymous callers. Layered
 /// under the host guard, so a bad host still gets the static 403 first.
@@ -119,12 +124,8 @@ async fn require_auth(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    if !is_api_path(&path)
-        || matches!(
-            path.as_str(),
-            "/api/liveness" | "/api/ready" | "/api/health" | "/api/auth/me"
-        )
-    {
+    let method = request.method().clone();
+    if !is_api_path(&path) || is_auth_exempt(&method, &path) {
         return next.run(request).await;
     }
     let (mut parts, body) = request.into_parts();
@@ -132,6 +133,41 @@ async fn require_auth(
         Ok(Actor::None) => ApiError::unauthorized("authentication required").into_response(),
         Ok(_) => next.run(Request::from_parts(parts, body)).await,
         Err(err) => err.into_response(),
+    }
+}
+
+/// Paths reachable without an authenticated actor: the probes,
+/// `/api/auth/me` (which refuses `Actor::None` itself), the
+/// authentication entry points (sign-up, sign-in, sign-out, get-session),
+/// and the pre-authentication board-claim lookup/redeem pair. The claim
+/// pair is method- and shape-exact: `GET /api/board-claim/{token}` and
+/// `POST /api/board-claim/{token}/claim` with a single-segment token;
+/// anything deeper stays authenticated.
+fn is_auth_exempt(method: &Method, path: &str) -> bool {
+    match path {
+        "/api/liveness"
+        | "/api/ready"
+        | "/api/health"
+        | "/api/auth/me"
+        | "/api/auth/sign-up"
+        | "/api/auth/sign-in"
+        | "/api/auth/sign-out"
+        | "/api/auth/get-session" => true,
+        _ => {
+            let Some(rest) = path.strip_prefix("/api/board-claim/") else {
+                return false;
+            };
+            if *method == Method::GET {
+                !rest.is_empty() && !rest.contains('/')
+            } else if *method == Method::POST {
+                match rest.strip_suffix("/claim") {
+                    Some(token) => !token.is_empty() && !token.contains('/'),
+                    None => false,
+                }
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -505,6 +541,45 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Create a routine trigger",
     ),
     ("/api/routines/{id}/runs", &["get"], "List a routine's runs"),
+    ("/api/auth/sign-up", &["post"], "Create an account"),
+    ("/api/auth/sign-in", &["post"], "Sign in"),
+    ("/api/auth/sign-out", &["post"], "Sign out"),
+    ("/api/auth/get-session", &["get"], "Current session"),
+    (
+        "/api/auth/profile",
+        &["get", "patch"],
+        "Current user's profile",
+    ),
+    (
+        "/api/auth/board-claim",
+        &["post"],
+        "Create a board-claim link",
+    ),
+    (
+        "/api/board-claim/{token}",
+        &["get"],
+        "Inspect a board-claim link",
+    ),
+    (
+        "/api/board-claim/{token}/claim",
+        &["post"],
+        "Redeem a board-claim link",
+    ),
+    (
+        "/api/companies/{cid}/secrets",
+        &["get", "post"],
+        "List or create company secrets",
+    ),
+    (
+        "/api/companies/{cid}/secrets/resolve",
+        &["post"],
+        "Resolve a secret value for an agent",
+    ),
+    (
+        "/api/companies/{cid}/secrets/{id}",
+        &["get", "patch", "delete"],
+        "Get, rotate, or delete a secret",
+    ),
 ];
 
 /// `GET /api/openapi.json`: the static OpenAPI 3.1 document generated
@@ -536,7 +611,11 @@ async fn openapi_json() -> Json<Value> {
 
 async fn auth_me(actor: Actor) -> Result<Json<Value>, ApiError> {
     match actor {
-        Actor::Board { user_id, source } => Ok(Json(json!({
+        Actor::Board {
+            user_id,
+            source,
+            company_scope: _,
+        } => Ok(Json(json!({
             "type": "board",
             "userId": user_id,
             "source": source.as_str(),

@@ -2,7 +2,7 @@
 
 Dated one-liners; an item leaves only by being done or by the owner's word.
 
-- 2026-12-09 · Phase 1.5 · Browser sessions, board claim, first-admin claim, CSRF/hostname guards, local_encrypted secrets, run JWTs. Source: security lane + ARCHITECTURE. Status: planned.
+- 2026-12-09 · Phase 1.5 · Browser sessions, board claim, first-admin claim, CSRF/hostname guards, local_encrypted secrets, run JWTs. Source: security lane + ARCHITECTURE. Status: done 2026-12-09 (checkpoint/0.1.1).
 - 2026-12-09 · Phase 2 · Vendor CLI adapters (claude/codex/gemini/kimi/grok/cursor/opencode/pi/hermes) as CliAdapter configs; company WebSocket live events; budget breakdown routes; service/install/update upstream file formats; TOML config compat. Status: planned.
 - 2026-12-09 · Phase 3 · rmcp MCP (stdio+HTTP), plugin subprocess JSON-RPC subset, tool gateway-lite, connectors, ACP/gateway/cloud adapters. Status: planned.
 - 2026-12-09 · Phase 4 · UI long-tail parity, teams/skills catalogs, company import/export, decisions/responsibilities/cases suites, native-runner protocol. Status: planned.
@@ -11,7 +11,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-09 · Upstream defect noted · single-assignee has no DB CHECK upstream (service-only); Rust adds the CHECK (see ARCHITECTURE). Status: handled in port, upstream issue not filed.
 - 2026-12-09 · Not copying upstream · silent port bump (`detectPort`) stays dev-only; production profiles fail fast on a busy port. Source: config lane. Status: noted.
 - 2026-12-09 · Phase 1.5 · Public routine webhook fire with HMAC/bearer verification (moved out of Phase 1 by design review B5; unauthenticated fire would let anyone spend company budget). Status: planned.
-- 2026-12-09 · Phase 1.5 · General egress redaction walker (events/logs/comments/activity), default-deny like upstream `redaction.ts`. Adapter-output redaction lands in Phase 1. Status: planned.
+- 2026-12-09 · Phase 1.5 · General egress redaction walker (events/logs/comments/activity), default-deny like upstream `redaction.ts`. Adapter-output redaction landed Phase 1; domain walker + audit/activity write-side redaction landed Phase 1.5 — read-side egress sweep across events/comments responses remains. Status: partial.
 - 2026-12-09 · Phase 1.5 · Forbid secret-shaped values in adapter_config until secrets land (F19: plaintext in SQLite file). Status: planned.
 - 2026-12-09 · Phase 1 · Cron timezone: trigger `timezone` stored, Phase-1 scheduling is UTC-only (translator + ticker). Status: noted.
 - 2026-12-09 · Phase 1.5 · sqlx native-roots TLS variant for private-CA Postgres (`tls-rustls-ring-native-roots`); verify PG migration batch + `CAST(? AS TEXT)` filters on a real Postgres the owner authorizes. Status: planned.

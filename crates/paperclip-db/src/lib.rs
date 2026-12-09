@@ -28,7 +28,20 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-const MIGRATION_0001: &str = include_str!("../migrations/0001_phase1.sql");
+/// Embedded migration set, applied in order; the ledger row name is the
+/// gate, so a database at 0001 picks up 0002+ on next connect.
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_phase1", include_str!("../migrations/0001_phase1.sql")),
+    ("0002_auth", include_str!("../migrations/0002_auth.sql")),
+    (
+        "0003_secrets",
+        include_str!("../migrations/0003_secrets.sql"),
+    ),
+    (
+        "0004_run_token",
+        include_str!("../migrations/0004_run_token.sql"),
+    ),
+];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
 /// `Database` for operator logs; API layers map variants to HTTP codes and
@@ -185,24 +198,25 @@ impl Store {
                 "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)",
             )
             .await?;
-        let applied: Option<String> = sqlx::query_scalar(
-            "SELECT version FROM schema_migrations WHERE version = '0001_phase1'",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        if applied.is_some() {
-            return Ok(());
+        for (version, sql) in MIGRATIONS {
+            let applied: Option<String> =
+                sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version = ?")
+                    .bind(version)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            if applied.is_some() {
+                continue;
+            }
+            // Multi-statement DDL: SQLite accepts a batch; Postgres simple
+            // query accepts a batch outside a transaction block, so run
+            // the batch first, then record the ledger row.
+            self.pool.execute(*sql).await?;
+            sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+                .bind(version)
+                .bind(fmt_time(now()))
+                .execute(&self.pool)
+                .await?;
         }
-        // Multi-statement DDL: SQLite accepts a batch; Postgres simple
-        // query accepts a batch outside a transaction block, so run the
-        // batch first, then record the ledger row.
-        self.pool.execute(MIGRATION_0001).await?;
-        sqlx::query(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES ('0001_phase1', ?)",
-        )
-        .bind(fmt_time(now()))
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 
@@ -1547,7 +1561,13 @@ impl Store {
             return Ok(seq);
         }
         let message = message.map(|m| m.chars().take(8192).collect::<String>());
-        let payload = payload.map(|v| v.to_string().chars().take(65536).collect::<String>());
+        let payload = payload.map(|v| {
+            paperclip_domain::redaction::redact_value(v)
+                .to_string()
+                .chars()
+                .take(65536)
+                .collect::<String>()
+        });
         sqlx::query(
             "INSERT INTO heartbeat_run_events (id, company_id, run_id, agent_id, seq, event_type, stream, level, message, payload, created_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1726,7 +1746,7 @@ impl Store {
         .bind(entity_id)
         .bind(agent_id.map(|u| u.to_string()))
         .bind(run_id.map(|u| u.to_string()))
-        .bind(details.to_string())
+        .bind(paperclip_domain::redaction::redact_value(details).to_string())
         .bind(fmt_time(now()))
         .execute(&self.pool)
         .await?;
@@ -2509,6 +2529,513 @@ impl Store {
             None,
         )
         .await
+    }
+}
+
+/// A board user (row of `"user"`). Db-local: the domain crate has no
+/// user type. `password_hash` is deliberately NOT a field — it is only
+/// ever read through `get_user_password_hash_by_email`, so this struct
+/// is safe to serialize onto the wire as-is.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct User {
+    pub id: Uuid,
+    pub name: String,
+    pub email: String,
+    pub email_verified: bool,
+    pub image: Option<String>,
+    pub is_instance_admin: bool,
+    #[serde(with = "paperclip_domain::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "paperclip_domain::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// A company secret row. Contains `ciphertext` — deliberately no
+/// `Serialize` derive, so API layers must pick safe fields explicitly
+/// and can never leak the ciphertext by serializing this struct.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecretRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub name: String,
+    pub scope: String,
+    pub ciphertext: String,
+    pub version: i64,
+    pub created_by_user_id: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+fn user_from(row: &sqlx::any::AnyRow) -> StoreResult<User> {
+    Ok(User {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        name: text(row, "name")?,
+        email: text(row, "email")?,
+        email_verified: int(row, "email_verified")? != 0,
+        image: opt_text(row, "image")?,
+        is_instance_admin: int(row, "is_instance_admin")? != 0,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+fn secret_from(row: &sqlx::any::AnyRow) -> StoreResult<SecretRow> {
+    Ok(SecretRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        name: text(row, "name")?,
+        scope: text(row, "scope")?,
+        ciphertext: text(row, "ciphertext")?,
+        version: int(row, "version")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+impl Store {
+    // -- users & instance admin -------------------------------------------
+
+    /// Create a user. Email uniqueness is enforced here (app-level
+    /// exact match — callers normalize case before calling), because
+    /// the 0001 `"user"` table carries no UNIQUE index on email.
+    pub async fn create_user(
+        &self,
+        name: &str,
+        email: &str,
+        password_hash: Option<&str>,
+    ) -> StoreResult<User> {
+        let existing = sqlx::query("SELECT id FROM \"user\" WHERE email = ?")
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await?;
+        if existing.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "user with email {email} already exists"
+            )));
+        }
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO \"user\" (id, name, email, email_verified, image, password_hash, is_instance_admin, created_at, updated_at) \
+             VALUES (?, ?, ?, 0, NULL, ?, 0, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(name)
+        .bind(email)
+        .bind(password_hash)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_user(id).await
+    }
+
+    pub async fn get_user(&self, id: Uuid) -> StoreResult<User> {
+        let row = sqlx::query("SELECT * FROM \"user\" WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("user {id}")))?;
+        user_from(&row)
+    }
+
+    pub async fn get_user_by_email(&self, email: &str) -> StoreResult<Option<User>> {
+        let row = sqlx::query("SELECT * FROM \"user\" WHERE email = ?")
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(user_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Stored password hash for an email (login verification only;
+    /// `None` when the user is unknown or OAuth-only).
+    pub async fn get_user_password_hash_by_email(
+        &self,
+        email: &str,
+    ) -> StoreResult<Option<String>> {
+        let row = sqlx::query("SELECT password_hash FROM \"user\" WHERE email = ?")
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => opt_text(&row, "password_hash"),
+            None => Ok(None),
+        }
+    }
+
+    /// `name: None` keeps the current name; `image: None` keeps the
+    /// current image, `Some(None)` clears it.
+    pub async fn update_user_profile(
+        &self,
+        id: Uuid,
+        name: Option<&str>,
+        image: Option<Option<&str>>,
+    ) -> StoreResult<User> {
+        let cur = self.get_user(id).await?;
+        sqlx::query("UPDATE \"user\" SET name = ?, image = ?, updated_at = ? WHERE id = ?")
+            .bind(name.unwrap_or(&cur.name))
+            .bind(image.unwrap_or(cur.image.as_deref()))
+            .bind(fmt_time(now()))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        self.get_user(id).await
+    }
+
+    pub async fn set_user_password_hash(&self, id: Uuid, password_hash: &str) -> StoreResult<()> {
+        let res = sqlx::query("UPDATE \"user\" SET password_hash = ?, updated_at = ? WHERE id = ?")
+            .bind(password_hash)
+            .bind(fmt_time(now()))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("user {id}")));
+        }
+        Ok(())
+    }
+
+    pub async fn count_instance_admins(&self) -> StoreResult<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS total FROM \"user\" WHERE is_instance_admin = 1")
+            .fetch_one(&self.pool)
+            .await?;
+        int(&row, "total")
+    }
+
+    /// Atomically claim the first-admin slot: succeeds (true) only for
+    /// the single user that transitions when no admin exists yet.
+    pub async fn claim_first_admin(&self, user_id: Uuid) -> StoreResult<bool> {
+        let res = sqlx::query(
+            "UPDATE \"user\" SET is_instance_admin = 1, updated_at = ? WHERE id = ? \
+             AND (SELECT COUNT(*) FROM \"user\" WHERE is_instance_admin = 1) = 0",
+        )
+        .bind(fmt_time(now()))
+        .bind(user_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    // -- sessions ----------------------------------------------------------
+
+    pub async fn create_session(
+        &self,
+        user_id: Uuid,
+        token_hash: &str,
+        expires_at: OffsetDateTime,
+    ) -> StoreResult<Uuid> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(user_id.to_string())
+        .bind(token_hash)
+        .bind(fmt_time(expires_at))
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "session token already exists or user does not exist".to_owned(),
+            )
+        })?;
+        Ok(id)
+    }
+
+    /// (session_id, user, expires_at) for a live session token hash.
+    /// Expired sessions read as `None`. A hit best-effort touches
+    /// `last_used_at` (failure to touch never fails the lookup).
+    pub async fn get_session_user(
+        &self,
+        token_hash: &str,
+    ) -> StoreResult<Option<(Uuid, User, OffsetDateTime)>> {
+        let row = sqlx::query(
+            "SELECT id, user_id, expires_at FROM sessions \
+             WHERE token_hash = ? AND expires_at > ?",
+        )
+        .bind(token_hash)
+        .bind(fmt_time(now()))
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let session_id = parse_uuid("id", &text(&row, "id")?)?;
+        let user_id = parse_uuid("user_id", &text(&row, "user_id")?)?;
+        let expires_at = parse_time("expires_at", &text(&row, "expires_at")?)?;
+        let _ = sqlx::query("UPDATE sessions SET last_used_at = ? WHERE id = ?")
+            .bind(fmt_time(now()))
+            .bind(session_id.to_string())
+            .execute(&self.pool)
+            .await;
+        let user = match self.get_user(user_id).await {
+            Ok(user) => user,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Some((session_id, user, expires_at)))
+    }
+
+    pub async fn delete_session(&self, token_hash: &str) -> StoreResult<()> {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_expired_sessions(&self) -> StoreResult<u64> {
+        let res = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+            .bind(fmt_time(now()))
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    // -- board claims & board keys -----------------------------------------
+
+    pub async fn create_board_claim(
+        &self,
+        token_hash: &str,
+        code_hash: &str,
+        expires_at: OffsetDateTime,
+    ) -> StoreResult<Uuid> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO board_claims (id, token_hash, code_hash, expires_at, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(token_hash)
+        .bind(code_hash)
+        .bind(fmt_time(expires_at))
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| constraint_conflict(e, "board claim token already exists".to_owned()))?;
+        Ok(id)
+    }
+
+    /// Claim row as JSON (`id`, `codeHash`, `expiresAt`, `usedAt`,
+    /// `createdAt`) for server-side verification — `codeHash` is for
+    /// comparing against a presented code, never for the wire. Rows
+    /// are returned regardless of expiry; callers check `expiresAt`
+    /// and `usedAt`.
+    pub async fn get_board_claim(&self, token_hash: &str) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT id, code_hash, expires_at, used_at, created_at FROM board_claims \
+             WHERE token_hash = ?",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(serde_json::json!({
+                "id": text(&row, "id")?,
+                "codeHash": text(&row, "code_hash")?,
+                "expiresAt": text(&row, "expires_at")?,
+                "usedAt": opt_text(&row, "used_at")?,
+                "createdAt": text(&row, "created_at")?,
+            }))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn mark_board_claim_used(&self, id: Uuid) -> StoreResult<()> {
+        let res = sqlx::query("UPDATE board_claims SET used_at = ? WHERE id = ?")
+            .bind(fmt_time(now()))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("board claim {id}")));
+        }
+        Ok(())
+    }
+
+    /// (user_id, company_id, scopes_json) for a live board key hash;
+    /// revoked and expired keys read as `None` (same filter as
+    /// `agent_by_key_hash`).
+    pub async fn get_board_key_by_hash(
+        &self,
+        hash: &str,
+    ) -> StoreResult<Option<(Uuid, Option<Uuid>, Option<String>)>> {
+        let row = sqlx::query(
+            "SELECT user_id, company_id, scopes FROM board_api_keys \
+             WHERE key_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(hash)
+        .bind(fmt_time(now()))
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some((
+                parse_uuid("user_id", &text(&row, "user_id")?)?,
+                opt_uuid(&row, "company_id")?,
+                opt_text(&row, "scopes")?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    // -- company secrets -----------------------------------------------------
+
+    pub async fn create_secret(
+        &self,
+        company_id: Uuid,
+        name: &str,
+        scope: &str,
+        ciphertext: &str,
+        created_by_user_id: Option<&str>,
+    ) -> StoreResult<Uuid> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO company_secrets (id, company_id, name, scope, ciphertext, version, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(name)
+        .bind(scope)
+        .bind(ciphertext)
+        .bind(created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                format!("secret {scope}/{name} already exists for this company"),
+            )
+        })?;
+        Ok(id)
+    }
+
+    pub async fn get_secret(&self, id: Uuid) -> StoreResult<Option<SecretRow>> {
+        let row = sqlx::query("SELECT * FROM company_secrets WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(secret_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_secret_by_name(
+        &self,
+        company_id: Uuid,
+        name: &str,
+        scope: &str,
+    ) -> StoreResult<Option<SecretRow>> {
+        let row = sqlx::query(
+            "SELECT * FROM company_secrets WHERE company_id = ? AND name = ? AND scope = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(name)
+        .bind(scope)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(secret_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// All secrets in a company, including ciphertext (server-side
+    /// use only; `SecretRow` has no `Serialize` by design).
+    pub async fn list_secrets(&self, company_id: Uuid) -> StoreResult<Vec<SecretRow>> {
+        let rows = sqlx::query(
+            "SELECT * FROM company_secrets WHERE company_id = ? ORDER BY name, scope, id",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(secret_from).collect()
+    }
+
+    /// Rotate a secret's ciphertext; returns the new version.
+    pub async fn update_secret_ciphertext(&self, id: Uuid, ciphertext: &str) -> StoreResult<i64> {
+        let row = sqlx::query(
+            "UPDATE company_secrets SET ciphertext = ?, version = version + 1, updated_at = ? \
+             WHERE id = ? RETURNING version",
+        )
+        .bind(ciphertext)
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("secret {id}")))?;
+        int(&row, "version")
+    }
+
+    pub async fn delete_secret(&self, id: Uuid) -> StoreResult<()> {
+        let res = sqlx::query("DELETE FROM company_secrets WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("secret {id}")));
+        }
+        Ok(())
+    }
+
+    // -- run tokens ------------------------------------------------------------
+
+    pub async fn set_run_token(
+        &self,
+        run_id: Uuid,
+        token_hash: &str,
+        expires_at: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let res = sqlx::query(
+            "UPDATE heartbeat_runs SET run_token_hash = ?, run_token_expires_at = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(token_hash)
+        .bind(fmt_time(expires_at))
+        .bind(fmt_time(now()))
+        .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("heartbeat run {run_id}")));
+        }
+        Ok(())
+    }
+
+    /// (company_id, agent_id, status, run_token_hash,
+    /// run_token_expires_at) for extractor binding; `None` when the
+    /// run is missing or carries no token. Expiry is returned raw for
+    /// the caller to check against its own clock reading.
+    pub async fn get_run_token_row(
+        &self,
+        run_id: Uuid,
+    ) -> StoreResult<Option<(Uuid, Uuid, String, String, String)>> {
+        let row = sqlx::query(
+            "SELECT company_id, agent_id, status, run_token_hash, run_token_expires_at \
+             FROM heartbeat_runs WHERE id = ? AND run_token_hash IS NOT NULL",
+        )
+        .bind(run_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some((
+                parse_uuid("company_id", &text(&row, "company_id")?)?,
+                parse_uuid("agent_id", &text(&row, "agent_id")?)?,
+                text(&row, "status")?,
+                text(&row, "run_token_hash")?,
+                text(&row, "run_token_expires_at")?,
+            ))),
+            None => Ok(None),
+        }
     }
 }
 

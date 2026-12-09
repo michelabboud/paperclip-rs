@@ -37,6 +37,8 @@ pub enum ConfigError {
     LocalTrustedRequiresLoopback(String),
     /// Deliberately carries no secret value: errors must never echo the
     /// configured signing secret into logs.
+    #[error("invalid PAPERCLIP_DEPLOYMENT_EXPOSURE: {0} (expected private|public)")]
+    InvalidExposure(String),
     #[error("invalid PAPERCLIP_SIGNING_SECRET: {0}")]
     InvalidSigningSecret(&'static str),
 }
@@ -66,6 +68,17 @@ pub struct Config {
     /// `PAPERCLIP_ALLOWED_HOSTNAMES` (comma-separated, port-insensitive,
     /// case-insensitive). Stored normalized: lowercased, port stripped.
     pub allowed_hostnames: Vec<String>,
+    /// `PAPERCLIP_DEPLOYMENT_EXPOSURE`: private (default) or public.
+    /// local_trusted forces private at startup (config validation).
+    pub deployment_exposure: String,
+    /// `PAPERCLIP_AUTH_DISABLE_SIGN_UP`: refuse new board sign-ups.
+    pub auth_disable_sign_up: bool,
+    /// `PAPERCLIP_INSTANCE_ID`, default `default` (JWT instance binding).
+    pub instance_id: String,
+    /// `PAPERCLIP_SECRETS_MASTER_KEY` override (base64/hex/raw 32-byte).
+    pub secrets_master_key: Option<String>,
+    /// Strict secret mode: defaults true in authenticated mode.
+    pub secrets_strict_mode: bool,
 }
 
 impl Config {
@@ -154,6 +167,44 @@ impl Config {
             })
             .unwrap_or_default();
 
+        let deployment_exposure = match get("PAPERCLIP_DEPLOYMENT_EXPOSURE") {
+            Some(raw) => {
+                let v = raw.trim().to_ascii_lowercase();
+                if v == "private" || v == "public" {
+                    v
+                } else {
+                    return Err(ConfigError::InvalidExposure(raw));
+                }
+            }
+            None => "private".to_owned(),
+        };
+        let deployment_exposure = if deployment_mode == DeploymentMode::LocalTrusted {
+            "private".to_owned()
+        } else {
+            deployment_exposure
+        };
+        let auth_disable_sign_up = matches!(
+            get("PAPERCLIP_AUTH_DISABLE_SIGN_UP")
+                .map(|v| v.trim().to_ascii_lowercase()),
+            Some(v) if v == "true" || v == "1" || v == "yes"
+        );
+        let instance_id = get("PAPERCLIP_INSTANCE_ID")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| {
+                !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+            .unwrap_or_else(|| "default".to_owned());
+        let secrets_master_key = get("PAPERCLIP_SECRETS_MASTER_KEY");
+        let secrets_strict_mode = match get("PAPERCLIP_SECRETS_STRICT_MODE") {
+            Some(raw) => !matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no"
+            ),
+            None => deployment_mode == DeploymentMode::Authenticated,
+        };
+
         let serve_ui = match get("SERVE_UI") {
             Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" => true,
@@ -173,6 +224,11 @@ impl Config {
             serve_ui,
             ui_dir: get("PAPERCLIP_UI_DIR").map(|v| PathBuf::from(v.trim())),
             allowed_hostnames,
+            deployment_exposure,
+            auth_disable_sign_up,
+            instance_id,
+            secrets_master_key,
+            secrets_strict_mode,
         })
     }
 
