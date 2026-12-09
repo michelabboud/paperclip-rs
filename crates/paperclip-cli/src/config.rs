@@ -200,8 +200,8 @@ pub fn write_onboard_files(
             home.display(),
             db_path.display()
         );
-        std::fs::write(&dotenv_path, content)
-            .with_context(|| format!("cannot write {}", dotenv_path.display()))?;
+        // .env may hold secrets: create it mode 0600 on unix, like master.key.
+        write_secret_file(&dotenv_path, &content)?;
         lines.push(format!("wrote   {}", dotenv_path.display()));
     }
 

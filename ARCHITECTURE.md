@@ -34,10 +34,10 @@ settle cost/status → release. Tenancy: every domain row carries
 | Crate | Role | Status |
 | --- | --- | --- |
 | `crates/paperclip-domain` | Statuses, entities, invariants (checkout predicate, identifier grammar, budget arithmetic), wire strings identical to upstream | Real, tested |
-| `crates/paperclip-db` | sqlx store + embedded migrations (23-table Phase-1 subset) | Phase 1 task |
-| `crates/paperclip-adapters` | `Adapter` trait; `ProcessAdapter`, `HttpAdapter` concrete | Phase 1 task |
-| `crates/paperclip-server` | axum binary: actor extractor, routes, heartbeat queue + settle, routines ticker, static UI | Phase 1 task |
-| `crates/paperclip-cli` | clap binary `paperclipai` (`pc` alias): lifecycle + core client commands | Phase 1 task |
+| `crates/paperclip-db` | sqlx store + embedded migrations (24-table Phase-1 subset incl. budget_incidents) | Real, tested |
+| `crates/paperclip-adapters` | `Adapter` trait; `ProcessAdapter`, `HttpAdapter` concrete | Real, tested |
+| `crates/paperclip-server` | axum binary: actor extractor, routes, heartbeat queue + settle, routines ticker, static UI | Real, tested |
+| `crates/paperclip-cli` | clap binary `paperclipai` (`pc` alias): lifecycle + core client commands | Real, tested |
 
 Crates join the workspace only when real (rule 1.1: no placeholder crates).
 
@@ -59,14 +59,14 @@ vetting, alternatives, and MSRV: the vetting report.
 | Time | time (RFC3339) | 0.3.55 | chrono 0.4.45: fine, but time is stricter and tokio-native; either works, one must be picked |
 | Errors | thiserror (libs) + anyhow (bins) | 2.0.21 / 1.0.105 | Box<dyn Error> everywhere |
 | Logging | tracing + tracing-subscriber | 0.1.44 / 0.3.23 | env_logger |
-| OpenAPI | utoipa | 6.0.0 | hand-written giant schema (upstream route) |
+| OpenAPI | static document Phase 1; utoipa when generated | — | utoipa 6.0.0 vetted but unused in Phase 1 (removed until the generated-catalog spike lands Phase 2) |
 | Validation | garde derive | 0.23.0 | validator 0.21.0: close second; garde rules compose on the DTOs we already derive |
 | Secrets in memory | secrecy | 0.10.3 | plain String tokens |
 | Passwords | argon2 | 0.6.0 | bcrypt crates (argon2 won upstream PHC guidance) |
 | Tokens | hand-rolled HS256 (hmac + sha2 + base64 + subtle) | 0.13.0 / 0.11.3 / 0.23.1 / 2.6.1 | jsonwebtoken 12: alg-confusion surface for a single fixed algorithm we control |
 | Local secret encryption | aes-gcm (Phase 1.5, with secrets) | 0.11.1 | openssl bindings |
 | Config | env + dotenvy, TOML file Phase 2 | 0.15.7 | figment 0.10.19 / config 0.15.27: deferred until file config is real code, then vetted in use |
-| Cron | cron | 0.17.0 | full scheduler crates: routines need parse + next-fire only |
+| Cron | hand-rolled matcher + upstream→cron-shape translator | — | cron crate 0.17.0 vetted then removed: 5-field upstream semantics need translation anyway and the crate pulls chrono (unmaintained warning) |
 | Cancel | tokio-util CancellationToken | 0.7.20 | ad-hoc atomics per run |
 | Process-group kill | nix | 0.31.x | libc-only hand syscalls (nix is the typed wrapper) |
 | Randomness | rand + getrandom | 0.10.4 / 0.4.4 | — |
@@ -99,8 +99,10 @@ enforces single-assignee only in service code), and sub-cent integer money
 instead of `numeric(24,7)` float-routed-by-JS. Claim-lease columns
 (`claim_epoch`, token hash, holder, expiry) are kept from day one.
 
-Migration gate mirrors upstream: refuse to start on a stale schema unless
-`PAPERCLIP_MIGRATION_AUTO_APPLY=true` (or non-TTY), never prompt in Phase 1.
+Migration behavior (Phase 1, documented deviation): embedded dev stores
+auto-apply the idempotent migration set on connect (upstream first-run
+behavior). The `PAPERCLIP_MIGRATION_AUTO_APPLY` refusal gate for external
+Postgres lands in Phase 1.5 (BACKLOG).
 
 ## API and auth (Phase 1)
 
@@ -151,8 +153,7 @@ context/auth stores (`~/.paperclip-rs/context.json` Phase 1; upstream
 `config.json` byte-compat is a Phase-2 decision, recorded in BACKLOG).
 Phase-1 commands: `run` (exec sibling server binary — Rust cannot import
 itself in-process like TS), `onboard -y` quickstart, `doctor`, `env`,
-core client verbs (company/agent/issue/goal/project/approval/activity/
-dashboard/token/context). `service`, `install`, `update` follow upstream
+core client verbs (company/agent/issue/goal/project/approval/wake/context). `service`, `install`, `update` follow upstream
 file formats in Phase 2.
 
 ## Config and data dirs

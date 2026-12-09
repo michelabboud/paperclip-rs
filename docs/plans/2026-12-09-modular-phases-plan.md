@@ -264,3 +264,13 @@ Automated checks → docs updated → VERSION bump (task: patch; phase:
 minor) → one logical commit per task → `checkpoint/<VERSION>` →
 `v<VERSION>` + `gh release` at phase end after `cargo audit`.
 Review gates per §3 ladder; blockers stop the line (rule 3.3).
+
+
+## 8. Archive note (2026-12-09, Phase 1 landed)
+
+Phases: 0 done, 1 done (130 tests, clippy/audit clean, TCP smoke PASS;
+see docs/reviews/2026-12-09-phase1-review.md). 1.5 next.
+Rollback: Phase 1 is additive in a new repository — rollback is
+`git revert` of the Phase-1 commits or deleting `~/.paperclip-rs`
+dev data; upstream Paperclip at ~/projects/paperclip is untouched.
+No production data has been migrated yet, so no data rollback exists.

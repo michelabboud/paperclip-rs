@@ -332,3 +332,116 @@ fn local_trusted_allows_empty_signing_secret() {
     let config = Config::from_getter(|_| None).expect("local_trusted without secret");
     assert!(config.signing_secret.is_none());
 }
+
+#[tokio::test]
+async fn openapi_json_requires_auth_and_lists_routes() {
+    let (state, _store) = state_with(DeploymentMode::Authenticated).await;
+    let router = app(state);
+    let (status, _body) = get(router.clone(), "/api/openapi.json").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (state, _store) = state_with(DeploymentMode::LocalTrusted).await;
+    let req = with_peer(
+        request("/api/openapi.json")
+            .body(Body::empty())
+            .expect("request"),
+        loopback_peer(),
+    );
+    let (status, body) = send(app(state), req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["openapi"], "3.1.0");
+    assert_eq!(body["info"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(body["paths"]["/api/companies"]["post"].is_object());
+    assert!(body["paths"]["/api/issues/{ref}"]["delete"].is_object());
+}
+
+#[tokio::test]
+async fn unknown_api_path_unauthenticated_is_401_not_404() {
+    // Auth runs before handlers: no route-existence oracle for anonymous
+    // callers. The same path with a valid key reaches routing and 404s.
+    let (state, store) = state_with(DeploymentMode::Authenticated).await;
+    let router = app(state);
+    let (status, body) = get(router.clone(), "/api/no-such-route").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "authentication required");
+
+    seed_agent(&store, false, "oracle-key").await;
+    let (status, _body) = get_with_key(router, "/api/no-such-route", "oracle-key").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn paused_agent_reads_allowed_writes_forbidden() {
+    let (state, store) = state_with(DeploymentMode::Authenticated).await;
+    let (agent_id, _company_id) = seed_agent(&store, false, "paused-key").await;
+    store
+        .set_agent_status(agent_id, paperclip_domain::AgentStatus::Paused)
+        .await
+        .expect("pause agent");
+    let router = app(state);
+
+    // Reads pass extraction: /api/auth/me answers for a paused agent.
+    let (status, body) = get_with_key(router.clone(), "/api/auth/me", "paused-key").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["agentId"], agent_id.to_string());
+
+    // Mutations are refused at extraction, before the handler. (A real
+    // POST route: /api/auth/me is GET-only and would 405 first.)
+    let req = request("/api/companies")
+        .method("POST")
+        .header(axum::http::header::AUTHORIZATION, "Bearer paused-key")
+        .body(Body::empty())
+        .expect("request");
+    let (status, _body) = send(router, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn spa_fallback_never_serves_shell_for_unknown_api_paths() {
+    let dir = std::env::temp_dir().join(format!("paperclip-ui-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("ui dir");
+    std::fs::write(dir.join("index.html"), "<html>spa-shell</html>").expect("index.html");
+    let dir_text = dir.to_string_lossy().into_owned();
+
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let config = Config::from_getter(|key| match key {
+        "PAPERCLIP_UI_DIR" => Some(dir_text.clone()),
+        _ => None,
+    })
+    .expect("config");
+    let router = app(AppState::new(store, config));
+
+    // Client-side route: loopback board peer passes auth, fallback
+    // serves the SPA shell.
+    let req = with_peer(
+        request("/some/client/route")
+            .body(Body::empty())
+            .expect("request"),
+        loopback_peer(),
+    );
+    let response = router.clone().oneshot(req).await.expect("oneshot response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("spa-shell"),
+        "SPA shell expected, got {}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    // Unknown API path: JSON 404, never the shell.
+    let req = with_peer(
+        request("/api/no-such-route")
+            .body(Body::empty())
+            .expect("request"),
+        loopback_peer(),
+    );
+    let (status, body) = send(router, req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.get("error").is_some(), "JSON 404 expected: {body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

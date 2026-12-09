@@ -191,13 +191,11 @@ async fn hire_gate_pending_then_approve_then_wake() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "approved");
 
+    // The hire-approval hook activates the agent (upstream lifecycle
+    // routing): no separate agent-approve call is needed or valid now.
     let (status, body) = send(
         router.clone(),
-        board_request(
-            Method::POST,
-            &format!("/api/agents/{agent_id}/approve"),
-            None,
-        ),
+        board_request(Method::GET, &format!("/api/agents/{agent_id}"), None),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -292,4 +290,351 @@ async fn cross_tenant_agent_get_is_404_and_self_hire_is_403() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+async fn seed_agent_with_key(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    name: &str,
+    role: paperclip_domain::AgentRole,
+    adapter_config: Value,
+    raw_key: &str,
+) -> Uuid {
+    use paperclip_domain::AdapterType;
+    use paperclip_server::auth::hash_agent_key;
+    let agent = store
+        .create_agent(
+            company_id,
+            name,
+            role,
+            &AdapterType::new("process").expect("adapter"),
+            &adapter_config,
+            Some("user-1"),
+            false,
+        )
+        .await
+        .expect("agent");
+    store
+        .insert_agent_key(
+            agent.id,
+            company_id,
+            "t",
+            &hash_agent_key(raw_key),
+            "user-1",
+        )
+        .await
+        .expect("key");
+    agent.id
+}
+
+#[tokio::test]
+async fn ceo_agent_cannot_patch_company_budget() {
+    let (router, store) = router().await;
+    use paperclip_domain::AgentRole;
+    let company = store.create_company("Co", "CEO").await.expect("company");
+    let ceo_id = seed_agent_with_key(
+        &store,
+        company.id,
+        "Boss",
+        AgentRole::Ceo,
+        serde_json::json!({}),
+        "ceo-key",
+    )
+    .await;
+
+    // CEO may patch name.
+    let (status, body) = send(
+        router.clone(),
+        agent_request(
+            Method::PATCH,
+            &format!("/api/companies/{}", company.id),
+            "ceo-key",
+            Some(serde_json::json!({ "name": "Renamed" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "Renamed");
+
+    // CEO may not patch budget/status/hire-gate.
+    for field in [
+        "budgetMonthlyCents",
+        "status",
+        "requireBoardApprovalForNewAgents",
+    ] {
+        let value: Value = if field == "budgetMonthlyCents" {
+            serde_json::json!(123)
+        } else if field == "status" {
+            serde_json::json!("paused")
+        } else {
+            serde_json::json!(true)
+        };
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PATCH,
+                &format!("/api/companies/{}", company.id),
+                "ceo-key",
+                Some(serde_json::json!({ field: value })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{field}: {body}");
+    }
+
+    // Board path validates budget >= 0.
+    let (status, body) = send(
+        router,
+        board_request(
+            Method::PATCH,
+            &format!("/api/companies/{}", company.id),
+            Some(serde_json::json!({ "budgetMonthlyCents": -1 })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let _ = ceo_id;
+}
+
+#[tokio::test]
+async fn agent_get_other_agent_strips_adapter_and_runtime_config() {
+    let (router, store) = router().await;
+    use paperclip_domain::AgentRole;
+    let company = store.create_company("Co", "STR").await.expect("company");
+    let secret = serde_json::json!({ "env": { "API_KEY": "s3cret" }, "headers": { "X": "y" } });
+    let viewer_id = seed_agent_with_key(
+        &store,
+        company.id,
+        "Viewer",
+        AgentRole::Engineer,
+        serde_json::json!({}),
+        "viewer-key",
+    )
+    .await;
+    let target_id = seed_agent_with_key(
+        &store,
+        company.id,
+        "Target",
+        AgentRole::Engineer,
+        secret.clone(),
+        "target-key",
+    )
+    .await;
+    // Give target a runtime config too.
+    store
+        .update_agent(
+            target_id,
+            paperclip_db::AgentUpdate {
+                runtime_config: Some(serde_json::json!({ "timeout": 5 })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("runtime config");
+
+    let (status, body) = send(
+        router.clone(),
+        agent_request(
+            Method::GET,
+            &format!("/api/agents/{target_id}"),
+            "viewer-key",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["adapterConfig"], serde_json::json!({}), "{body}");
+    assert_eq!(body["runtimeConfig"], serde_json::json!({}), "{body}");
+
+    let (status, body) = send(
+        router.clone(),
+        agent_request(
+            Method::GET,
+            &format!("/api/companies/{}/agents", company.id),
+            "viewer-key",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for agent in body.as_array().expect("agents array") {
+        assert_eq!(agent["adapterConfig"], serde_json::json!({}), "{agent}");
+    }
+
+    // Board still sees the stored values.
+    let (status, body) = send(
+        router,
+        board_request(Method::GET, &format!("/api/agents/{target_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["adapterConfig"], secret);
+    let _ = viewer_id;
+}
+
+#[tokio::test]
+async fn agent_cannot_create_hire_agent_approval() {
+    let (router, store) = router().await;
+    use paperclip_domain::AgentRole;
+    let company = store.create_company("Co", "APP").await.expect("company");
+    seed_agent_with_key(
+        &store,
+        company.id,
+        "Worker",
+        AgentRole::Engineer,
+        serde_json::json!({}),
+        "worker-key",
+    )
+    .await;
+
+    let (status, body) = send(
+        router.clone(),
+        agent_request(
+            Method::POST,
+            &format!("/api/companies/{}/approvals", company.id),
+            "worker-key",
+            Some(serde_json::json!({ "type": "hire_agent", "payload": {} })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = send(
+        router,
+        agent_request(
+            Method::POST,
+            &format!("/api/companies/{}/approvals", company.id),
+            "worker-key",
+            Some(serde_json::json!({ "type": "request_board_approval", "payload": {} })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn aliases_and_pending_patch_and_budget_hook() {
+    let (router, store) = router().await;
+    use paperclip_domain::{AgentRole, AgentStatus};
+    let company = store.create_company("Co", "ALIAS").await.expect("company");
+    let agent_id = seed_agent_with_key(
+        &store,
+        company.id,
+        "Worker",
+        AgentRole::Engineer,
+        serde_json::json!({}),
+        "worker-key",
+    )
+    .await;
+    let agent_uuid = Uuid::parse_str(&agent_id.to_string()).expect("uuid");
+
+    // D alias: POST agent-hires creates an agent like POST agents.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::POST,
+            &format!("/api/companies/{}/agent-hires", company.id),
+            Some(serde_json::json!({ "name": "AliasHire", "role": "engineer" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // E: board PATCH cannot set pending_approval.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/agents/{agent_id}"),
+            Some(serde_json::json!({ "status": "pending_approval" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // D: PATCH agent budgets is board-only and validates >= 0.
+    let (status, body) = send(
+        router.clone(),
+        agent_request(
+            Method::PATCH,
+            &format!("/api/agents/{agent_id}/budgets"),
+            "worker-key",
+            Some(serde_json::json!({ "monthlyCents": 500 })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/agents/{agent_id}/budgets"),
+            Some(serde_json::json!({ "monthlyCents": -5 })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/agents/{agent_id}/budgets"),
+            Some(serde_json::json!({ "monthlyCents": 500 })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["budgetMonthlyCents"], 500);
+
+    // C: approving a budget override resumes the requesting agent.
+    store
+        .update_agent(
+            agent_uuid,
+            paperclip_db::AgentUpdate {
+                status: Some(AgentStatus::Paused),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pause agent");
+    let (status, approval) = send(
+        router.clone(),
+        board_request(
+            Method::POST,
+            &format!("/api/companies/{}/approvals", company.id),
+            Some(serde_json::json!({
+                "type": "budget_override_required",
+                "requestedByAgentId": agent_id.to_string(),
+                "payload": {},
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{approval}");
+    let approval_id = approval["id"].as_str().expect("approval id");
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::POST,
+            &format!("/api/approvals/{approval_id}/approve"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let resumed = store.get_agent(agent_uuid).await.expect("agent");
+    assert_eq!(resumed.status, AgentStatus::Idle);
+
+    // D alias: POST archive archives the company (board).
+    let (status, body) = send(
+        router,
+        board_request(
+            Method::POST,
+            &format!("/api/companies/{}/archive", company.id),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "archived");
 }

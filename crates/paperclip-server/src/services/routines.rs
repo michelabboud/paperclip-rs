@@ -245,6 +245,21 @@ pub fn next_fire_after(cron5: &str, after: OffsetDateTime) -> Option<OffsetDateT
     None
 }
 
+/// Validate a 5-field cron expression for trigger creation: it must
+/// translate via [`crate::services::cron::translate`] and have a
+/// next fire time inside the [`next_fire_after`] horizon.
+pub fn validate_cron(expr: &str) -> Result<(), RoutineError> {
+    crate::services::cron::translate(expr).map_err(|e| {
+        RoutineError::InvalidRoutine(format!("invalid cron expression {expr:?}: {e}"))
+    })?;
+    if next_fire_after(expr, now()).is_none() {
+        return Err(RoutineError::InvalidRoutine(format!(
+            "cron expression {expr:?} has no fire time within the search horizon"
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------
 // Firing
 // ---------------------------------------------------------------------
@@ -342,11 +357,26 @@ pub async fn fire_routine(
     Ok((issue.id, run_id))
 }
 
-/// Advance every due schedule trigger once: fire its routine, then
-/// store the next fire time after now and an `ok` / `error: ...`
-/// result. Returns how many routines fired successfully. A routine
-/// that fails to fire is logged and still advances its trigger, so
-/// one bad routine cannot wedge the schedule.
+/// Advance every due schedule trigger once and fire its routine.
+/// Returns how many routines fired successfully.
+///
+/// Delivery is **at-most-once**: the trigger is advanced first via a
+/// compare-and-swap on its current `next_run_at` (result `firing`,
+/// or a terminal `skipped_inactive` / `invalid_cron_disabled`), and
+/// only the tick that wins the CAS fires the routine. A crash or
+/// fire error after the CAS loses that one fire rather than risking
+/// a duplicate; a fire error overwrites the result with
+/// `error: ...` but keeps the advanced next time, so one bad routine
+/// cannot wedge the schedule.
+///
+/// - Non-`active` routines are not fired; their trigger still
+///   advances, recorded as `skipped_inactive`.
+/// - A cron expression with no next fire time disables its trigger
+///   and is recorded as `invalid_cron_disabled` with no next time,
+///   so a trigger is never left with a NULL `next_run_at` and an
+///   `ok` result.
+/// - If the CAS loses (another tick advanced the trigger first),
+///   this tick does not fire.
 pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
     let current = now();
     let due = store.due_schedule_triggers(&fmt_utc(current)).await?;
@@ -368,29 +398,28 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
             );
             continue;
         };
-        let next = trigger
+        let Some(expected_next_run_at) = trigger
+            .get("nextRunAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            tracing::error!(
+                trigger_id = %trigger_id,
+                routine_id = %routine_id,
+                "due trigger without nextRunAt skipped"
+            );
+            continue;
+        };
+        let cron_expression = trigger
             .get("cronExpression")
             .and_then(Value::as_str)
+            .map(str::to_owned);
+        let next = cron_expression
+            .as_deref()
             .and_then(|expr| next_fire_after(expr, current));
 
-        let result = match store.get_routine(routine_id).await {
-            Ok(routine) => {
-                match fire_routine(store, &routine, Some(trigger_id), "schedule").await {
-                    Ok(_) => {
-                        fired += 1;
-                        "ok".to_owned()
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            routine_id = %routine_id,
-                            trigger_id = %trigger_id,
-                            error = %e,
-                            "routine fire failed"
-                        );
-                        format!("error: {e}")
-                    }
-                }
-            }
+        let (routine, load_error) = match store.get_routine(routine_id).await {
+            Ok(routine) => (Some(routine), None),
             Err(e) => {
                 tracing::error!(
                     routine_id = %routine_id,
@@ -398,16 +427,112 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
                     error = %e,
                     "routine load failed"
                 );
-                format!("error: {e}")
+                (None, Some(format!("error: {e}")))
             }
         };
+        let is_active = routine
+            .as_ref()
+            .is_some_and(|routine| routine.get("status").and_then(Value::as_str) == Some("active"));
+        let inactive = routine.is_some() && !is_active;
+        let invalid_cron = next.is_none() && routine.is_some() && is_active;
+        let initial_result = if inactive {
+            "skipped_inactive"
+        } else if invalid_cron {
+            "invalid_cron_disabled"
+        } else {
+            "firing"
+        };
 
-        if let Err(e) = store.mark_trigger_fired(trigger_id, next, &result).await {
+        // Advance-first CAS: only the winning tick may fire.
+        let advanced = match store
+            .mark_trigger_fired_cas(trigger_id, &expected_next_run_at, next, initial_result)
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!(
+                    trigger_id = %trigger_id,
+                    routine_id = %routine_id,
+                    "trigger advanced concurrently, skipping fire"
+                );
+                false
+            }
+            Err(e) => {
+                tracing::error!(
+                    trigger_id = %trigger_id,
+                    routine_id = %routine_id,
+                    error = %e,
+                    "failed to advance routine trigger"
+                );
+                false
+            }
+        };
+        if !advanced {
+            continue;
+        }
+
+        if inactive {
+            continue;
+        }
+
+        if invalid_cron {
             tracing::error!(
                 trigger_id = %trigger_id,
-                error = %e,
-                "failed to advance routine trigger"
+                routine_id = %routine_id,
+                cron_expression = ?cron_expression,
+                "invalid cron expression; disabling trigger"
             );
+            if let Err(e) = store.set_trigger_enabled(trigger_id, false).await {
+                tracing::error!(
+                    trigger_id = %trigger_id,
+                    error = %e,
+                    "failed to disable trigger with invalid cron"
+                );
+            }
+            continue;
+        }
+
+        if let Some(result) = load_error {
+            if let Err(e) = store.mark_trigger_fired(trigger_id, next, &result).await {
+                tracing::error!(
+                    trigger_id = %trigger_id,
+                    error = %e,
+                    "failed to record routine trigger load error"
+                );
+            }
+            continue;
+        }
+
+        let Some(routine) = routine else {
+            continue;
+        };
+        match fire_routine(store, &routine, Some(trigger_id), "schedule").await {
+            Ok(_) => {
+                fired += 1;
+                if let Err(e) = store.mark_trigger_fired(trigger_id, next, "ok").await {
+                    tracing::error!(
+                        trigger_id = %trigger_id,
+                        error = %e,
+                        "failed to record routine trigger result"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    routine_id = %routine_id,
+                    trigger_id = %trigger_id,
+                    error = %e,
+                    "routine fire failed"
+                );
+                let result = format!("error: {e}");
+                if let Err(e) = store.mark_trigger_fired(trigger_id, next, &result).await {
+                    tracing::error!(
+                        trigger_id = %trigger_id,
+                        error = %e,
+                        "failed to record routine trigger error"
+                    );
+                }
+            }
         }
     }
     Ok(fired)
@@ -632,5 +757,163 @@ mod tests {
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert_eq!(runs[0]["status"], "failed");
         assert!(runs[0]["linkedIssueId"].is_null());
+    }
+
+    #[test]
+    fn validate_cron_accepts_and_rejects() {
+        assert!(validate_cron("0 9 * * *").is_ok());
+        assert!(validate_cron("*/15 * * * 1-5").is_ok());
+        for expr in ["61 * * * *", "0 9 * *", "0 9 * JAN *", "0 9 31 2 *"] {
+            assert!(
+                matches!(validate_cron(expr), Err(RoutineError::InvalidRoutine(_))),
+                "{expr:?} must be rejected"
+            );
+        }
+    }
+
+    async fn due_trigger(
+        store: &Store,
+        company_id: Uuid,
+        routine: &Value,
+        cron: Option<&str>,
+        public_id: Option<&str>,
+    ) -> Uuid {
+        let past = now() - time::Duration::hours(1);
+        store
+            .create_routine_trigger(
+                company_id,
+                routine_id(routine),
+                "schedule",
+                cron,
+                None,
+                Some(past),
+                public_id,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tick_skips_inactive_routine_and_advances_trigger() {
+        let (store, company_id, agent_id) = seeded().await;
+        let routine = store
+            .create_routine(
+                company_id,
+                "Paused routine",
+                None,
+                None,
+                Some(agent_id),
+                IssuePriority::Medium,
+            )
+            .await
+            .unwrap();
+        let _ = due_trigger(&store, company_id, &routine, Some("0 9 * * *"), None).await;
+        store
+            .set_routine_status(routine_id(&routine), "paused")
+            .await
+            .unwrap();
+
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        assert!(
+            store
+                .list_routine_runs(routine_id(&routine))
+                .await
+                .unwrap()
+                .is_empty(),
+            "inactive routine must not fire"
+        );
+        assert!(
+            store
+                .due_schedule_triggers(&fmt_utc(now()))
+                .await
+                .unwrap()
+                .is_empty(),
+            "trigger must still advance past now"
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_disables_trigger_with_invalid_cron() {
+        let (store, company_id, agent_id) = seeded().await;
+        let routine = store
+            .create_routine(
+                company_id,
+                "Broken cron",
+                None,
+                None,
+                Some(agent_id),
+                IssuePriority::Medium,
+            )
+            .await
+            .unwrap();
+        let _ = due_trigger(
+            &store,
+            company_id,
+            &routine,
+            Some("61 * * * *"),
+            Some("invalid-cron-trigger"),
+        )
+        .await;
+
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        assert!(
+            store
+                .list_routine_runs(routine_id(&routine))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let trigger = store
+            .trigger_by_public_id("invalid-cron-trigger")
+            .await
+            .unwrap();
+        assert_eq!(trigger["enabled"], false, "{trigger:?}");
+        assert!(
+            store
+                .due_schedule_triggers(&fmt_utc(now()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_fire_error_still_advances_trigger_once() {
+        let (store, company_id, _) = seeded().await;
+        let routine = store
+            .create_routine(
+                company_id,
+                "Unassigned due",
+                None,
+                None,
+                None,
+                IssuePriority::Low,
+            )
+            .await
+            .unwrap();
+        let _ = due_trigger(&store, company_id, &routine, Some("0 9 * * *"), None).await;
+
+        // No assignee: the fire fails, the trigger still advances.
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        let runs = store.list_routine_runs(routine_id(&routine)).await.unwrap();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0]["status"], "failed");
+        assert!(
+            store
+                .due_schedule_triggers(&fmt_utc(now()))
+                .await
+                .unwrap()
+                .is_empty(),
+            "a failed fire must not be retried on the next tick"
+        );
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        assert_eq!(
+            store
+                .list_routine_runs(routine_id(&routine))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

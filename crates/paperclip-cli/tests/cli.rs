@@ -88,6 +88,12 @@ fn onboard_yes_writes_config_env_and_secret_key() {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "master.key must be mode 0600, got {mode:o}");
+        let env_mode = std::fs::metadata(instance.join(".env"))
+            .expect(".env metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(env_mode, 0o600, ".env must be mode 0600, got {env_mode:o}");
     }
     let _ = std::fs::remove_dir_all(&home);
 }

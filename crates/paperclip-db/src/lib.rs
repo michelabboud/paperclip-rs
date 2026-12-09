@@ -209,6 +209,89 @@ impl Store {
     pub fn pool(&self) -> &AnyPool {
         &self.pool
     }
+
+    /// Same-company guard for an optional FK reference: when present, the
+    /// referenced row must exist and belong to `company_id`. A missing or
+    /// cross-company reference is a Conflict (never a raw FK Database
+    /// error leaking SQL to the API layer).
+    async fn validate_same_company_ref(
+        &self,
+        table: &str,
+        label: &str,
+        id: Option<Uuid>,
+        company_id: Uuid,
+    ) -> StoreResult<()> {
+        let Some(id) = id else { return Ok(()) };
+        // Literal SQL per table (table is an internal constant at every
+        // call site, never user input); sqlx rejects dynamic SQL strings.
+        let row = match table {
+            "projects" => {
+                sqlx::query("SELECT company_id FROM projects WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "goals" => {
+                sqlx::query("SELECT company_id FROM goals WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "issues" => {
+                sqlx::query("SELECT company_id FROM issues WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "agents" => {
+                sqlx::query("SELECT company_id FROM agents WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "heartbeat_runs" => {
+                sqlx::query("SELECT company_id FROM heartbeat_runs WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            other => {
+                return Err(StoreError::InvalidData(
+                    "table".to_owned(),
+                    other.to_owned(),
+                ));
+            }
+        };
+        let conflict = || {
+            StoreError::Conflict(format!(
+                "referenced {label} {id} belongs to another company or does not exist"
+            ))
+        };
+        let Some(row) = row else {
+            return Err(conflict());
+        };
+        let owner = parse_uuid("company_id", &text(&row, "company_id")?)?;
+        if owner != company_id {
+            Err(conflict())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Map a constraint violation on insert to Conflict; anything else stays
+/// a Database error for operator logs.
+fn constraint_conflict(e: sqlx::Error, message: String) -> StoreError {
+    match e {
+        sqlx::Error::Database(ref d)
+            if d.is_unique_violation()
+                || d.is_foreign_key_violation()
+                || d.is_check_violation() =>
+        {
+            StoreError::Conflict(message)
+        }
+        other => StoreError::Database(other),
+    }
 }
 
 /// Fields for a new issue. The identifier is allocated from the company
@@ -477,6 +560,10 @@ impl Store {
         parent_id: Option<Uuid>,
         owner_agent_id: Option<Uuid>,
     ) -> StoreResult<Goal> {
+        self.validate_same_company_ref("goals", "parent goal", parent_id, company_id)
+            .await?;
+        self.validate_same_company_ref("agents", "agent", owner_agent_id, company_id)
+            .await?;
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
@@ -491,7 +578,14 @@ impl Store {
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "referenced parent goal or agent belongs to another company or does not exist"
+                    .to_owned(),
+            )
+        })?;
         self.get_goal(id).await
     }
 
@@ -519,6 +613,10 @@ impl Store {
         name: &str,
         lead_agent_id: Option<Uuid>,
     ) -> StoreResult<Project> {
+        self.validate_same_company_ref("goals", "goal", goal_id, company_id)
+            .await?;
+        self.validate_same_company_ref("agents", "agent", lead_agent_id, company_id)
+            .await?;
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
@@ -532,7 +630,13 @@ impl Store {
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "referenced goal or agent belongs to another company or does not exist".to_owned(),
+            )
+        })?;
         self.get_project(id).await
     }
 
@@ -563,6 +667,14 @@ impl Store {
             ));
         }
         let company = self.get_company(company_id).await?;
+        self.validate_same_company_ref("projects", "project", new.project_id, company_id)
+            .await?;
+        self.validate_same_company_ref("goals", "goal", new.goal_id, company_id)
+            .await?;
+        self.validate_same_company_ref("issues", "parent issue", new.parent_id, company_id)
+            .await?;
+        self.validate_same_company_ref("agents", "agent", new.assignee_agent_id, company_id)
+            .await?;
         // Allocate + insert with one retry: a concurrent allocator can
         // take the same number first; the identifier unique is the arbiter.
         for _attempt in 0..3 {
@@ -595,6 +707,14 @@ impl Store {
             {
                 Ok(_) => return self.get_issue(id).await,
                 Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => continue,
+                Err(sqlx::Error::Database(ref d))
+                    if d.is_foreign_key_violation() || d.is_check_violation() =>
+                {
+                    return Err(StoreError::Conflict(
+                        "referenced project, goal, parent issue or agent belongs to another company or does not exist"
+                            .to_owned(),
+                    ));
+                }
                 Err(e) => return Err(StoreError::Database(e)),
             }
         }
@@ -666,6 +786,7 @@ impl Store {
         let run = self.get_run(run_id).await?;
         if run.company_id != issue.company_id
             || run.agent_id != agent_id
+            || run.issue_id != Some(issue_id)
             || !matches!(
                 run.status,
                 HeartbeatRunStatus::Queued
@@ -674,7 +795,7 @@ impl Store {
             )
         {
             return Err(StoreError::Conflict(format!(
-                "run {run_id} is not a live run for agent {agent_id} in company {}",
+                "run {run_id} is not a live run for agent {agent_id} and issue {issue_id} in company {}",
                 issue.company_id
             )));
         }
@@ -704,7 +825,7 @@ impl Store {
     }
 
     pub async fn release_issue(&self, issue_id: Uuid, run_id: Uuid) -> StoreResult<()> {
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
              execution_locked_at = NULL, updated_at = ? \
              WHERE id = ? AND (checkout_run_id = ? OR execution_run_id = ?)",
@@ -713,6 +834,26 @@ impl Store {
         .bind(issue_id.to_string())
         .bind(run_id.to_string())
         .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} not locked by this run {run_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Board override: clear the checkout/execution locks regardless of
+    /// holder. NotFound when the issue does not exist.
+    pub async fn force_release_issue(&self, issue_id: Uuid) -> StoreResult<()> {
+        self.get_issue(issue_id).await?;
+        sqlx::query(
+            "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
+             execution_locked_at = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(fmt_time(now()))
+        .bind(issue_id.to_string())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -940,19 +1081,65 @@ impl Store {
         requested_by_actor_type: Option<&str>,
         requested_by_actor_id: Option<&str>,
     ) -> StoreResult<HeartbeatRun> {
-        if let Some(key) = idempotency_key {
-            let existing = sqlx::query(
-                "SELECT run_id FROM agent_wakeup_requests WHERE company_id = ? AND idempotency_key = ? AND status IN ('queued', 'claimed') ORDER BY requested_at DESC LIMIT 1",
-            )
-            .bind(company_id.to_string())
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await?;
-            if let Some(row) = existing
-                && let Some(run_id) = opt_uuid(&row, "run_id")?
-            {
-                return self.get_run(run_id).await;
-            }
+        self.enqueue_wakeup_inner(
+            company_id,
+            agent_id,
+            issue_id,
+            source,
+            trigger_detail,
+            payload,
+            idempotency_key,
+            requested_by_actor_type,
+            requested_by_actor_id,
+            "queued",
+        )
+        .await
+    }
+
+    /// Latest wakeup run for (company, idempotency_key), any status:
+    /// replay is by key alone, so a settled run replays as itself.
+    async fn wakeup_run_by_key(
+        &self,
+        company_id: Uuid,
+        key: &str,
+    ) -> StoreResult<Option<HeartbeatRun>> {
+        let existing = sqlx::query(
+            "SELECT run_id FROM agent_wakeup_requests WHERE company_id = ? AND idempotency_key = ? ORDER BY requested_at DESC, id DESC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match existing {
+            Some(row) => match opt_uuid(&row, "run_id")? {
+                Some(run_id) => Ok(Some(self.get_run(run_id).await?)),
+                None => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// Shared wakeup+run insert path. `initial_run_status` is `queued`
+    /// for a dispatchable run, or `scheduled_retry` for a run that must
+    /// not be claimed until its holder flips it (enqueue_and_checkout).
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_wakeup_inner(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        issue_id: Option<Uuid>,
+        source: &str,
+        trigger_detail: Option<&str>,
+        payload: &Value,
+        idempotency_key: Option<&str>,
+        requested_by_actor_type: Option<&str>,
+        requested_by_actor_id: Option<&str>,
+        initial_run_status: &'static str,
+    ) -> StoreResult<HeartbeatRun> {
+        if let Some(key) = idempotency_key
+            && let Some(run) = self.wakeup_run_by_key(company_id, key).await?
+        {
+            return Ok(run);
         }
         if let Some(iid) = issue_id {
             let issue = self.get_issue(iid).await?;
@@ -962,6 +1149,20 @@ impl Store {
                 )));
             }
         }
+        // Per-agent queued-run cap: bounds a runaway enqueue loop before it
+        // can flood the dispatcher. Idempotent replays returned above do
+        // not count against the cap.
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM heartbeat_runs WHERE agent_id = ? AND status = 'queued'",
+        )
+        .bind(agent_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        if queued >= 100 {
+            return Err(StoreError::Conflict(format!(
+                "agent wakeup queue full for agent {agent_id}"
+            )));
+        }
         let wakeup_id = new_id();
         let run_id = new_id();
         let stamp = fmt_time(now());
@@ -970,7 +1171,7 @@ impl Store {
         } else {
             "company"
         };
-        sqlx::query(
+        let wakeup_insert = sqlx::query(
             "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, trigger_detail, payload, status, \
              requested_by_actor_type, requested_by_actor_id, idempotency_key, run_id, requested_at, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
@@ -989,17 +1190,27 @@ impl Store {
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
-        .await
-        .map_err(|e| match e {
-            sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
-                "concurrent enqueue with same idempotency key; retry to replay".to_owned(),
-            ),
-            other => StoreError::Database(other),
-        })?;
+        .await;
+        match wakeup_insert {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => {
+                // Concurrent enqueue with the same key won the insert:
+                // replay its run instead of erroring.
+                if let Some(key) = idempotency_key
+                    && let Some(run) = self.wakeup_run_by_key(company_id, key).await?
+                {
+                    return Ok(run);
+                }
+                return Err(StoreError::Conflict(
+                    "concurrent enqueue with same idempotency key; retry to replay".to_owned(),
+                ));
+            }
+            Err(e) => return Err(StoreError::Database(e)),
+        }
         sqlx::query(
             "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, invocation_source, \
              trigger_detail, status, wakeup_request_id, context_snapshot, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(run_id.to_string())
         .bind(company_id.to_string())
@@ -1008,6 +1219,7 @@ impl Store {
         .bind(issue_id.map(|u| u.to_string()))
         .bind(source)
         .bind(trigger_detail)
+        .bind(initial_run_status)
         .bind(wakeup_id.to_string())
         .bind(payload.to_string())
         .bind(&stamp)
@@ -1015,6 +1227,125 @@ impl Store {
         .execute(&self.pool)
         .await?;
         self.get_run(run_id).await
+    }
+
+    /// Enqueue a run bound to `issue_id`, check the issue out for it, and
+    /// flip it live — one call for the dispatch hot path. The run starts
+    /// `scheduled_retry` (not dispatchable, so no other worker can claim
+    /// it before the checkout), then checkout locks the issue, then a
+    /// CAS flips `scheduled_retry → running`. On checkout failure the
+    /// run is settled Cancelled and the checkout error is returned, so
+    /// no live-but-unlocked run leaks. An idempotent replay of a call
+    /// that already holds the checkout returns the held (run, issue).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_and_checkout(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        issue_id: Uuid,
+        source: &str,
+        trigger_detail: Option<&str>,
+        payload: &Value,
+        idempotency_key: Option<&str>,
+        requested_by_actor_type: Option<&str>,
+        requested_by_actor_id: Option<&str>,
+    ) -> StoreResult<(HeartbeatRun, Issue)> {
+        let run = self
+            .enqueue_wakeup_inner(
+                company_id,
+                agent_id,
+                Some(issue_id),
+                source,
+                trigger_detail,
+                payload,
+                idempotency_key,
+                requested_by_actor_type,
+                requested_by_actor_id,
+                "scheduled_retry",
+            )
+            .await?;
+        // Idempotent retry: this run already holds the checkout.
+        let current = self.get_issue(issue_id).await?;
+        if current.checkout_run_id == Some(run.id) && current.execution_run_id == Some(run.id) {
+            self.flip_run_to_running(run.id).await?;
+            return Ok((self.get_run(run.id).await?, current));
+        }
+        match self.checkout_issue(issue_id, agent_id, run.id).await {
+            Ok(issue) => {
+                self.flip_run_to_running(run.id).await?;
+                Ok((self.get_run(run.id).await?, issue))
+            }
+            Err(e) => {
+                // Settle the never-started run so it cannot linger as a
+                // live scheduled_retry; the checkout error is the result.
+                let _ = self
+                    .settle_run(
+                        run.id,
+                        HeartbeatRunStatus::Cancelled,
+                        None,
+                        None,
+                        Some("cancelled because issue checkout failed"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    /// CAS `scheduled_retry → running` (started_at = now) for a run this
+    /// caller just checked an issue out for. A replayed pre-existing
+    /// queued run flips from `queued`; an already-running run is left
+    /// as-is. Anything else is a Conflict.
+    async fn flip_run_to_running(&self, run_id: Uuid) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let flipped = sqlx::query(
+            "UPDATE heartbeat_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = 'scheduled_retry'",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if flipped.rows_affected() == 1 {
+            sqlx::query(
+                "UPDATE agent_wakeup_requests SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE run_id = ? AND status = 'queued'",
+            )
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(run_id.to_string())
+            .execute(&self.pool)
+            .await?;
+            return Ok(());
+        }
+        let cur = self.get_run(run_id).await?;
+        match cur.status {
+            HeartbeatRunStatus::Running => Ok(()),
+            HeartbeatRunStatus::Queued => {
+                let flipped = sqlx::query(
+                    "UPDATE heartbeat_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+                )
+                .bind(&stamp)
+                .bind(&stamp)
+                .bind(run_id.to_string())
+                .execute(&self.pool)
+                .await?;
+                if flipped.rows_affected() == 1 {
+                    Ok(())
+                } else {
+                    Err(StoreError::Conflict(format!(
+                        "run {run_id} could not be flipped to running"
+                    )))
+                }
+            }
+            other => Err(StoreError::Conflict(format!(
+                "run {run_id} in status {other} cannot be flipped to running"
+            ))),
+        }
     }
 
     pub async fn get_run(&self, id: Uuid) -> StoreResult<HeartbeatRun> {
@@ -1148,8 +1479,50 @@ impl Store {
         self.get_run(run_id).await
     }
 
+    /// Reap runs stuck in `running` since before the cutoff — the
+    /// server-restart orphan case, where no live process will ever settle
+    /// them. Each is settled as Failed; a run settled concurrently since
+    /// the scan (Conflict from `settle_run`) is skipped, not an error.
+    /// Returns how many runs were reaped.
+    pub async fn reap_stuck_runs(&self, older_than_seconds: i64) -> StoreResult<u64> {
+        let cutoff = fmt_time(now() - time::Duration::seconds(older_than_seconds));
+        let rows = sqlx::query(
+            "SELECT id FROM heartbeat_runs WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ? ORDER BY started_at, id",
+        )
+        .bind(&cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut reaped: u64 = 0;
+        for row in &rows {
+            let run_id = parse_uuid("id", &text(row, "id")?)?;
+            match self
+                .settle_run(
+                    run_id,
+                    HeartbeatRunStatus::Failed,
+                    None,
+                    None,
+                    Some("orphaned: server restarted during run"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => reaped += 1,
+                Err(StoreError::Conflict(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(reaped)
+    }
+
     /// Append a run event; seq is per-run monotonic via MAX(seq)+1 inside
     /// the caller's serialized settle path (Phase-1 runs settle serially).
+    /// Message is truncated to 8192 chars and payload to 65536 chars.
+    /// Events past seq 10000 are dropped (seq still advances and is
+    /// returned) so a chatty run cannot grow the events table unbounded.
     pub async fn append_run_event(
         &self,
         run_id: Uuid,
@@ -1169,6 +1542,12 @@ impl Store {
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {run_id}")))?;
         let seq = int(&seq_row, "next_event_seq")? - 1;
+        if seq > 10_000 {
+            // Past the per-run event cap: drop the row, return the seq.
+            return Ok(seq);
+        }
+        let message = message.map(|m| m.chars().take(8192).collect::<String>());
+        let payload = payload.map(|v| v.to_string().chars().take(65536).collect::<String>());
         sqlx::query(
             "INSERT INTO heartbeat_run_events (id, company_id, run_id, agent_id, seq, event_type, stream, level, message, payload, created_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1182,7 +1561,7 @@ impl Store {
         .bind(stream)
         .bind(level)
         .bind(message)
-        .bind(payload.map(|v| v.to_string()))
+        .bind(payload)
         .bind(fmt_time(now()))
         .execute(&self.pool)
         .await?;
@@ -1228,6 +1607,19 @@ impl Store {
                 return parse_uuid("id", &text(&row, "id")?);
             }
         }
+        self.validate_same_company_ref("agents", "agent", event.agent_id, event.company_id)
+            .await?;
+        self.validate_same_company_ref("issues", "issue", event.issue_id, event.company_id)
+            .await?;
+        self.validate_same_company_ref("projects", "project", event.project_id, event.company_id)
+            .await?;
+        self.validate_same_company_ref(
+            "heartbeat_runs",
+            "heartbeat run",
+            event.heartbeat_run_id,
+            event.company_id,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO cost_events (id, company_id, agent_id, issue_id, project_id, heartbeat_run_id, \
              idempotency_key, provider, cost_status, model, amount_sub_cents, occurred_at, created_at) \
@@ -1252,7 +1644,11 @@ impl Store {
             sqlx::Error::Database(ref d) if d.is_unique_violation() => {
                 StoreError::Conflict("concurrent cost insert with same idempotency key".to_owned())
             }
-            other => StoreError::Database(other),
+            other => constraint_conflict(
+                other,
+                "referenced agent, issue, project or heartbeat run belongs to another company or does not exist"
+                    .to_owned(),
+            ),
         })?;
         Ok(event.id)
     }
@@ -1577,6 +1973,41 @@ impl Store {
         Ok(())
     }
 
+    /// CAS form of `mark_trigger_fired`: only fires when the trigger's
+    /// current `next_run_at` still equals `expected_next_run_at_text`
+    /// (another worker has not already claimed this slot). Returns
+    /// whether the update landed.
+    pub async fn mark_trigger_fired_cas(
+        &self,
+        trigger_id: Uuid,
+        expected_next_run_at_text: &str,
+        next_run_at: Option<OffsetDateTime>,
+        result: &str,
+    ) -> StoreResult<bool> {
+        let result_row = sqlx::query(
+            "UPDATE routine_triggers SET last_fired_at = ?, next_run_at = ?, last_result = ?, updated_at = ? WHERE id = ? AND next_run_at = ?",
+        )
+        .bind(fmt_time(now()))
+        .bind(next_run_at.map(fmt_time))
+        .bind(result)
+        .bind(fmt_time(now()))
+        .bind(trigger_id.to_string())
+        .bind(expected_next_run_at_text)
+        .execute(&self.pool)
+        .await?;
+        Ok(result_row.rows_affected() == 1)
+    }
+
+    pub async fn set_trigger_enabled(&self, trigger_id: Uuid, enabled: bool) -> StoreResult<()> {
+        sqlx::query("UPDATE routine_triggers SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(enabled as i64)
+            .bind(fmt_time(now()))
+            .bind(trigger_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn trigger_by_public_id(&self, public_id: &str) -> StoreResult<Value> {
         let row = sqlx::query("SELECT * FROM routine_triggers WHERE public_id = ?")
             .bind(public_id)
@@ -1852,6 +2283,15 @@ impl Store {
     }
 
     pub async fn update_agent(&self, id: Uuid, upd: AgentUpdate) -> StoreResult<Agent> {
+        // Conflict (not InvalidData): API layers map InvalidData to 500,
+        // while a negative budget is a client error (409).
+        if let Some(budget) = upd.budget_monthly_cents
+            && budget < 0
+        {
+            return Err(StoreError::Conflict(
+                "budget_monthly_cents must not be negative".to_owned(),
+            ));
+        }
         let cur = self.get_agent(id).await?;
         sqlx::query(
             "UPDATE agents SET name = ?, title = ?, role = ?, status = ?, reports_to = ?,              capabilities = ?, adapter_config = ?, runtime_config = ?, budget_monthly_cents = ?, updated_at = ? WHERE id = ?",
@@ -1874,14 +2314,25 @@ impl Store {
 
     /// Terminate is the Phase-1 agent delete (FK-safe soft delete).
     pub async fn terminate_agent(&self, id: Uuid) -> StoreResult<Agent> {
-        self.update_agent(
-            id,
-            AgentUpdate {
-                status: Some(AgentStatus::Terminated),
-                ..Default::default()
-            },
+        let agent = self
+            .update_agent(
+                id,
+                AgentUpdate {
+                    status: Some(AgentStatus::Terminated),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        // Termination revokes every live API key so a terminated agent
+        // cannot authenticate again.
+        sqlx::query(
+            "UPDATE agent_api_keys SET revoked_at = ? WHERE agent_id = ? AND revoked_at IS NULL",
         )
-        .await
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(agent)
     }
 
     pub async fn list_agent_keys(&self, agent_id: Uuid) -> StoreResult<Vec<Value>> {

@@ -24,7 +24,9 @@ struct Global {
     /// API base URL (overrides PAPERCLIP_API_URL and the context profile).
     #[arg(long = "api-base", global = true, value_name = "URL")]
     api_base: Option<String>,
-    /// Bearer API key (overrides PAPERCLIP_API_KEY).
+    /// Bearer API key (overrides PAPERCLIP_API_KEY). Prefer setting the
+    /// PAPERCLIP_API_KEY environment variable instead of passing this flag:
+    /// a flag value is visible in the process list and shell history.
     #[arg(long = "api-key", global = true, value_name = "KEY")]
     api_key: Option<String>,
     /// Heartbeat run id, sent as the `x-paperclip-run-id` header.
@@ -379,6 +381,42 @@ fn cmd_doctor(global: &Global) -> i32 {
     if failed { 1 } else { 0 }
 }
 
+/// True for env names whose values must never be printed (`*_SECRET`/`*_KEY`).
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "SECRET" || upper == "KEY" || upper.ends_with("_SECRET") || upper.ends_with("_KEY")
+}
+
+/// Mask the password in a URL's userinfo, keeping scheme, user, host and path.
+fn redact_database_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_owned();
+    };
+    let (scheme, rest) = url.split_at(scheme_end + 3);
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let Some(at) = authority.rfind('@') else {
+        return url.to_owned();
+    };
+    let (userinfo, host) = authority.split_at(at);
+    let Some(colon) = userinfo.find(':') else {
+        return url.to_owned();
+    };
+    format!("{}{}:***{}{}", scheme, &userinfo[..colon], host, tail)
+}
+
+/// Redact a value for `env` output: DATABASE_URL passwords are masked and
+/// `*_SECRET`/`*_KEY` values are fully redacted.
+fn redact_env_value(name: &str, value: &str) -> String {
+    if name.eq_ignore_ascii_case("DATABASE_URL") {
+        redact_database_url(value)
+    } else if is_secret_env_name(name) {
+        "***".to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
 fn cmd_env(global: &Global) -> anyhow::Result<i32> {
     let instance = config::instance_dir(global.data_dir.as_deref());
     let cfg_path = config::config_path(global.config.as_deref(), &instance);
@@ -419,8 +457,22 @@ fn cmd_env(global: &Global) -> anyhow::Result<i32> {
 
     println!("PORT={port} (source: {port_source})");
     println!("HOST={host} (source: {host_source})");
-    println!("DATABASE_URL={database_url} (source: {db_source})");
+    println!(
+        "DATABASE_URL={} (source: {db_source})",
+        redact_env_value("DATABASE_URL", &database_url)
+    );
     println!("PAPERCLIP_HOME={} (source: {home_source})", home.display());
+    // Surface any *_SECRET/*_KEY variables present in the environment, but
+    // never their values.
+    let mut secret_names: Vec<String> = std::env::vars()
+        .map(|(name, _)| name)
+        .filter(|name| is_secret_env_name(name))
+        .collect();
+    secret_names.sort();
+    secret_names.dedup();
+    for name in secret_names {
+        println!("{name}=*** (source: env)");
+    }
     Ok(0)
 }
 
@@ -737,5 +789,36 @@ async fn main() -> ExitCode {
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_url_password_is_masked_keeping_host_and_db() {
+        assert_eq!(
+            redact_database_url("postgres://user:s3cret@db.example.com:5432/paperclip"),
+            "postgres://user:***@db.example.com:5432/paperclip"
+        );
+        assert_eq!(
+            redact_database_url("postgres://user@db.example.com/paperclip"),
+            "postgres://user@db.example.com/paperclip"
+        );
+        assert_eq!(
+            redact_database_url("sqlite:///tmp/paperclip.db"),
+            "sqlite:///tmp/paperclip.db"
+        );
+    }
+
+    #[test]
+    fn secret_and_key_env_values_are_fully_redacted() {
+        assert_eq!(redact_env_value("APP_SECRET", "s3cret"), "***");
+        assert_eq!(redact_env_value("PAPERCLIP_API_KEY", "s3cret"), "***");
+        assert_eq!(redact_env_value("PORT", "3100"), "3100");
+        assert!(is_secret_env_name("MY_SECRET"));
+        assert!(is_secret_env_name("MY_KEY"));
+        assert!(!is_secret_env_name("PORT"));
     }
 }

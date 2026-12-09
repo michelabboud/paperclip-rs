@@ -151,6 +151,18 @@ where
             return Err(ApiError::forbidden("agent is not active"));
         }
 
+        // Paused / error agents may read but never mutate: a mutating
+        // request is refused here, at extraction, before any handler.
+        if matches!(
+            agent.status,
+            paperclip_domain::AgentStatus::Paused | paperclip_domain::AgentStatus::Error
+        ) && !matches!(
+            parts.method,
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        ) {
+            return Err(ApiError::forbidden("agent is not active"));
+        }
+
         Ok(Self::Agent {
             agent_id,
             company_id,

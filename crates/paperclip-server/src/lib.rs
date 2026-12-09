@@ -15,7 +15,7 @@ pub mod services;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::Request;
+use axum::extract::{FromRequestParts, Request};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -73,30 +73,88 @@ pub fn app(state: AppState) -> Router {
         .route("/api/ready", get(ready).head(ready))
         .route("/api/health", get(health))
         .route("/api/auth/me", get(auth_me))
+        .route("/api/openapi.json", get(openapi_json))
         .merge(routes_core::routes())
         .merge(routes_issues::routes())
-        .merge(routes_routines::routes())
+        .merge(routes_routines::routes());
+    // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
+    // contains index.html exists. Registered before the layers so the
+    // auth middleware also covers the fallback: unknown /api paths get
+    // 401 anonymous / JSON 404 authenticated, never the SPA shell (see
+    // `spa_fallback`). Missing /assets/* returns 404 from ServeDir
+    // rather than the SPA shell.
+    if let Some(dir) = &ui_dir {
+        let index = dir.join("index.html");
+        if index.is_file() {
+            router = router.fallback(spa_fallback);
+        }
+    }
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_auth,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             guard_state,
             host_origin_guard,
         ))
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
-    // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
-    // contains index.html exists. /api routes were merged above and win;
-    // the fallback serves index.html for client-side routes. Missing
-    // /assets/* returns 404 from ServeDir rather than the SPA shell.
+        .with_state(state)
+}
+
+/// True for paths under the API mount (including the bare `/api`).
+fn is_api_path(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
+/// Auth-before-routing middleware: for `/api/*` paths outside the probe
+/// exemptions (liveness/ready/health) and `/api/auth/me` (which refuses
+/// `Actor::None` itself), an unauthenticated request gets 401 before any
+/// handler runs — so an unknown path answers identically to a known one
+/// and no route-existence oracle leaks to anonymous callers. Layered
+/// under the host guard, so a bad host still gets the static 403 first.
+async fn require_auth(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    if !is_api_path(&path)
+        || matches!(
+            path.as_str(),
+            "/api/liveness" | "/api/ready" | "/api/health" | "/api/auth/me"
+        )
     {
-        if let Some(dir) = &ui_dir {
-            let index = dir.join("index.html");
-            if index.is_file() {
-                let serve = tower_http::services::ServeDir::new(dir)
-                    .fallback(tower_http::services::ServeFile::new(&index));
-                router = router.fallback_service(serve);
-            }
-        }
+        return next.run(request).await;
     }
-    router
+    let (mut parts, body) = request.into_parts();
+    match <Actor as FromRequestParts<AppState>>::from_request_parts(&mut parts, &state).await {
+        Ok(Actor::None) => ApiError::unauthorized("authentication required").into_response(),
+        Ok(_) => next.run(Request::from_parts(parts, body)).await,
+        Err(err) => err.into_response(),
+    }
+}
+
+/// SPA fallback: unknown `/api/*` paths get the JSON 404 (never the SPA
+/// shell); everything else is served from the UI directory, falling
+/// back to `index.html` for client-side routes.
+async fn spa_fallback(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request<Body>,
+) -> Response {
+    if is_api_path(request.uri().path()) {
+        return ApiError::not_found("not found").into_response();
+    }
+    let Some(dir) = state.config.ui_dir.clone() else {
+        return ApiError::not_found("not found").into_response();
+    };
+    let index = dir.join("index.html");
+    let mut serve = tower_http::services::ServeDir::new(dir)
+        .fallback(tower_http::services::ServeFile::new(&index));
+    match tower::ServiceExt::oneshot(&mut serve, request).await {
+        Ok(response) => response.into_response(),
+        Err(_) => ApiError::internal("static file error").into_response(),
+    }
 }
 
 /// Host allowlist + same-origin mutation guard.
@@ -206,6 +264,273 @@ async fn health(axum::extract::State(state): axum::extract::State<AppState>) -> 
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "database": if state.store.sqlite { "sqlite" } else { "postgres" },
+    }))
+}
+
+/// Static route catalog for the OpenAPI document: `(path, methods,
+/// summary)` mirroring every route wired in [`app`]. Kept next to the
+/// router so a new route that is not catalogued stands out in review.
+const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
+    ("/api/liveness", &["get", "head"], "Liveness probe"),
+    ("/api/ready", &["get", "head"], "Readiness probe"),
+    ("/api/health", &["get"], "Service health and version"),
+    ("/api/auth/me", &["get"], "Current actor"),
+    ("/api/openapi.json", &["get"], "This OpenAPI document"),
+    (
+        "/api/companies",
+        &["get", "post"],
+        "List and create companies",
+    ),
+    (
+        "/api/companies/{cid}",
+        &["get", "patch", "delete"],
+        "Get, update, or delete a company",
+    ),
+    (
+        "/api/companies/{cid}/agents",
+        &["get", "post"],
+        "List and create agents in a company",
+    ),
+    ("/api/agents/me", &["get"], "Current agent (by API key)"),
+    (
+        "/api/agents/me/inbox-lite",
+        &["get"],
+        "Current agent's lightweight inbox",
+    ),
+    (
+        "/api/agents/{id}",
+        &["get", "patch", "delete"],
+        "Get, update, or delete an agent",
+    ),
+    ("/api/agents/{id}/pause", &["post"], "Pause an agent"),
+    ("/api/agents/{id}/resume", &["post"], "Resume an agent"),
+    (
+        "/api/agents/{id}/clear-error",
+        &["post"],
+        "Clear an agent's error state",
+    ),
+    ("/api/agents/{id}/approve", &["post"], "Approve an agent"),
+    (
+        "/api/agents/{id}/terminate",
+        &["post"],
+        "Terminate an agent",
+    ),
+    (
+        "/api/agents/{id}/wakeup",
+        &["post"],
+        "Enqueue an agent wakeup",
+    ),
+    (
+        "/api/agents/{id}/heartbeat/invoke",
+        &["post"],
+        "Invoke an agent heartbeat",
+    ),
+    (
+        "/api/agents/{id}/keys",
+        &["get", "post"],
+        "List and create agent API keys",
+    ),
+    (
+        "/api/agents/{id}/keys/{key_id}",
+        &["delete"],
+        "Revoke an agent API key",
+    ),
+    (
+        "/api/companies/{cid}/agent-hires",
+        &["post"],
+        "Hire an agent into a company",
+    ),
+    (
+        "/api/companies/{cid}/archive",
+        &["post"],
+        "Archive a company",
+    ),
+    (
+        "/api/agents/{id}/budgets",
+        &["patch"],
+        "Update an agent's budget",
+    ),
+    (
+        "/api/companies/{cid}/goals",
+        &["get", "post"],
+        "List and create goals in a company",
+    ),
+    (
+        "/api/goals/{id}",
+        &["get", "patch", "delete"],
+        "Get, update, or delete a goal",
+    ),
+    (
+        "/api/companies/{cid}/projects",
+        &["get", "post"],
+        "List and create projects in a company",
+    ),
+    (
+        "/api/projects/{id}",
+        &["get", "patch", "delete"],
+        "Get, update, or delete a project",
+    ),
+    (
+        "/api/companies/{cid}/approvals",
+        &["get", "post"],
+        "List and create approvals in a company",
+    ),
+    ("/api/approvals/{id}", &["get"], "Get an approval"),
+    (
+        "/api/approvals/{id}/approve",
+        &["post"],
+        "Approve an approval",
+    ),
+    (
+        "/api/approvals/{id}/reject",
+        &["post"],
+        "Reject an approval",
+    ),
+    (
+        "/api/approvals/{id}/request-revision",
+        &["post"],
+        "Request revision of an approval",
+    ),
+    (
+        "/api/approvals/{id}/cancel",
+        &["post"],
+        "Cancel an approval",
+    ),
+    (
+        "/api/approvals/{id}/resubmit",
+        &["post"],
+        "Resubmit an approval",
+    ),
+    (
+        "/api/companies/{cid}/heartbeat-runs",
+        &["get"],
+        "List heartbeat runs in a company",
+    ),
+    (
+        "/api/heartbeat-runs/{run_id}",
+        &["get"],
+        "Get a heartbeat run",
+    ),
+    (
+        "/api/heartbeat-runs/{run_id}/events",
+        &["get"],
+        "List a heartbeat run's events",
+    ),
+    (
+        "/api/heartbeat-runs/{run_id}/cancel",
+        &["post"],
+        "Cancel a heartbeat run",
+    ),
+    (
+        "/api/companies/{cid}/issues",
+        &["get", "post"],
+        "List and create issues in a company",
+    ),
+    (
+        "/api/issues/{ref}",
+        &["get", "patch", "delete"],
+        "Get, update, or delete an issue",
+    ),
+    ("/api/issues/{id}/title", &["put"], "Rename an issue"),
+    (
+        "/api/issues/{id}/children",
+        &["post"],
+        "Create a child issue",
+    ),
+    ("/api/issues/{id}/checkout", &["post"], "Check out an issue"),
+    (
+        "/api/issues/{id}/release",
+        &["post"],
+        "Release an issue checkout",
+    ),
+    (
+        "/api/issues/{id}/admin/force-release",
+        &["post"],
+        "Force-release an issue checkout (admin)",
+    ),
+    (
+        "/api/issues/{id}/comments",
+        &["get", "post"],
+        "List and create issue comments",
+    ),
+    (
+        "/api/issues/{id}/comments/{commentId}",
+        &["delete"],
+        "Delete an issue comment",
+    ),
+    (
+        "/api/companies/{cid}/costs/summary",
+        &["get"],
+        "Company cost summary",
+    ),
+    (
+        "/api/companies/{cid}/costs/by-agent",
+        &["get"],
+        "Company costs grouped by agent",
+    ),
+    (
+        "/api/companies/{cid}/budgets",
+        &["patch"],
+        "Update a company's monthly budget",
+    ),
+    (
+        "/api/companies/{cid}/cost-events",
+        &["post"],
+        "Record a cost event",
+    ),
+    (
+        "/api/companies/{cid}/activity",
+        &["get", "post"],
+        "List and record company activity",
+    ),
+    (
+        "/api/companies/{cid}/dashboard",
+        &["get"],
+        "Company dashboard summary",
+    ),
+    (
+        "/api/companies/{cid}/routines",
+        &["get", "post"],
+        "List and create routines in a company",
+    ),
+    (
+        "/api/routines/{id}",
+        &["get", "patch"],
+        "Get or update a routine",
+    ),
+    ("/api/routines/{id}/run", &["post"], "Run a routine now"),
+    (
+        "/api/routines/{id}/triggers",
+        &["post"],
+        "Create a routine trigger",
+    ),
+    ("/api/routines/{id}/runs", &["get"], "List a routine's runs"),
+];
+
+/// `GET /api/openapi.json`: the static OpenAPI 3.1 document generated
+/// from [`ROUTE_CATALOG`]. Not exempt from the auth middleware.
+async fn openapi_json() -> Json<Value> {
+    let mut paths = serde_json::Map::new();
+    for (path, methods, summary) in ROUTE_CATALOG {
+        let mut operations = serde_json::Map::new();
+        for method in *methods {
+            operations.insert(
+                (*method).to_owned(),
+                json!({
+                    "summary": summary,
+                    "responses": { "200": { "description": "OK" } },
+                }),
+            );
+        }
+        paths.insert((*path).to_owned(), Value::Object(operations));
+    }
+    Json(json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Paperclip API",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "paths": paths,
     }))
 }
 

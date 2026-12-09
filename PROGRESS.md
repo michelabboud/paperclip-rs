@@ -8,5 +8,17 @@
   (live-verified), Postgres prod + embedded SQLite dev, React SPA kept,
   process/http adapters first. Vetting report + ADR 0001 written.
 - 2026-12-09 — `paperclip-domain` crate real: upstream status vocabularies,
-  entities, checkout/budget invariants; 7 tests green.
-- Next: independent design review (step 4), then db/adapters/server/cli.
+  entities, checkout/budget invariants.
+- 2026-12-09 — Design review (2 reviewers + schema): blockers fixed
+  (RFC3339 wire format, spent-cents conversion, checkout predicate,
+  CSRF/host/shutdown rulings). See docs/reviews/2026-12-09-design-review.md.
+- 2026-12-09 — Phase 1 built: paperclip-db (24-table portable schema,
+  atomic checkout), paperclip-adapters (process/http), paperclip-server
+  (core /api routes, heartbeat dispatcher, routines ticker, static UI),
+  paperclip-cli (run/onboard/doctor/env + core verbs). 105 workspace
+  tests green, clippy clean, cargo audit 1 allowed warning (transitive
+  chrono via cron crate), live TCP smoke PASS (company→issue PAP-1→wake→
+  succeeded run). Final security+correctness reviews ran; all Highs fixed
+  (see docs/reviews/2026-12-09-phase1-review.md). 130 tests green.
+- Ports: troll claims PORT_SERVER=3100, PORT_UI=10000. Databases: never
+  an existing PG/Redis without owner consent (embedded SQLite default).

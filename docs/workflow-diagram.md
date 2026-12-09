@@ -62,7 +62,7 @@ sequenceDiagram
     S->>DB: settle run (succeeded/failed/timed_out), cost events
     S->>DB: budget check -> pause agent/company at limit
     S->>DB: release checkout, activity_log entry
-    B->>S: poll / WebSocket live events for progress
+    B->>S: poll for progress (WebSocket live events land in Phase 2)
 ```
 
 ## 3. Optimized Rust target (this repo)
@@ -95,7 +95,7 @@ Optimizations versus upstream, deliberately chosen:
 2. Heartbeat execution is `tokio` tasks supervised by the server itself.
    Process adapters stream via pipes; HTTP adapters stream via reqwest.
    No separate runner package boundary is needed for Phase 1/2.
-3. Routines use an in-process ticker (30s scan + `cron` crate parsing)
+3. Routines use an in-process ticker (30s scan; hand-rolled 5-field matcher + translator to the `cron` crate shape)
    instead of upstream's many registered background workers. Workers that
    upstream registers one-by-one (retention sweeps, deliveries) are folded
    into a small set of named loops with one shutdown signal.
@@ -111,7 +111,7 @@ Optimizations versus upstream, deliberately chosen:
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 1 | This migration slice: server + domain + DB + process/http adapters + CLI, core API parity | Running |
-| 2 | Provider CLI adapters by config (claude/codex/gemini/... as `process` profiles), SSE live events, budgets hardening, UI served static | Planned |
+| 2 | Provider CLI adapters by config (claude/codex/gemini/... as `process` profiles), WebSocket live events, budgets hardening, UI served static | Planned |
 | 3 | MCP server (`rmcp`), plugin subprocess protocol, connectors, native runner parity | Planned |
 | 4 | Full UI parity pages, teams/skills catalogs, company import/export | Planned |
 

@@ -11,7 +11,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{get, patch, post, put};
 use paperclip_db::{IssueUpdate, NewIssue};
 use paperclip_domain::{CostEvent, CostStatus, Issue, IssuePriority, IssueStatus, new_id, now};
 use serde::Deserialize;
@@ -44,7 +44,11 @@ pub fn routes() -> axum::Router<AppState> {
         )
         .route(
             "/api/issues/{id}/comments/{commentId}",
-            delete(delete_comment),
+            get(get_comment).delete(delete_comment),
+        )
+        .route(
+            "/api/issues/{id}/admin/force-release",
+            post(force_release_issue),
         )
         .route("/api/companies/{cid}/costs/summary", get(cost_summary))
         .route("/api/companies/{cid}/costs/by-agent", get(costs_by_agent))
@@ -89,6 +93,11 @@ fn parse_priority(value: &Option<String>) -> Result<IssuePriority, ApiError> {
         Some(raw) => IssuePriority::from_str(raw.trim())
             .map_err(|_| validation(format!("invalid priority {raw:?}"))),
     }
+}
+
+/// G: malformed path UUIDs answer 404, never axum's default 400.
+fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
 }
 
 fn board_user_id(actor: &Actor) -> String {
@@ -223,9 +232,10 @@ struct ActivityBody {
 async fn list_issues(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let status = match query.get("status") {
         Some(raw) => Some(
@@ -292,6 +302,20 @@ async fn create_issue_inner(
             ));
         }
     }
+    // H5 (route-level, defense in depth with the store): a board actor
+    // assigning an issue must name a same-company agent.
+    if let Some(target) = assignee_agent_id {
+        match state.store.get_agent(target).await {
+            Ok(assignee) if assignee.company_id == company_id => {}
+            Ok(_) => {
+                return Err(validation("assigneeAgentId belongs to another company"));
+            }
+            Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(validation("assigneeAgentId not found"));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
     state
         .store
         .create_issue(
@@ -314,9 +338,10 @@ async fn create_issue_inner(
 async fn create_issue(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
     Json(body): Json<CreateIssueBody>,
 ) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let issue = create_issue_inner(&state, &actor, cid, None, body).await?;
     issue_response(StatusCode::CREATED, &issue)
@@ -334,9 +359,10 @@ async fn get_issue(
 async fn patch_issue(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
     Json(body): Json<PatchIssueBody>,
 ) -> HandlerResult {
+    let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
     let agent_value = match &body.assignee_agent_id {
         Some(Some(raw)) => Some(
@@ -432,9 +458,10 @@ async fn patch_issue(
 async fn put_issue_title(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
     Json(body): Json<TitleBody>,
 ) -> HandlerResult {
+    let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
     require_assignee_actor(&actor, &issue)?;
     let title = body.title.unwrap_or_default();
@@ -458,19 +485,30 @@ async fn put_issue_title(
 async fn delete_issue(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
 ) -> HandlerResult {
+    let id = path_uuid(&id)?;
+    // Load first: missing/cross-tenant answers 404 (load_issue also
+    // answers 401 for Actor::None), so a same-company agent probing an
+    // id gets the honest board-gate 403 only for issues that exist in
+    // its company — never an existence oracle across tenants.
+    let issue = load_issue(&state, &actor, id).await?;
     actor.require_board()?;
-    state.store.delete_issue(id).await.map_err(ApiError::from)?;
+    state
+        .store
+        .delete_issue(issue.id)
+        .await
+        .map_err(ApiError::from)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn create_child_issue(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
     Json(body): Json<CreateIssueBody>,
 ) -> HandlerResult {
+    let id = path_uuid(&id)?;
     let parent = load_issue(&state, &actor, id).await?;
     let issue = create_issue_inner(&state, &actor, parent.company_id, Some(id), body).await?;
     issue_response(StatusCode::CREATED, &issue)
@@ -481,9 +519,10 @@ async fn create_child_issue(
 async fn checkout_issue(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
     Json(body): Json<CheckoutBody>,
 ) -> HandlerResult {
+    let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
     let body_agent = parse_opt_uuid(&body.agent_id, "agentId")?;
     let agent_id = match &actor {
@@ -505,34 +544,37 @@ async fn checkout_issue(
     let Some(agent_id) = agent_id.or(issue.assignee_agent_id) else {
         return Err(validation("agentId is required to check out an issue"));
     };
+    // F: without an explicit runId, enqueue + checkout atomically in
+    // the store (409 via ApiError::from on Conflict).
+    if body.run_id.is_none() {
+        let (actor_type, actor_id) = match &actor {
+            Actor::Agent { agent_id: aid, .. } => ("agent".to_owned(), aid.to_string()),
+            Actor::Board { .. } => ("board".to_owned(), board_user_id(&actor)),
+            Actor::None => ("board".to_owned(), board_user_id(&actor)),
+        };
+        let (_run, checked_out) = state
+            .store
+            .enqueue_and_checkout(
+                issue.company_id,
+                agent_id,
+                id,
+                "checkout",
+                None,
+                &json!({}),
+                None,
+                Some(&actor_type),
+                Some(&actor_id),
+            )
+            .await
+            .map_err(ApiError::from)?;
+        return issue_response(StatusCode::CREATED, &checked_out);
+    }
     let run_id = match &body.run_id {
         Some(raw) if !raw.trim().is_empty() => {
             Uuid::parse_str(raw.trim()).map_err(|_| validation("runId must be a valid uuid"))?
         }
         Some(_) => return Err(validation("runId must be a valid uuid")),
-        None => {
-            let (actor_type, actor_id) = match &actor {
-                Actor::Agent { agent_id: aid, .. } => ("agent".to_owned(), aid.to_string()),
-                Actor::Board { .. } => ("board".to_owned(), board_user_id(&actor)),
-                Actor::None => ("board".to_owned(), board_user_id(&actor)),
-            };
-            let run = state
-                .store
-                .enqueue_wakeup(
-                    issue.company_id,
-                    agent_id,
-                    Some(id),
-                    "checkout",
-                    None,
-                    &json!({}),
-                    None,
-                    Some(&actor_type),
-                    Some(&actor_id),
-                )
-                .await
-                .map_err(ApiError::from)?;
-            run.id
-        }
+        None => unreachable!("handled above"),
     };
     let checked_out = state
         .store
@@ -545,9 +587,10 @@ async fn checkout_issue(
 async fn release_issue(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
     Json(body): Json<ReleaseBody>,
 ) -> HandlerResult {
+    let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
     if let Actor::Agent { agent_id, .. } = &actor
         && issue.assignee_agent_id != Some(*agent_id)
@@ -575,8 +618,9 @@ async fn release_issue(
 async fn list_comments(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
 ) -> HandlerResult {
+    let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
     let comments = state
         .store
@@ -589,9 +633,10 @@ async fn list_comments(
 async fn create_comment(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
     Json(body): Json<CommentBody>,
 ) -> HandlerResult {
+    let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
     let text = body.body.unwrap_or_default();
     if text.trim().is_empty() {
@@ -629,11 +674,56 @@ async fn create_comment(
     Ok(json_response(StatusCode::CREATED, created))
 }
 
+/// D: fetch one comment by id (issue gates first: 404/401 as usual).
+async fn get_comment(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, comment_id)): Path<(String, String)>,
+) -> HandlerResult {
+    let id = path_uuid(&id)?;
+    let comment_id = path_uuid(&comment_id)?;
+    let issue = load_issue(&state, &actor, id).await?;
+    let comments = state
+        .store
+        .list_comments(issue.id)
+        .await
+        .map_err(ApiError::from)?;
+    let comment = comments
+        .iter()
+        .find(|c| c.get("id").and_then(Value::as_str) == Some(comment_id.to_string().as_str()))
+        .ok_or_else(|| ApiError::not_found(format!("comment {comment_id}")))?;
+    Ok(json_response(StatusCode::OK, comment.clone()))
+}
+
+/// D: board-only checkout override; clears checkout/execution locks.
+async fn force_release_issue(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    let id = path_uuid(&id)?;
+    let issue = load_issue(&state, &actor, id).await?;
+    actor.require_board()?;
+    state
+        .store
+        .force_release_issue(issue.id)
+        .await
+        .map_err(ApiError::from)?;
+    let updated = state
+        .store
+        .get_issue(issue.id)
+        .await
+        .map_err(ApiError::from)?;
+    issue_response(StatusCode::OK, &updated)
+}
+
 async fn delete_comment(
     State(state): State<AppState>,
     actor: Actor,
-    Path((id, comment_id)): Path<(Uuid, Uuid)>,
+    Path((id, comment_id)): Path<(String, String)>,
 ) -> HandlerResult {
+    let id = path_uuid(&id)?;
+    let comment_id = path_uuid(&comment_id)?;
     let issue = load_issue(&state, &actor, id).await?;
     let comments = state
         .store
@@ -670,8 +760,9 @@ async fn delete_comment(
 async fn cost_summary(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
 ) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let summary = state
         .store
@@ -684,8 +775,9 @@ async fn cost_summary(
 async fn costs_by_agent(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
 ) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let summary = state
         .store
@@ -705,9 +797,10 @@ async fn costs_by_agent(
 async fn patch_company_budget(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
     Json(body): Json<BudgetBody>,
 ) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     actor.require_board()?;
     let Some(monthly_cents) = body.monthly_cents else {
@@ -729,23 +822,86 @@ async fn patch_company_budget(
 async fn create_cost_event(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
     Json(body): Json<CostEventBody>,
 ) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
+    // H4: an agent actor may only record costs against itself.
+    let body_agent_id = parse_opt_uuid(&body.agent_id, "agentId")?;
+    let agent_id = match &actor {
+        Actor::Agent { agent_id: own, .. } => {
+            if let Some(forged) = body_agent_id
+                && forged != *own
+            {
+                return Err(ApiError::forbidden(
+                    "agents may only record cost events for themselves",
+                ));
+            }
+            Some(*own)
+        }
+        Actor::Board { .. } => body_agent_id,
+        Actor::None => return Err(ApiError::unauthorized("authentication required")),
+    };
+    // M9: caps. amountCents <= 10_000_000 ($100k); amountSubCents <= 1e14.
+    const MAX_AMOUNT_CENTS: f64 = 10_000_000.0;
+    const MAX_AMOUNT_SUB_CENTS: i64 = 100_000_000_000_000;
     let amount_sub_cents = if let Some(sub) = body.amount_sub_cents {
         if sub < 0 {
             return Err(validation("amount must not be negative"));
+        }
+        if sub > MAX_AMOUNT_SUB_CENTS {
+            return Err(validation("amountSubCents exceeds maximum allowed"));
         }
         sub
     } else if let Some(cents) = body.amount_cents {
         if !cents.is_finite() || cents < 0.0 {
             return Err(validation("amount must not be negative"));
         }
-        (cents * 10_000_000.0).round() as i64
+        if cents > MAX_AMOUNT_CENTS {
+            return Err(validation("amountCents exceeds maximum allowed"));
+        }
+        let scaled = (cents * 10_000_000.0).round();
+        if !scaled.is_finite() || scaled < 0.0 || scaled > MAX_AMOUNT_SUB_CENTS as f64 {
+            return Err(validation("amount exceeds maximum allowed"));
+        }
+        scaled as i64
     } else {
         return Err(validation("amountSubCents or amountCents is required"));
     };
+    let issue_id = parse_opt_uuid(&body.issue_id, "issueId")?;
+    let project_id = parse_opt_uuid(&body.project_id, "projectId")?;
+    // H4: every referenced agent/issue/project must belong to cid.
+    if let Some(target) = agent_id {
+        match state.store.get_agent(target).await {
+            Ok(found) if found.company_id == cid => {}
+            Ok(_) => return Err(validation("agentId belongs to another company")),
+            Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(validation("agentId not found"));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
+    if let Some(target) = issue_id {
+        match state.store.get_issue(target).await {
+            Ok(found) if found.company_id == cid => {}
+            Ok(_) => return Err(validation("issueId belongs to another company")),
+            Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(validation("issueId not found"));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
+    if let Some(target) = project_id {
+        match state.store.get_project(target).await {
+            Ok(found) if found.company_id == cid => {}
+            Ok(_) => return Err(validation("projectId belongs to another company")),
+            Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(validation("projectId not found"));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
     let status = match &body.status {
         Some(raw) if !raw.trim().is_empty() => CostStatus::from_str(raw.trim())
             .map_err(|_| validation(format!("invalid status {raw:?}")))?,
@@ -754,10 +910,10 @@ async fn create_cost_event(
     let event = CostEvent {
         id: new_id(),
         company_id: cid,
-        agent_id: parse_opt_uuid(&body.agent_id, "agentId")?,
-        issue_id: parse_opt_uuid(&body.issue_id, "issueId")?,
+        agent_id,
+        issue_id,
         heartbeat_run_id: None,
-        project_id: parse_opt_uuid(&body.project_id, "projectId")?,
+        project_id,
         idempotency_key: body.idempotency_key.filter(|s| !s.is_empty()),
         status,
         amount_sub_cents,
@@ -782,9 +938,10 @@ async fn create_cost_event(
 async fn list_activity(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let limit: i64 = match query.get("limit") {
         Some(raw) => {
@@ -810,9 +967,10 @@ async fn list_activity(
 async fn create_activity(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
     Json(body): Json<ActivityBody>,
 ) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let action = body.action.unwrap_or_default();
     let entity_type = body.entity_type.unwrap_or_default();
@@ -848,8 +1006,9 @@ async fn create_activity(
 async fn dashboard(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
 ) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let company = state.store.get_company(cid).await.map_err(ApiError::from)?;
     let agents = state.store.list_agents(cid).await.map_err(ApiError::from)?;

@@ -13,16 +13,17 @@
 //! - `ExecResult` carries no usage; usage arrives only as
 //!   [`AdapterEvent::Usage`], so the event pump captures the last one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use paperclip_adapters::{AdapterError, AdapterEvent, ExecCtx, Registry};
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{
-    AgentStatus, ApprovalType, HeartbeatRun, HeartbeatRunStatus, Issue, budget_exceeded,
+    AgentStatus, ApprovalStatus, ApprovalType, CostEvent, CostStatus, HeartbeatRun,
+    HeartbeatRunStatus, Issue, budget_exceeded, new_id, now,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -33,6 +34,58 @@ use uuid::Uuid;
 const DEFAULT_TIMEOUT_SECS: f64 = 300.0;
 /// Bounded event channel between an adapter and the store pump.
 const EVENT_CHANNEL_CAPACITY: usize = 64;
+
+/// Live cancellation tokens by run id: [`run_once`] registers its token
+/// before executing and removes it once execution ends, so a cancel
+/// request ([`signal_cancel`]) reaches exactly the running execution.
+static CANCELLATION_REGISTRY: OnceLock<StdMutex<HashMap<Uuid, CancellationToken>>> =
+    OnceLock::new();
+
+fn cancellation_registry() -> &'static StdMutex<HashMap<Uuid, CancellationToken>> {
+    CANCELLATION_REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn register_cancellation(run_id: Uuid, token: CancellationToken) {
+    cancellation_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(run_id, token);
+}
+
+fn unregister_cancellation(run_id: Uuid) {
+    cancellation_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&run_id);
+}
+
+/// Cancel the in-flight execution of `run_id`, if one is registered.
+/// Returns whether a live token was found (and cancelled).
+pub fn signal_cancel(run_id: &Uuid) -> bool {
+    let token = cancellation_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(run_id)
+        .cloned();
+    match token {
+        Some(token) => {
+            token.cancel();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Human-readable text from a caught panic payload.
+fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
 
 /// Errors returned by the heartbeat service.
 #[derive(Debug)]
@@ -177,10 +230,16 @@ fn config_cwd(config: &Value) -> PathBuf {
 }
 
 /// `adapter_config.env` object, string values only; others are skipped.
+/// Loader-injection keys (`LD_*` / `DYLD_*`) are never folded into the
+/// child environment: a poisoned agent config must not be able to
+/// hijack the dynamic linker of the executed process.
 fn config_env(config: &Value) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if let Some(obj) = config.get("env").and_then(Value::as_object) {
         for (k, v) in obj {
+            if k.starts_with("LD_") || k.starts_with("DYLD_") {
+                continue;
+            }
             if let Some(s) = v.as_str() {
                 out.insert(k.clone(), s.to_owned());
             }
@@ -189,11 +248,95 @@ fn config_env(config: &Value) -> BTreeMap<String, String> {
     out
 }
 
-/// `adapter_config.timeoutSec` (positive number) or the 300s default.
+/// Maximum execute timeout for `adapter_config.timeoutSec` (one hour).
+const MAX_TIMEOUT_SECS: f64 = 3600.0;
+
+/// `adapter_config.timeoutSec` (positive finite number, clamped to one
+/// hour) or the 300s default. Never panics on hostile values.
 fn config_timeout(config: &Value) -> Duration {
     match config.get("timeoutSec").and_then(Value::as_f64) {
-        Some(secs) if secs > 0.0 => Duration::from_secs_f64(secs),
+        Some(secs) if secs.is_finite() && secs > 0.0 => {
+            Duration::try_from_secs_f64(secs.min(MAX_TIMEOUT_SECS))
+                .unwrap_or_else(|_| Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS))
+        }
         _ => Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS),
+    }
+}
+
+/// Cost carried by the last adapter `Usage` payload, in sub-cents
+/// (10^-7-cent units: $1 = 100 cents = 10^9 sub-cents). Accepts an exact
+/// `amountSubCents`, else `costCents` (×10^7), else `costUsd` (×10^9).
+/// Non-positive or non-finite values are not a charge.
+fn usage_cost_sub_cents(usage: &Value) -> i64 {
+    let sub_cents = if let Some(v) = usage.get("amountSubCents").and_then(Value::as_i64) {
+        v
+    } else if let Some(v) = usage
+        .get("amountSubCents")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite())
+    {
+        v.round() as i64
+    } else if let Some(cents) = usage
+        .get("costCents")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite())
+    {
+        (cents * 10_000_000.0).round() as i64
+    } else if let Some(usd) = usage
+        .get("costUsd")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite())
+    {
+        (usd * 1_000_000_000.0).round() as i64
+    } else {
+        0
+    };
+    sub_cents.max(0)
+}
+
+/// Record the cost a run reported on settle: one idempotent cost event
+/// (`run:<run_id>` — a replayed settle cannot double-charge) plus the
+/// agent and company spend rollups the budget gates read.
+async fn record_run_cost(store: &Store, run: &HeartbeatRun, usage: Option<&Value>) {
+    let (Some(usage), amount) = (usage, usage.map(usage_cost_sub_cents).unwrap_or(0)) else {
+        return;
+    };
+    if amount <= 0 {
+        return;
+    }
+    let event = CostEvent {
+        id: new_id(),
+        company_id: run.company_id,
+        agent_id: Some(run.agent_id),
+        issue_id: run.issue_id,
+        heartbeat_run_id: Some(run.id),
+        project_id: None,
+        idempotency_key: Some(format!("run:{}", run.id)),
+        status: CostStatus::Reported,
+        amount_sub_cents: amount,
+        provider: usage
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        model: usage
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        occurred_at: now(),
+        created_at: now(),
+    };
+    if let Err(err) = store.record_cost(&event).await {
+        tracing::error!(run_id = %run.id, error = %err, "failed to record run cost");
+        return;
+    }
+    if let Err(err) = store.add_agent_spend(run.agent_id, amount).await {
+        tracing::error!(run_id = %run.id, error = %err, "failed to add agent spend");
+        return;
+    }
+    if let Err(err) = store.add_company_spend(run.company_id, amount).await {
+        tracing::error!(run_id = %run.id, error = %err, "failed to add company spend");
     }
 }
 
@@ -233,19 +376,30 @@ pub async fn run_once(
         store
             .set_agent_status(agent_id, AgentStatus::Paused)
             .await?;
-        store
-            .create_approval(
-                run.company_id,
-                ApprovalType::BudgetOverrideRequired,
-                Some(agent_id),
-                None,
-                &json!({
-                    "runId": run.id.to_string(),
-                    "budgetMonthlyCents": company.budget_monthly_cents,
-                    "spentSubCents": spent,
-                }),
-            )
+        // Dedupe: at most one pending budget-override approval per agent;
+        // later blocked runs only re-pause and settle cancelled.
+        let pending = store
+            .list_approvals(run.company_id, Some(ApprovalStatus::Pending))
             .await?;
+        let already_pending = pending.iter().any(|approval| {
+            approval.approval_type == ApprovalType::BudgetOverrideRequired
+                && approval.requested_by_agent_id == Some(agent_id)
+        });
+        if !already_pending {
+            store
+                .create_approval(
+                    run.company_id,
+                    ApprovalType::BudgetOverrideRequired,
+                    Some(agent_id),
+                    None,
+                    &json!({
+                        "runId": run.id.to_string(),
+                        "budgetMonthlyCents": company.budget_monthly_cents,
+                        "spentSubCents": spent,
+                    }),
+                )
+                .await?;
+        }
         return Ok(Some(RunOutcome {
             run: settled,
             budget_blocked: true,
@@ -264,7 +418,28 @@ pub async fn run_once(
                     budget_blocked: false,
                 }));
             }
-            Err(e) => return Err(ServiceError::Store(e)),
+            Err(e) => {
+                // Non-conflict checkout failure: settle Failed rather
+                // than leaving the claimed run wedged in `running`.
+                let settled = store
+                    .settle_run(
+                        run.id,
+                        HeartbeatRunStatus::Failed,
+                        None,
+                        None,
+                        Some(&e.to_string()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                return Ok(Some(RunOutcome {
+                    run: settled,
+                    budget_blocked: false,
+                }));
+            }
         }
     }
 
@@ -308,6 +483,7 @@ pub async fn run_once(
     ctx.timeout = config_timeout(&agent.adapter_config);
     ctx.prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
     ctx.cancellation = cancellation.clone();
+    register_cancellation(run.id, cancellation.clone());
 
     // Event pump: stream adapter events into heartbeat_run_events and
     // capture the last Usage payload for settle.
@@ -346,10 +522,23 @@ pub async fn run_once(
         }
     });
 
-    let executed = adapter.execute(&ctx, tx).await;
+    // A panicking adapter must not unwind the dispatcher: catch it and
+    // settle the run Failed below.
+    let mut panic_message: Option<String> = None;
+    let executed = {
+        let execute = std::panic::AssertUnwindSafe(adapter.execute(&ctx, tx));
+        match futures::FutureExt::catch_unwind(execute).await {
+            Ok(result) => result,
+            Err(payload) => {
+                panic_message = Some(panic_text(&payload));
+                Err(AdapterError::Cancelled)
+            }
+        }
+    };
     // All senders are dropped once execute returns; drain the pump so
     // events (and the captured usage) land before settle.
     let _ = pump.await;
+    unregister_cancellation(run_id);
 
     let usage = last_usage.lock().ok().and_then(|slot| slot.clone());
     let (stdout_excerpt, stderr_excerpt) = match &executed {
@@ -359,20 +548,29 @@ pub async fn run_once(
         ),
         Err(_) => (None, None),
     };
-    let (status, exit_code, signal, error) = match executed {
-        Ok(result) => {
-            let status = if result.exit_code == Some(0) && result.error.is_none() {
-                HeartbeatRunStatus::Succeeded
-            } else if result.timed_out {
-                HeartbeatRunStatus::TimedOut
-            } else if cancellation.is_cancelled() {
-                HeartbeatRunStatus::Cancelled
-            } else {
-                HeartbeatRunStatus::Failed
-            };
-            (status, result.exit_code, result.signal, result.error)
+    let (status, exit_code, signal, error) = if let Some(message) = panic_message {
+        (
+            HeartbeatRunStatus::Failed,
+            None,
+            None,
+            Some(format!("adapter panicked: {message}")),
+        )
+    } else {
+        match executed {
+            Ok(result) => {
+                let status = if result.exit_code == Some(0) && result.error.is_none() {
+                    HeartbeatRunStatus::Succeeded
+                } else if result.timed_out {
+                    HeartbeatRunStatus::TimedOut
+                } else if cancellation.is_cancelled() {
+                    HeartbeatRunStatus::Cancelled
+                } else {
+                    HeartbeatRunStatus::Failed
+                };
+                (status, result.exit_code, result.signal, result.error)
+            }
+            Err(e) => (HeartbeatRunStatus::Failed, None, None, Some(e.to_string())),
         }
-        Err(e) => (HeartbeatRunStatus::Failed, None, None, Some(e.to_string())),
     };
     let settled = store
         .settle_run(
@@ -388,6 +586,7 @@ pub async fn run_once(
             None,
         )
         .await?;
+    record_run_cost(store, &run, usage.as_ref()).await;
     Ok(Some(RunOutcome {
         run: settled,
         budget_blocked: false,
@@ -551,6 +750,53 @@ mod tests {
         assert_eq!(outcome.run.error.as_deref(), Some("agent not runnable"));
         assert!(!marker.exists(), "paused agent must not execute");
         let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn config_env_skips_loader_injection_keys() {
+        let env = config_env(&json!({
+            "env": { "LD_PRELOAD": "/tmp/evil.so", "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib", "KEEP": "1" }
+        }));
+        assert!(!env.contains_key("LD_PRELOAD"));
+        assert!(!env.contains_key("DYLD_INSERT_LIBRARIES"));
+        assert_eq!(env.get("KEEP").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn config_timeout_clamps_and_never_panics() {
+        assert_eq!(
+            config_timeout(&json!({ "timeoutSec": 999_999 })),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            config_timeout(&json!({ "timeoutSec": -5 })),
+            Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            config_timeout(&json!({})),
+            Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn usage_cost_converts_all_key_shapes() {
+        // $1.50 = 150 cents = 1.5e9 sub-cents.
+        assert_eq!(
+            usage_cost_sub_cents(&json!({ "costUsd": 1.5 })),
+            1_500_000_000
+        );
+        assert_eq!(
+            usage_cost_sub_cents(&json!({ "costCents": 150 })),
+            1_500_000_000
+        );
+        assert_eq!(usage_cost_sub_cents(&json!({ "amountSubCents": 42 })), 42);
+        assert_eq!(usage_cost_sub_cents(&json!({ "costUsd": -1.0 })), 0);
+        assert_eq!(usage_cost_sub_cents(&json!({})), 0);
+    }
+
+    #[test]
+    fn signal_cancel_without_registration_is_false() {
+        assert!(!signal_cancel(&Uuid::new_v4()));
     }
 
     #[tokio::test]

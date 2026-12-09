@@ -63,6 +63,11 @@ async fn load_routine(state: &AppState, actor: &Actor, id: Uuid) -> Result<Value
     Ok(routine)
 }
 
+/// G: malformed path UUIDs answer 404, never axum's default 400.
+fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
+}
+
 fn routine_assignee(routine: &Value) -> Option<Uuid> {
     routine
         .get("assigneeAgentId")
@@ -109,8 +114,9 @@ struct CreateRoutineBody {
 async fn list_routines(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let routines = state.store.list_routines(cid).await?;
     Ok(Json(json!(routines)))
@@ -119,9 +125,10 @@ async fn list_routines(
 async fn create_routine(
     State(state): State<AppState>,
     actor: Actor,
-    Path(cid): Path<Uuid>,
+    Path(cid): Path<String>,
     Json(body): Json<CreateRoutineBody>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     if body.title.trim().is_empty() {
         return Err(ApiError::validation("title must not be empty"));
@@ -131,6 +138,22 @@ async fn create_routine(
         Some(text) => IssuePriority::from_str(text)
             .map_err(|_| ApiError::validation(format!("invalid priority {text:?}")))?,
     };
+    let assignee_agent_id = parse_optional_uuid(&body.assignee_agent_id, "assigneeAgentId")?;
+    // M1: the assignee must belong to this company.
+    if let Some(target) = assignee_agent_id {
+        match state.store.get_agent(target).await {
+            Ok(found) if found.company_id == cid => {}
+            Ok(_) => {
+                return Err(ApiError::validation(
+                    "assigneeAgentId belongs to another company",
+                ));
+            }
+            Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(ApiError::validation("assigneeAgentId not found"));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
     let routine = state
         .store
         .create_routine(
@@ -138,7 +161,7 @@ async fn create_routine(
             body.title.trim(),
             parse_optional_uuid(&body.project_id, "projectId")?,
             parse_optional_uuid(&body.goal_id, "goalId")?,
-            parse_optional_uuid(&body.assignee_agent_id, "assigneeAgentId")?,
+            assignee_agent_id,
             priority,
         )
         .await?;
@@ -147,8 +170,9 @@ async fn create_routine(
 async fn get_routine(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let id = path_uuid(&id)?;
     Ok(Json(load_routine(&state, &actor, id).await?))
 }
 
@@ -166,10 +190,13 @@ struct PatchRoutineBody {
 async fn patch_routine(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
     Json(body): Json<PatchRoutineBody>,
 ) -> Result<Json<Value>, ApiError> {
-    load_routine(&state, &actor, id).await?;
+    let id = path_uuid(&id)?;
+    // M1: board-or-assignee only (cross-company already 404 above).
+    let routine = load_routine(&state, &actor, id).await?;
+    require_board_or_assignee(&actor, &routine)?;
     // The Phase-1 store can only change status; refuse the rest
     // loudly instead of pretending the update landed.
     if body.title.is_some() {
@@ -181,20 +208,29 @@ async fn patch_routine(
         ));
     }
     match &body.status {
-        Some(status) if !status.trim().is_empty() => Ok(Json(
-            state.store.set_routine_status(id, status.trim()).await?,
-        )),
-        Some(_) => Err(ApiError::validation("status must not be empty")),
+        Some(status) => {
+            let status = status.trim();
+            if status.is_empty() {
+                return Err(ApiError::validation("status must not be empty"));
+            }
+            if !matches!(status, "active" | "paused" | "archived") {
+                return Err(ApiError::validation(format!(
+                    "invalid status {status:?}; expected active, paused, or archived"
+                )));
+            }
+            Ok(Json(state.store.set_routine_status(id, status).await?))
+        }
         // No updatable field supplied: return the routine unchanged.
-        None => Ok(Json(load_routine(&state, &actor, id).await?)),
+        None => Ok(Json(routine)),
     }
 }
 
 async fn run_routine(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
     require_board_or_assignee(&actor, &routine)?;
     let (issue_id, run_id) = fire_routine(&state.store, &routine, None, "manual")
@@ -222,9 +258,10 @@ struct CreateTriggerBody {
 async fn create_trigger(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
     Json(body): Json<CreateTriggerBody>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
     require_board_or_assignee(&actor, &routine)?;
     let company_id = routine
@@ -304,8 +341,9 @@ async fn create_trigger(
 async fn list_runs(
     State(state): State<AppState>,
     actor: Actor,
-    Path(id): Path<Uuid>,
+    Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let id = path_uuid(&id)?;
     load_routine(&state, &actor, id).await?;
     let runs = state.store.list_routine_runs(id).await?;
     Ok(Json(json!(runs)))

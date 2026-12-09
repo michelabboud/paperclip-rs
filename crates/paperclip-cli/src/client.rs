@@ -72,7 +72,15 @@ impl Client {
         api_key: Option<String>,
         run_id: Option<String>,
     ) -> ClientResult<Self> {
-        let http = reqwest::Client::builder().build()?;
+        let http = reqwest::Client::builder()
+            // Never follow redirects: a redirect could bounce the
+            // credentialed request to an unexpected target (match adapters).
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
+            // Ignore env-configured proxies so loopback API traffic is not
+            // routed through http_proxy/https_proxy surprises (match adapters).
+            .no_proxy()
+            .build()?;
         Ok(Self {
             http,
             base: base.trim_end_matches('/').to_owned(),

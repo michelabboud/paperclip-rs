@@ -356,3 +356,161 @@ async fn cost_summary_and_dashboard_counts() {
     assert_eq!(dash["spentThisMonthSubCents"], 5_000_000);
     assert_eq!(dash["company"]["id"], company_id.to_string());
 }
+
+#[tokio::test]
+async fn agent_cost_with_forged_agent_id_is_403_and_caps_are_422() {
+    let (state, store) = setup().await;
+    let (agent_id, company_id) = seed_agent(&store, "PAP", "agent-key").await;
+    let other = store
+        .create_agent(
+            company_id,
+            "Other",
+            AgentRole::Engineer,
+            &AdapterType::new("process").expect("adapter type"),
+            &json!({}),
+            Some("user-1"),
+            false,
+        )
+        .await
+        .expect("other agent");
+
+    // Forged agentId (a real same-company colleague) -> 403.
+    let (status, body) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/companies/{company_id}/cost-events"),
+        Some("agent-key"),
+        Some(json!({ "amountSubCents": 100, "agentId": other.id.to_string() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Over-cap amounts -> 422 (both spellings).
+    let (status, body) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/companies/{company_id}/cost-events"),
+        Some("agent-key"),
+        Some(json!({ "amountSubCents": 100_000_000_000_001_i64, "agentId": agent_id.to_string() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (status, body) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/companies/{company_id}/cost-events"),
+        Some("agent-key"),
+        Some(json!({ "amountCents": 10_000_001.0, "agentId": agent_id.to_string() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Own id (or omitted, forced to actor) still works.
+    let (status, body) = send(
+        router(state),
+        "POST",
+        &format!("/api/companies/{company_id}/cost-events"),
+        Some("agent-key"),
+        Some(json!({ "amountSubCents": 100 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn agent_delete_issue_is_403_same_company_and_404_missing() {
+    let (state, store) = setup().await;
+    let (agent_id, company_id) = seed_agent(&store, "PAP", "agent-key").await;
+    let (id, _) = create_issue_via_api(state.clone(), "agent-key", company_id, agent_id).await;
+
+    let (status, body) = send(
+        router(state.clone()),
+        "DELETE",
+        &format!("/api/issues/{id}"),
+        Some("agent-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, _) = send(
+        router(state),
+        "DELETE",
+        &format!("/api/issues/{}", Uuid::new_v4()),
+        Some("agent-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn get_comment_force_release_gate_and_malformed_path_404() {
+    let (state, store) = setup().await;
+    let (agent_id, company_id) = seed_agent(&store, "PAP", "agent-key").await;
+    let (id, _) = create_issue_via_api(state.clone(), "agent-key", company_id, agent_id).await;
+
+    let (status, comment) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/comments"),
+        Some("agent-key"),
+        Some(json!({ "body": "hello" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{comment}");
+    let comment_id = comment["id"].as_str().expect("comment id").to_owned();
+
+    let (status, fetched) = send(
+        router(state.clone()),
+        "GET",
+        &format!("/api/issues/{id}/comments/{comment_id}"),
+        Some("agent-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["id"], comment_id);
+
+    let (status, _) = send(
+        router(state.clone()),
+        "GET",
+        &format!("/api/issues/{id}/comments/{}", Uuid::new_v4()),
+        Some("agent-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Force-release is board-only: same-company agent gets 403.
+    let (status, body) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/admin/force-release"),
+        Some("agent-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // G: malformed UUID path params answer 404, not 400.
+    let (status, _) = send(
+        router(state.clone()),
+        "GET",
+        "/api/companies/not-a-uuid/issues",
+        Some("agent-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(
+        router(state),
+        "DELETE",
+        "/api/issues/not-a-uuid",
+        Some("agent-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

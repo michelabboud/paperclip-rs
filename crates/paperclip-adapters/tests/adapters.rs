@@ -403,3 +403,56 @@ async fn registry_falls_back_to_process_for_builtin_cli_types() {
         Err(err) => assert!(matches!(err, AdapterError::Config(_)), "got: {err:?}"),
     }
 }
+
+#[tokio::test]
+async fn secret_split_across_writes_is_redacted() {
+    // python3 prints the secret in two halves (flushed, with a pause so
+    // they arrive in separate reads), then padding so the hold-back emit
+    // path fires mid-stream. No shell is involved: argv[0] is python3.
+    let script = "\
+import os, sys, time\n\
+s = os.environ['SPLIT_SECRET']\n\
+sys.stdout.write(s[:11]); sys.stdout.flush()\n\
+time.sleep(0.2)\n\
+sys.stdout.write(s[11:]); sys.stdout.flush()\n\
+sys.stdout.write('y' * 600 + '\\n'); sys.stdout.flush()\n\
+";
+    let config = json!({
+        "command": "python3",
+        "args": ["-c", script],
+    });
+    let adapter = ProcessAdapter::new(config.clone()).unwrap();
+    let mut ctx = ctx_with(config);
+    ctx.env
+        .insert("SPLIT_SECRET".into(), "split-secret-value-1234".into());
+
+    let (tx, collector) = collect_events();
+    let result = adapter.execute(&ctx, tx).await.unwrap();
+    let events = finish_events(collector).await;
+
+    assert_eq!(result.exit_code, Some(0), "result: {result:?}");
+    assert!(!result.stdout_tail.contains("split-secret-value-1234"));
+    assert!(
+        result.stdout_tail.contains("***"),
+        "expected redacted secret in tail: {:?}",
+        result.stdout_tail
+    );
+    let mut concatenated = String::new();
+    for ev in &events {
+        if let AdapterEvent::Log {
+            stream: "stdout",
+            chunk,
+        } = ev
+        {
+            assert!(
+                !chunk.contains("split-secret-value-1234"),
+                "log chunk leaked secret: {chunk:?}"
+            );
+            concatenated.push_str(chunk);
+        }
+    }
+    assert!(
+        !concatenated.contains("split-secret-value-1234"),
+        "concatenated log chunks reconstruct the secret: {concatenated:?}"
+    );
+}

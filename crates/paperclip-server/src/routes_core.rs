@@ -15,7 +15,7 @@ use std::str::FromStr;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use paperclip_db::{AgentUpdate, Store};
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
@@ -42,6 +42,9 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/companies/{cid}/agents",
             get(list_agents).post(create_agent),
         )
+        .route("/api/companies/{cid}/agent-hires", post(create_agent))
+        .route("/api/companies/{cid}/archive", post(delete_company))
+        .route("/api/agents/{id}/budgets", patch(patch_agent_budget))
         .route("/api/agents/me", get(agent_me))
         .route("/api/agents/me/inbox-lite", get(agent_inbox_lite))
         .route(
@@ -147,6 +150,28 @@ fn require_agent_self(actor: &Actor, agent_id: Uuid) -> Result<(), ApiError> {
         Actor::Agent { .. } => Err(ApiError::forbidden("agent access required")),
         Actor::None => Err(ApiError::unauthorized("authentication required")),
     }
+}
+
+/// H1: agent actors must not see adapter/runtime config values (env,
+/// headers, commands). Replace those objects with `{}` in agent JSON;
+/// board actors get the stored values unchanged.
+fn strip_agent_config(actor: &Actor, value: &mut Value) {
+    if !matches!(actor, Actor::Agent { .. }) {
+        return;
+    }
+    if let Some(obj) = value.as_object_mut() {
+        for key in ["adapterConfig", "runtimeConfig"] {
+            if obj.contains_key(key) {
+                obj.insert(key.to_owned(), json!({}));
+            }
+        }
+    }
+}
+
+fn agent_value(actor: &Actor, agent: &paperclip_domain::Agent) -> Result<Value, ApiError> {
+    let mut value = to_json(agent)?;
+    strip_agent_config(actor, &mut value);
+    Ok(value)
 }
 
 fn require_agent_actor(actor: &Actor) -> Result<(Uuid, Uuid), ApiError> {
@@ -305,12 +330,32 @@ async fn patch_company(
                 "only the company CEO or board may update the company",
             ));
         }
+        // H3: a CEO agent may patch only name/description.
+        let obj = object(&body)?;
+        for forbidden in [
+            "budgetMonthlyCents",
+            "status",
+            "requireBoardApprovalForNewAgents",
+        ] {
+            if obj.contains_key(forbidden) {
+                return Err(ApiError::forbidden(format!(
+                    "agents may not patch company field {forbidden}"
+                )));
+            }
+        }
     }
     object(&body)?;
     let name = opt_str(&body, "name")?;
     let description = present_str(&body, "description")?;
     let status: Option<CompanyStatus> = opt_enum(&body, "status")?;
     let budget = opt_i64(&body, "budgetMonthlyCents")?;
+    if let Some(budget) = budget
+        && budget < 0
+    {
+        return Err(ApiError::validation(
+            "budgetMonthlyCents must not be negative",
+        ));
+    }
     let require_board = opt_bool(&body, "requireBoardApprovalForNewAgents")?;
     let updated = state
         .store
@@ -350,7 +395,11 @@ async fn list_agents(
     actor.require_company(cid)?;
     let _company = fetch_company(&state.store, cid).await?;
     let agents = state.store.list_agents(cid).await?;
-    ok(to_json(&agents)?)
+    let mut values = Vec::with_capacity(agents.len());
+    for agent in &agents {
+        values.push(agent_value(&actor, agent)?);
+    }
+    ok(Value::Array(values))
 }
 
 async fn create_agent(
@@ -440,7 +489,7 @@ async fn get_agent(
     let id = path_uuid(&id)?;
     let agent = fetch_agent(&state.store, id).await?;
     actor.require_company(agent.company_id)?;
-    ok(to_json(&agent)?)
+    ok(agent_value(&actor, &agent)?)
 }
 
 async fn agent_me(State(state): State<AppState>, actor: Actor) -> JsonResult {
@@ -489,11 +538,18 @@ async fn patch_agent(
             return Err(ApiError::unauthorized("authentication required"));
         }
     }
+    let status: Option<AgentStatus> = opt_enum(&body, "status")?;
+    // E: pending_approval is entered only via the hire gate, never PATCH.
+    if status == Some(AgentStatus::PendingApproval) {
+        return Err(ApiError::validation(
+            "status pending_approval cannot be set via PATCH; use the hire approval flow",
+        ));
+    }
     let upd = AgentUpdate {
         name: opt_str(&body, "name")?,
         title: present_str(&body, "title")?,
         role: opt_enum(&body, "role")?,
-        status: opt_enum(&body, "status")?,
+        status,
         reports_to: present_uuid(&body, "reportsTo")?,
         capabilities: present_str(&body, "capabilities")?,
         adapter_config: body.get("adapterConfig").cloned(),
@@ -501,6 +557,35 @@ async fn patch_agent(
         budget_monthly_cents: opt_i64(&body, "budgetMonthlyCents")?,
     };
     let updated = state.store.update_agent(id, upd).await?;
+    ok(to_json(&updated)?)
+}
+
+/// D: board-only agent budget PATCH (`monthlyCents >= 0`).
+async fn patch_agent_budget(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    require_company_board(&actor, agent.company_id)?;
+    object(&body)?;
+    let monthly_cents = opt_i64(&body, "monthlyCents")?
+        .ok_or_else(|| ApiError::validation("missing or invalid required field: monthlyCents"))?;
+    if monthly_cents < 0 {
+        return Err(ApiError::validation("monthlyCents must not be negative"));
+    }
+    let updated = state
+        .store
+        .update_agent(
+            id,
+            AgentUpdate {
+                budget_monthly_cents: Some(monthly_cents),
+                ..Default::default()
+            },
+        )
+        .await?;
     ok(to_json(&updated)?)
 }
 
@@ -965,10 +1050,54 @@ async fn create_approval(
             ));
         }
     };
+    // M2: agents may request board approval only; every other approval
+    // type (hire_agent, strategy, budget) is board-created.
+    if matches!(actor, Actor::Agent { .. }) && approval_type != ApprovalType::RequestBoardApproval {
+        return Err(ApiError::forbidden(
+            "agents may only create request_board_approval approvals",
+        ));
+    }
     let payload = match body.get("payload") {
         None | Some(Value::Null) => json!({}),
         Some(value) => value.clone(),
     };
+    // M2: payload refs, when present, must belong to this company.
+    if let Some(raw) = payload.get("agentId").filter(|v| !v.is_null()) {
+        let agent_ref = raw
+            .as_str()
+            .and_then(|text| Uuid::parse_str(text).ok())
+            .ok_or_else(|| ApiError::validation("payload.agentId must be a UUID"))?;
+        match state.store.get_agent(agent_ref).await {
+            Ok(target) if target.company_id == cid => {}
+            Ok(_) => {
+                return Err(ApiError::validation(
+                    "payload.agentId belongs to another company",
+                ));
+            }
+            Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(ApiError::validation("payload.agentId not found"));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
+    if let Some(raw) = payload.get("issueId").filter(|v| !v.is_null()) {
+        let issue_ref = raw
+            .as_str()
+            .and_then(|text| Uuid::parse_str(text).ok())
+            .ok_or_else(|| ApiError::validation("payload.issueId must be a UUID"))?;
+        match state.store.get_issue(issue_ref).await {
+            Ok(target) if target.company_id == cid => {}
+            Ok(_) => {
+                return Err(ApiError::validation(
+                    "payload.issueId belongs to another company",
+                ));
+            }
+            Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(ApiError::validation("payload.issueId not found"));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
     let body_requested_by = opt_uuid(&body, "requestedByAgentId")?;
     let (requested_by_agent, requested_by_user) = match &actor {
         Actor::Agent { agent_id, .. } => (Some(*agent_id), None),
@@ -1021,11 +1150,97 @@ async fn decide(
             return Err(ApiError::unauthorized("authentication required"));
         }
     };
-    let decided = state
+    let decided = match state
         .store
         .decide_approval(id, decision, &decided_by, None)
-        .await?;
+        .await
+    {
+        Ok(decided) => decided,
+        Err(paperclip_db::StoreError::Conflict(conflict)) => {
+            // B: a concurrent decider (or a prior crash between the
+            // decision write and its hook) can leave the approval
+            // decided but the hire hook unrun. Recover idempotently:
+            // re-run the hook when it is still needed, then return the
+            // durable approval instead of surfacing the conflict.
+            let current = state.store.get_approval(id).await?;
+            if current.approval_type == ApprovalType::HireAgent
+                && matches!(
+                    current.status,
+                    ApprovalStatus::Approved | ApprovalStatus::Rejected
+                )
+            {
+                apply_hire_hook(state, &current).await;
+                return ok(to_json(&current)?);
+            }
+            return Err(ApiError::conflict(conflict));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    };
+    // Hire gate hook (upstream routes hire approvals into the agent
+    // lifecycle): approve activates the pending agent, reject terminates
+    // it. The decision itself is already durable; a hook failure is
+    // logged loudly but does not un-decide the approval.
+    apply_hire_hook(state, &decided).await;
+    // C: an approved budget override resumes the requesting agent.
+    if decided.approval_type == ApprovalType::BudgetOverrideRequired
+        && decided.status == ApprovalStatus::Approved
+        && let Some(agent_id) = decided.requested_by_agent_id
+    {
+        let upd = AgentUpdate {
+            status: Some(AgentStatus::Idle),
+            ..Default::default()
+        };
+        if let Err(err) = state.store.update_agent(agent_id, upd).await {
+            tracing::error!(%err, %agent_id, "budget override approved but agent resume failed");
+        }
+    }
+    let _ = approval;
     ok(to_json(&decided)?)
+}
+
+/// Hire lifecycle hook for a decided approval: Approved activates a
+/// still-pending agent, Rejected terminates a not-yet-terminated one.
+/// Idempotent, so the Conflict-recovery path in `decide` can re-run it.
+async fn apply_hire_hook(state: &AppState, approval: &paperclip_domain::Approval) {
+    if approval.approval_type != ApprovalType::HireAgent {
+        return;
+    }
+    let Some(agent_id) = approval
+        .payload
+        .get("agentId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return;
+    };
+    let current_status = match state.store.get_agent(agent_id).await {
+        Ok(agent) => agent.status,
+        Err(err) => {
+            tracing::error!(%err, %agent_id, "hire approval hook: agent fetch failed");
+            return;
+        }
+    };
+    let (needed, target) = match approval.status {
+        ApprovalStatus::Approved => (
+            current_status == AgentStatus::PendingApproval,
+            AgentStatus::Idle,
+        ),
+        ApprovalStatus::Rejected => (
+            current_status != AgentStatus::Terminated,
+            AgentStatus::Terminated,
+        ),
+        _ => (false, AgentStatus::Idle),
+    };
+    if !needed {
+        return;
+    }
+    let upd = AgentUpdate {
+        status: Some(target),
+        ..Default::default()
+    };
+    if let Err(err) = state.store.update_agent(agent_id, upd).await {
+        tracing::error!(%err, %agent_id, "hire approval decided but agent activation failed");
+    }
 }
 
 async fn approve_approval(
@@ -1067,6 +1282,20 @@ async fn resubmit_approval(
 ) -> JsonResult {
     // Only sensible from revision_requested; the store's CAS
     // (pending/revision_requested may transition) governs the rest.
+    // M2: only board or the original requesting agent may resubmit.
+    let uuid = path_uuid(&id)?;
+    let approval = state.store.get_approval(uuid).await?;
+    actor.require_company(approval.company_id)?;
+    match &actor {
+        Actor::Board { .. } => {}
+        Actor::Agent { agent_id, .. } if approval.requested_by_agent_id == Some(*agent_id) => {}
+        Actor::Agent { .. } => {
+            return Err(ApiError::forbidden(
+                "only the board or the original requester may resubmit this approval",
+            ));
+        }
+        Actor::None => return Err(ApiError::unauthorized("authentication required")),
+    }
     decide(&state, &actor, &id, ApprovalStatus::Pending, false).await
 }
 
@@ -1121,6 +1350,9 @@ async fn cancel_heartbeat_run(
     let run_id = path_uuid(&run_id)?;
     let run = state.store.get_run(run_id).await?;
     require_company_board(&actor, run.company_id)?;
+    // A: signal any in-process executor first (false when no live
+    // executor is registered here; the durable cancel below still runs).
+    let _signalled = crate::services::heartbeat::signal_cancel(&run_id);
     let cancelled = state.store.cancel_run(run_id).await?;
     ok(to_json(&cancelled)?)
 }

@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
     tracing::info!(
         bind = %bind,
         mode = config.deployment_mode.as_str(),
-        database = config.database_url,
+        database = %redact_database_url(&config.database_url),
         "starting paperclip-server"
     );
 
@@ -43,25 +43,42 @@ async fn main() -> Result<()> {
         .with_context(|| format!("bind {bind}"))?;
 
     // Heartbeat dispatcher: poll for queued runs and execute them.
-    // Phase 1 is a single-process loop; Phase 2 adds admission control.
+    // Admission is bounded: at most 4 runs execute concurrently, each in
+    // its own task holding a semaphore permit. Each loop first reaps
+    // runs stuck beyond the watchdog horizon (max execute timeout 3600s
+    // plus grace), so a crashed execution cannot wedge its agent queue.
     let dispatch_store = store.clone();
     let dispatcher = tokio::spawn(async move {
-        let registry = paperclip_adapters::Registry::new();
+        let registry = std::sync::Arc::new(paperclip_adapters::Registry::new());
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
             tick.tick().await;
+            if let Err(err) = dispatch_store.reap_stuck_runs(3660).await {
+                tracing::error!(%err, "stuck-run reap failed");
+            }
             match dispatch_store.agents_with_queued_runs().await {
                 Ok(agents) => {
                     for agent_id in agents {
-                        if let Err(err) = paperclip_server::services::heartbeat::run_once(
-                            &dispatch_store,
-                            &registry,
-                            agent_id,
-                        )
-                        .await
-                        {
-                            tracing::error!(%err, %agent_id, "heartbeat dispatch failed");
-                        }
+                        let Ok(permit) = std::sync::Arc::clone(&semaphore).acquire_owned().await
+                        else {
+                            tracing::error!("heartbeat semaphore closed");
+                            return;
+                        };
+                        let task_store = dispatch_store.clone();
+                        let task_registry = std::sync::Arc::clone(&registry);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(err) = paperclip_server::services::heartbeat::run_once(
+                                &task_store,
+                                &task_registry,
+                                agent_id,
+                            )
+                            .await
+                            {
+                                tracing::error!(%err, %agent_id, "heartbeat dispatch failed");
+                            }
+                        });
                     }
                 }
                 Err(err) => tracing::error!(%err, "heartbeat queue poll failed"),
@@ -85,6 +102,28 @@ async fn main() -> Result<()> {
     dispatcher.abort();
     ticker.abort();
     Ok(())
+}
+
+/// Mask the password in a database URL for logging: everything between
+/// the first `:` after the scheme/`user` and the final `@` becomes `***`.
+/// URLs without credentials pass through unchanged.
+fn redact_database_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_owned();
+    };
+    let rest = &url[scheme_end + 3..];
+    let Some(at) = rest.rfind('@') else {
+        return url.to_owned();
+    };
+    let Some(colon) = rest[..at].find(':') else {
+        return url.to_owned();
+    };
+    format!(
+        "{}://{}:***{}",
+        &url[..scheme_end],
+        &rest[..colon],
+        &rest[at..]
+    )
 }
 
 async fn shutdown_signal() {

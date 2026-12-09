@@ -212,6 +212,126 @@ async fn routine_lifecycle_and_manual_fire() {
 }
 
 #[tokio::test]
+async fn routine_patch_by_unrelated_agent_is_403() {
+    use paperclip_server::auth::hash_agent_key;
+    let (state, store, company_id, agent_id) = seeded().await;
+    let app_router = router(state.clone());
+
+    let (status, created) = send_json(
+        app_router.clone(),
+        "POST",
+        &format!("/api/companies/{company_id}/routines"),
+        json!({ "title": "Nightly", "assigneeAgentId": agent_id.to_string() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let routine_id = created["id"].as_str().expect("routine id").to_owned();
+
+    // Keys for the assignee and an unrelated same-company agent.
+    store
+        .insert_agent_key(
+            agent_id,
+            company_id,
+            "t",
+            &hash_agent_key("assignee-key"),
+            "user-1",
+        )
+        .await
+        .expect("assignee key");
+    let unrelated = store
+        .create_agent(
+            company_id,
+            "Nosy",
+            AgentRole::Engineer,
+            &AdapterType::new("process").expect("adapter type"),
+            &json!({}),
+            Some("user-1"),
+            false,
+        )
+        .await
+        .expect("unrelated agent");
+    store
+        .insert_agent_key(
+            unrelated.id,
+            company_id,
+            "t",
+            &hash_agent_key("unrelated-key"),
+            "user-1",
+        )
+        .await
+        .expect("unrelated key");
+
+    let patch_as = |key: &str, body: Value| {
+        let uri = format!("/api/routines/{routine_id}");
+        request("PATCH", &uri)
+            .header("authorization", format!("Bearer {key}"))
+            .body(Body::from(body.to_string()))
+            .expect("request")
+    };
+
+    // Unrelated agent -> 403.
+    let (status, body) = send(
+        app_router.clone(),
+        patch_as("unrelated-key", json!({ "status": "paused" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Assignee with an invalid status -> 422.
+    let (status, body) = send(
+        app_router.clone(),
+        patch_as("assignee-key", json!({ "status": "bogus" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Assignee with a valid status -> 200.
+    let (status, body) = send(
+        app_router.clone(),
+        patch_as("assignee-key", json!({ "status": "paused" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "paused");
+
+    // Cross-company assignee on create -> 422.
+    let other_company = store.create_company("Other", "OTH").await.expect("company");
+    let foreign = store
+        .create_agent(
+            other_company.id,
+            "Foreign",
+            AgentRole::Engineer,
+            &AdapterType::new("process").expect("adapter type"),
+            &json!({}),
+            Some("user-1"),
+            false,
+        )
+        .await
+        .expect("foreign agent");
+    let (status, body) = send_json(
+        app_router,
+        "POST",
+        &format!("/api/companies/{company_id}/routines"),
+        json!({ "title": "Bad", "assigneeAgentId": foreign.id.to_string() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+#[tokio::test]
+async fn malformed_routine_path_is_404_not_400() {
+    let (state, _store, _company_id, _agent_id) = seeded().await;
+    let (status, _) = send(
+        router(state),
+        request("GET", "/api/routines/not-a-uuid")
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn unauthenticated_read_is_rejected() {
     let (state, _store, company_id, _agent_id) = seeded().await;
     let req = request("GET", &format!("/api/companies/{company_id}/routines"))

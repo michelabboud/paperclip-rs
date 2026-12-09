@@ -103,8 +103,10 @@ impl ExecCtx {
     }
 
     /// Values that must never appear in log output or result tails:
-    /// every ctx env value of at least 4 bytes, longest first so longer
-    /// secrets are replaced before their prefixes can match.
+    /// every ctx env value of at least 4 bytes, plus secret-ish values
+    /// found in `ctx.config` (header values, values under secret-ish
+    /// keys, and argv values following secret-ish flags), longest first
+    /// so longer secrets are replaced before their prefixes can match.
     pub fn secret_values(&self) -> Vec<String> {
         let mut secrets: Vec<String> = self
             .env
@@ -112,20 +114,26 @@ impl ExecCtx {
             .filter(|v| v.len() >= 4)
             .cloned()
             .collect();
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        collect_config_secrets(&self.config, &mut secrets);
+        sort_secrets(&mut secrets);
         secrets
     }
 
     /// Effective timeout: config `timeoutSec` beats `ctx.timeout`.
+    /// Config values are clamped to at most 3600s; a NaN config value
+    /// falls back to `ctx.timeout`, a non-positive one disables the
+    /// timeout (existing semantics).
     fn effective_timeout(&self, config_timeout_sec: Option<f64>) -> Option<Duration> {
-        if let Some(secs) = config_timeout_sec {
-            if secs > 0.0 {
-                return Some(Duration::from_secs_f64(secs));
-            }
-            return None;
+        if let Some(secs) = config_timeout_sec
+            && !secs.is_nan()
+        {
+            return timeout_from_secs(secs);
         }
         if self.timeout > Duration::ZERO {
-            return Some(self.timeout);
+            return Some(
+                self.timeout
+                    .min(Duration::from_secs(MAX_TIMEOUT_SECS as u64)),
+            );
         }
         None
     }
@@ -239,6 +247,254 @@ fn redact_secrets(text: &str, secrets: &[String]) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Duration clamping (never panic on hostile config values)
+// ---------------------------------------------------------------------------
+
+/// Maximum accepted execution timeout, seconds.
+const MAX_TIMEOUT_SECS: f64 = 3600.0;
+/// Maximum accepted termination grace period, seconds.
+const MAX_GRACE_SECS: f64 = 60.0;
+/// Grace period when config omits `graceSec` (or sets it to NaN).
+const DEFAULT_GRACE: Duration = Duration::from_secs(15);
+
+/// Clamp a finite-or-infinite non-negative `secs` to `[0, max_secs]` and
+/// convert without panicking (`try_from_secs_f64` with a max fallback).
+fn clamp_secs(secs: f64, max_secs: f64) -> Duration {
+    let clamped = secs.clamp(0.0, max_secs);
+    Duration::try_from_secs_f64(clamped).unwrap_or_else(|_| Duration::from_secs(max_secs as u64))
+}
+
+/// Config timeout -> `Some(clamped)` for positive values (`+inf` clamps
+/// to the max), `None` for zero/negative/`-inf`. Callers handle NaN.
+fn timeout_from_secs(secs: f64) -> Option<Duration> {
+    if secs.is_nan() || secs <= 0.0 {
+        return None;
+    }
+    Some(clamp_secs(secs, MAX_TIMEOUT_SECS))
+}
+
+/// Config grace -> clamped duration; NaN falls back to the default,
+/// non-positive values mean no grace.
+fn grace_from_secs(secs: Option<f64>) -> Duration {
+    match secs {
+        Some(secs) if secs.is_nan() => DEFAULT_GRACE,
+        Some(secs) if secs > 0.0 => clamp_secs(secs, MAX_GRACE_SECS),
+        Some(_) => Duration::ZERO,
+        None => DEFAULT_GRACE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secret collection from config (headers / secret-ish keys / argv flags)
+// ---------------------------------------------------------------------------
+
+fn sort_secrets(secrets: &mut Vec<String>) {
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+}
+
+fn push_secret(out: &mut Vec<String>, value: &str) {
+    if value.len() >= 4 {
+        out.push(value.to_owned());
+    }
+}
+
+/// Does a config key / argv flag name look like it carries a secret?
+fn is_secretish_key(lower_key: &str) -> bool {
+    const NEEDLES: [&str; 11] = [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "authorization",
+        "api_key",
+        "apikey",
+        "api-key",
+        "access_key",
+        "accesskey",
+    ];
+    NEEDLES.iter().any(|n| lower_key.contains(n))
+}
+
+/// Values in `args` that follow a secret-ish flag (`--token value`,
+/// `--token=value`), plus inline `key=value` values under secret-ish
+/// keys. Plain positional args are not collected.
+fn secrets_from_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut prev_is_secret_flag = false;
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if prev_is_secret_flag {
+            push_secret(&mut out, arg);
+        }
+        prev_is_secret_flag = false;
+        if lower.starts_with('-') {
+            if let Some((key, _)) = lower.split_once('=') {
+                if is_secretish_key(key.trim_start_matches('-'))
+                    && let Some((_, inline)) = arg.split_once('=')
+                {
+                    push_secret(&mut out, inline);
+                }
+            } else if is_secretish_key(lower.trim_start_matches('-')) {
+                prev_is_secret_flag = true;
+            }
+        }
+    }
+    out
+}
+
+/// Collect secret-ish string values from a config JSON tree into `out`:
+/// every value of a `headers` object, string values under secret-ish
+/// keys, and secret-ish argv values under `args`.
+fn collect_config_secrets(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map {
+                let lower = key.to_ascii_lowercase();
+                if lower == "headers" {
+                    if let Value::Object(headers) = val {
+                        for hv in headers.values() {
+                            if let Some(s) = hv.as_str() {
+                                push_secret(out, s);
+                            }
+                        }
+                    }
+                } else if lower == "args" {
+                    if let Value::Array(items) = val {
+                        let strs: Vec<String> = items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                        out.extend(secrets_from_args(&strs));
+                    }
+                } else if is_secretish_key(&lower) {
+                    collect_string_values(val, out);
+                } else {
+                    collect_config_secrets(val, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_config_secrets(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_string_values(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => push_secret(out, s),
+        Value::Array(items) => {
+            for item in items {
+                collect_string_values(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_string_values(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Redaction hold-back: a secret split across stream chunks must not leak
+// ---------------------------------------------------------------------------
+
+/// Minimum trailing text held back per stream round (chars are held back
+/// as bytes here, which covers at least 512 chars for ASCII and never
+/// splits a char boundary).
+const HOLD_BACK_BYTES: usize = 512;
+
+/// Accumulates streamed text and emits only the redacted prefix that is
+/// safely more than one secret-length away from the newest text, so a
+/// secret split across chunks is whole in the buffer when redacted.
+/// The remainder is emitted (redacted) by [`RedactHoldback::flush`].
+struct RedactHoldback {
+    pending: String,
+    secrets: Vec<String>,
+    hold_back_bytes: usize,
+}
+
+impl RedactHoldback {
+    fn new(secrets: Vec<String>) -> Self {
+        // Hold back at least one secret-length so a secret crossing the
+        // emit boundary is fully inside the held-back tail.
+        let longest = secrets
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        Self {
+            pending: String::new(),
+            secrets,
+            hold_back_bytes: longest.max(HOLD_BACK_BYTES),
+        }
+    }
+
+    /// Append `text`; returns the redacted chunk safe to emit now
+    /// (empty while everything is still held back).
+    fn push(&mut self, text: &str) -> String {
+        self.pending.push_str(text);
+        if self.pending.len() <= self.hold_back_bytes {
+            return String::new();
+        }
+        let mut emit_up_to = self.pending.len() - self.hold_back_bytes;
+        while emit_up_to > 0 && !self.pending.is_char_boundary(emit_up_to) {
+            emit_up_to -= 1;
+        }
+        let raw: String = self.pending.drain(..emit_up_to).collect();
+        redact_secrets(&raw, &self.secrets)
+    }
+
+    /// Emit everything still held back, redacted.
+    fn flush(&mut self) -> String {
+        let raw = std::mem::take(&mut self.pending);
+        redact_secrets(&raw, &self.secrets)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// URL userinfo stripping (for Meta / log / error surfaces)
+// ---------------------------------------------------------------------------
+
+/// Rebuild `url` without username/password so credentials in userinfo
+/// never reach Meta events, log events, or error messages.
+fn url_without_userinfo(url: &reqwest::Url) -> reqwest::Url {
+    let mut stripped = url.clone();
+    let _ = stripped.set_username("");
+    let _ = stripped.set_password(None);
+    stripped
+}
+
+/// Strip userinfo from a raw URL string that may not parse; falls back
+/// to removing the `user[:pass]@` segment between `//` and the host.
+fn strip_userinfo_str(raw: &str) -> String {
+    if let Ok(url) = reqwest::Url::parse(raw) {
+        return url_without_userinfo(&url).to_string();
+    }
+    if let Some(scheme_end) = raw.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = raw[authority_start..]
+            .find(['/', '?', '#'])
+            .map(|i| authority_start + i)
+            .unwrap_or(raw.len());
+        if let Some(at) = raw[authority_start..authority_end].rfind('@') {
+            let mut out = String::with_capacity(raw.len());
+            out.push_str(&raw[..authority_start]);
+            out.push_str(&raw[authority_start + at + 1..]);
+            return out;
+        }
+    }
+    raw.to_owned()
+}
+
 /// Append `chunk` to a tail buffer, keeping only the last
 /// [`TAIL_CAP_BYTES`] bytes on a char boundary.
 async fn append_tail_async(tail: &Arc<Mutex<String>>, chunk: &str) {
@@ -304,11 +560,7 @@ impl ProcessConfig {
     }
 
     fn grace(&self) -> Duration {
-        match self.grace_sec {
-            Some(secs) if secs > 0.0 => Duration::from_secs_f64(secs),
-            Some(_) => Duration::ZERO,
-            None => Duration::from_secs(15),
-        }
+        grace_from_secs(self.grace_sec)
     }
 }
 
@@ -490,7 +742,10 @@ impl Adapter for ProcessAdapter {
         cmd.args(&cfg.args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            // If this future is dropped (task abort, panic unwind), tokio
+            // kills the child instead of leaving it running detached.
+            .kill_on_drop(true);
         #[cfg(unix)]
         {
             cmd.process_group(0); // pgid == pid, for group kill
@@ -530,7 +785,11 @@ impl Adapter for ProcessAdapter {
         let stdout_tail = Arc::new(Mutex::new(String::new()));
         let stderr_tail = Arc::new(Mutex::new(String::new()));
 
-        let secrets = ctx.secret_values();
+        // ctx env + config secrets, plus secret-ish argv values from the
+        // resolved (stored+ctx) config, which ctx.config alone may miss.
+        let mut secrets = ctx.secret_values();
+        secrets.extend(secrets_from_args(&cfg.args));
+        sort_secrets(&mut secrets);
         let mut readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
             readers.push(tokio::spawn(stream_reader(
@@ -624,8 +883,10 @@ fn fmt_duration(d: Option<Duration>) -> String {
     }
 }
 
-/// Stream one pipe as `Log` events while accumulating its tail. Chunks
-/// are redacted (ctx env secrets) before they reach either sink.
+/// Stream one pipe as `Log` events while accumulating its tail. Text is
+/// accumulated in a [`RedactHoldback`] so a secret split across read
+/// chunks is redacted whole before it reaches either sink; the held-back
+/// remainder is flushed (redacted) at EOF. The tail keeps the final redaction.
 async fn stream_reader<R>(
     mut reader: R,
     stream: &'static str,
@@ -636,21 +897,36 @@ async fn stream_reader<R>(
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
+    let mut holdback = RedactHoldback::new(secrets);
     let mut buf = [0u8; 4096];
+    let mut send_failed = false;
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let chunk = redact_secrets(&String::from_utf8_lossy(&buf[..n]), &secrets);
+                let chunk = holdback.push(&String::from_utf8_lossy(&buf[..n]));
+                if chunk.is_empty() {
+                    continue;
+                }
                 append_tail_async(&tail, &chunk).await;
                 if events
                     .send(AdapterEvent::Log { stream, chunk })
                     .await
                     .is_err()
                 {
+                    send_failed = true;
                     break;
                 }
             }
+        }
+    }
+    // Flush the held-back remainder (redacted) so no trailing output is
+    // lost and no split secret escapes.
+    let chunk = holdback.flush();
+    if !chunk.is_empty() {
+        append_tail_async(&tail, &chunk).await;
+        if !send_failed {
+            let _ = events.send(AdapterEvent::Log { stream, chunk }).await;
         }
     }
 }
@@ -714,10 +990,18 @@ fn ip_is_blocked(ip: IpAddr) -> bool {
 
 /// SSRF guard, run before any bytes are sent: resolve the URL host and
 /// refuse if any resolved address is blocked (IP literals are checked
-/// directly, without DNS). Note reqwest resolves again at connect time,
-/// so a hostile DNS server could rebind between this check and connect;
-/// pinning the resolved address is future hardening, not Phase 1.
-async fn guard_url(url: &reqwest::Url, allow_private: bool) -> Result<(), AdapterError> {
+/// directly, without DNS).
+///
+/// Returns `Some((host, vetted_addr))` when the host is a domain name
+/// (not an IP literal): the caller pins that exact address with
+/// reqwest's `ClientBuilder::resolve(host, addr)` so the connection goes
+/// to the vetted IP (closing the check-to-connect DNS-rebinding window)
+/// while the URL host is kept for SNI / Host. IP literals need no
+/// pinning and return `None`.
+async fn guard_url(
+    url: &reqwest::Url,
+    allow_private: bool,
+) -> Result<Option<(String, std::net::SocketAddr)>, AdapterError> {
     let host = url
         .host_str()
         .ok_or_else(|| AdapterError::Config("http adapter requires a URL with a host".into()))?;
@@ -730,22 +1014,22 @@ async fn guard_url(url: &reqwest::Url, allow_private: bool) -> Result<(), Adapte
             "host {host} ({ip}) is a cloud metadata address; refused unconditionally"
         )));
     }
-    if allow_private {
-        return Ok(());
-    }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if ip_is_blocked(ip) {
+        if !allow_private && ip_is_blocked(ip) {
             return Err(AdapterError::SsrfBlocked(format!(
                 "host {host} ({ip}) is a private/loopback/link-local address; set allowPrivate to permit"
             )));
         }
-        return Ok(());
+        return Ok(None);
     }
-    if host.eq_ignore_ascii_case("localhost") {
+    if !allow_private && host.eq_ignore_ascii_case("localhost") {
         return Err(AdapterError::SsrfBlocked(
             "host localhost resolves to a loopback address; set allowPrivate to permit".into(),
         ));
     }
+    // Domain name: resolve once, vet every address, and pin the first
+    // vetted address for reqwest (even with allowPrivate, so a permitted
+    // private target is still the address that was checked).
     let port = url
         .port_or_known_default()
         .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
@@ -754,14 +1038,19 @@ async fn guard_url(url: &reqwest::Url, allow_private: bool) -> Result<(), Adapte
         .map_err(|e| AdapterError::Http(format!("failed to resolve host {host}: {e}")))?
         .collect();
     for addr in &resolved {
-        if ip_is_blocked(addr.ip()) {
+        if !allow_private && ip_is_blocked(addr.ip()) {
             return Err(AdapterError::SsrfBlocked(format!(
                 "host {host} resolves to blocked address {}; set allowPrivate to permit",
                 addr.ip()
             )));
         }
     }
-    Ok(())
+    match resolved.first() {
+        Some(addr) => Ok(Some((host.to_owned(), *addr))),
+        None => Err(AdapterError::Http(format!(
+            "failed to resolve host {host}: no addresses"
+        ))),
+    }
 }
 
 /// Single-request HTTP adapter: one reqwest call per execution.
@@ -816,8 +1105,12 @@ impl Adapter for HttpAdapter {
 
     async fn probe(&self, ctx: &ExecCtx) -> Result<ProbeOk, AdapterError> {
         let cfg = self.resolved(ctx)?;
-        let url = reqwest::Url::parse(&cfg.url)
-            .map_err(|e| AdapterError::Probe(format!("invalid url {:?}: {e}", cfg.url)))?;
+        let url = reqwest::Url::parse(&cfg.url).map_err(|e| {
+            AdapterError::Probe(format!(
+                "invalid url {:?}: {e}",
+                strip_userinfo_str(&cfg.url)
+            ))
+        })?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(AdapterError::Probe(format!(
                 "unsupported url scheme {:?}; expected http or https",
@@ -829,7 +1122,7 @@ impl Adapter for HttpAdapter {
         // enforces before sending).
         Ok(ProbeOk::with_details(
             format!("http adapter configured for {}", cfg.method),
-            json!({ "url": cfg.url, "method": cfg.method }),
+            json!({ "url": url_without_userinfo(&url).to_string(), "method": cfg.method }),
         ))
     }
 
@@ -839,8 +1132,12 @@ impl Adapter for HttpAdapter {
         events: mpsc::Sender<AdapterEvent>,
     ) -> Result<ExecResult, AdapterError> {
         let cfg = self.resolved(ctx)?;
-        let url = reqwest::Url::parse(&cfg.url)
-            .map_err(|e| AdapterError::Config(format!("invalid url {:?}: {e}", cfg.url)))?;
+        let url = reqwest::Url::parse(&cfg.url).map_err(|e| {
+            AdapterError::Config(format!(
+                "invalid url {:?}: {e}",
+                strip_userinfo_str(&cfg.url)
+            ))
+        })?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(AdapterError::Config(format!(
                 "unsupported url scheme {:?}; expected http or https",
@@ -852,7 +1149,7 @@ impl Adapter for HttpAdapter {
 
         // SSRF guard first: a blocked target is refused before Dispatched
         // and before any connection is attempted.
-        guard_url(&url, cfg.allow_private).await?;
+        let pinned = guard_url(&url, cfg.allow_private).await?;
 
         let mut client_builder = reqwest::Client::builder()
             // Redirects could bounce a vetted public URL onto a private
@@ -861,6 +1158,12 @@ impl Adapter for HttpAdapter {
             // Env-configured proxies would resolve and connect on our
             // behalf, bypassing the SSRF guard above; always go direct.
             .no_proxy();
+        // Domain hosts: connect to the address the SSRF guard vetted
+        // (reqwest 0.13 `resolve(domain, addr)`; the URL host is kept
+        // for SNI/Host, and any port in the URL wins over the addr port).
+        if let Some((host, vetted_addr)) = pinned {
+            client_builder = client_builder.resolve(&host, vetted_addr);
+        }
         if let Some(timeout) = ctx.effective_timeout(cfg.timeout_sec) {
             client_builder = client_builder.timeout(timeout);
         }
@@ -910,16 +1213,29 @@ impl Adapter for HttpAdapter {
                     ..ExecResult::default()
                 });
             }
-            res = send_fut => res.map_err(|e| AdapterError::Http(format!("request to {url} failed: {e}")))?,
+            res = send_fut => res.map_err(|e| AdapterError::Http(format!("request to {} failed: {e}", url_without_userinfo(&url))))?,
         };
         let status = response.status();
         let status_code = status.as_u16() as i32;
         let _ = events
             .send(AdapterEvent::Meta(json!({
                 "status": status_code,
-                "url": url.to_string(),
+                "url": url_without_userinfo(&url).to_string(),
             })))
             .await;
+
+        // Redact env/config secrets plus every resolved header value
+        // (stored config headers may not be in ctx.config) and any URL
+        // userinfo password; hold back split secrets across chunks.
+        let mut http_secrets = ctx.secret_values();
+        for v in cfg.headers.values() {
+            push_secret(&mut http_secrets, v);
+        }
+        if let Some(password) = url.password() {
+            push_secret(&mut http_secrets, password);
+        }
+        sort_secrets(&mut http_secrets);
+        let mut holdback = RedactHoldback::new(http_secrets);
 
         let stdout_tail = Arc::new(Mutex::new(String::new()));
         let mut stream = response.bytes_stream();
@@ -927,6 +1243,10 @@ impl Adapter for HttpAdapter {
             tokio::select! {
                 biased;
                 _ = ctx.cancellation.cancelled() => {
+                    let rest = holdback.flush();
+                    if !rest.is_empty() {
+                        append_tail_async(&stdout_tail, &rest).await;
+                    }
                     return Ok(ExecResult {
                         exit_code: Some(status_code),
                         error: Some("cancelled".to_owned()),
@@ -941,7 +1261,10 @@ impl Adapter for HttpAdapter {
                             return Err(AdapterError::Http(format!("reading response body failed: {e}")));
                         }
                         Some(Ok(bytes)) => {
-                            let text = redact_secrets(&String::from_utf8_lossy(&bytes), &ctx.secret_values());
+                            let text = holdback.push(&String::from_utf8_lossy(&bytes));
+                            if text.is_empty() {
+                                continue;
+                            }
                             append_tail_async(&stdout_tail, &text).await;
                             if events.send(AdapterEvent::Log { stream: "stdout", chunk: text }).await.is_err() {
                                 break;
@@ -950,6 +1273,17 @@ impl Adapter for HttpAdapter {
                     }
                 }
             }
+        }
+        // Flush the held-back remainder (redacted).
+        let rest = holdback.flush();
+        if !rest.is_empty() {
+            append_tail_async(&stdout_tail, &rest).await;
+            let _ = events
+                .send(AdapterEvent::Log {
+                    stream: "stdout",
+                    chunk: rest,
+                })
+                .await;
         }
 
         Ok(ExecResult {

@@ -284,12 +284,13 @@ fn checkout_cas_blocks_second_and_wrong_agent_and_release_is_holder_scoped() {
             .expect_err("wrong agent must fail");
         assert!(matches!(err, StoreError::Conflict(_)), "wrong: {err:?}");
 
-        // Release by a non-holder is a no-op: the lock must survive, so a
-        // re-checkout attempt still conflicts.
-        store
+        // Release by a non-holder is a Conflict (issue not locked by this
+        // run): the lock must survive, so a re-checkout attempt conflicts.
+        let err = store
             .release_issue(issue.id, stranger_run)
             .await
-            .expect("release by stranger returns ok");
+            .expect_err("release by stranger must fail");
+        assert!(matches!(err, StoreError::Conflict(_)), "stranger: {err:?}");
         let still_locked = store.get_issue(issue.id).await.expect("get issue");
         assert_eq!(still_locked.checkout_run_id, Some(run1));
         let err = store
@@ -568,10 +569,10 @@ fn wakeup_enqueue_is_idempotent_claim_runs_and_settle_succeeds() {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].status, HeartbeatRunStatus::Succeeded);
 
-        // The wakeup is now completed, so the same idempotency key enqueues
-        // a fresh run instead of replaying the settled one. (There is no
-        // wakeup getter; this is the observable consequence of completion.)
-        let fresh = store
+        // Replay lookup is by idempotency key alone (no status filter,
+        // latest wins): after settle, the same key replays the settled
+        // run itself instead of enqueueing a fresh one.
+        let replay_settled = store
             .enqueue_wakeup(
                 company.id,
                 agent.id,
@@ -584,9 +585,9 @@ fn wakeup_enqueue_is_idempotent_claim_runs_and_settle_succeeds() {
                 Some("user-1"),
             )
             .await
-            .expect("enqueue after settle");
-        assert_ne!(fresh.id, enqueued.id);
-        assert_eq!(fresh.status, HeartbeatRunStatus::Queued);
+            .expect("replay after settle");
+        assert_eq!(replay_settled.id, enqueued.id);
+        assert_eq!(replay_settled.status, HeartbeatRunStatus::Succeeded);
     });
 }
 
@@ -767,5 +768,66 @@ fn run_events_get_monotonic_seq_and_list_in_order() {
             .await
             .expect_err("missing run must fail");
         assert!(matches!(err, StoreError::NotFound(_)), "missing: {err:?}");
+    });
+}
+
+// -- (11) reap stuck runs -------------------------------------------------------
+
+#[test]
+fn reap_stuck_runs_fails_orphaned_running_run_once() {
+    run(async {
+        let store = Store::connect_memory().await.expect("connect memory");
+        let company = make_company(&store, "PAP").await;
+        let agent = make_agent(&store, company.id, "Runner").await;
+        store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "manual",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue run");
+        let claimed = store
+            .claim_next_run(agent.id)
+            .await
+            .expect("claim run")
+            .expect("a queued run exists");
+        assert_eq!(claimed.status, HeartbeatRunStatus::Running);
+
+        // A freshly started run is not stuck yet.
+        assert_eq!(
+            store.reap_stuck_runs(3600).await.expect("reap fresh"),
+            0,
+            "fresh run must not be reaped"
+        );
+
+        // Backdate started_at to simulate a run orphaned by a restart.
+        sqlx::query("UPDATE heartbeat_runs SET started_at = ? WHERE id = ?")
+            .bind("2000-01-01T00:00:00.000Z")
+            .bind(claimed.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("backdate started_at");
+
+        assert_eq!(
+            store.reap_stuck_runs(60).await.expect("reap stuck"),
+            1,
+            "orphaned run must be reaped exactly once"
+        );
+        let reaped = store.get_run(claimed.id).await.expect("get reaped run");
+        assert_eq!(reaped.status, HeartbeatRunStatus::Failed);
+        assert_eq!(
+            reaped.error.as_deref(),
+            Some("orphaned: server restarted during run")
+        );
+
+        // Second sweep finds nothing left to reap.
+        assert_eq!(store.reap_stuck_runs(60).await.expect("reap again"), 0);
     });
 }
