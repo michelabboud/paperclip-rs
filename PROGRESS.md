@@ -47,3 +47,19 @@
   read-only board-key enforcement, config validation), residuals
   documented in docs/reviews/2026-12-09-phase15-review.md. 197
   workspace tests green, clippy/audit clean, both live smokes PASS.
+- 2026-12-09 — Phase 2 built via Workflow fan-out (4 research lanes,
+  architect contract, shared core, Claude/Codex and Gemini/OpenCode
+  lanes, integration tests, security+correctness reviews): typed
+  vendor CLI adapters for claude_local/codex_local/gemini_local/
+  opencode_local on a shared argv-only runner (env_clear, redaction
+  hold-back, process-group timeout/cancel, descendant sweep incl.
+  setsid grandchildren), streamed-output parsers with session/usage/
+  cost mapping, bypass gates default OFF. Coordinator fixed the
+  security review's remaining blockers before commit: Gemini
+  cross-list --approval-mode yolo denylist evasion, Codex
+  danger-full-access sandbox requiring the gate, OpenCode runtime
+  config symlink refusal, --prompt value redaction. Contract:
+  docs/plans/2026-12-09-phase2-vendor-adapter-contract.md. 298
+  workspace tests green, clippy/audit clean, both live smokes PASS.
+  No real vendor CLIs were invoked (fake executables only); no
+  existing database touched.

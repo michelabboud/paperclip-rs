@@ -46,7 +46,7 @@ embedded SQLite file for zero-config local dev.
 | Language / runtime | TypeScript, Node 24, Express | Rust, tokio, axum |
 | Server | `server/` (Express) + pnpm workspace | `crates/paperclip-server` (one binary) |
 | Database | Drizzle + Postgres (embedded sidecar locally) | sqlx — Postgres prod, embedded SQLite dev |
-| Agent execution | 15 adapter types, native runner | `process` + `http` adapters Phase 1; vendor CLIs Phase 2 |
+| Agent execution | 15 adapter types, native runner | `process` + `http` plus Claude/Codex/Gemini/OpenCode vendor CLIs |
 | UI | React SPA served static | Same React SPA, served by the Rust server |
 | CLI | `paperclipai` / `pc` (commander) | `paperclipai` / `pc` (clap) |
 
@@ -94,8 +94,12 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   minted into agent environments and bound to run rows,
   `local_encrypted` secrets (AES-256-GCM, one blob per secret), and
   the credential redaction walker applied to audit/activity writes.
-- **Later:** vendor CLI adapters, WebSocket live events, MCP (`rmcp`),
-  plugin subprocess host, full UI parity. See the phased plan.
+- **Phase 2 (done):** vendor CLI adapters for Claude Code, Codex,
+  Gemini, and OpenCode (`claude_local`, `codex_local`, `gemini_local`,
+  `opencode_local`) — argv-only execution, streamed output parsing,
+  session/usage/cost mapping, permission-bypass gates defaulting off.
+- **Later:** WebSocket live events, MCP (`rmcp`), plugin subprocess
+  host, remaining vendor adapters, full UI parity. See the phased plan.
 
 ## Credits and license
 

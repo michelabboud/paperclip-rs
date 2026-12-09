@@ -3,9 +3,11 @@
 //! Phase 1 ships two pure-config substrates (ARCHITECTURE.md §Execution):
 //! [`ProcessAdapter`] (tokio process, piped stdout/stderr streamed as log
 //! events, process-group SIGTERM→grace→SIGKILL) and [`HttpAdapter`]
-//! (single reqwest request behind an SSRF guard). Every vendor CLI is a
-//! Phase-2 `CliAdapter` config over the same process substrate; the
-//! [`Registry`] falls back to [`ProcessAdapter`] for those built-in types.
+//! (single reqwest request behind an SSRF guard). Phase 2 adds typed
+//! vendor CLI adapters (`claude_local`, `codex_local`, `gemini_local`,
+//! `opencode_local`) under [`vendor`], built on the shared process
+//! substrate; the [`Registry`] still falls back to [`ProcessAdapter`]
+//! for every other built-in type.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -19,6 +21,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub mod vendor;
+
+pub use vendor::{ClaudeAdapter, CodexAdapter, GeminiAdapter, OpenCodeAdapter};
 
 /// Maximum bytes kept in each of `stdout_tail` / `stderr_tail`.
 pub const TAIL_CAP_BYTES: usize = 8 * 1024;
@@ -123,7 +129,7 @@ impl ExecCtx {
     /// Config values are clamped to at most 3600s; a NaN config value
     /// falls back to `ctx.timeout`, a non-positive one disables the
     /// timeout (existing semantics).
-    fn effective_timeout(&self, config_timeout_sec: Option<f64>) -> Option<Duration> {
+    pub(crate) fn effective_timeout(&self, config_timeout_sec: Option<f64>) -> Option<Duration> {
         if let Some(secs) = config_timeout_sec
             && !secs.is_nan()
         {
@@ -182,7 +188,7 @@ pub trait Adapter: Send + Sync {
 
 /// Merge per-run ctx config over the adapter's stored config. Non-object
 /// or empty configs fall back to the other side wholesale.
-fn merged_config(stored: &Value, ctx_config: &Value) -> Value {
+pub(crate) fn merged_config(stored: &Value, ctx_config: &Value) -> Value {
     match (stored, ctx_config) {
         (Value::Object(a), Value::Object(b)) if !b.is_empty() => {
             let mut out = a.clone();
@@ -197,15 +203,15 @@ fn merged_config(stored: &Value, ctx_config: &Value) -> Value {
     }
 }
 
-fn get_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+pub(crate) fn get_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     obj.get(key).and_then(Value::as_str)
 }
 
-fn get_secs(obj: &Map<String, Value>, key: &str) -> Option<f64> {
+pub(crate) fn get_secs(obj: &Map<String, Value>, key: &str) -> Option<f64> {
     obj.get(key).and_then(Value::as_f64)
 }
 
-fn get_string_map(
+pub(crate) fn get_string_map(
     obj: &Map<String, Value>,
     key: &str,
 ) -> Result<BTreeMap<String, String>, AdapterError> {
@@ -225,7 +231,7 @@ fn get_string_map(
     }
 }
 
-fn as_object(config: &Value, what: &str) -> Result<Map<String, Value>, AdapterError> {
+pub(crate) fn as_object(config: &Value, what: &str) -> Result<Map<String, Value>, AdapterError> {
     match config {
         Value::Object(m) => Ok(m.clone()),
         Value::Null => Ok(Map::new()),
@@ -237,7 +243,7 @@ fn as_object(config: &Value, what: &str) -> Result<Map<String, Value>, AdapterEr
 
 /// Replace every occurrence of each secret (already filtered to
 /// length >= 4, longest first) with `***`.
-fn redact_secrets(text: &str, secrets: &[String]) -> String {
+pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_owned();
     for secret in secrets {
         if out.contains(secret.as_str()) {
@@ -267,7 +273,7 @@ fn clamp_secs(secs: f64, max_secs: f64) -> Duration {
 
 /// Config timeout -> `Some(clamped)` for positive values (`+inf` clamps
 /// to the max), `None` for zero/negative/`-inf`. Callers handle NaN.
-fn timeout_from_secs(secs: f64) -> Option<Duration> {
+pub(crate) fn timeout_from_secs(secs: f64) -> Option<Duration> {
     if secs.is_nan() || secs <= 0.0 {
         return None;
     }
@@ -276,7 +282,7 @@ fn timeout_from_secs(secs: f64) -> Option<Duration> {
 
 /// Config grace -> clamped duration; NaN falls back to the default,
 /// non-positive values mean no grace.
-fn grace_from_secs(secs: Option<f64>) -> Duration {
+pub(crate) fn grace_from_secs(secs: Option<f64>) -> Duration {
     match secs {
         Some(secs) if secs.is_nan() => DEFAULT_GRACE,
         Some(secs) if secs > 0.0 => clamp_secs(secs, MAX_GRACE_SECS),
@@ -289,7 +295,7 @@ fn grace_from_secs(secs: Option<f64>) -> Duration {
 // Secret collection from config (headers / secret-ish keys / argv flags)
 // ---------------------------------------------------------------------------
 
-fn sort_secrets(secrets: &mut Vec<String>) {
+pub(crate) fn sort_secrets(secrets: &mut Vec<String>) {
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     secrets.dedup();
 }
@@ -302,7 +308,10 @@ fn push_secret(out: &mut Vec<String>, value: &str) {
 
 /// Does a config key / argv flag name look like it carries a secret?
 fn is_secretish_key(lower_key: &str) -> bool {
-    const NEEDLES: [&str; 11] = [
+    // "prompt" is included because the Gemini adapter delivers the
+    // run prompt as a --prompt argv element; its value (issue snapshot
+    // text) must be redacted if the child echoes it to stdout/stderr.
+    const NEEDLES: [&str; 12] = [
         "token",
         "secret",
         "password",
@@ -314,6 +323,7 @@ fn is_secretish_key(lower_key: &str) -> bool {
         "api-key",
         "access_key",
         "accesskey",
+        "prompt",
     ];
     NEEDLES.iter().any(|n| lower_key.contains(n))
 }
@@ -321,7 +331,7 @@ fn is_secretish_key(lower_key: &str) -> bool {
 /// Values in `args` that follow a secret-ish flag (`--token value`,
 /// `--token=value`), plus inline `key=value` values under secret-ish
 /// keys. Plain positional args are not collected.
-fn secrets_from_args(args: &[String]) -> Vec<String> {
+pub(crate) fn secrets_from_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut prev_is_secret_flag = false;
     for arg in args {
@@ -416,14 +426,14 @@ const HOLD_BACK_BYTES: usize = 512;
 /// safely more than one secret-length away from the newest text, so a
 /// secret split across chunks is whole in the buffer when redacted.
 /// The remainder is emitted (redacted) by [`RedactHoldback::flush`].
-struct RedactHoldback {
+pub(crate) struct RedactHoldback {
     pending: String,
     secrets: Vec<String>,
     hold_back_bytes: usize,
 }
 
 impl RedactHoldback {
-    fn new(secrets: Vec<String>) -> Self {
+    pub(crate) fn new(secrets: Vec<String>) -> Self {
         // Hold back at least one secret-length so a secret crossing the
         // emit boundary is fully inside the held-back tail.
         let longest = secrets
@@ -440,7 +450,7 @@ impl RedactHoldback {
 
     /// Append `text`; returns the redacted chunk safe to emit now
     /// (empty while everything is still held back).
-    fn push(&mut self, text: &str) -> String {
+    pub(crate) fn push(&mut self, text: &str) -> String {
         self.pending.push_str(text);
         if self.pending.len() <= self.hold_back_bytes {
             return String::new();
@@ -454,7 +464,7 @@ impl RedactHoldback {
     }
 
     /// Emit everything still held back, redacted.
-    fn flush(&mut self) -> String {
+    pub(crate) fn flush(&mut self) -> String {
         let raw = std::mem::take(&mut self.pending);
         redact_secrets(&raw, &self.secrets)
     }
@@ -497,7 +507,7 @@ fn strip_userinfo_str(raw: &str) -> String {
 
 /// Append `chunk` to a tail buffer, keeping only the last
 /// [`TAIL_CAP_BYTES`] bytes on a char boundary.
-async fn append_tail_async(tail: &Arc<Mutex<String>>, chunk: &str) {
+pub(crate) async fn append_tail_async(tail: &Arc<Mutex<String>>, chunk: &str) {
     let mut guard = tail.lock().await;
     guard.push_str(chunk);
     if guard.len() > TAIL_CAP_BYTES {
@@ -614,7 +624,7 @@ impl Default for ProcessAdapter {
 /// Resolve a binary the way execvp would: literal path if it contains a
 /// separator, otherwise search `PATH` from `path_env` (falling back to the
 /// process PATH).
-fn resolve_binary(command: &str, path_env: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn resolve_binary(command: &str, path_env: Option<&str>) -> Option<PathBuf> {
     let candidate = PathBuf::from(command);
     if command.contains('/') {
         return if candidate.exists() {
@@ -648,13 +658,13 @@ fn signal_name(signal: i32) -> String {
 }
 
 #[cfg(unix)]
-fn status_signal(status: std::process::ExitStatus) -> Option<String> {
+pub(crate) fn status_signal(status: std::process::ExitStatus) -> Option<String> {
     use std::os::unix::process::ExitStatusExt;
     status.signal().map(signal_name)
 }
 
 #[cfg(not(unix))]
-fn status_signal(_status: std::process::ExitStatus) -> Option<String> {
+pub(crate) fn status_signal(_status: std::process::ExitStatus) -> Option<String> {
     None
 }
 
@@ -664,7 +674,7 @@ fn status_signal(_status: std::process::ExitStatus) -> Option<String> {
 /// our own process group (process-group setup failed), fall back to
 /// signalling only the child rather than killing ourselves. Off-unix,
 /// signalling only the child is all that is available.
-async fn kill_group(child: &mut tokio::process::Child, grace_kill: bool) {
+pub(crate) async fn kill_group(child: &mut tokio::process::Child, grace_kill: bool) {
     #[cfg(unix)]
     {
         use nix::sys::signal::{Signal, kill, killpg};
@@ -695,7 +705,7 @@ async fn kill_group(child: &mut tokio::process::Child, grace_kill: bool) {
 
 /// TERM the group, wait out the grace period, then KILL the group.
 /// Returns the final exit status.
-async fn terminate_group(
+pub(crate) async fn terminate_group(
     child: &mut tokio::process::Child,
     grace: Duration,
 ) -> std::io::Result<std::process::ExitStatus> {
@@ -876,7 +886,7 @@ impl Adapter for ProcessAdapter {
     }
 }
 
-fn fmt_duration(d: Option<Duration>) -> String {
+pub(crate) fn fmt_duration(d: Option<Duration>) -> String {
     match d {
         Some(d) => format!("{d:?}"),
         None => "unknown duration".to_owned(),
@@ -887,7 +897,7 @@ fn fmt_duration(d: Option<Duration>) -> String {
 /// accumulated in a [`RedactHoldback`] so a secret split across read
 /// chunks is redacted whole before it reaches either sink; the held-back
 /// remainder is flushed (redacted) at EOF. The tail keeps the final redaction.
-async fn stream_reader<R>(
+pub(crate) async fn stream_reader<R>(
     mut reader: R,
     stream: &'static str,
     events: mpsc::Sender<AdapterEvent>,
@@ -1307,20 +1317,23 @@ impl Adapter for HttpAdapter {
 
 /// Build a fresh adapter for `type_id` from `config`.
 ///
-/// `process` and `http` map to their concrete adapters. Every other
-/// built-in type (`BUILT_IN_ADAPTER_TYPES`, i.e. the vendor CLI types)
-/// falls back to a [`ProcessAdapter`] built from the same config — in
-/// Phase 2 those configs are exactly the `CliAdapter` equivalents
-/// (command, args) over this substrate. Unknown non-built-in types are
+/// `process` and `http` map to their concrete adapters. The four Phase-2
+/// vendor CLI types map to their typed adapters. Every other built-in
+/// type (`BUILT_IN_ADAPTER_TYPES`) falls back to a [`ProcessAdapter`]
+/// built from the same config. Unknown non-built-in types are
 /// an error; register a custom adapter for them instead.
 pub fn adapter_from_config(type_id: &str, config: Value) -> Result<Arc<dyn Adapter>, AdapterError> {
     match type_id {
         "process" => Ok(Arc::new(ProcessAdapter::new(config)?)),
         "http" => Ok(Arc::new(HttpAdapter::new(config)?)),
+        "claude_local" => Ok(Arc::new(ClaudeAdapter::new(config)?)),
+        "codex_local" => Ok(Arc::new(CodexAdapter::new(config)?)),
+        "gemini_local" => Ok(Arc::new(GeminiAdapter::new(config)?)),
+        "opencode_local" => Ok(Arc::new(OpenCodeAdapter::new(config)?)),
         other if BUILT_IN_ADAPTER_TYPES.contains(&other) => {
             tracing::warn!(
                 adapter_type = other,
-                "built-in CLI adapter type has no Phase-1 concrete adapter; falling back to ProcessAdapter"
+                "built-in CLI adapter type has no concrete adapter; falling back to ProcessAdapter"
             );
             Ok(Arc::new(ProcessAdapter::with_type_id(
                 other.to_owned(),
