@@ -5,6 +5,7 @@
 
 mod client;
 mod config;
+mod mcp;
 
 use anyhow::{Context as _, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -111,6 +112,8 @@ enum Command {
         #[command(subcommand)]
         action: ApprovalAction,
     },
+    /// Run the MCP server over stdio (tools forward to the REST API).
+    Mcp,
     /// Wake an agent (POST /api/agents/{id}/wakeup).
     Wake {
         /// Agent id.
@@ -753,6 +756,65 @@ async fn cmd_client(global: &Global, command: &Command) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// `paperclipai mcp`: stdio MCP server (Phase 4 contract section 4).
+///
+/// Unlike `build_client`, a missing base URL or API key is a hard error
+/// here (contract 4.4): an MCP host launches this with explicit env, and
+/// silently talking to the loopback default would mask misconfiguration.
+/// The run id falls back to `PAPERCLIP_RUN_ID`; the default company is
+/// `resolve_company` when resolvable, else `PAPERCLIP_COMPANY_ID`.
+/// Never routes through `print_value`: stdout is protocol-only.
+async fn cmd_mcp(global: &Global) -> anyhow::Result<i32> {
+    let home = config::home_dir();
+    let profile = config::read_context_profile(&home);
+    let env_url = std::env::var("PAPERCLIP_API_URL").ok();
+    let profile_base = profile.as_ref().and_then(|p| p.api_base.as_deref());
+    let has_explicit_base = global
+        .api_base
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+        || env_url.as_deref().is_some_and(|v| !v.trim().is_empty())
+        || profile_base.is_some_and(|v| !v.trim().is_empty());
+    if !has_explicit_base {
+        bail!("MCP server needs an API base URL: set PAPERCLIP_API_URL or pass --api-base");
+    }
+    let base = resolve_base(global.api_base.as_deref(), env_url.as_deref(), profile_base);
+    let env_key = std::env::var("PAPERCLIP_API_KEY").ok();
+    let api_key = resolve_api_key(
+        global.api_key.as_deref(),
+        env_key.as_deref().or_else(|| {
+            if global.api_key.is_none() {
+                profile.as_ref().and_then(|p| p.api_key.as_deref())
+            } else {
+                None
+            }
+        }),
+    );
+    let Some(api_key) = api_key else {
+        bail!("MCP server needs an API key: set PAPERCLIP_API_KEY or pass --api-key");
+    };
+    let run_id = global
+        .run_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("PAPERCLIP_RUN_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let client = Client::new(base, Some(api_key), run_id)?;
+    let default_company = resolve_company(global, None).ok().or_else(|| {
+        std::env::var("PAPERCLIP_COMPANY_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let agent_id = std::env::var("PAPERCLIP_AGENT_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let server = mcp::PaperclipMcpServer::new(client, default_company, agent_id);
+    mcp::run_mcp(server).await
+}
+
 async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
     let global = cli.global;
     match &cli.command {
@@ -761,6 +823,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         Command::Doctor => Ok(cmd_doctor(&global)),
         Command::Env => cmd_env(&global),
         Command::Context { action } => cmd_context(&global, action.clone()).await,
+        Command::Mcp => cmd_mcp(&global).await,
         _ => cmd_client(&global, &cli.command).await,
     }
 }

@@ -25,9 +25,8 @@ use crate::error::ApiError;
 
 /// Concrete adapter types the catalog advertises, in the sorted
 /// order `GET /api/adapters` returns (contract section 10.1). A type
-/// with no concrete implementation in Phase 3 (`cursor_cloud`,
-/// `hermes_local`, `openclaw_gateway`, `acpx_local`,
-/// `paperclip_runner`, ACP lanes) is never listed here.
+/// with no concrete implementation (`cursor_cloud`, `acpx_local`
+/// tombstone, `paperclip_runner`, ACP lanes) is never listed here.
 const CONCRETE_TYPES: &[&str] = &[
     "claude_local",
     "codex_local",
@@ -35,8 +34,10 @@ const CONCRETE_TYPES: &[&str] = &[
     "gemini_local",
     "grok_local",
     "hermes_gateway",
+    "hermes_local",
     "http",
     "kimi_local",
+    "openclaw_gateway",
     "opencode_local",
     "pi_local",
     "process",
@@ -463,6 +464,76 @@ fn config_fields(type_id: &str) -> Option<Vec<Value>> {
                 false,
                 None,
             ),
+        ],
+        "hermes_local" => {
+            let mut fields = common_cli_fields("hermes", Some("auto"));
+            fields.push(field(
+                "quiet",
+                "toggle",
+                Some(json!(false)),
+                None,
+                false,
+                None,
+            ));
+            fields.push(field("provider", "text", None, None, false, None));
+            fields.push(field(
+                "maxTurnsPerRun",
+                "number",
+                Some(json!(0)),
+                None,
+                false,
+                None,
+            ));
+            fields.push(field("toolsets", "text", None, None, false, None));
+            fields.push(field(
+                "persistSession",
+                "toggle",
+                Some(json!(true)),
+                None,
+                false,
+                None,
+            ));
+            fields.push(field(
+                "worktreeMode",
+                "toggle",
+                Some(json!(false)),
+                None,
+                false,
+                None,
+            ));
+            fields.push(field(
+                "checkpoints",
+                "toggle",
+                Some(json!(false)),
+                None,
+                false,
+                None,
+            ));
+            fields.push(field(
+                "verbose",
+                "toggle",
+                Some(json!(false)),
+                None,
+                false,
+                None,
+            ));
+            fields
+        }
+        "openclaw_gateway" => vec![
+            field("url", "text", None, None, true, None),
+            // Key name only: the PEM value is operator secret config,
+            // never a descriptor default (contract section 10.4).
+            field("devicePrivateKeyPem", "text", None, None, false, None),
+            field(
+                "disableDeviceAuth",
+                "toggle",
+                Some(json!(false)),
+                None,
+                false,
+                None,
+            ),
+            field("sessionKey", "text", None, None, false, None),
+            field("timeoutSec", "number", None, None, false, None),
         ],
         _ => return None,
     };

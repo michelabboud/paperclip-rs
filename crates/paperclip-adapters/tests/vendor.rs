@@ -1667,18 +1667,13 @@ async fn deferred_types_keep_generic_process_fallback() {
     // non-built-in deferred names stay Config errors. Nothing here
     // spawns a process: construction only.
     let registry = Registry::new();
-    for type_id in [
-        "cursor_cloud",
-        "hermes_local",
-        "openclaw_gateway",
-        "paperclip_runner",
-    ] {
+    for type_id in ["cursor_cloud", "paperclip_runner"] {
         let adapter = registry
             .from_config(type_id, json!({ "command": "/bin/true" }))
             .unwrap_or_else(|e| panic!("{type_id} fallback must build, got: {e:?}"));
         assert_eq!(adapter.type_id(), type_id, "{type_id} fallback type id");
     }
-    for type_id in ["acpx_local", "headless"] {
+    for type_id in ["headless"] {
         match registry.from_config(type_id, json!({ "command": "/bin/true" })) {
             Ok(_) => panic!("{type_id} must be a Config error"),
             Err(err) => assert!(
@@ -1687,16 +1682,23 @@ async fn deferred_types_keep_generic_process_fallback() {
             ),
         }
     }
-    // The five Phase-3 concrete types resolve to their typed adapters.
+    // The five Phase-3 concrete types and the three Phase-4 types
+    // (`hermes_local`, `openclaw_gateway`, `acpx_local` tombstone)
+    // resolve to their typed adapters, never the Process fallback.
     for type_id in [
         "cursor",
         "grok_local",
         "kimi_local",
         "pi_local",
         "hermes_gateway",
+        "hermes_local",
+        "openclaw_gateway",
+        "acpx_local",
     ] {
         let config = if type_id == "hermes_gateway" {
             json!({ "apiBaseUrl": "http://127.0.0.1:9" })
+        } else if type_id == "openclaw_gateway" {
+            json!({ "disableDeviceAuth": true })
         } else {
             json!({ "command": "/bin/true" })
         };

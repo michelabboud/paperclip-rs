@@ -363,6 +363,7 @@ pub const BUILT_IN_ADAPTER_TYPES: &[&str] = &[
     "pi_local",
     "cursor",
     "openclaw_gateway",
+    "acpx_local",
 ];
 
 /// An agent adapter type: a built-in name or a registered extension name.

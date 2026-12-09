@@ -27,8 +27,9 @@ use uuid::Uuid;
 pub mod vendor;
 
 pub use vendor::{
-    ClaudeAdapter, CodexAdapter, CursorAdapter, GeminiAdapter, GrokAdapter, HermesGatewayAdapter,
-    KimiAdapter, OpenCodeAdapter, PiAdapter,
+    AcpxLocalAdapter, ClaudeAdapter, CodexAdapter, CursorAdapter, GeminiAdapter, GrokAdapter,
+    HermesGatewayAdapter, HermesLocalAdapter, KimiAdapter, OpenClawGatewayAdapter, OpenCodeAdapter,
+    PiAdapter,
 };
 
 /// Maximum bytes kept in each of `stdout_tail` / `stderr_tail`.
@@ -335,7 +336,12 @@ fn is_secretish_key(lower_key: &str) -> bool {
 
 /// Values in `args` that follow a secret-ish flag (`--token value`,
 /// `--token=value`), plus inline `key=value` values under secret-ish
-/// keys. Plain positional args are not collected.
+/// keys. Plain positional args are not collected. The exact flag
+/// `-q` (case-sensitive) is also secret-carrying: the Hermes adapter
+/// delivers the run prompt as a `-q` argv element, so its value must
+/// be redacted if the child echoes it, like Gemini's `--prompt`.
+/// Case-sensitivity keeps the boolean `-Q` quiet flag from collecting
+/// the following argument.
 pub(crate) fn secrets_from_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut prev_is_secret_flag = false;
@@ -347,12 +353,12 @@ pub(crate) fn secrets_from_args(args: &[String]) -> Vec<String> {
         prev_is_secret_flag = false;
         if lower.starts_with('-') {
             if let Some((key, _)) = lower.split_once('=') {
-                if is_secretish_key(key.trim_start_matches('-'))
+                if (arg.starts_with("-q=") || is_secretish_key(key.trim_start_matches('-')))
                     && let Some((_, inline)) = arg.split_once('=')
                 {
                     push_secret(&mut out, inline);
                 }
-            } else if is_secretish_key(lower.trim_start_matches('-')) {
+            } else if arg == "-q" || is_secretish_key(lower.trim_start_matches('-')) {
                 prev_is_secret_flag = true;
             }
         }
@@ -1349,10 +1355,11 @@ impl Adapter for HttpAdapter {
 /// Build a fresh adapter for `type_id` from `config`.
 ///
 /// `process` and `http` map to their concrete adapters. The four Phase-2
-/// vendor CLI types and the five Phase-3 types (`cursor`, `grok_local`,
-/// `kimi_local`, `pi_local`, `hermes_gateway`) map to their typed
-/// adapters. Every other built-in type (`BUILT_IN_ADAPTER_TYPES` — e.g.
-/// the deferred `cursor_cloud`, `hermes_local`, `openclaw_gateway`,
+/// vendor CLI types, the five Phase-3 types (`cursor`, `grok_local`,
+/// `kimi_local`, `pi_local`, `hermes_gateway`), and the Phase-4 types
+/// (`hermes_local`, `openclaw_gateway`, and the `acpx_local` tombstone)
+/// map to their typed adapters. Every other built-in type
+/// (`BUILT_IN_ADAPTER_TYPES` — e.g. the deferred `cursor_cloud`,
 /// `paperclip_runner`) falls back to a [`ProcessAdapter`] built from
 /// the same config, unchanged. Unknown non-built-in types are
 /// an error; register a custom adapter for them instead.
@@ -1369,6 +1376,9 @@ pub fn adapter_from_config(type_id: &str, config: Value) -> Result<Arc<dyn Adapt
         "kimi_local" => Ok(Arc::new(KimiAdapter::new(config)?)),
         "pi_local" => Ok(Arc::new(PiAdapter::new(config)?)),
         "hermes_gateway" => Ok(Arc::new(HermesGatewayAdapter::new(config)?)),
+        "hermes_local" => Ok(Arc::new(HermesLocalAdapter::new(config)?)),
+        "openclaw_gateway" => Ok(Arc::new(OpenClawGatewayAdapter::new(config)?)),
+        "acpx_local" => Ok(Arc::new(AcpxLocalAdapter::new(config)?)),
         other if BUILT_IN_ADAPTER_TYPES.contains(&other) => {
             tracing::warn!(
                 adapter_type = other,

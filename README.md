@@ -104,8 +104,13 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   events (`/api/companies/{id}/events/ws`) with per-tick actor
   revalidation. Deferred with reasons in the Phase 3 contract:
   cursor_cloud (SDK-only), openclaw/acpx/ACP, paperclip_runner, MCP.
-- **Later:** MCP (`rmcp`), plugin subprocess host, deferred adapter
-  protocols, full UI parity. See the phased plan.
+- **Phase 4 (done):** MCP stdio server (`paperclipai mcp`, rmcp,
+  14 tools), plugin subprocess host (bounded NDJSON slice,
+  discovery off by default), hermes_local and openclaw_gateway
+  adapters, acpx_local retired-tombstone parity. Still deferred
+  by contract: ACP engine lanes, cursor_cloud, paperclip_runner,
+  remaining MCP tools, full plugin surfaces. See the phased plan.
+- **Later:** full UI parity and the deferred protocol slices above.
 
 ## Credits and license
 

@@ -74,8 +74,8 @@ async fn list_contains_implemented_types_sorted() {
         .map(|entry| entry["type"].as_str().expect("type string"))
         .collect();
 
-    // Every concrete Phase 2/3 type is advertised; nothing deferred
-    // (`cursor_cloud`, `openclaw_gateway`, ACP lanes) appears.
+    // Every concrete Phase 2/3/4 type is advertised; nothing deferred
+    // (`cursor_cloud`, `acpx_local` tombstone, ACP lanes) appears.
     for implemented in [
         "process",
         "http",
@@ -88,15 +88,12 @@ async fn list_contains_implemented_types_sorted() {
         "kimi_local",
         "pi_local",
         "hermes_gateway",
+        "hermes_local",
+        "openclaw_gateway",
     ] {
         assert!(types.contains(&implemented), "missing {implemented}");
     }
-    for deferred in [
-        "cursor_cloud",
-        "hermes_local",
-        "openclaw_gateway",
-        "paperclip_runner",
-    ] {
+    for deferred in ["cursor_cloud", "acpx_local", "paperclip_runner"] {
         assert!(!types.contains(&deferred), "deferred {deferred} listed");
     }
 
@@ -179,13 +176,57 @@ async fn unknown_type_config_schema_404() {
     let router = app_with(config_local()).await;
     for uri in [
         "/api/adapters/nope/config-schema",
-        // Built-in but unimplemented in Phase 3: same JSON 404.
+        // Built-in but unimplemented: same JSON 404. The acpx_local
+        // tombstone is deliberately unlisted (Phase 4 contract s.8).
         "/api/adapters/cursor_cloud/config-schema",
+        "/api/adapters/acpx_local/config-schema",
     ] {
         let (status, body) = send(router.clone(), get(uri)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri} body: {body}");
         assert!(body["error"].is_string(), "{uri} body: {body}");
     }
+}
+
+#[tokio::test]
+async fn phase4_schema_defaults() {
+    let router = app_with(config_local()).await;
+
+    let (status, body) = send(
+        router.clone(),
+        get("/api/adapters/hermes_local/config-schema"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let fields = body["fields"].as_array().expect("fields array");
+    let by_key: HashMap<&str, &Value> = fields
+        .iter()
+        .map(|field| (field["key"].as_str().expect("key"), field))
+        .collect();
+    assert_eq!(by_key["command"]["default"], "hermes");
+    assert_eq!(by_key["model"]["default"], "auto");
+    assert_eq!(by_key["quiet"]["default"], false);
+    assert!(by_key["provider"].get("default").is_none());
+    assert_eq!(by_key["maxTurnsPerRun"]["default"], 0);
+    assert!(by_key["toolsets"].get("default").is_none());
+    assert_eq!(by_key["persistSession"]["default"], true);
+    assert_eq!(by_key["worktreeMode"]["default"], false);
+    assert_eq!(by_key["checkpoints"]["default"], false);
+    assert_eq!(by_key["verbose"]["default"], false);
+
+    let (status, body) = send(router, get("/api/adapters/openclaw_gateway/config-schema")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let fields = body["fields"].as_array().expect("fields array");
+    let by_key: HashMap<&str, &Value> = fields
+        .iter()
+        .map(|field| (field["key"].as_str().expect("key"), field))
+        .collect();
+    assert_eq!(by_key["url"]["required"], true);
+    assert!(by_key["url"].get("default").is_none());
+    // Secret-valued key described by name only, never defaulted.
+    assert!(by_key["devicePrivateKeyPem"].get("default").is_none());
+    assert_eq!(by_key["disableDeviceAuth"]["default"], false);
+    assert!(by_key["sessionKey"].get("default").is_none());
+    assert!(by_key["timeoutSec"].get("default").is_none());
 }
 
 #[tokio::test]

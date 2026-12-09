@@ -76,6 +76,9 @@ pub struct Config {
     pub signing_secret: Option<String>,
     pub serve_ui: bool,
     pub ui_dir: Option<PathBuf>,
+    /// `PAPERCLIP_PLUGIN_DIR`: local plugin discovery directory.
+    /// Unset disables discovery entirely (nothing spawns).
+    pub plugin_dir: Option<PathBuf>,
     /// Extra `Host` values accepted besides loopback, from
     /// `PAPERCLIP_ALLOWED_HOSTNAMES` (comma-separated, port-insensitive,
     /// case-insensitive). Stored normalized: lowercased, port stripped.
@@ -267,6 +270,7 @@ impl Config {
             signing_secret,
             serve_ui,
             ui_dir: get("PAPERCLIP_UI_DIR").map(|v| PathBuf::from(v.trim())),
+            plugin_dir: get("PAPERCLIP_PLUGIN_DIR").map(|v| PathBuf::from(v.trim())),
             allowed_hostnames,
             deployment_exposure,
             auth_disable_sign_up,

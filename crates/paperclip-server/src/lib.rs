@@ -7,11 +7,14 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod plugin_host;
+pub mod plugin_worker;
 pub mod routes_adapters;
 pub mod routes_auth;
 pub mod routes_core;
 pub mod routes_issues;
 pub mod routes_live;
+pub mod routes_plugins;
 pub mod routes_routines;
 pub mod routes_secrets;
 pub mod services;
@@ -37,15 +40,19 @@ use error::ApiError;
 pub struct AppState {
     pub store: paperclip_db::Store,
     pub config: Config,
+    pub plugins: std::sync::Arc<plugin_worker::PluginManager>,
     ready: watch::Sender<bool>,
 }
 
 impl AppState {
     pub fn new(store: paperclip_db::Store, config: Config) -> Self {
         let (tx, _rx) = watch::channel(true);
+        let plugins =
+            std::sync::Arc::new(plugin_worker::PluginManager::new(config.plugin_dir.clone()));
         Self {
             store,
             config,
+            plugins,
             ready: tx,
         }
     }
@@ -84,7 +91,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_routines::routes())
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
-        .merge(routes_secrets::routes());
+        .merge(routes_secrets::routes())
+        .merge(routes_plugins::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
     // auth middleware also covers the fallback: unknown /api paths get
@@ -634,6 +642,23 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/events/ws",
         &["get"],
         "Company live events WebSocket",
+    ),
+    ("/api/plugins", &["get"], "List discovered plugins"),
+    (
+        "/api/plugins/{id}/start",
+        &["post"],
+        "Start a plugin worker",
+    ),
+    ("/api/plugins/{id}/stop", &["post"], "Stop a plugin worker"),
+    (
+        "/api/plugins/{id}/restart",
+        &["post"],
+        "Restart a plugin worker",
+    ),
+    (
+        "/api/plugins/{id}/api/{*path}",
+        &["get", "post"],
+        "Call a plugin scoped API route",
     ),
 ];
 

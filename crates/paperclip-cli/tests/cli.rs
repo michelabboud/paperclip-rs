@@ -188,7 +188,7 @@ fn help_lists_subcommands() {
     let text = stdout(&out);
     for name in [
         "run", "onboard", "doctor", "env", "context", "company", "agent", "issue", "goal",
-        "project", "approval", "wake",
+        "project", "approval", "wake", "mcp",
     ] {
         assert!(text.contains(name), "--help must list {name}: {text}");
     }

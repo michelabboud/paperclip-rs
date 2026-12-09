@@ -26,6 +26,7 @@ pub enum ClientError {
 
 type ClientResult<T> = Result<T, ClientError>;
 
+#[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base: String,

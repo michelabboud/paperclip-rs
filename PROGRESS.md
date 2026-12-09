@@ -76,3 +76,16 @@
   stdio-only); deferred protocols stay unregistered by design. 393
   workspace tests green, clippy/audit clean, both live smokes PASS.
   See docs/reviews/2026-12-09-phase3-review.md.
+- 2026-12-09 — Phase 4 built via Workflow max fan-out (15 agents):
+  MCP stdio server in the CLI (rmcp 3.12.1, 14 tranche-1 tools),
+  bounded plugin host in the server (argv-only NDJSON workers,
+  capability gate, crash caps), hermes_local CLI adapter,
+  openclaw_gateway WS adapter (Ed25519 device auth, stub-verified),
+  acpx_local tombstone parity. ACP/cursor_cloud/paperclip_runner
+  remain contract NO-GOs (no Rust-callable wire). Security blockers
+  fixed in-workflow with mutation-proven tests (plugin proxy
+  credential stripping, hermes -q prompt redaction); coordinator
+  fixed one clippy lint. 459 workspace tests green, clippy clean,
+  audit exit 0 over 371 deps (1 unmaintained warning: chrono via
+  rmcp; zero vulnerabilities), both live smokes PASS. See
+  docs/reviews/2026-12-09-phase4-review.md.
