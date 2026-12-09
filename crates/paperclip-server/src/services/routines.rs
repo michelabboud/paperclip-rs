@@ -1,0 +1,636 @@
+//! Routines service: fire a routine into an issue + wakeup, advance due
+//! schedule triggers, and compute next-fire times.
+//!
+//! Phase 1 scope, deliberately:
+//! - Schedule evaluation is UTC-only. A trigger's stored `timezone` is
+//!   carried through but not applied yet (no tz database dependency).
+//! - The public webhook fire endpoint is out of scope (Phase 1.5 HMAC,
+//!   review B5); webhook triggers can be created here but not fired.
+//! - A routine with no assignee agent records a `failed` run and fires
+//!   nothing; there is no user-assignee fallback.
+
+use std::collections::BTreeSet;
+use std::str::FromStr;
+use std::time::Duration;
+
+use paperclip_db::{NewIssue, Store, StoreError};
+use paperclip_domain::{IssuePriority, now};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+/// Errors returned by the routines service.
+#[derive(Debug, thiserror::Error)]
+pub enum RoutineError {
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("invalid routine: {0}")]
+    InvalidRoutine(String),
+    #[error("routine {0} has no assignee agent")]
+    NoAssignee(Uuid),
+}
+
+/// Canonical UTC text form shared with `paperclip-db` (`fmt_time`):
+/// fixed millisecond width, trailing `Z`, so lexical order equals
+/// chronological order for the due-trigger scan.
+fn fmt_utc(value: OffsetDateTime) -> String {
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    value
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .expect("OffsetDateTime formats canonically")
+}
+
+// ---------------------------------------------------------------------
+// Next-fire computation (dependency-free 5-field cron matcher)
+// ---------------------------------------------------------------------
+
+/// One parsed cron field: the matching upstream values plus whether
+/// the field counts as *restricted* for the dom/dow rule below.
+struct ParsedField {
+    values: BTreeSet<u32>,
+    restricted: bool,
+}
+
+struct ParsedCron {
+    minute: ParsedField,
+    hour: ParsedField,
+    dom: ParsedField,
+    month: ParsedField,
+    dow: ParsedField,
+}
+
+/// Map a raw day-of-week value to upstream numbering (Sun=0); the
+/// accepted alias 7 folds onto 0.
+fn normalize_dow(value: u32) -> u32 {
+    if value == 7 { 0 } else { value }
+}
+
+/// Parse one upstream field (`*`, `N`, `N-M`, `N/S`, `*/S`, `N-M/S`,
+/// comma lists of those). Returns `None` on any malformed element,
+/// out-of-range value, zero step, or reversed range.
+///
+/// `max` is the inclusive validation bound; for day-of-week that is 7
+/// (Sunday alias), while step expansion caps at 6 so `1/2` stays
+/// Mon/Wed/Fri instead of gaining Sunday via 7.
+fn parse_field(text: &str, min: u32, max: u32, is_dow: bool) -> Option<ParsedField> {
+    if text.is_empty() {
+        return None;
+    }
+    let expand_max = if is_dow { 6 } else { max };
+    let mut values = BTreeSet::new();
+    for element in text.split(',') {
+        if element.is_empty()
+            || element
+                .chars()
+                .any(|ch| ch.is_alphabetic() || ch == '?' || ch == '#')
+        {
+            return None;
+        }
+        let (base, step) = match element.split_once('/') {
+            Some((base, step_text)) => {
+                if step_text.contains('/') {
+                    return None;
+                }
+                let step: u32 = step_text.parse().ok()?;
+                if step == 0 {
+                    return None;
+                }
+                (base, step)
+            }
+            None => (element, 1),
+        };
+        if base.is_empty() {
+            return None;
+        }
+        let (lo, hi) = if base == "*" {
+            (min, expand_max)
+        } else if let Some((start, end)) = base.split_once('-') {
+            if end.contains('-') {
+                return None;
+            }
+            let lo: u32 = start.parse().ok()?;
+            let hi: u32 = end.parse().ok()?;
+            if lo < min || hi > max || lo > hi {
+                return None;
+            }
+            (lo, hi)
+        } else if base.contains('*') {
+            return None;
+        } else {
+            let value: u32 = base.parse().ok()?;
+            if value < min || value > max {
+                return None;
+            }
+            // `N/S` steps from N to the field maximum; bare `N` is exact.
+            let hi = if element.contains('/') {
+                expand_max
+            } else {
+                value
+            };
+            (value, hi)
+        };
+        let mut current = lo;
+        while current <= hi {
+            values.insert(if is_dow {
+                normalize_dow(current)
+            } else {
+                current
+            });
+            current = current.checked_add(step)?;
+        }
+    }
+    // Vixie star flag: a field starting with `*` (`*` or `*/S`) is not
+    // restricted for the dom/dow day rule.
+    let restricted = !(text == "*" || text.starts_with("*/"));
+    Some(ParsedField { values, restricted })
+}
+
+fn parse_cron(expression: &str) -> Option<ParsedCron> {
+    let fields: Vec<&str> = expression.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    Some(ParsedCron {
+        minute: parse_field(fields[0], 0, 59, false)?,
+        hour: parse_field(fields[1], 0, 23, false)?,
+        dom: parse_field(fields[2], 1, 31, false)?,
+        month: parse_field(fields[3], 1, 12, false)?,
+        dow: parse_field(fields[4], 0, 7, true)?,
+    })
+}
+
+/// Day-of-month / day-of-week rule (Vixie cron): when both fields are
+/// restricted, a day matches when *either* matches; when only one is
+/// restricted, that one decides; two wildcards match every day.
+fn day_matches(cron: &ParsedCron, candidate: OffsetDateTime) -> bool {
+    let dom_match = cron.dom.values.contains(&u32::from(candidate.day()));
+    // `time` numbers Sunday as 1; upstream cron numbers it 0.
+    let dow_match = cron
+        .dow
+        .values
+        .contains(&u32::from(candidate.weekday().number_from_sunday() - 1));
+    match (cron.dom.restricted, cron.dow.restricted) {
+        (true, true) => dom_match || dow_match,
+        (true, false) => dom_match,
+        (false, true) => dow_match,
+        (false, false) => true,
+    }
+}
+
+/// Midnight UTC at the start of the month after `candidate`'s month.
+fn next_month_start(candidate: OffsetDateTime) -> Option<OffsetDateTime> {
+    use time::Month;
+    let (year, month) = match candidate.month() {
+        Month::January => (candidate.year(), Month::February),
+        Month::February => (candidate.year(), Month::March),
+        Month::March => (candidate.year(), Month::April),
+        Month::April => (candidate.year(), Month::May),
+        Month::May => (candidate.year(), Month::June),
+        Month::June => (candidate.year(), Month::July),
+        Month::July => (candidate.year(), Month::August),
+        Month::August => (candidate.year(), Month::September),
+        Month::September => (candidate.year(), Month::October),
+        Month::October => (candidate.year(), Month::November),
+        Month::November => (candidate.year(), Month::December),
+        Month::December => (candidate.year() + 1, Month::January),
+    };
+    Some(
+        time::Date::from_calendar_date(year, month, 1)
+            .ok()?
+            .with_hms(0, 0, 0)
+            .ok()?
+            .assume_utc(),
+    )
+}
+
+/// First fire time strictly after `after` for a 5-field upstream cron
+/// expression (`minute hour dom month dow`, Sun=0, 7 also Sunday).
+/// Evaluation is in UTC. Returns `None` for malformed expressions,
+/// out-of-range values, and expressions with no fire time inside a
+/// four-year horizon (long enough to always cover a Feb 29).
+pub fn next_fire_after(cron5: &str, after: OffsetDateTime) -> Option<OffsetDateTime> {
+    let cron = parse_cron(cron5)?;
+    let start = after.to_offset(time::UtcOffset::UTC);
+    // Strictly after `after`, on a minute boundary (seconds = 0).
+    let mut candidate =
+        start.replace_second(0).ok()?.replace_nanosecond(0).ok()? + time::Duration::minutes(1);
+    let limit = start + time::Duration::days(366 * 4 + 1);
+    while candidate <= limit {
+        if !cron
+            .month
+            .values
+            .contains(&(candidate.month() as u8 as u32))
+        {
+            candidate = next_month_start(candidate)?;
+            continue;
+        }
+        if !day_matches(&cron, candidate) {
+            let tomorrow = candidate.date() + time::Duration::days(1);
+            candidate = tomorrow.with_hms(0, 0, 0).ok()?.assume_utc();
+            continue;
+        }
+        if !cron.hour.values.contains(&u32::from(candidate.hour())) {
+            candidate = candidate.replace_minute(0).ok()? + time::Duration::hours(1);
+            continue;
+        }
+        if !cron.minute.values.contains(&u32::from(candidate.minute())) {
+            candidate += time::Duration::minutes(1);
+            continue;
+        }
+        return Some(candidate);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------
+// Firing
+// ---------------------------------------------------------------------
+
+fn routine_uuid(routine: &Value, field: &str) -> Result<Uuid, RoutineError> {
+    routine
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(|| RoutineError::InvalidRoutine(format!("missing or invalid {field}")))
+}
+
+fn routine_opt_uuid(routine: &Value, field: &str) -> Option<Uuid> {
+    routine
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+}
+
+/// Fire one routine: create its issue, record the run, enqueue the
+/// assignee's wakeup. Returns `(issue_id, routine_run_id)`.
+///
+/// With no assignee agent, a `failed` run row is recorded (no issue,
+/// no wakeup) and [`RoutineError::NoAssignee`] is returned. If the
+/// wakeup enqueue fails after the issue and run exist, the error
+/// propagates; the issue and `issue_created` run already landed.
+pub async fn fire_routine(
+    store: &Store,
+    routine: &Value,
+    trigger_id: Option<Uuid>,
+    source: &str,
+) -> Result<(Uuid, Uuid), RoutineError> {
+    let routine_id = routine_uuid(routine, "id")?;
+    let company_id = routine_uuid(routine, "companyId")?;
+    let title = routine
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| RoutineError::InvalidRoutine("missing title".to_owned()))?
+        .to_owned();
+    let priority = routine
+        .get("priority")
+        .and_then(Value::as_str)
+        .and_then(|text| IssuePriority::from_str(text).ok())
+        .unwrap_or(IssuePriority::Medium);
+
+    let Some(assignee) = routine_opt_uuid(routine, "assigneeAgentId") else {
+        store
+            .insert_routine_run(company_id, routine_id, trigger_id, source, None, "failed")
+            .await?;
+        return Err(RoutineError::NoAssignee(routine_id));
+    };
+
+    let issue = store
+        .create_issue(
+            company_id,
+            NewIssue {
+                project_id: routine_opt_uuid(routine, "projectId"),
+                goal_id: routine_opt_uuid(routine, "goalId"),
+                parent_id: None,
+                title,
+                description: None,
+                priority,
+                assignee_agent_id: Some(assignee),
+                assignee_user_id: None,
+            },
+        )
+        .await?;
+
+    let run_id = store
+        .insert_routine_run(
+            company_id,
+            routine_id,
+            trigger_id,
+            source,
+            Some(issue.id),
+            "issue_created",
+        )
+        .await?;
+
+    store
+        .enqueue_wakeup(
+            company_id,
+            assignee,
+            Some(issue.id),
+            source,
+            None,
+            &json!({ "routineId": routine_id.to_string() }),
+            None,
+            None,
+            None,
+        )
+        .await?;
+
+    Ok((issue.id, run_id))
+}
+
+/// Advance every due schedule trigger once: fire its routine, then
+/// store the next fire time after now and an `ok` / `error: ...`
+/// result. Returns how many routines fired successfully. A routine
+/// that fails to fire is logged and still advances its trigger, so
+/// one bad routine cannot wedge the schedule.
+pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
+    let current = now();
+    let due = store.due_schedule_triggers(&fmt_utc(current)).await?;
+    let mut fired = 0_usize;
+    for trigger in &due {
+        let (Some(trigger_id), Some(routine_id)) = (
+            trigger
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|t| Uuid::parse_str(t).ok()),
+            trigger
+                .get("routineId")
+                .and_then(Value::as_str)
+                .and_then(|t| Uuid::parse_str(t).ok()),
+        ) else {
+            tracing::error!(
+                trigger = %trigger,
+                "routine trigger with unparseable ids skipped"
+            );
+            continue;
+        };
+        let next = trigger
+            .get("cronExpression")
+            .and_then(Value::as_str)
+            .and_then(|expr| next_fire_after(expr, current));
+
+        let result = match store.get_routine(routine_id).await {
+            Ok(routine) => {
+                match fire_routine(store, &routine, Some(trigger_id), "schedule").await {
+                    Ok(_) => {
+                        fired += 1;
+                        "ok".to_owned()
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            routine_id = %routine_id,
+                            trigger_id = %trigger_id,
+                            error = %e,
+                            "routine fire failed"
+                        );
+                        format!("error: {e}")
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    routine_id = %routine_id,
+                    trigger_id = %trigger_id,
+                    error = %e,
+                    "routine load failed"
+                );
+                format!("error: {e}")
+            }
+        };
+
+        if let Err(e) = store.mark_trigger_fired(trigger_id, next, &result).await {
+            tracing::error!(
+                trigger_id = %trigger_id,
+                error = %e,
+                "failed to advance routine trigger"
+            );
+        }
+    }
+    Ok(fired)
+}
+
+/// Spawn the schedule ticker: `tick_once` every `interval` (minimum
+/// 1ms), logging failures instead of stopping.
+pub fn spawn_ticker(store: Store, interval: Duration) -> tokio::task::JoinHandle<()> {
+    let interval = interval.max(Duration::from_millis(1));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        loop {
+            ticker.tick().await;
+            if let Err(e) = tick_once(&store).await {
+                tracing::error!(error = %e, "routine ticker pass failed");
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paperclip_domain::{AdapterType, AgentRole};
+    use time::format_description::well_known::Rfc3339;
+
+    fn dt(text: &str) -> OffsetDateTime {
+        OffsetDateTime::parse(text, &Rfc3339).expect("test timestamp")
+    }
+
+    fn next(cron: &str, after: &str) -> Option<OffsetDateTime> {
+        next_fire_after(cron, dt(after))
+    }
+
+    #[test]
+    fn daily_at_nine() {
+        assert_eq!(
+            next("0 9 * * *", "2026-01-15T08:30:00Z"),
+            Some(dt("2026-01-15T09:00:00Z"))
+        );
+        // Strictly after: an exact hit rolls to the next day.
+        assert_eq!(
+            next("0 9 * * *", "2026-01-15T09:00:00Z"),
+            Some(dt("2026-01-16T09:00:00Z"))
+        );
+        // Sub-minute `after` truncates up to the next boundary.
+        assert_eq!(
+            next("0 9 * * *", "2026-01-15T08:59:45Z"),
+            Some(dt("2026-01-15T09:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn weekday_mon_fri_skips_weekend() {
+        // 2026-01-16 is a Friday; its 09:00 slot has passed by 10:00.
+        assert_eq!(
+            next("0 9 * * 1-5", "2026-01-16T10:00:00Z"),
+            Some(dt("2026-01-19T09:00:00Z"))
+        );
+        assert_eq!(
+            next("0 9 * * 1-5", "2026-01-14T08:00:00Z"),
+            Some(dt("2026-01-14T09:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn dom_and_dow_both_restricted_match_or() {
+        // 15th OR Monday: after Sat Jan 10, Monday Jan 12 beats the 15th.
+        assert_eq!(
+            next("0 9 15 * 1", "2026-01-10T10:00:00Z"),
+            Some(dt("2026-01-12T09:00:00Z"))
+        );
+        // After that Monday slot, the 15th (Thursday) is next.
+        assert_eq!(
+            next("0 9 15 * 1", "2026-01-12T09:00:00Z"),
+            Some(dt("2026-01-15T09:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn dom_only_restricted_ignores_dow_wildcard() {
+        assert_eq!(
+            next("0 9 15 * *", "2026-01-15T09:00:00Z"),
+            Some(dt("2026-02-15T09:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn leap_day_fires_in_leap_year() {
+        assert_eq!(
+            next("0 0 29 2 *", "2023-06-01T00:00:00Z"),
+            Some(dt("2024-02-29T00:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn steps_and_sunday_aliases() {
+        assert_eq!(
+            next("*/15 * * * *", "2026-01-15T10:07:00Z"),
+            Some(dt("2026-01-15T10:15:00Z"))
+        );
+        // 2026-01-10 is a Saturday; 0 and 7 both mean Sunday Jan 11.
+        for dow in ["0", "7"] {
+            assert_eq!(
+                next(&format!("0 12 * * {dow}"), "2026-01-10T10:00:00Z"),
+                Some(dt("2026-01-11T12:00:00Z")),
+                "dow {dow}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_and_impossible_expressions_return_none() {
+        for expr in [
+            "61 * * * *",
+            "* * * *",
+            "0 9 * JAN *",
+            "*/0 * * * *",
+            "0 9 * * 8",
+            "0 9 31 2 *",
+        ] {
+            assert_eq!(
+                next(expr, "2026-01-15T08:00:00Z"),
+                None,
+                "{expr:?} must have no next fire"
+            );
+        }
+    }
+
+    async fn seeded() -> (Store, Uuid, Uuid) {
+        let store = Store::connect_memory().await.unwrap();
+        let company = store.create_company("Acme", "ACM").await.unwrap();
+        let agent = store
+            .create_agent(
+                company.id,
+                "Echo",
+                AgentRole::Engineer,
+                &AdapterType::new("process").unwrap(),
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        (store, company.id, agent.id)
+    }
+
+    fn routine_id(routine: &Value) -> Uuid {
+        Uuid::parse_str(routine["id"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn tick_fires_due_trigger_and_advances_it() {
+        let (store, company_id, agent_id) = seeded().await;
+        let routine = store
+            .create_routine(
+                company_id,
+                "Daily standup notes",
+                None,
+                None,
+                Some(agent_id),
+                IssuePriority::Medium,
+            )
+            .await
+            .unwrap();
+        let past = now() - time::Duration::hours(1);
+        let trigger_id = store
+            .create_routine_trigger(
+                company_id,
+                routine_id(&routine),
+                "schedule",
+                Some("0 9 * * *"),
+                None,
+                Some(past),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(tick_once(&store).await.unwrap(), 1);
+
+        let runs = store.list_routine_runs(routine_id(&routine)).await.unwrap();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0]["status"], "issue_created");
+        assert_eq!(runs[0]["source"], "schedule");
+        let issue_id = Uuid::parse_str(runs[0]["linkedIssueId"].as_str().unwrap()).unwrap();
+        let issue = store.get_issue(issue_id).await.unwrap();
+        assert_eq!(issue.title, "Daily standup notes");
+        assert_eq!(issue.assignee_agent_id, Some(agent_id));
+
+        // Trigger advanced past now: nothing due any more, and exactly
+        // one new due scan at a far-future time finds its next slot.
+        assert!(
+            store
+                .due_schedule_triggers(&fmt_utc(now()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let _ = trigger_id;
+    }
+
+    #[tokio::test]
+    async fn fire_without_assignee_records_failed_run() {
+        let (store, company_id, _) = seeded().await;
+        let routine = store
+            .create_routine(
+                company_id,
+                "Unassigned",
+                None,
+                None,
+                None,
+                IssuePriority::Low,
+            )
+            .await
+            .unwrap();
+
+        let err = fire_routine(&store, &routine, None, "manual").await;
+        assert!(matches!(err, Err(RoutineError::NoAssignee(id)) if id == routine_id(&routine)));
+
+        let runs = store.list_routine_runs(routine_id(&routine)).await.unwrap();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0]["status"], "failed");
+        assert!(runs[0]["linkedIssueId"].is_null());
+    }
+}

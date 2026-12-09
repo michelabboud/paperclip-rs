@@ -1,0 +1,1126 @@
+//! Core control-plane routes: companies, agents (+keys, wakeups),
+//! goals, projects, approvals, and heartbeat-run reads.
+//!
+//! Auth matrix (Phase 1): board reaches everything; an agent reaches
+//! only its own company (cross-tenant answers 404, never 403), its own
+//! record (restricted PATCH), its own wakeup, and — when the agent is
+//! the company CEO — company PATCH. Board-only surfaces: company
+//! create/delete, company list, agent hire/keys/lifecycle, approval
+//! decisions. All bodies are `serde_json::Value`; missing required
+//! fields are validation errors, bad path UUIDs are 404.
+
+use std::collections::HashMap;
+use std::str::FromStr;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, get, post};
+use paperclip_db::{AgentUpdate, Store};
+use paperclip_domain::{
+    AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
+    DEFAULT_ISSUE_PREFIX, GoalLevel, GoalStatus, ProjectStatus,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::{Actor, hash_agent_key};
+use crate::error::ApiError;
+
+type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
+
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route("/api/companies", get(list_companies).post(create_company))
+        .route(
+            "/api/companies/{cid}",
+            get(get_company).patch(patch_company).delete(delete_company),
+        )
+        .route(
+            "/api/companies/{cid}/agents",
+            get(list_agents).post(create_agent),
+        )
+        .route("/api/agents/me", get(agent_me))
+        .route("/api/agents/me/inbox-lite", get(agent_inbox_lite))
+        .route(
+            "/api/agents/{id}",
+            get(get_agent).patch(patch_agent).delete(delete_agent),
+        )
+        .route("/api/agents/{id}/pause", post(agent_pause))
+        .route("/api/agents/{id}/resume", post(agent_resume))
+        .route("/api/agents/{id}/clear-error", post(agent_clear_error))
+        .route("/api/agents/{id}/approve", post(agent_approve))
+        .route("/api/agents/{id}/terminate", post(agent_terminate))
+        .route("/api/agents/{id}/wakeup", post(agent_wakeup))
+        .route("/api/agents/{id}/heartbeat/invoke", post(agent_wakeup))
+        .route(
+            "/api/agents/{id}/keys",
+            get(list_agent_keys).post(create_agent_key),
+        )
+        .route("/api/agents/{id}/keys/{key_id}", delete(revoke_agent_key))
+        .route(
+            "/api/companies/{cid}/goals",
+            get(list_goals).post(create_goal),
+        )
+        .route(
+            "/api/goals/{id}",
+            get(get_goal).patch(patch_goal).delete(delete_goal),
+        )
+        .route(
+            "/api/companies/{cid}/projects",
+            get(list_projects).post(create_project),
+        )
+        .route(
+            "/api/projects/{id}",
+            get(get_project).patch(patch_project).delete(delete_project),
+        )
+        .route(
+            "/api/companies/{cid}/approvals",
+            get(list_approvals).post(create_approval),
+        )
+        .route("/api/approvals/{id}", get(get_approval))
+        .route("/api/approvals/{id}/approve", post(approve_approval))
+        .route("/api/approvals/{id}/reject", post(reject_approval))
+        .route(
+            "/api/approvals/{id}/request-revision",
+            post(request_revision_approval),
+        )
+        .route("/api/approvals/{id}/cancel", post(cancel_approval))
+        .route("/api/approvals/{id}/resubmit", post(resubmit_approval))
+        .route(
+            "/api/companies/{cid}/heartbeat-runs",
+            get(list_heartbeat_runs),
+        )
+        .route("/api/heartbeat-runs/{run_id}", get(get_heartbeat_run))
+        .route(
+            "/api/heartbeat-runs/{run_id}/events",
+            get(list_heartbeat_run_events),
+        )
+        .route(
+            "/api/heartbeat-runs/{run_id}/cancel",
+            post(cancel_heartbeat_run),
+        )
+}
+
+// -- helpers ---------------------------------------------------------------
+
+fn to_json<T: Serialize>(value: &T) -> Result<Value, ApiError> {
+    serde_json::to_value(value).map_err(|e| ApiError::internal(e.to_string()))
+}
+
+fn ok(value: Value) -> JsonResult {
+    Ok((StatusCode::OK, Json(value)))
+}
+
+fn created(value: Value) -> JsonResult {
+    Ok((StatusCode::CREATED, Json(value)))
+}
+
+/// Path UUIDs: anything unparseable is 404 (no oracle about the shape).
+fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
+}
+
+fn board_user_id(actor: &Actor) -> String {
+    match actor {
+        Actor::Board {
+            user_id: Some(user),
+            ..
+        } => user.clone(),
+        _ => "local-board".to_owned(),
+    }
+}
+
+/// Board after the company gate: cross-company agents already got 404
+/// from `require_company`; same-company agents get the honest 403.
+fn require_company_board(actor: &Actor, company_id: Uuid) -> Result<(), ApiError> {
+    actor.require_company(company_id)?;
+    actor.require_board()
+}
+
+fn require_agent_self(actor: &Actor, agent_id: Uuid) -> Result<(), ApiError> {
+    match actor {
+        Actor::Board { .. } => Ok(()),
+        Actor::Agent { agent_id: own, .. } if *own == agent_id => Ok(()),
+        Actor::Agent { .. } => Err(ApiError::forbidden("agent access required")),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+fn require_agent_actor(actor: &Actor) -> Result<(Uuid, Uuid), ApiError> {
+    match actor {
+        Actor::Agent {
+            agent_id,
+            company_id,
+            ..
+        } => Ok((*agent_id, *company_id)),
+        Actor::Board { .. } => Err(ApiError::forbidden("agent access required")),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+fn object(body: &Value) -> Result<&serde_json::Map<String, Value>, ApiError> {
+    body.as_object()
+        .ok_or_else(|| ApiError::validation("request body must be a JSON object"))
+}
+
+fn required_str(body: &Value, field: &str) -> Result<String, ApiError> {
+    match body.get(field) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.clone()),
+        _ => Err(ApiError::validation(format!(
+            "missing or invalid required field: {field}"
+        ))),
+    }
+}
+
+/// Present non-null string field; absent/null yields `None`.
+fn opt_str(body: &Value, field: &str) -> Result<Option<String>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(ApiError::validation(format!(
+            "field {field} must be a string"
+        ))),
+    }
+}
+
+/// `Some(inner)` when the key is present (`inner` is `None` for an
+/// explicit JSON null = clear), `None` when absent.
+fn present_str(body: &Value, field: &str) -> Result<Option<Option<String>>, ApiError> {
+    if !object(body)?.contains_key(field) {
+        return Ok(None);
+    }
+    Ok(Some(opt_str(body, field)?))
+}
+
+fn opt_uuid(body: &Value, field: &str) -> Result<Option<Uuid>, ApiError> {
+    match opt_str(body, field)? {
+        None => Ok(None),
+        Some(text) => Uuid::parse_str(&text)
+            .map(Some)
+            .map_err(|_| ApiError::validation(format!("field {field} must be a UUID"))),
+    }
+}
+
+fn present_uuid(body: &Value, field: &str) -> Result<Option<Option<Uuid>>, ApiError> {
+    if !object(body)?.contains_key(field) {
+        return Ok(None);
+    }
+    Ok(Some(opt_uuid(body, field)?))
+}
+
+fn opt_i64(body: &Value, field: &str) -> Result<Option<i64>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .ok_or_else(|| ApiError::validation(format!("field {field} must be an integer")))
+            .map(Some),
+        Some(_) => Err(ApiError::validation(format!(
+            "field {field} must be an integer"
+        ))),
+    }
+}
+
+fn opt_bool(body: &Value, field: &str) -> Result<Option<bool>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(ApiError::validation(format!(
+            "field {field} must be a boolean"
+        ))),
+    }
+}
+
+fn opt_enum<T>(body: &Value, field: &str) -> Result<Option<T>, ApiError>
+where
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    match opt_str(body, field)? {
+        None => Ok(None),
+        Some(text) => T::from_str(&text)
+            .map(Some)
+            .map_err(|e| ApiError::validation(format!("field {field}: {e}"))),
+    }
+}
+
+async fn fetch_company(store: &Store, cid: Uuid) -> Result<paperclip_domain::Company, ApiError> {
+    Ok(store.get_company(cid).await?)
+}
+
+async fn fetch_agent(store: &Store, id: Uuid) -> Result<paperclip_domain::Agent, ApiError> {
+    Ok(store.get_agent(id).await?)
+}
+
+// -- companies -------------------------------------------------------------
+
+async fn list_companies(State(state): State<AppState>, actor: Actor) -> JsonResult {
+    actor.require_board()?;
+    let companies = state.store.list_companies().await?;
+    ok(to_json(&companies)?)
+}
+
+async fn create_company(
+    State(state): State<AppState>,
+    actor: Actor,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    actor.require_board()?;
+    object(&body)?;
+    let name = required_str(&body, "name")?;
+    let prefix = opt_str(&body, "issuePrefix")?.unwrap_or_else(|| DEFAULT_ISSUE_PREFIX.to_owned());
+    let company = state.store.create_company(&name, &prefix).await?;
+    created(to_json(&company)?)
+}
+
+async fn get_company(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    let company = fetch_company(&state.store, cid).await?;
+    actor.require_company(company.id)?;
+    ok(to_json(&company)?)
+}
+
+async fn patch_company(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    let company = fetch_company(&state.store, cid).await?;
+    actor.require_company(cid)?;
+    if !actor.is_board() {
+        // Agent actor: only the same-company CEO may patch the company.
+        let (agent_id, _) = require_agent_actor(&actor)?;
+        let caller = fetch_agent(&state.store, agent_id).await?;
+        if caller.role != AgentRole::Ceo || caller.company_id != cid {
+            return Err(ApiError::forbidden(
+                "only the company CEO or board may update the company",
+            ));
+        }
+    }
+    object(&body)?;
+    let name = opt_str(&body, "name")?;
+    let description = present_str(&body, "description")?;
+    let status: Option<CompanyStatus> = opt_enum(&body, "status")?;
+    let budget = opt_i64(&body, "budgetMonthlyCents")?;
+    let require_board = opt_bool(&body, "requireBoardApprovalForNewAgents")?;
+    let updated = state
+        .store
+        .update_company(
+            cid,
+            name.as_deref(),
+            description.as_ref().map(|inner| inner.as_deref()),
+            status,
+            budget,
+            require_board,
+        )
+        .await?;
+    let _ = company;
+    ok(to_json(&updated)?)
+}
+
+async fn delete_company(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    let company = fetch_company(&state.store, cid).await?;
+    require_company_board(&actor, company.id)?;
+    let archived = state.store.archive_company(cid).await?;
+    ok(to_json(&archived)?)
+}
+
+// -- agents ----------------------------------------------------------------
+
+async fn list_agents(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
+    let _company = fetch_company(&state.store, cid).await?;
+    let agents = state.store.list_agents(cid).await?;
+    ok(to_json(&agents)?)
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let company = fetch_company(&state.store, cid).await?;
+    object(&body)?;
+    let name = required_str(&body, "name")?;
+    let role: Option<AgentRole> = opt_enum(&body, "role")?;
+    let adapter_type = match opt_str(&body, "adapterType")? {
+        Some(text) => AdapterType::new(text)
+            .map_err(|e| ApiError::validation(format!("field adapterType: {e}")))?,
+        None => AdapterType::new("process").expect("static adapter type"),
+    };
+    let adapter_config = match body.get("adapterConfig") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) => value.clone(),
+    };
+    let title = present_str(&body, "title")?;
+    let reports_to = present_uuid(&body, "reportsTo")?;
+    let capabilities = present_str(&body, "capabilities")?;
+    let budget = opt_i64(&body, "budgetMonthlyCents")?;
+    let created_by = board_user_id(&actor);
+    let pending = company.require_board_approval_for_new_agents;
+    let agent = state
+        .store
+        .create_agent(
+            cid,
+            &name,
+            role.unwrap_or(AgentRole::General),
+            &adapter_type,
+            &adapter_config,
+            Some(&created_by),
+            pending,
+        )
+        .await?;
+    // The store's create covers the identity fields; apply the optional
+    // org-chart fields through the same update path PATCH uses.
+    let mut agent = agent;
+    if title.is_some() || reports_to.is_some() || capabilities.is_some() || budget.is_some() {
+        agent = state
+            .store
+            .update_agent(
+                agent.id,
+                AgentUpdate {
+                    title,
+                    reports_to,
+                    capabilities,
+                    budget_monthly_cents: budget,
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
+    if pending {
+        let payload = json!({ "agentId": agent.id.to_string() });
+        if let Err(err) = state
+            .store
+            .create_approval(
+                cid,
+                ApprovalType::HireAgent,
+                None,
+                Some(&created_by),
+                &payload,
+            )
+            .await
+        {
+            // No approval, no hire: terminate the pending agent rather
+            // than leaving an unreachable pending_approval row behind.
+            let _ = state.store.terminate_agent(agent.id).await;
+            return Err(ApiError::from(err));
+        }
+    }
+    created(to_json(&agent)?)
+}
+
+async fn get_agent(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    actor.require_company(agent.company_id)?;
+    ok(to_json(&agent)?)
+}
+
+async fn agent_me(State(state): State<AppState>, actor: Actor) -> JsonResult {
+    let (agent_id, _) = require_agent_actor(&actor)?;
+    let agent = fetch_agent(&state.store, agent_id).await?;
+    ok(to_json(&agent)?)
+}
+
+async fn agent_inbox_lite(State(state): State<AppState>, actor: Actor) -> JsonResult {
+    let (agent_id, company_id) = require_agent_actor(&actor)?;
+    let issues = state
+        .store
+        .list_issues(company_id, None, Some(agent_id))
+        .await?;
+    let first: Vec<_> = issues.into_iter().take(50).collect();
+    ok(to_json(&first)?)
+}
+
+async fn patch_agent(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    actor.require_company(agent.company_id)?;
+    object(&body)?;
+    match &actor {
+        Actor::Board { .. } => {}
+        Actor::Agent { agent_id: own, .. } if *own == id => {
+            const SELF_FIELDS: [&str; 3] = ["name", "title", "capabilities"];
+            if object(&body)?
+                .keys()
+                .any(|key| !SELF_FIELDS.contains(&key.as_str()))
+            {
+                return Err(ApiError::forbidden(
+                    "agents may only patch their own name, title, and capabilities",
+                ));
+            }
+        }
+        Actor::Agent { .. } => {
+            return Err(ApiError::forbidden("agent access required"));
+        }
+        Actor::None => {
+            return Err(ApiError::unauthorized("authentication required"));
+        }
+    }
+    let upd = AgentUpdate {
+        name: opt_str(&body, "name")?,
+        title: present_str(&body, "title")?,
+        role: opt_enum(&body, "role")?,
+        status: opt_enum(&body, "status")?,
+        reports_to: present_uuid(&body, "reportsTo")?,
+        capabilities: present_str(&body, "capabilities")?,
+        adapter_config: body.get("adapterConfig").cloned(),
+        runtime_config: body.get("runtimeConfig").cloned(),
+        budget_monthly_cents: opt_i64(&body, "budgetMonthlyCents")?,
+    };
+    let updated = state.store.update_agent(id, upd).await?;
+    ok(to_json(&updated)?)
+}
+
+async fn delete_agent(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    require_company_board(&actor, agent.company_id)?;
+    let terminated = state.store.terminate_agent(id).await?;
+    ok(to_json(&terminated)?)
+}
+
+async fn transition_agent(
+    state: &AppState,
+    actor: &Actor,
+    raw_id: &str,
+    allowed_from: &[AgentStatus],
+    target: AgentStatus,
+) -> JsonResult {
+    let id = path_uuid(raw_id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    require_company_board(actor, agent.company_id)?;
+    if !allowed_from.is_empty() && !allowed_from.contains(&agent.status) {
+        return Err(ApiError::conflict(format!(
+            "agent {id} in status {} cannot transition to {}",
+            agent.status, target
+        )));
+    }
+    let updated = state
+        .store
+        .update_agent(
+            id,
+            AgentUpdate {
+                status: Some(target),
+                ..Default::default()
+            },
+        )
+        .await?;
+    ok(to_json(&updated)?)
+}
+
+async fn agent_pause(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    // Pause is available from any live status; terminated is refused by
+    // the empty-allowed-from path below via an explicit check.
+    let uuid = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, uuid).await?;
+    require_company_board(&actor, agent.company_id)?;
+    if agent.status == AgentStatus::Terminated {
+        return Err(ApiError::conflict("agent is terminated"));
+    }
+    transition_agent(&state, &actor, &id, &[], AgentStatus::Paused).await
+}
+
+async fn agent_resume(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    transition_agent(
+        &state,
+        &actor,
+        &id,
+        &[AgentStatus::Paused, AgentStatus::Error],
+        AgentStatus::Idle,
+    )
+    .await
+}
+
+async fn agent_clear_error(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    transition_agent(
+        &state,
+        &actor,
+        &id,
+        &[AgentStatus::Paused, AgentStatus::Error],
+        AgentStatus::Idle,
+    )
+    .await
+}
+
+async fn agent_approve(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    transition_agent(
+        &state,
+        &actor,
+        &id,
+        &[AgentStatus::PendingApproval],
+        AgentStatus::Idle,
+    )
+    .await
+}
+
+async fn agent_terminate(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    require_company_board(&actor, agent.company_id)?;
+    let terminated = state.store.terminate_agent(id).await?;
+    ok(to_json(&terminated)?)
+}
+
+async fn agent_wakeup(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    actor.require_company(agent.company_id)?;
+    require_agent_self(&actor, id)?;
+    let empty = Value::Object(serde_json::Map::new());
+    let body = body.as_ref().map(|Json(v)| v).unwrap_or(&empty);
+    object(body)?;
+    let issue_id = opt_uuid(body, "issueId")?;
+    let source = opt_str(body, "source")?.unwrap_or_else(|| "manual".to_owned());
+    let idempotency_key = opt_str(body, "idempotencyKey")?;
+    let (actor_type, actor_id) = match &actor {
+        Actor::Board { .. } => ("board", board_user_id(&actor)),
+        Actor::Agent { agent_id, .. } => ("agent", agent_id.to_string()),
+        Actor::None => {
+            return Err(ApiError::unauthorized("authentication required"));
+        }
+    };
+    let payload = json!({ "issueId": issue_id.map(|u| u.to_string()) });
+    let run = state
+        .store
+        .enqueue_wakeup(
+            agent.company_id,
+            id,
+            issue_id,
+            &source,
+            None,
+            &payload,
+            idempotency_key.as_deref(),
+            Some(actor_type),
+            Some(&actor_id),
+        )
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(to_json(&run)?)))
+}
+
+async fn list_agent_keys(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    require_company_board(&actor, agent.company_id)?;
+    let keys = state.store.list_agent_keys(id).await?;
+    ok(Value::Array(keys))
+}
+
+async fn create_agent_key(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    require_company_board(&actor, agent.company_id)?;
+    object(&body)?;
+    let name = required_str(&body, "name")?;
+    let responsible = required_str(&body, "responsibleUserId")?;
+    // Phase 1 entropy: two v4 UUIDs (122 random bits each from
+    // getrandom), hex-encoded — 256 bits of key material behind the
+    // "pc_" prefix. Only the SHA-256 hash is stored; the plaintext is
+    // returned exactly once, in this response.
+    let raw_key = format!("pc_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let key_hash = hash_agent_key(&raw_key);
+    let key_id = state
+        .store
+        .insert_agent_key(id, agent.company_id, &name, &key_hash, &responsible)
+        .await?;
+    created(json!({
+        "id": key_id.to_string(),
+        "key": raw_key,
+        "name": name,
+    }))
+}
+
+async fn revoke_agent_key(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key_id)): Path<(String, String)>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let key_id = path_uuid(&key_id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    require_company_board(&actor, agent.company_id)?;
+    let keys = state.store.list_agent_keys(id).await?;
+    let owned = keys
+        .iter()
+        .any(|key| key.get("id").and_then(Value::as_str) == Some(key_id.to_string().as_str()));
+    if !owned {
+        return Err(ApiError::not_found("resource not found"));
+    }
+    state.store.revoke_agent_key(key_id).await?;
+    ok(json!({ "id": key_id.to_string(), "revoked": true }))
+}
+
+// -- goals -----------------------------------------------------------------
+
+async fn list_goals(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
+    let _company = fetch_company(&state.store, cid).await?;
+    let goals = state.store.list_goals(cid).await?;
+    ok(to_json(&goals)?)
+}
+
+async fn create_goal(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
+    let _company = fetch_company(&state.store, cid).await?;
+    object(&body)?;
+    let title = required_str(&body, "title")?;
+    let level: Option<GoalLevel> = opt_enum(&body, "level")?;
+    let parent_id = opt_uuid(&body, "parentId")?;
+    let owner_agent_id = opt_uuid(&body, "ownerAgentId")?;
+    let description = opt_str(&body, "description")?;
+    let goal = state
+        .store
+        .create_goal(
+            cid,
+            &title,
+            level.unwrap_or(GoalLevel::Company),
+            parent_id,
+            owner_agent_id,
+        )
+        .await?;
+    let goal = match description {
+        Some(text) => {
+            state
+                .store
+                .update_goal(goal.id, None, Some(Some(text.as_str())), None, None)
+                .await?
+        }
+        None => goal,
+    };
+    created(to_json(&goal)?)
+}
+
+async fn get_goal(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let goal = state.store.get_goal(id).await?;
+    actor.require_company(goal.company_id)?;
+    ok(to_json(&goal)?)
+}
+
+async fn patch_goal(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let goal = state.store.get_goal(id).await?;
+    actor.require_company(goal.company_id)?;
+    object(&body)?;
+    let title = opt_str(&body, "title")?;
+    let description = present_str(&body, "description")?;
+    let status: Option<GoalStatus> = opt_enum(&body, "status")?;
+    let level: Option<GoalLevel> = opt_enum(&body, "level")?;
+    let updated = state
+        .store
+        .update_goal(
+            id,
+            title.as_deref(),
+            description.as_ref().map(|inner| inner.as_deref()),
+            status,
+            level,
+        )
+        .await?;
+    ok(to_json(&updated)?)
+}
+
+async fn delete_goal(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let goal = state.store.get_goal(id).await?;
+    actor.require_company(goal.company_id)?;
+    let cancelled = state.store.delete_goal(id).await?;
+    ok(to_json(&cancelled)?)
+}
+
+// -- projects --------------------------------------------------------------
+
+async fn list_projects(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
+    let _company = fetch_company(&state.store, cid).await?;
+    let projects = state.store.list_projects(cid).await?;
+    ok(to_json(&projects)?)
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
+    let _company = fetch_company(&state.store, cid).await?;
+    object(&body)?;
+    let name = required_str(&body, "name")?;
+    let goal_id = opt_uuid(&body, "goalId")?;
+    let lead_agent_id = opt_uuid(&body, "leadAgentId")?;
+    let description = opt_str(&body, "description")?;
+    let project = state
+        .store
+        .create_project(cid, goal_id, &name, lead_agent_id)
+        .await?;
+    let project = match description {
+        Some(text) => {
+            state
+                .store
+                .update_project(
+                    project.id,
+                    None,
+                    Some(Some(text.as_str())),
+                    None,
+                    None,
+                    None,
+                )
+                .await?
+        }
+        None => project,
+    };
+    created(to_json(&project)?)
+}
+
+async fn get_project(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let project = state.store.get_project(id).await?;
+    actor.require_company(project.company_id)?;
+    ok(to_json(&project)?)
+}
+
+async fn patch_project(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let project = state.store.get_project(id).await?;
+    actor.require_company(project.company_id)?;
+    object(&body)?;
+    let name = opt_str(&body, "name")?;
+    let description = present_str(&body, "description")?;
+    let status: Option<ProjectStatus> = opt_enum(&body, "status")?;
+    let goal_id = present_uuid(&body, "goalId")?;
+    let lead_agent_id = present_uuid(&body, "leadAgentId")?;
+    let updated = state
+        .store
+        .update_project(
+            id,
+            name.as_deref(),
+            description.as_ref().map(|inner| inner.as_deref()),
+            status,
+            goal_id,
+            lead_agent_id,
+        )
+        .await?;
+    ok(to_json(&updated)?)
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let project = state.store.get_project(id).await?;
+    actor.require_company(project.company_id)?;
+    let archived = state.store.delete_project(id).await?;
+    ok(to_json(&archived)?)
+}
+
+// -- approvals -------------------------------------------------------------
+
+async fn list_approvals(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
+    let _company = fetch_company(&state.store, cid).await?;
+    let status_filter = match query.get("status") {
+        None => None,
+        Some(text) => Some(
+            ApprovalStatus::from_str(text)
+                .map_err(|e| ApiError::validation(format!("query status: {e}")))?,
+        ),
+    };
+    let approvals = state.store.list_approvals(cid, status_filter).await?;
+    ok(to_json(&approvals)?)
+}
+
+async fn create_approval(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
+    let _company = fetch_company(&state.store, cid).await?;
+    object(&body)?;
+    let approval_type: ApprovalType = match opt_str(&body, "type")? {
+        Some(text) => ApprovalType::from_str(&text)
+            .map_err(|e| ApiError::validation(format!("field type: {e}")))?,
+        None => {
+            return Err(ApiError::validation(
+                "missing or invalid required field: type",
+            ));
+        }
+    };
+    let payload = match body.get("payload") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) => value.clone(),
+    };
+    let body_requested_by = opt_uuid(&body, "requestedByAgentId")?;
+    let (requested_by_agent, requested_by_user) = match &actor {
+        Actor::Agent { agent_id, .. } => (Some(*agent_id), None),
+        Actor::Board { .. } => (body_requested_by, Some(board_user_id(&actor))),
+        Actor::None => {
+            return Err(ApiError::unauthorized("authentication required"));
+        }
+    };
+    let approval = state
+        .store
+        .create_approval(
+            cid,
+            approval_type,
+            requested_by_agent,
+            requested_by_user.as_deref(),
+            &payload,
+        )
+        .await?;
+    created(to_json(&approval)?)
+}
+
+async fn get_approval(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let approval = state.store.get_approval(id).await?;
+    actor.require_company(approval.company_id)?;
+    ok(to_json(&approval)?)
+}
+
+async fn decide(
+    state: &AppState,
+    actor: &Actor,
+    raw_id: &str,
+    decision: ApprovalStatus,
+    board_only: bool,
+) -> JsonResult {
+    let id = path_uuid(raw_id)?;
+    let approval = state.store.get_approval(id).await?;
+    actor.require_company(approval.company_id)?;
+    if board_only {
+        actor.require_board()?;
+    }
+    let decided_by = match actor {
+        Actor::Board { .. } => board_user_id(actor),
+        Actor::Agent { agent_id, .. } => agent_id.to_string(),
+        Actor::None => {
+            return Err(ApiError::unauthorized("authentication required"));
+        }
+    };
+    let decided = state
+        .store
+        .decide_approval(id, decision, &decided_by, None)
+        .await?;
+    ok(to_json(&decided)?)
+}
+
+async fn approve_approval(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    decide(&state, &actor, &id, ApprovalStatus::Approved, true).await
+}
+
+async fn reject_approval(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    decide(&state, &actor, &id, ApprovalStatus::Rejected, true).await
+}
+
+async fn request_revision_approval(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    decide(&state, &actor, &id, ApprovalStatus::RevisionRequested, true).await
+}
+
+async fn cancel_approval(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    decide(&state, &actor, &id, ApprovalStatus::Cancelled, true).await
+}
+
+async fn resubmit_approval(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    // Only sensible from revision_requested; the store's CAS
+    // (pending/revision_requested may transition) governs the rest.
+    decide(&state, &actor, &id, ApprovalStatus::Pending, false).await
+}
+
+// -- heartbeat runs (read + board cancel) ----------------------------------
+
+async fn list_heartbeat_runs(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> JsonResult {
+    let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
+    let _company = fetch_company(&state.store, cid).await?;
+    let limit: i64 = query
+        .get("limit")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(50)
+        .clamp(1, 500);
+    let runs = state.store.list_runs(cid, limit).await?;
+    ok(to_json(&runs)?)
+}
+
+async fn get_heartbeat_run(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(run_id): Path<String>,
+) -> JsonResult {
+    let run_id = path_uuid(&run_id)?;
+    let run = state.store.get_run(run_id).await?;
+    actor.require_company(run.company_id)?;
+    ok(to_json(&run)?)
+}
+
+async fn list_heartbeat_run_events(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(run_id): Path<String>,
+) -> JsonResult {
+    let run_id = path_uuid(&run_id)?;
+    let run = state.store.get_run(run_id).await?;
+    actor.require_company(run.company_id)?;
+    let events = state.store.list_run_events(run_id).await?;
+    ok(Value::Array(events))
+}
+
+async fn cancel_heartbeat_run(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(run_id): Path<String>,
+) -> JsonResult {
+    let run_id = path_uuid(&run_id)?;
+    let run = state.store.get_run(run_id).await?;
+    require_company_board(&actor, run.company_id)?;
+    let cancelled = state.store.cancel_run(run_id).await?;
+    ok(to_json(&cancelled)?)
+}

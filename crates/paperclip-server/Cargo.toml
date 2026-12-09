@@ -1,0 +1,40 @@
+[package]
+name = "paperclip-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Paperclip axum server: actor auth extractor, health routes, and the /api control plane (Phase 1 foundation)."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "paperclip-server"
+path = "src/main.rs"
+
+[dependencies]
+paperclip-domain = { path = "../paperclip-domain" }
+paperclip-db = { path = "../paperclip-db" }
+paperclip-adapters = { path = "../paperclip-adapters" }
+axum.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+time.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+dotenvy.workspace = true
+sha2.workspace = true
+dirs = "7"
+cron.workspace = true
+garde.workspace = true
+tokio-util.workspace = true
+sqlx.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
