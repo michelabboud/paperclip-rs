@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.13 — 2026-12-09
+
+- Live scenario suite committed (`scenarios/pc-scenarios.py`):
+  10/10 PASS against the Rust server on troll-claimed port 3100
+  covering health/session, company isolation, secret hygiene,
+  documents/annotations/reference-sync, wake/run lifecycle,
+  run-token auth + MCP 44 tools, interaction resolve+wake,
+  sourceTrust quarantine lifecycle, decision effects, and
+  webhook HMAC fire. Record: docs/reviews/2026-12-09-scenarios.md.
 ## 0.1.12 — 2026-12-09
 
 - SourceTrust fused slice: trust-preset resolver, run-snapshot

@@ -233,3 +233,15 @@
   (adapters 222-suite; ETXTBSY plugin spawn). Clippy clean,
   audit 0 vulnerabilities, both smokes PASS. See
   docs/reviews/2026-12-09-phase11-review.md.
+- 2026-12-09 — Live scenarios: 10/10 PASS against checkpoint/0.1.12
+  binary on troll-claimed port 3100 (temp PAPERCLIP_HOME, fake
+  process adapters, authenticated board session): health/session,
+  company isolation, secret hygiene + credential-config reject,
+  comment/reference-sync/document/annotation, wake+run+locks+costs,
+  run-token auth + heartbeat-context + MCP stdio 44 tools,
+  interaction accept+wake+409 replay, sourceTrust quarantine
+  lifecycle (stamp/raw/redact-after-clear), decision decide+effect
+  executed, webhook HMAC bad-401/good-202. TS comparison at
+  source-shape level (no pnpm/node_modules upstream; live TS boot
+  not attempted). Script committed at scenarios/pc-scenarios.py,
+  record at docs/reviews/2026-12-09-scenarios.md.

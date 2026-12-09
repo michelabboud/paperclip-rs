@@ -1,10 +1,30 @@
 # Handoff
 
-Current seam: [docs/handoffs/2026-12-09-design-review.md](docs/handoffs/2026-12-09-design-review.md)
+Current seam: migration Phases 8-11 done + live scenarios 10/10.
 
-Phase 1 is built and committed (db/adapters/server/cli, 105 tests, live
-smoke PASS). Remaining in this task: land the final review fix wave
-(security Highs H1–H5 + correctness Highs 1–4), re-verify (tests, clippy,
-audit, smoke), write the Phase-1 review record, then tag
-`checkpoint/0.1.0`. Push awaits a remote (none configured; do not invent
-one). Phase 1.5 next per docs/plans/2026-12-09-modular-phases-plan.md.
+Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
+/home/michel/projects/paperclip (read-only reference).
+HEAD: checkpoint/0.1.13 (see VERSION). 850 workspace tests
+enumerated (two known parallel-load flakes, isolated-green).
+Phase records: docs/reviews/2026-12-09-phase8-review.md …
+phase11-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
+(script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
+
+Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;
+cargo clippy --workspace --all-targets -- -D warnings;
+cargo fmt --all --check; cargo audit; python3 /tmp/pc-smoke.py;
+python3 /tmp/pc-smoke15.py (smokes live in /tmp, not committed).
+
+Owner rules: never destructive commands; troll for ports;
+temp/in-memory SQLite only, never existing DBs; fake CLIs only
+in tests; workflow max fan-out per phase; commit + tag
+checkpoint/<VERSION> + push each phase (solo main).
+
+Next: Phase 12+ from BACKLOG.md inventory long tail
+(chat/access/secrets-widening/issues-tail, cases annotations,
+import waves, plugin registry decisions D1/D5/D6, runner gate,
+Postgres live proof on an owned instance). Method per phase:
+6 research lanes -> contract docs/plans/<date>-phaseN-contract.md
+-> 4 parallel lanes (DB/MCP/plugin/CLI disjoint files) ->
+integration -> security+correctness reviews -> gap-fix ->
+coordinator gates -> review doc -> bump/tag/push/ls-remote.
