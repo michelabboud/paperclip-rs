@@ -1087,6 +1087,33 @@ async fn patch_project(
     let project = state.store.get_project(id).await?;
     actor.require_company(project.company_id)?;
     object(&body)?;
+    // sourceTrust writer gate (Phase 11 S1.5, D2 board-only):
+    // `executionWorkspacePolicy` present (any value incl. null)
+    // from an agent answers 403 before any mutation; board values
+    // validate the trust subtree here and apply after the update.
+    // Null clears via the widened setter (S1.6.2).
+    let policy_value = body.get("executionWorkspacePolicy").cloned();
+    if policy_value.is_some() {
+        if matches!(actor, Actor::Agent { .. }) {
+            return Err(ApiError::forbidden(
+                "executionWorkspacePolicy can only be set by board users",
+            ));
+        }
+        match &policy_value {
+            Some(Value::Null) => {}
+            Some(value @ Value::Object(_)) => {
+                crate::services::trust_preset::validate_trust_policy(value).map_err(|reason| {
+                    ApiError::validation(format!("invalid executionWorkspacePolicy: {reason}"))
+                })?;
+            }
+            Some(_) => {
+                return Err(ApiError::validation(
+                    "field executionWorkspacePolicy must be an object or null",
+                ));
+            }
+            None => unreachable!("presence checked above"),
+        }
+    }
     let name = opt_str(&body, "name")?;
     let description = present_str(&body, "description")?;
     let status: Option<ProjectStatus> = opt_enum(&body, "status")?;
@@ -1103,7 +1130,24 @@ async fn patch_project(
             lead_agent_id,
         )
         .await?;
-    ok(to_json(&updated)?)
+    if let Some(policy) = &policy_value {
+        state
+            .store
+            .set_project_execution_policy(project.company_id, id, policy)
+            .await?;
+    }
+    let mut value = to_json(&updated)?;
+    if policy_value.is_some()
+        && let Some(map) = value.as_object_mut()
+    {
+        let read_back = state
+            .store
+            .get_project_execution_policy(id)
+            .await?
+            .unwrap_or(Value::Null);
+        map.insert("executionWorkspacePolicy".to_owned(), read_back);
+    }
+    ok(value)
 }
 
 async fn delete_project(

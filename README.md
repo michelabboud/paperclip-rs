@@ -162,6 +162,12 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   preview, webhook dedup, runner spike (fake-only PASS).
   sourceTrust remains inert columns (fused slice next); webhook
   `none` mode and teams install await owner decisions.
+- **Phase 11 (done):** sourceTrust fused slice complete,
+  cases documents+labels, decisions effects bounded core,
+  import apply (company+agents), teams install (agents-only),
+  skills files read, final inventory audit published
+  (187 present + 28 divergent of 1282 upstream routes; the
+  752-route feasible long tail is future phases).
 - **Later:** full UI parity and the deferred slices above.
 
 ## Credits and license

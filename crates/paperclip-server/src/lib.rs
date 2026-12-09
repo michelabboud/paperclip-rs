@@ -14,8 +14,10 @@ pub mod plugin_worker;
 pub mod responsibility_bars;
 pub mod routes_adapters;
 pub mod routes_auth;
+pub mod routes_case_documents;
 pub mod routes_cases;
 pub mod routes_catalog;
+pub mod routes_cimd;
 pub mod routes_core;
 pub mod routes_decisions;
 pub mod routes_environments;
@@ -30,6 +32,7 @@ pub mod routes_responsibility;
 pub mod routes_routines;
 pub mod routes_runner;
 pub mod routes_secrets;
+pub mod routes_skill_policy;
 pub mod routes_skills;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
@@ -157,8 +160,11 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_responsibility::routes())
         .merge(routes_decisions::routes())
         .merge(routes_cases::routes())
+        .merge(routes_case_documents::routes())
         .merge(routes_portability::routes())
-        .merge(routes_skills::routes());
+        .merge(routes_skills::routes())
+        .merge(routes_skill_policy::routes())
+        .merge(routes_cimd::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
     // auth middleware also covers the fallback: unknown /api paths get
@@ -259,6 +265,14 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             // header-only middleware cannot see), so a bare `?token=`
             // handshake is exempt here and nowhere else.
             if *method == Method::GET && is_live_events_path(path) {
+                return true;
+            }
+            // CIMD document (Phase 11 S7-F1): public,
+            // unauthenticated, server-to-server fetch by
+            // authorization servers; contains only this
+            // deployment's callback identifiers, no company data.
+            // Shape-exact GET only.
+            if *method == Method::GET && path == routes_cimd::CLIENT_METADATA_PATH {
                 return true;
             }
             // Runner spike connect (Phase 10 contract S9.2): the
@@ -963,6 +977,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get a teams catalog entry by id, key, or slug",
     ),
     (
+        "/api/companies/{cid}/teams/catalog/installed",
+        &["get"],
+        "List installed teams in a company",
+    ),
+    (
+        "/api/companies/{cid}/teams/catalog/{catalogId}/preview",
+        &["post"],
+        "Preview a teams catalog install plan",
+    ),
+    (
+        "/api/companies/{cid}/teams/catalog/{catalogId}/install",
+        &["post"],
+        "Install a teams catalog entry (agents only, board-only)",
+    ),
+    (
+        "/api/teams/catalog/{catalogId}/files",
+        &["get"],
+        "Read a vendored teams catalog file",
+    ),
+    (
         "/api/execution-workspaces/{id}",
         &["get"],
         "Get an execution workspace with runtime services",
@@ -1073,6 +1107,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get, update, or delete a responsibility",
     ),
     (
+        "/api/companies/{cid}/responsibility-links/lookup",
+        &["get"],
+        "Look up responsibilities filed under a target",
+    ),
+    (
         "/api/responsibilities/{id}/links",
         &["post"],
         "Link a responsibility to a target",
@@ -1127,6 +1166,37 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     ("/api/cases/{id}/events", &["get"], "List a case's events"),
     (
+        "/api/cases/{id}/documents/{key}",
+        &["get", "put", "delete"],
+        "Get, upsert, or delete a case document",
+    ),
+    (
+        "/api/cases/{id}/documents/{key}/lock",
+        &["post"],
+        "Lock a case document",
+    ),
+    (
+        "/api/cases/{id}/documents/{key}/unlock",
+        &["post"],
+        "Unlock a case document",
+    ),
+    (
+        "/api/cases/{id}/documents/{key}/revisions",
+        &["get"],
+        "List a case document's revisions",
+    ),
+    (
+        "/api/cases/{id}/documents/{key}/revisions/{revisionId}/restore",
+        &["post"],
+        "Restore a case document revision",
+    ),
+    (
+        "/api/companies/{cid}/labels",
+        &["get", "post"],
+        "List or create labels in a company",
+    ),
+    ("/api/labels/{id}", &["delete"], "Delete a label"),
+    (
         "/api/issues/{issueId}/cases",
         &["get"],
         "List cases linked to an issue",
@@ -1155,6 +1225,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/imports/preview",
         &["post"],
         "Preview a company import",
+    ),
+    (
+        "/api/companies/{cid}/imports/apply",
+        &["post"],
+        "Apply a company import (agent-safe, board-only)",
     ),
     (
         "/api/companies/{cid}/skills/{skillId}/star",
@@ -1190,6 +1265,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/skills/{skillId}/fork",
         &["post"],
         "Fork a company skill",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/files",
+        &["get"],
+        "Read a company skill file (writes deferred loud)",
+    ),
+    (
+        "/api/companies/{cid}/skill-policy",
+        &["get", "put", "delete"],
+        "Get, replace, or reset the company skill policy",
+    ),
+    (
+        "/api/companies/{cid}/skill-policy/evaluate",
+        &["post"],
+        "Evaluate the company skill policy",
+    ),
+    (
+        "/api/tools/oauth/client-metadata",
+        &["get"],
+        "OAuth client ID metadata document (public)",
     ),
     (
         "/api/runner/v1/connect/{runId}",

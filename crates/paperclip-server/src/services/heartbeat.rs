@@ -494,6 +494,47 @@ pub async fn run_once(
         }));
     }
 
+    // sourceTrust retain (Phase 11 S1.2): resolve the run preset
+    // from server sources and overwrite the snapshot policy for
+    // low-trust runs before budget/checkout/adapter/token. Denied
+    // settles Failed and the adapter never executes.
+    match crate::services::trust_preset::resolve_and_retain_run_trust_preset(
+        store,
+        run.company_id,
+        agent_id,
+        run.id,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(
+            err @ (crate::services::trust_preset::RetainError::Denied { .. }
+            | crate::services::trust_preset::RetainError::Conflict(_)),
+        ) => {
+            let settled = store
+                .settle_run(
+                    run.id,
+                    HeartbeatRunStatus::Failed,
+                    None,
+                    None,
+                    Some(&err.to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            return Ok(Some(RunOutcome {
+                run: settled,
+                budget_blocked: false,
+            }));
+        }
+        Err(crate::services::trust_preset::RetainError::Store(err)) => {
+            return Err(ServiceError::Store(err));
+        }
+    }
+
     // Budget admission, company axis only (Phase 1; no policy scopes yet).
     let company = store.get_company(run.company_id).await?;
     let spent = store.spent_this_month(run.company_id).await?;
@@ -944,6 +985,60 @@ mod tests {
         );
         assert_eq!(outcome.run.error.as_deref(), Some("agent not runnable"));
         assert!(!marker.exists(), "paused agent must not execute");
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[tokio::test]
+    async fn trust_denied_run_settles_failed_without_executing() {
+        let marker = std::env::temp_dir().join(format!(
+            "paperclip-hb-trust-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        let config = json!({ "command": "touch", "args": [marker.to_string_lossy().into_owned()] });
+        let (store, company_id, agent_id) = seeded(config).await;
+        let issue = store
+            .create_issue(company_id, issue_for(agent_id))
+            .await
+            .unwrap();
+        // Low preset with no boundary scope resolves Denied at retain.
+        store
+            .set_issue_execution_policy(
+                company_id,
+                issue.id,
+                &json!({ "trustPreset": "low_trust_review" }),
+            )
+            .await
+            .unwrap();
+        wake(
+            &store,
+            company_id,
+            agent_id,
+            Some(issue.id),
+            "test",
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let outcome = run_once(&store, &Registry::new(), agent_id, None)
+            .await
+            .unwrap()
+            .expect("one queued run");
+        assert_eq!(
+            outcome.run.status,
+            HeartbeatRunStatus::Failed,
+            "{outcome:?}"
+        );
+        let error = outcome.run.error.as_deref().unwrap_or_default();
+        assert!(
+            error.starts_with("trust_preset_denied: missing_low_trust_boundary_scope:"),
+            "unexpected error: {error}"
+        );
+        assert!(!marker.exists(), "denied run must not execute the adapter");
         let _ = std::fs::remove_file(&marker);
     }
 

@@ -91,11 +91,29 @@ fn heartbeat_subreads_ancestors_cursor_comment_relations_and_default_goal() {
 
         // Comments + cursor: deleted rows drop out of both.
         let first = store
-            .create_comment(company, leaf, None, Some("user-1"), None, "first", None)
+            .create_comment(
+                company,
+                leaf,
+                None,
+                Some("user-1"),
+                None,
+                "first",
+                None,
+                None,
+            )
             .await
             .expect("comment 1");
         let second = store
-            .create_comment(company, leaf, None, Some("user-1"), None, "second", None)
+            .create_comment(
+                company,
+                leaf,
+                None,
+                Some("user-1"),
+                None,
+                "second",
+                None,
+                None,
+            )
             .await
             .expect("comment 2");
         let cursor = store.get_comment_cursor(leaf).await.expect("cursor");
@@ -254,6 +272,9 @@ fn document_by_key_reads_latest_body_and_misses_cleanly() {
                 "body": "body v3",
                 "latestRevisionId": revision_id.to_string(),
                 "latestRevisionNumber": 3,
+                // Phase 11 S1.6: projection widened with the
+                // parsed-or-null document trust stamp.
+                "sourceTrust": Value::Null,
                 "updatedAt": STAMP,
             })
         );
@@ -811,6 +832,7 @@ fn read_redaction_and_activity_run_id_projection() {
                 None,
                 "plain hello",
                 None,
+                None,
             )
             .await
             .expect("plain comment");
@@ -822,6 +844,7 @@ fn read_redaction_and_activity_run_id_projection() {
                 Some("user-1"),
                 None,
                 "login password=hunter2 failed",
+                None,
                 None,
             )
             .await
@@ -1002,7 +1025,16 @@ fn cross_company_mislinks_never_surface() {
 
         // Comment whose company_id was corrupted to B.
         let comment_id = store
-            .create_comment(company_a, issue, None, Some("user-1"), None, "body", None)
+            .create_comment(
+                company_a,
+                issue,
+                None,
+                Some("user-1"),
+                None,
+                "body",
+                None,
+                None,
+            )
             .await
             .expect("comment");
         assert!(

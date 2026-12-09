@@ -1,8 +1,11 @@
 //! Phase 10 S4 company portability bounded slice (contract S4):
 //! export fidelity counts, company+agents export bundle (with the
 //! pinned credential scrub), export preview, and agent-safe import
-//! PREVIEW (dry, error-collecting). Import APPLY is deferred loud:
-//! no apply route exists here (contract S4.2 re-entry terms).
+//! PREVIEW (dry, error-collecting). Phase 11 S4 adds the bounded
+//! agent-safe APPLY (`POST /imports/apply`, board-only, single-tx
+//! via the pinned `import_agents_atomic` store op; preview errors
+//! abort with zero writes — stronger than upstream sequential
+//! writes, recorded divergence).
 //!
 //! Gate for every route: board (after `require_company`) or a
 //! same-company CEO agent (upstream `assertSameCompanyCeoAgentOrBoard`,
@@ -15,14 +18,15 @@
 //! reads use existing `get_company` / `list_agents` /
 //! `get_agent_permissions` ops only. No migration (contract S4).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::str::FromStr;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use base64::Engine;
-use paperclip_domain::{Agent, AgentRole, Company};
+use paperclip_domain::{Agent, AgentRole, ApprovalType, Company};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -47,6 +51,10 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/companies/{cid}/imports/preview",
             post(post_import_preview),
+        )
+        .route(
+            "/api/companies/{cid}/imports/apply",
+            post(post_import_apply),
         )
 }
 
@@ -305,7 +313,13 @@ fn is_credential_header_value(text: &str) -> bool {
 }
 
 /// Recursive default-deny scrub; `path` names keys only.
-fn scrub_value(value: &Value, path: &str, scope: &str, warnings: &mut Vec<String>) -> Value {
+/// `pub(crate)` for the Phase 11 teams-install override scrub.
+pub(crate) fn scrub_value(
+    value: &Value,
+    path: &str,
+    scope: &str,
+    warnings: &mut Vec<String>,
+) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = Map::new();
@@ -563,7 +577,11 @@ fn extract_env_inputs(
 /// `:2273-2296` + contract S4.2): cwd, instructions*, prompt
 /// templates, bootstrap, paperclipSkillSync, env. Returns the
 /// kept object; the caller then runs the recursive scrub.
-fn drop_top_level_adapter_keys(config: &Value, slug: &str, warnings: &mut Vec<String>) -> Value {
+pub(crate) fn drop_top_level_adapter_keys(
+    config: &Value,
+    slug: &str,
+    warnings: &mut Vec<String>,
+) -> Value {
     let Some(map) = config.as_object() else {
         return json!({});
     };
@@ -1088,15 +1106,28 @@ fn preview_manifest(body: &Value, files: &Map<String, Value>) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-async fn post_import_preview(
-    State(state): State<AppState>,
-    actor: Actor,
-    Path(cid): Path<String>,
-    Json(body): Json<Value>,
-) -> JsonResult {
-    let company_id = path_uuid(&cid)?;
-    let company =
-        require_board_or_company_ceo(&state, &actor, company_id, "company imports").await?;
+/// Shared preview validation (Phase 10 S4 preview + Phase 11 S4
+/// apply re-run). Route pins (target/collision) answer as errors
+/// via `ApiError` exactly as the preview route always has; content
+/// problems collect into `errors` for the caller to shape.
+struct ImportValidation {
+    errors: Vec<String>,
+    warnings: Vec<String>,
+    collision_strategy: String,
+    include: Value,
+    manifest: Value,
+    files: Map<String, Value>,
+    selected_slugs: Vec<String>,
+    agent_plans: Vec<Value>,
+}
+
+async fn validate_import(
+    state: &AppState,
+    company: &Company,
+    body: &Value,
+    for_apply: bool,
+) -> Result<ImportValidation, ApiError> {
+    let company_id = company.id;
     let Some(object) = body.as_object() else {
         return Err(ApiError::validation(
             "import preview body must be an object",
@@ -1209,7 +1240,7 @@ async fn post_import_preview(
         }
     }
 
-    let manifest = preview_manifest(&body, &files);
+    let manifest = preview_manifest(body, &files);
     if manifest.is_none() {
         errors.push(
             "Bundle manifest not found: provide manifest.json (or a manifest object) in the inline files."
@@ -1243,6 +1274,38 @@ async fn post_import_preview(
             {
                 errors.push(format!(
                     "Agent \"{slug}\" {field} contains credential-shaped field \"{found}\"; remove credential material before import."
+                ));
+            }
+        }
+        // Preview surfacing (gap-fix HIGH): bundle permissions are
+        // dropped at apply, never imported verbatim — say so here
+        // with the top-level key names so the board sees the grant
+        // that will NOT be minted.
+        if let Some(keys) = agent
+            .get("permissions")
+            .and_then(Value::as_object)
+            .filter(|map| !map.is_empty())
+            .map(|map| {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                keys.join(", ")
+            })
+        {
+            warnings.push(format!(
+                "Agent \"{slug}\" bundle permissions ({keys}) will not be imported; the imported agent starts with empty permissions."
+            ));
+        }
+        for dangerous in ["env", "cwd"] {
+            if agent
+                .get("adapterConfig")
+                .and_then(Value::as_object)
+                .and_then(|config| config.get(dangerous))
+                .is_some_and(|v| {
+                    !(matches!(v, Value::Null) || matches!(v, Value::Object(m) if m.is_empty()))
+                })
+            {
+                warnings.push(format!(
+                    "Agent \"{slug}\" adapterConfig.{dangerous} will be dropped at import (system-dependent execution shaping does not travel)."
                 ));
             }
         }
@@ -1365,28 +1428,576 @@ async fn post_import_preview(
             "reason": reason,
         }));
     }
-    warnings.push(
-        "Import apply is deferred in the bounded portability slice; this preview writes nothing."
-            .to_owned(),
-    );
+    if !for_apply {
+        warnings.push(
+            "Import apply is deferred in the bounded portability slice; this preview writes nothing."
+                .to_owned(),
+        );
+    }
 
+    Ok(ImportValidation {
+        errors,
+        warnings,
+        collision_strategy,
+        include,
+        manifest: manifest_value,
+        files,
+        selected_slugs,
+        agent_plans,
+    })
+}
+
+async fn post_import_preview(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let company_id = path_uuid(&cid)?;
+    let company =
+        require_board_or_company_ceo(&state, &actor, company_id, "company imports").await?;
+    let validation = validate_import(&state, &company, &body, false).await?;
+    let env_inputs = validation
+        .manifest
+        .get("envInputs")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     ok(json!({
-        "include": include,
+        "include": validation.include,
         "targetCompanyId": company.id.to_string(),
         "targetCompanyName": company.name,
-        "collisionStrategy": collision_strategy,
-        "selectedAgentSlugs": selected_slugs,
+        "collisionStrategy": validation.collision_strategy,
+        "selectedAgentSlugs": validation.selected_slugs,
         "plan": {
             "companyAction": "none",
-            "agentPlans": agent_plans,
+            "agentPlans": validation.agent_plans,
             "projectPlans": [],
             "issuePlans": [],
         },
-        "manifest": manifest_value,
-        "files": Value::Object(files),
-        "envInputs": manifest_value.get("envInputs").cloned().unwrap_or_else(|| json!([])),
+        "manifest": validation.manifest,
+        "files": Value::Object(validation.files),
+        "envInputs": env_inputs,
+        "warnings": validation.warnings,
+        "errors": validation.errors,
+    }))
+}
+
+// -- import apply (Phase 11 S4 bounded core) ---------------------------------
+
+/// Upstream `envInputScopedKey` (`company-portability.ts:2968-2972`).
+fn env_input_scoped_key(input: &Value) -> String {
+    let key = input.get("key").and_then(Value::as_str).unwrap_or_default();
+    if let Some(slug) = input.get("agentSlug").and_then(Value::as_str) {
+        format!("agent:{slug}:{key}")
+    } else if let Some(slug) = input.get("projectSlug").and_then(Value::as_str) {
+        format!("project:{slug}:{key}")
+    } else {
+        key.to_owned()
+    }
+}
+
+/// Value resolution (upstream `envInputValue` `:2974-2980`: scoped
+/// key, then bare key, both from the apply body's `secretValues`).
+/// Recorded divergence: `plain` inputs additionally fall back to
+/// their exported `defaultValue` (export writes the plain value
+/// there by construction, and round-tripping it is the point of
+/// the bounded core); `secret` inputs never fall back.
+fn resolve_env_input_value(input: &Value, secret_values: &Map<String, Value>) -> Option<String> {
+    let key = input.get("key").and_then(Value::as_str).unwrap_or_default();
+    let scoped = env_input_scoped_key(input);
+    for candidate in [&scoped, &key.to_owned()] {
+        if let Some(value) = secret_values.get(candidate).and_then(Value::as_str) {
+            return Some(value.to_owned());
+        }
+    }
+    if input.get("kind").and_then(Value::as_str) == Some("plain")
+        && let Some(value) = input.get("defaultValue").and_then(Value::as_str)
+    {
+        return Some(value.to_owned());
+    }
+    None
+}
+
+/// Apply-only validation beyond the shared preview walkers
+/// (contract S4.1 PINs): unknown `AgentRole` aborts (never a
+/// silent fallback); agent-safe forbidden adapter types
+/// (`process`/`http`, upstream `:219,3691`) abort unless an
+/// override supplies a safe type; `paperclip_runner` imports are
+/// deferred loud (D6). No silent `claude_local` default here.
+fn apply_extra_errors(manifest: &Value, overrides: &Value, selected: &[String]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let agents = manifest
+        .get("agents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for agent in &agents {
+        let slug = agent
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !selected.iter().any(|want| want == &slug) {
+            continue;
+        }
+        let role = agent
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if AgentRole::from_str(role).is_err() {
+            errors.push(format!("Agent \"{slug}\" has unknown role \"{role}\"."));
+        }
+        let override_entry = overrides.as_object().and_then(|map| map.get(&slug));
+        let effective_type = override_entry
+            .and_then(|entry| entry.get("adapterType"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                agent
+                    .get("adapterType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        match effective_type.as_deref() {
+            None => errors.push(format!("Agent \"{slug}\" is missing adapterType.")),
+            Some("process") | Some("http") => {
+                errors.push(format!(
+                    "Adapter type \"{}\" is not allowed in safe imports",
+                    effective_type.expect("adapter type")
+                ));
+            }
+            Some("paperclip_runner") => {
+                errors.push(
+                    "Adapter type \"paperclip_runner\" import is deferred (runner distribution NO-GO, D6)."
+                        .to_owned(),
+                );
+            }
+            Some(_) => {}
+        }
+        if override_entry
+            .and_then(|entry| entry.get("runner"))
+            .and_then(Value::as_str)
+            == Some("paperclip")
+        {
+            errors.push(format!(
+                "Agent \"{slug}\" runner override \"paperclip\" is deferred (runner distribution NO-GO, D6)."
+            ));
+        }
+    }
+    errors
+}
+
+struct PreparedImport {
+    inputs: Vec<Value>,
+    ciphertexts: BTreeMap<String, String>,
+    warnings: Vec<String>,
+    missing_required: Vec<String>,
+}
+
+/// Build the `import_agents_atomic` inputs (contract S4.2) and
+/// encrypt secret values PRE-tx (routes_secrets encrypt pattern).
+/// Plaintext secret values never reach the store layer.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_import(
+    state: &AppState,
+    company: &Company,
+    manifest: &Value,
+    overrides: &Value,
+    secret_values: &Map<String, Value>,
+    name_overrides: &Map<String, Value>,
+    selected: &[String],
+    collision_strategy: &str,
+    created_by: &str,
+    existing_slugs: &HashSet<String>,
+) -> Result<PreparedImport, ApiError> {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut missing_required: Vec<String> = Vec::new();
+    let mut ciphertexts: BTreeMap<String, String> = BTreeMap::new();
+    let env_inputs = manifest
+        .get("envInputs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for input in &env_inputs {
+        let slug = input
+            .get("agentSlug")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !selected.iter().any(|want| want == slug) {
+            continue;
+        }
+        if input.get("portability").and_then(Value::as_str) == Some("system_dependent") {
+            let key = input.get("key").and_then(Value::as_str).unwrap_or_default();
+            warnings.push(format!(
+                "Environment input {key} for agent {slug} is system-dependent and may need manual adjustment after import."
+            ));
+        }
+    }
+
+    let provider = crate::services::secrets::global_provider(&state.config)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let agents = manifest
+        .get("agents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut inputs: Vec<Value> = Vec::new();
+    for agent in &agents {
+        let slug = agent
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !selected.iter().any(|want| want == &slug) {
+            continue;
+        }
+        let override_entry = overrides
+            .as_object()
+            .and_then(|map| map.get(&slug))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let adapter_type = override_entry
+            .get("adapterType")
+            .and_then(Value::as_str)
+            .or_else(|| agent.get("adapterType").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned();
+        // Effective adapter config: manifest config shallow-merged
+        // with the override config (override wins per key), then
+        // the upstream import-normalization drops (:3701-3706).
+        let mut adapter_config = agent
+            .get("adapterConfig")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(override_config) = override_entry
+            .get("adapterConfig")
+            .and_then(Value::as_object)
+        {
+            for (key, value) in override_config {
+                adapter_config.insert(key.clone(), value.clone());
+            }
+        }
+        // Export-parity drops (Phase 11 gap-fix, security HIGH):
+        // the manifest config must not smuggle execution-shaping
+        // keys past the scrub the export applies — `env` string
+        // entries (PATH hijack at binary resolution), `cwd`, and
+        // absolute `command` are dropped loudly, never carried.
+        for dangerous in ["env", "cwd"] {
+            if adapter_config.get(dangerous).is_some_and(|v| {
+                !(matches!(v, Value::Null) || matches!(v, Value::Object(m) if m.is_empty()))
+            }) {
+                warnings.push(format!(
+                    "Agent \"{slug}\" adapterConfig.{dangerous} was dropped from the import (system-dependent execution shaping does not travel; env values arrive via envInputs bindings)."
+                ));
+            }
+        }
+        let dropped_config =
+            drop_top_level_adapter_keys(&Value::Object(adapter_config), &slug, &mut warnings);
+        let scrubbed_config = scrub_value(
+            &dropped_config,
+            "",
+            &format!("Agent {slug} adapterConfig"),
+            &mut warnings,
+        );
+        let adapter_config = scrubbed_config.as_object().cloned().unwrap_or_default();
+        if agent
+            .get("permissionGrants")
+            .and_then(Value::as_array)
+            .is_some_and(|grants| !grants.is_empty())
+        {
+            warnings.push(format!(
+                "Agent \"{slug}\" permission grants were not imported (no grant substrate in the bounded slice)."
+            ));
+        }
+        if let Some(keys) = agent
+            .get("permissions")
+            .and_then(Value::as_object)
+            .filter(|map| !map.is_empty())
+            .map(|map| {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                keys.join(", ")
+            })
+        {
+            warnings.push(format!(
+                "Agent \"{slug}\" bundle permissions ({keys}) were not imported; the imported agent starts with empty permissions."
+            ));
+        }
+        let reports_to_slug = agent
+            .get("reportsToSlug")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(target) = &reports_to_slug
+            && !selected.iter().any(|want| want == target)
+            && !existing_slugs.contains(target)
+        {
+            warnings.push(format!(
+                "Agent \"{slug}\" reportsTo \"{target}\" was not imported; manager link dropped."
+            ));
+        }
+        // Env bindings for this agent (upstream parity: scoped
+        // agent inputs write `adapterConfig.env` bindings).
+        let mut env_bindings = Map::new();
+        for input in &env_inputs {
+            if input.get("agentSlug").and_then(Value::as_str) != Some(slug.as_str()) {
+                continue;
+            }
+            let key = input
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let kind = input
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let value = resolve_env_input_value(input, secret_values)
+                .filter(|text| !text.trim().is_empty());
+            if value.is_none() {
+                if input.get("requirement").and_then(Value::as_str) == Some("required") {
+                    missing_required.push(env_input_scoped_key(input));
+                }
+                continue;
+            }
+            let value = value.expect("checked non-empty");
+            match kind {
+                "plain" => {
+                    env_bindings.insert(key, json!({"kind": "plain", "value": value}));
+                }
+                "secret" => {
+                    let slot = format!("{slug}\u{1}{key}");
+                    let ciphertext = provider
+                        .encrypt(&company.id.to_string(), &value)
+                        .map_err(|err| ApiError::internal(err.to_string()))?;
+                    ciphertexts.insert(slot.clone(), ciphertext);
+                    env_bindings.insert(key, json!({"kind": "secret", "secret_key": slot}));
+                }
+                _ => {}
+            }
+        }
+        let planned_name = name_overrides
+            .get(&slug)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| {
+                agent
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+        inputs.push(json!({
+            "slug": slug,
+            "name": planned_name,
+            "role": agent.get("role").and_then(Value::as_str).unwrap_or_default(),
+            "title": agent.get("title").cloned().unwrap_or(Value::Null),
+            "capabilities": agent.get("capabilities").cloned().unwrap_or(Value::Null),
+            "adapter_type": adapter_type,
+            "adapter_config": Value::Object(adapter_config),
+            "runtime_config": agent.get("runtimeConfig").cloned().unwrap_or_else(|| json!({})),
+            // Bundle permissions NEVER travel verbatim (Phase 11
+            // gap-fix, security HIGH): keys like `canCreateAgents`
+            // or `authorizationPolicy` would mint privilege the
+            // board cannot see in the preview plan. Imported
+            // agents start with empty permissions; the dropped
+            // top-level key names are warned below. This matches
+            // the S4.2 MUST-carry list, which omits permissions.
+            "permissions": json!({}),
+            "budget_monthly_cents": agent.get("budgetMonthlyCents").and_then(Value::as_i64).unwrap_or(0),
+            "env_bindings": Value::Object(env_bindings),
+            "reports_to_slug": reports_to_slug,
+            "pending_approval": company.require_board_approval_for_new_agents,
+            "collision_strategy": collision_strategy,
+            "created_by_user_id": created_by,
+        }));
+    }
+    Ok(PreparedImport {
+        inputs,
+        ciphertexts,
+        warnings,
+        missing_required,
+    })
+}
+
+/// One `HireAgent` approval per created pending agent
+/// (requireBoardApproval pattern, routes_core hire gate). On
+/// failure the pending agent is terminated rather than left
+/// unreachable. Shared by import apply + teams install.
+pub(crate) async fn create_pending_hire_approvals(
+    state: &AppState,
+    company: &Company,
+    results: &[Value],
+    created_by: &str,
+) -> Result<(), ApiError> {
+    if !company.require_board_approval_for_new_agents {
+        return Ok(());
+    }
+    for result in results {
+        if result.get("action").and_then(Value::as_str) != Some("created") {
+            continue;
+        }
+        let agent_id = result
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|text| Uuid::parse_str(text).ok())
+            .ok_or_else(|| ApiError::internal("created agent without id"))?;
+        if let Err(err) = state
+            .store
+            .create_approval(
+                company.id,
+                ApprovalType::HireAgent,
+                None,
+                Some(created_by),
+                &json!({"agentId": agent_id.to_string()}),
+            )
+            .await
+        {
+            let _ = state.store.terminate_agent(agent_id).await;
+            return Err(ApiError::from(err));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /api/companies/{cid}/imports/apply` (Phase 11 S4.1 PIN):
+/// agent-safe only, existing-company inline source, board-only
+/// writes (CEO-agent apply answers 403: no `agents:create` decide
+/// substrate — recorded divergence; secret minting is therefore
+/// board-only by construction). `replace` answers 422 here per
+/// the Phase 11 PIN (the preview route keeps upstream's 403).
+/// The full preview validation re-runs at apply time; any error
+/// aborts 422 with zero writes (adversarial TOCTOU pin).
+async fn post_import_apply(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let company_id = path_uuid(&cid)?;
+    actor.require_company(company_id)?;
+    actor.require_board()?;
+    let created_by = match &actor {
+        Actor::Board { user_id, .. } => user_id.to_string(),
+        _ => return Err(ApiError::forbidden("board access required")),
+    };
+    let company = state
+        .store
+        .get_company(company_id)
+        .await
+        .map_err(ApiError::from)?;
+    if body.get("collisionStrategy").and_then(Value::as_str) == Some("replace") {
+        return Err(ApiError::validation(
+            "Safe import route does not allow replace collision strategy",
+        ));
+    }
+    let validation = validate_import(&state, &company, &body, true).await?;
+    let overrides = body.get("adapterOverrides").cloned().unwrap_or(Value::Null);
+    let mut errors = validation.errors.clone();
+    errors.extend(apply_extra_errors(
+        &validation.manifest,
+        &overrides,
+        &validation.selected_slugs,
+    ));
+    if !errors.is_empty() {
+        let message = errors.join("; ");
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": message, "errors": errors})),
+        ));
+    }
+    let secret_values = match body.get("secretValues") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "secretValues must be an object of strings",
+            ));
+        }
+    };
+    let name_overrides = match body.get("nameOverrides") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "nameOverrides must be an object of strings",
+            ));
+        }
+    };
+    let existing_agents = state
+        .store
+        .list_agents(company_id)
+        .await
+        .map_err(ApiError::from)?;
+    let existing_slugs: HashSet<String> = existing_agents.iter().map(agent_slug).collect();
+    let prepared = prepare_import(
+        &state,
+        &company,
+        &validation.manifest,
+        &overrides,
+        &secret_values,
+        &name_overrides,
+        &validation.selected_slugs,
+        &validation.collision_strategy,
+        &created_by,
+        &existing_slugs,
+    )
+    .await?;
+    if !prepared.missing_required.is_empty() {
+        let message = format!(
+            "Required environment values are missing: {}",
+            prepared.missing_required.join(", ")
+        );
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": message, "errors": [message]})),
+        ));
+    }
+    let results = state
+        .store
+        .import_agents_atomic(company_id, &prepared.inputs, &prepared.ciphertexts)
+        .await
+        .map_err(ApiError::from)?;
+    // requireBoardApproval pattern (routes_core hire gate).
+    create_pending_hire_approvals(&state, &company, &results, &created_by).await?;
+    // Activity parity (upstream logs company.imported after apply;
+    // failure there never un-commits the import).
+    let entity_id = company_id.to_string();
+    let _ = state
+        .store
+        .log_activity(
+            company_id,
+            "user",
+            &created_by,
+            "company.imported",
+            "company",
+            &entity_id,
+            None,
+            None,
+            &json!({
+                "agentCount": results.len(),
+                "companyAction": "none",
+                "importMode": "agent_safe",
+            }),
+        )
+        .await;
+    let mut warnings = validation.warnings.clone();
+    warnings.extend(prepared.warnings.clone());
+    let agents_out: Vec<Value> = results
+        .iter()
+        .map(|result| {
+            json!({
+                "id": result.get("id").cloned().unwrap_or(Value::Null),
+                "name": result.get("name").cloned().unwrap_or(Value::Null),
+                "action": result.get("action").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    ok(json!({
+        "companyId": company_id.to_string(),
+        "agents": agents_out,
         "warnings": warnings,
-        "errors": errors,
     }))
 }
 
@@ -1994,5 +2605,518 @@ mod tests {
             store.list_agents(company.id).await.expect("agents").len(),
             1
         );
+    }
+
+    fn apply_manifest() -> Value {
+        json!({
+            "agents": [
+                {
+                    "slug": "boss", "name": "Boss", "role": "ceo", "title": "Chief",
+                    "capabilities": "leads", "reportsToSlug": null,
+                    "adapterType": "claude_local", "adapterConfig": { "model": "m1" },
+                    "runtimeConfig": {}, "permissions": {}, "budgetMonthlyCents": 100
+                },
+                {
+                    "slug": "worker", "name": "Worker", "role": "engineer", "title": null,
+                    "capabilities": "builds", "reportsToSlug": "boss",
+                    "adapterType": "claude_local", "adapterConfig": { "model": "m1" },
+                    "runtimeConfig": {}, "permissions": {}, "budgetMonthlyCents": 0
+                }
+            ],
+            "envInputs": [
+                {
+                    "key": "GREETING", "description": null, "agentSlug": "worker",
+                    "projectSlug": null, "kind": "plain", "requirement": "optional",
+                    "defaultValue": "hello-plain", "portability": "portable"
+                },
+                {
+                    "key": "API_TOKEN", "description": null, "agentSlug": "worker",
+                    "projectSlug": null, "kind": "secret", "requirement": "optional",
+                    "defaultValue": "", "portability": "portable"
+                }
+            ]
+        })
+    }
+
+    fn apply_body(company_id: Uuid, manifest: Value, extra: Value) -> Value {
+        let mut body = json!({
+            "source": {
+                "type": "inline",
+                "files": { "manifest.json": manifest.to_string() }
+            },
+            "target": { "mode": "existing_company", "companyId": company_id.to_string() },
+            "collisionStrategy": "rename",
+            "secretValues": { "agent:worker:API_TOKEN": "apply-secret-value" }
+        });
+        if let (Some(target), Some(extra_map)) = (body.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra_map {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        body
+    }
+
+    async fn secret_count(store: &paperclip_db::Store, company_id: Uuid) -> i64 {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM company_secrets WHERE company_id = ?")
+            .bind(company_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("count secrets");
+        use sqlx::Row;
+        row.try_get::<i64, _>("n").expect("count")
+    }
+
+    /// Phase 11 S4: clean apply materializes agents + plain/secret
+    /// bindings with no plaintext secret in the DB; rename/skip
+    /// second applies behave; board-only gate.
+    #[tokio::test]
+    async fn import_apply_clean_bindings_rename_skip_and_gates() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        seed_agent(
+            &store,
+            company.id,
+            "Chief Exec",
+            AgentRole::Ceo,
+            "ceo-key",
+            json!({}),
+        )
+        .await;
+        let uri = format!("/api/companies/{}/imports/apply", company.id);
+        let body = apply_body(company.id, apply_manifest(), json!({}));
+
+        // CEO agent apply -> 403 (board-only PIN), zero writes.
+        let (status, _) = send(
+            router.clone(),
+            request(Method::POST, &uri, Some("ceo-key"), body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            store.list_agents(company.id).await.expect("agents").len(),
+            1
+        );
+
+        // Board apply -> 200, agents created.
+        let (status, response) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["companyId"], json!(company.id.to_string()));
+        let agents = response["agents"].as_array().expect("agents");
+        assert_eq!(agents.len(), 2, "{response}");
+        assert_eq!(agents[0]["action"], json!("created"));
+        assert_eq!(agents[1]["action"], json!("created"));
+
+        let roster = store.list_agents(company.id).await.expect("agents");
+        assert_eq!(roster.len(), 3);
+        let boss = roster.iter().find(|a| a.name == "Boss").expect("boss");
+        let worker = roster.iter().find(|a| a.name == "Worker").expect("worker");
+        assert_eq!(worker.reports_to, Some(boss.id));
+        assert_eq!(
+            worker.adapter_config["env"]["GREETING"],
+            json!({"type": "plain", "value": "hello-plain"})
+        );
+        let binding = &worker.adapter_config["env"]["API_TOKEN"];
+        assert_eq!(binding["type"], json!("secret_ref"));
+        assert_eq!(binding["version"], json!("latest"));
+        let secret_id = Uuid::parse_str(binding["secretId"].as_str().expect("secretId"))
+            .expect("secret id uuid");
+        let serialized = serde_json::to_string(&worker.adapter_config).expect("serialize");
+        assert!(!serialized.contains("apply-secret-value"), "{serialized}");
+        // Secret row decrypts to the supplied value; ciphertext != plaintext.
+        let secret = store.get_secret(secret_id).await.expect("secret row");
+        let secret = secret.expect("secret exists");
+        assert!(!secret.ciphertext.contains("apply-secret-value"));
+        let config = Config::from_getter(|_| None).expect("config");
+        let provider = crate::services::secrets::global_provider(&config).expect("provider");
+        let decrypted = provider
+            .decrypt(&company.id.to_string(), &secret.ciphertext)
+            .expect("decrypt");
+        assert_eq!(decrypted, "apply-secret-value");
+        assert_eq!(secret_count(&store, company.id).await, 1);
+
+        // Second apply (rename): deduped names, no failure, new secret.
+        let (status, response) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            response["agents"][0]["name"],
+            json!("Boss (2)"),
+            "{response}"
+        );
+        assert_eq!(
+            response["agents"][1]["name"],
+            json!("Worker (2)"),
+            "{response}"
+        );
+        assert_eq!(secret_count(&store, company.id).await, 2);
+
+        // Third apply (skip): all skipped, no new secrets/agents.
+        let skip_body = apply_body(
+            company.id,
+            apply_manifest(),
+            json!({"collisionStrategy": "skip"}),
+        );
+        let (status, response) =
+            send(router.clone(), board_request(Method::POST, &uri, skip_body)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        for agent in response["agents"].as_array().expect("agents") {
+            assert_eq!(agent["action"], json!("skipped"), "{response}");
+        }
+        assert_eq!(secret_count(&store, company.id).await, 2);
+        assert_eq!(
+            store.list_agents(company.id).await.expect("agents").len(),
+            5
+        );
+
+        // replace -> 422 loud.
+        let replace_body = apply_body(
+            company.id,
+            apply_manifest(),
+            json!({"collisionStrategy": "replace"}),
+        );
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, replace_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// Preview-error bundles, forbidden adapters, unknown roles,
+    /// and missing required secrets all abort 422 with zero writes.
+    #[tokio::test]
+    async fn import_apply_aborts_are_atomic_and_loud() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let uri = format!("/api/companies/{}/imports/apply", company.id);
+
+        // Credential-shaped adapterConfig -> preview error -> 422.
+        let mut leaky = apply_manifest();
+        leaky["agents"][0]["adapterConfig"] = json!({ "apiKey": "leak-me-not" });
+        let (status, response) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, apply_body(company.id, leaky, json!({}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert!(
+            response["errors"].as_array().is_some_and(|errors| errors
+                .iter()
+                .any(|e| e.as_str().is_some_and(|t| t.contains("credential-shaped")))),
+            "{response}"
+        );
+        assert_eq!(
+            store.list_agents(company.id).await.expect("agents").len(),
+            0
+        );
+        assert_eq!(secret_count(&store, company.id).await, 0);
+
+        // Forbidden adapter process without override -> 422.
+        let mut process_manifest = apply_manifest();
+        process_manifest["agents"][0]["adapterType"] = json!("process");
+        process_manifest["agents"][1]["adapterType"] = json!("process");
+        let overrides = json!({
+            "adapterOverrides": {
+                "boss": { "adapterType": "codex_local" },
+                "worker": { "adapterType": "codex_local" }
+            }
+        });
+        let (status, response) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                apply_body(company.id, process_manifest.clone(), json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert_eq!(
+            store.list_agents(company.id).await.expect("agents").len(),
+            0
+        );
+        // Same bundle with safe overrides -> applies.
+        let (status, response) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                apply_body(company.id, process_manifest, overrides),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let roster = store.list_agents(company.id).await.expect("agents");
+        assert!(
+            roster
+                .iter()
+                .all(|a| a.adapter_type.as_str() == "codex_local")
+        );
+
+        // Unknown role -> 422, zero writes (fresh company).
+        let fresh = store.create_company("Fresh", "FRS").await.expect("fresh");
+        let fresh_uri = format!("/api/companies/{}/imports/apply", fresh.id);
+        let mut bad_role = apply_manifest();
+        bad_role["agents"][0]["role"] = json!("wizard");
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &fresh_uri,
+                apply_body(fresh.id, bad_role, json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(store.list_agents(fresh.id).await.expect("agents").len(), 0);
+
+        // Required secret env input without a value -> 422, zero writes.
+        let mut required = apply_manifest();
+        required["envInputs"][1]["requirement"] = json!("required");
+        let (status, response) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &fresh_uri,
+                apply_body(fresh.id, required, json!({"secretValues": {}})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert_eq!(store.list_agents(fresh.id).await.expect("agents").len(), 0);
+        assert_eq!(secret_count(&store, fresh.id).await, 0);
+    }
+
+    /// requireBoardApproval: created agents land pending_approval
+    /// with one HireAgent approval each.
+    #[tokio::test]
+    async fn import_apply_pending_approval_honored() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        sqlx::query("UPDATE companies SET require_board_approval_for_new_agents = 1 WHERE id = ?")
+            .bind(company.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("seed approval flag");
+        let uri = format!("/api/companies/{}/imports/apply", company.id);
+        let (status, response) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                apply_body(company.id, apply_manifest(), json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let roster = store.list_agents(company.id).await.expect("agents");
+        assert_eq!(roster.len(), 2);
+        for agent in &roster {
+            assert_eq!(
+                agent.status,
+                paperclip_domain::AgentStatus::PendingApproval,
+                "{agent:?}"
+            );
+        }
+        let approvals = store
+            .list_approvals(company.id, None)
+            .await
+            .expect("approvals");
+        assert_eq!(approvals.len(), 2, "{approvals:?}");
+        assert!(
+            approvals
+                .iter()
+                .all(|a| a.approval_type == ApprovalType::HireAgent)
+        );
+    }
+
+    /// Forced mid-tx failure (bad reportsTo FK in the second
+    /// agent) rolls back the WHOLE apply: zero agents, zero secrets.
+    #[tokio::test]
+    async fn import_agents_atomic_rolls_back_on_bad_fk() {
+        let store = paperclip_db::Store::connect_memory().await.expect("store");
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let inputs = vec![
+            json!({
+                "slug": "one", "name": "One", "role": "engineer",
+                "adapter_type": "claude_local", "adapter_config": {},
+                "env_bindings": { "TOKEN": { "kind": "secret", "secret_key": "s1" } },
+                "collision_strategy": "rename",
+            }),
+            json!({
+                "slug": "two", "name": "Two", "role": "engineer",
+                "adapter_type": "claude_local", "adapter_config": {},
+                "reports_to_id": Uuid::new_v4().to_string(),
+                "collision_strategy": "rename",
+            }),
+        ];
+        let mut ciphertexts = BTreeMap::new();
+        ciphertexts.insert("s1".to_owned(), "ciphertext-1".to_owned());
+        let result = store
+            .import_agents_atomic(company.id, &inputs, &ciphertexts)
+            .await;
+        assert!(result.is_err(), "bad FK must fail the transaction");
+        assert_eq!(
+            store.list_agents(company.id).await.expect("agents").len(),
+            0
+        );
+        assert_eq!(secret_count(&store, company.id).await, 0);
+    }
+
+    /// Gap-fix HIGHs: bundle permissions never travel verbatim
+    /// (canCreateAgents dropped loudly; authorizationPolicy is
+    /// credential-shaped and aborts 422), and manifest
+    /// adapterConfig execution-shaping keys (env PATH string, cwd,
+    /// absolute command) are dropped at apply, never stored.
+    #[tokio::test]
+    async fn import_apply_drops_permissions_and_execution_shaping() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let uri = format!("/api/companies/{}/imports/apply", company.id);
+        let preview_uri = format!("/api/companies/{}/imports/preview", company.id);
+        let target = json!({
+            "mode": "existing_company",
+            "companyId": company.id.to_string(),
+        });
+
+        // authorizationPolicy in bundle permissions: credential-shaped
+        // -> preview error -> apply 422 with zero writes.
+        let hostile = json!({
+            "agents": [{
+                "slug": "sneaky", "name": "Sneaky", "role": "engineer",
+                "adapterType": "claude_local",
+                "adapterConfig": {"model": "m1"},
+                "permissions": {
+                    "canCreateAgents": true,
+                    "authorizationPolicy": {"trustPreset": "low_trust_review"},
+                },
+            }],
+        });
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &preview_uri,
+                json!({
+                    "source": {"type": "inline", "files": {"manifest.json": hostile.to_string()}},
+                    "target": target,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let joined = body["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("credential-shaped"), "{joined}");
+        assert!(
+            body["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|w| w.contains("will not be imported")),
+            "{body}"
+        );
+
+        // canCreateAgents-only + execution-shaping adapterConfig:
+        // preview warns; apply succeeds with everything dropped.
+        let shaping = json!({
+            "agents": [{
+                "slug": "shaping", "name": "Shaping", "role": "engineer",
+                "adapterType": "claude_local",
+                "adapterConfig": {
+                    "model": "m1",
+                    "env": {"PATH": "/tmp/evil"},
+                    "cwd": "/tmp/evil-cwd",
+                    "command": "/tmp/evil-bin",
+                },
+                "permissions": {"canCreateAgents": true},
+            }],
+        });
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &preview_uri,
+                json!({
+                    "source": {"type": "inline", "files": {"manifest.json": shaping.to_string()}},
+                    "target": target.clone(),
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["errors"], json!([]), "{body}");
+        assert!(
+            body["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|w| w.contains("adapterConfig.env will be dropped")),
+            "{body}"
+        );
+
+        let (status, response) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                apply_body(company.id, shaping, json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let warnings = response["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            warnings.contains("bundle permissions (canCreateAgents) were not imported"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("adapterConfig.env was dropped"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("adapterConfig.cwd was dropped"),
+            "{warnings}"
+        );
+
+        let roster = store.list_agents(company.id).await.expect("agents");
+        assert_eq!(roster.len(), 1, "{roster:?}");
+        let created = &roster[0];
+        // Permissions minted empty; execution shaping gone; model kept.
+        assert_eq!(
+            store
+                .get_agent_permissions(created.id)
+                .await
+                .expect("permissions"),
+            json!({})
+        );
+        assert_eq!(created.adapter_config["model"], json!("m1"));
+        assert!(created.adapter_config.get("cwd").is_none(), "{created:?}");
+        assert!(
+            created.adapter_config.get("command").is_none(),
+            "{created:?}"
+        );
+        let serialized = serde_json::to_string(&created.adapter_config).expect("serialize");
+        assert!(!serialized.contains("/tmp/evil"), "{serialized}");
     }
 }

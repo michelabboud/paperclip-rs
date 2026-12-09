@@ -13,8 +13,19 @@
 //! reads are company-scoped with an explicit `ownerUserId` on
 //! lists, or any owner row in their own company on get/detail
 //! (recorded bounded divergence D3). Deferred loud with no
-//! route: file/unfile/delegate/lookup, overview totals/loose,
-//! detail embeds, rollups, metric history, agent changes.
+//! route: overview totals/loose, detail embeds, rollups, metric
+//! history, agent changes.
+//!
+//! Phase 11 S7-F2 entry audit (gap-fix): `lookup` read ships
+//! (`GET /companies/{cid}/responsibility-links/lookup`, board
+//! leg via `resolve_list_owner`; agent leg 403 loud — the
+//! directed-run/person substrate `dashboardOwner` needs is
+//! absent). `file`/`unfile` stay DEFERRED loud: bodies need
+//! `agentActsForResponsibilityOwner` + dashboard-version change
+//! recording (absent substrate). `delegate` stays DEFERRED loud:
+//! body needs `access.decide` + issue-create/wakeup wiring
+//! (absent substrate). No route is registered for the deferred
+//! three, so they answer the loud 404 fallback — never a stub.
 //!
 //! Shapes (S1.3): rows are the store's camelCase rows with the
 //! effective metric kind resolved plus additive `health` +
@@ -66,6 +77,10 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/companies/{cid}/responsibilities",
             get(list_responsibilities).post(create_responsibility),
+        )
+        .route(
+            "/api/companies/{cid}/responsibility-links/lookup",
+            get(lookup_responsibility_links),
         )
         .route(
             "/api/responsibilities/{id}",
@@ -1336,6 +1351,161 @@ async fn get_responsibility(
     json_response(StatusCode::OK, shaped)
 }
 
+/// Link lookup read (Phase 11 S7-F2 funded subset): the proposed
+/// and active responsibilities a project/task/routine/skill is
+/// under, directly or (task/routine) through its project — port
+/// of upstream `responsibilities.ts:596-604` + service `lookup`
+/// (`responsibilities.ts:1751-1787`). Owner = `dashboardOwner`
+/// without a requested owner: board own id; agents 403 loud
+/// (directed-run substrate absent, Phase 10 D3 shape via
+/// `resolve_list_owner`). Target visibility scope conditions
+/// collapse to the company check for board readers (Phase 10
+/// D3 recorded divergence). Direct pool reads: no pinned store
+/// op covers target assertion or the joined lookup (header
+/// precedent `load_area_by_id`).
+async fn lookup_responsibility_links(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    let owner = resolve_list_owner(&actor, None)?;
+
+    // Exactly one target id (upstream zod refine).
+    let present: Vec<(&str, &str)> = [
+        ("projectId", "project_id"),
+        ("issueId", "issue_id"),
+        ("skillId", "skill_id"),
+        ("routineId", "routine_id"),
+    ]
+    .into_iter()
+    .filter(|(key, _column)| params.contains_key(*key))
+    .collect();
+    if present.len() != 1 {
+        return Err(ApiError::validation(
+            "Provide exactly one of issueId, projectId, routineId or skillId",
+        ));
+    }
+    let (key, column) = present[0];
+    let target_raw = params.get(key).map(String::as_str).unwrap_or_default();
+    let target_id = Uuid::parse_str(target_raw)
+        .map_err(|_| ApiError::validation(format!("query parameter {key} must be a UUID")))?;
+
+    // Target assertion in company; issue/routine also yield their
+    // project for the via-project leg.
+    let project_id: Option<String> = match column {
+        "project_id" => {
+            let row = sqlx::query("SELECT id FROM projects WHERE id = ? AND company_id = ?")
+                .bind(target_id.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(state.store.pool())
+                .await
+                .map_err(|e| ApiError::from(StoreError::Database(e)))?;
+            if row.is_none() {
+                return Err(ApiError::not_found("Project not found"));
+            }
+            None
+        }
+        "issue_id" => {
+            let row = sqlx::query(
+                "SELECT id, project_id FROM issues \
+                 WHERE id = ? AND company_id = ? AND hidden_at IS NULL",
+            )
+            .bind(target_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(state.store.pool())
+            .await
+            .map_err(|e| ApiError::from(StoreError::Database(e)))?;
+            let Some(row) = row else {
+                return Err(ApiError::not_found("Task not found"));
+            };
+            sqlx::Row::try_get(&row, "project_id").unwrap_or_default()
+        }
+        "skill_id" => {
+            let row = sqlx::query("SELECT id FROM company_skills WHERE id = ? AND company_id = ?")
+                .bind(target_id.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(state.store.pool())
+                .await
+                .map_err(|e| ApiError::from(StoreError::Database(e)))?;
+            if row.is_none() {
+                return Err(ApiError::not_found("Skill not found"));
+            }
+            None
+        }
+        _ => {
+            let row =
+                sqlx::query("SELECT id, project_id FROM routines WHERE id = ? AND company_id = ?")
+                    .bind(target_id.to_string())
+                    .bind(company_id.to_string())
+                    .fetch_optional(state.store.pool())
+                    .await
+                    .map_err(|e| ApiError::from(StoreError::Database(e)))?;
+            let Some(row) = row else {
+                return Err(ApiError::not_found("Routine not found"));
+            };
+            sqlx::Row::try_get(&row, "project_id").unwrap_or_default()
+        }
+    };
+
+    let project_clause = if project_id.is_some() {
+        " OR l.project_id = ?"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT r.id AS id, r.title AS title, r.area_id AS area_id, \
+         r.owner_user_id AS owner_user_id, CAST((l.{column} = ?) AS INTEGER) AS direct \
+         FROM responsibility_links l \
+         JOIN responsibilities r ON r.id = l.responsibility_id \
+         WHERE r.company_id = ? AND r.owner_user_id = ? \
+         AND r.status IN ('proposed', 'active') \
+         AND (l.{column} = ?{project_clause}) \
+         ORDER BY r.title ASC, r.id ASC"
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(target_id.to_string())
+        .bind(company_id.to_string())
+        .bind(&owner)
+        .bind(target_id.to_string());
+    if let Some(project) = &project_id {
+        query = query.bind(project);
+    }
+    let rows = query
+        .fetch_all(state.store.pool())
+        .await
+        .map_err(|e| ApiError::from(StoreError::Database(e)))?;
+
+    // Dedupe by responsibility id; `direct` wins over `project`.
+    let mut out: Vec<Value> = Vec::new();
+    for row in &rows {
+        let id: String = sqlx::Row::try_get(row, "id").unwrap_or_default();
+        let title: String = sqlx::Row::try_get(row, "title").unwrap_or_default();
+        let area_id: Option<String> = sqlx::Row::try_get(row, "area_id").unwrap_or_default();
+        let row_owner: String = sqlx::Row::try_get(row, "owner_user_id").unwrap_or_default();
+        let direct: bool = sqlx::Row::try_get::<i64, _>(row, "direct").unwrap_or(0) != 0;
+        let entry = json!({
+            "id": id,
+            "title": title,
+            "areaId": area_id,
+            "ownerUserId": row_owner,
+            "via": if direct { "direct" } else { "project" },
+        });
+        if let Some(existing) = out.iter_mut().find(|e| e.get("id") == entry.get("id")) {
+            if existing.get("via").and_then(Value::as_str) == Some("direct") {
+                continue;
+            }
+            *existing = entry;
+        } else {
+            out.push(entry);
+        }
+    }
+    json_response(StatusCode::OK, json!({ "responsibilities": out }))
+}
+
 async fn patch_responsibility(
     State(state): State<AppState>,
     actor: Actor,
@@ -2566,5 +2736,161 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{detail}");
         assert_eq!(detail["area"]["id"], json!(b_id));
+    }
+
+    #[tokio::test]
+    async fn lookup_direct_and_via_project_with_authz_matrix() {
+        let (router, store, seed) = setup(true).await;
+        let lookup_uri = format!(
+            "/api/companies/{}/responsibility-links/lookup",
+            seed.company_a
+        );
+
+        // Issue inside project_a (seed issues carry no project).
+        let issue_in_project = store
+            .create_issue(
+                seed.company_a,
+                NewIssue {
+                    project_id: Some(seed.project_a),
+                    goal_id: None,
+                    parent_id: None,
+                    title: "Project issue".to_owned(),
+                    description: None,
+                    priority: IssuePriority::Medium,
+                    assignee_agent_id: Some(seed.agent_a),
+                    assignee_user_id: None,
+                },
+            )
+            .await
+            .expect("project issue")
+            .id;
+
+        // Responsibility A filed directly under the issue;
+        // B filed under the project (via leg for the issue).
+        for (title, link) in [
+            ("Direct", json!({ "issueId": issue_in_project.to_string() })),
+            (
+                "ViaProject",
+                json!({ "projectId": seed.project_a.to_string() }),
+            ),
+        ] {
+            let (status, resp) = send(
+                router.clone(),
+                board_request(
+                    Method::POST,
+                    &resps_uri(seed.company_a),
+                    Some(json!({ "title": title, "status": "proposed" })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{resp}");
+            let resp_id = resp["id"].as_str().expect("id").to_owned();
+            let (status, body) = send(
+                router.clone(),
+                board_request(
+                    Method::POST,
+                    &format!("{}/links", resp_uri(&resp_id)),
+                    Some(link),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+
+        // Board lookup by issue: direct + via-project, title order.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{lookup_uri}?issueId={issue_in_project}"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entries = body["responsibilities"].as_array().expect("entries");
+        assert_eq!(entries.len(), 2, "{body}");
+        assert_eq!(entries[0]["title"], json!("Direct"));
+        assert_eq!(entries[0]["via"], json!("direct"));
+        assert_eq!(entries[0]["ownerUserId"], json!(nil_owner()));
+        assert_eq!(entries[1]["title"], json!("ViaProject"));
+        assert_eq!(entries[1]["via"], json!("project"));
+
+        // Lookup by project sees only the project-filed one, direct.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{lookup_uri}?projectId={}", seed.project_a),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entries = body["responsibilities"].as_array().expect("entries");
+        assert_eq!(entries.len(), 1, "{body}");
+        assert_eq!(entries[0]["via"], json!("direct"));
+
+        // Exactly-one refine: zero or two ids -> 422.
+        for suffix in [
+            "",
+            &format!("?issueId={issue_in_project}&projectId={}", seed.project_a),
+        ] {
+            let (status, body) = send(
+                router.clone(),
+                board_request(Method::GET, &format!("{lookup_uri}{suffix}"), None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+
+        // Cross-company target -> 404 Task not found.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{lookup_uri}?issueId={}", seed.issue_b),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Task not found"));
+
+        // Agent without a directed run -> 403 dashboard message.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::GET,
+                &format!("{lookup_uri}?issueId={issue_in_project}"),
+                &seed.key_a,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("A personal dashboard requires a user or a run directed by that user")
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_flag_off_404_first() {
+        let (router, _store, seed) = setup(false).await;
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!(
+                    "/api/companies/{}/responsibility-links/lookup?issueId={}",
+                    seed.company_a, seed.issue_a
+                ),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Responsibilities are not enabled"));
     }
 }

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.12 — 2026-12-09
+
+- SourceTrust fused slice: trust-preset resolver, run-snapshot
+  retain-writer (denied runs settle Failed before execution),
+  board-only executionPolicy writers, document/comment
+  stamping, reader-relative redaction across heartbeat-context,
+  document and comment reads, and cases gates (0029).
+- Cases documents (0030) + labels (0031) with detail embeds;
+  case annotations deferred loud.
+- Decisions effects bounded core: comment_on_issue and
+  update_issue_status execute with execution rows; other
+  effect types stay deferred loud.
+- Company import apply: single-transaction
+  company+agents import with preview-drift recheck and
+  created-secret rollback; teams install agents-only from
+  vendored catalog bodies (updates still deferred).
+- Skills files read-only routes; static CIMD registration
+  route (registration disabled).
+- Final route inventory audit artifact published
+  (docs/plans/2026-12-09-phase11-inventory.md).
 ## 0.1.11 — 2026-12-09
 
 - Responsibilities bounded core (migration 0023, flag-gated,

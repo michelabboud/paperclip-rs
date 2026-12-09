@@ -86,6 +86,22 @@ async fn get_heartbeat_context(
         .await
         .map_err(ApiError::from)?;
     actor.require_company(issue.company_id)?;
+    // sourceTrust exposure (Phase 11 S1.4): denied readers 403;
+    // standard/unverified agent readers redact quarantined
+    // wake/continuation bodies (body-only; continuation title
+    // kept) (`sourceTrust` projections per S1.6.5/6).
+    let exposure = crate::services::trust_preset::reader_exposure(
+        &state.store,
+        &actor,
+        &crate::services::trust_preset::IssueTrustContext {
+            issue_id: issue.id,
+            company_id: issue.company_id,
+            project_id: issue.project_id,
+        },
+    )
+    .await
+    .map_err(|deny| ApiError::forbidden(deny.detail))?;
+    let redact_bodies = exposure == crate::services::trust_preset::Exposure::Redact;
 
     let ancestors = state
         .store
@@ -136,12 +152,23 @@ async fn get_heartbeat_context(
         _ => Value::Null,
     };
 
+    let wake_comment = if redact_bodies {
+        crate::services::trust_preset::redact_quarantined_body(&wake_comment)
+    } else {
+        wake_comment
+    };
+
     let continuation_summary = state
         .store
         .get_issue_document_by_key(issue.id, "continuation-summary")
         .await
         .map_err(ApiError::from)?
         .unwrap_or(Value::Null);
+    let continuation_summary = if redact_bodies {
+        crate::services::trust_preset::redact_quarantined_body(&continuation_summary)
+    } else {
+        continuation_summary
+    };
 
     let current_execution_workspace = state
         .store
@@ -431,6 +458,7 @@ mod tests {
                 None,
                 "first note",
                 None,
+                None,
             )
             .await
             .expect("comment a");
@@ -442,6 +470,7 @@ mod tests {
                 None,
                 None,
                 "other company note",
+                None,
                 None,
             )
             .await
@@ -727,5 +756,78 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn s1_heartbeat_context_redacts_quarantined_for_standard_reader() {
+        let (router, store, seed) = setup().await;
+        let stamp = json!({
+            "preset": "low_trust_review",
+            "disposition": "quarantined",
+            "sourceIssueId": seed.issue_a.to_string(),
+            "sourceRunId": null,
+            "sourceAgentId": null,
+        });
+        // Quarantined continuation-summary document (direct fixture).
+        let doc_id = Uuid::new_v4();
+        let now_text = "2026-12-09T00:00:00.000Z";
+        sqlx::query(
+            "INSERT INTO documents (id, company_id, title, format, latest_body, \
+             latest_revision_id, latest_revision_number, source_trust, created_at, updated_at) \
+             VALUES (?, ?, 'Cont Title', 'markdown', 'secret continuation', NULL, 1, ?, ?, ?)",
+        )
+        .bind(doc_id.to_string())
+        .bind(seed.company_a.to_string())
+        .bind(stamp.to_string())
+        .bind(now_text)
+        .bind(now_text)
+        .execute(store.pool())
+        .await
+        .expect("continuation doc");
+        sqlx::query(
+            "INSERT INTO issue_documents (id, company_id, issue_id, document_id, key, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'continuation-summary', ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(seed.company_a.to_string())
+        .bind(seed.issue_a.to_string())
+        .bind(doc_id.to_string())
+        .bind(now_text)
+        .bind(now_text)
+        .execute(store.pool())
+        .await
+        .expect("continuation link");
+        let wake_id = store
+            .create_comment(
+                seed.company_a,
+                seed.issue_a,
+                None,
+                Some("user-1"),
+                None,
+                "wake secret",
+                None,
+                Some(&stamp),
+            )
+            .await
+            .expect("wake comment");
+        let uri = format!(
+            "/api/issues/{}/heartbeat-context?wakeCommentId={wake_id}",
+            seed.issue_a
+        );
+
+        let (status, body) = send(router.clone(), board_request(Method::GET, &uri)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["continuationSummary"]["body"],
+            json!("secret continuation")
+        );
+        assert_eq!(body["wakeComment"]["body"], json!("wake secret"));
+
+        let (status, body) = send(router.clone(), agent_request(Method::GET, &uri, "key-a")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let placeholder = crate::services::trust_preset::LOW_TRUST_QUARANTINED_BODY;
+        assert_eq!(body["continuationSummary"]["body"], json!(placeholder));
+        assert_eq!(body["continuationSummary"]["title"], json!("Cont Title"));
+        assert_eq!(body["wakeComment"]["body"], json!(placeholder));
     }
 }

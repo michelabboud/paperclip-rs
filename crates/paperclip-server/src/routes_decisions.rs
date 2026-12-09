@@ -1,13 +1,17 @@
 //! Decisions bounded-core routes (Phase 10 contract section S2):
 //! HMAC-signed decision specs with provenance + snapshot
 //! existence on create, signature verification on decide/dismiss,
-//! lazy expiry, stats, and board/gated cancel. Effects execution,
-//! continuations delivery, the expiry sweep, and archive
-//! proposals are DEFERRED LOUD (contract section 10): decide
-//! records the choice honestly with `executionStatus` staying
-//! NULL, `metadata.effectsDeferred=true`, and
-//! `executions: []` in responses — never a fake running state.
-//! `continuationPending` is never set bounded.
+//! lazy expiry, stats, and board/gated cancel.
+//!
+//! Phase 11 S3 executes TWO of six effect types synchronously
+//! inside decide (`comment_on_issue`, `update_issue_status`)
+//! with per-effect execution rows (migration 0033); the other
+//! four record loud `failed`/`deferred_effect_type` rows and
+//! never fake success (full parity NO-GO, contract S3.2).
+//! Continuation delivery is attempted after settle/dismiss/
+//! cancel/lazy-expire when policy wakes the origin agent.
+//! Origin-intersection + interaction policy stay DEFERRED
+//! (no decide substrate); archive proposals remain NO-GO.
 //!
 //! Authz pins: create/bundle require company then an agent with
 //! run context (403 otherwise); list is board-only; stats are
@@ -166,11 +170,30 @@ async fn load_decision(
     Ok((row, company_id, origin_agent_id))
 }
 
-fn outcome(mut row: Value) -> Value {
+/// Outcome shape (Phase 11 S3): the decision row plus its
+/// effect execution rows ordered by effect index (empty for
+/// open/zero-effect decisions, legitimately).
+/// Reload-then-outcome: used after continuation delivery so
+/// the response reflects the flipped pending/delivered state.
+async fn fresh_outcome(state: &AppState, decision_id: Uuid) -> Result<Value, ApiError> {
+    let row = state.store.get_decision(decision_id).await?;
+    outcome_with_executions(state, row).await
+}
+
+async fn outcome_with_executions(state: &AppState, row: Value) -> Result<Value, ApiError> {
+    let decision_id = row
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let executions = match decision_id {
+        Some(id) => Value::Array(state.store.list_decision_effect_executions(id).await?),
+        None => json!([]),
+    };
+    let mut row = row;
     if let Some(obj) = row.as_object_mut() {
-        obj.insert("executions".to_owned(), json!([]));
+        obj.insert("executions".to_owned(), executions);
     }
-    row
+    Ok(row)
 }
 
 async fn log_decision_activity(
@@ -1095,7 +1118,8 @@ async fn list_decisions(
         )
         .await?;
     // targetChanged for open rows over direct snapshot targets
-    // only (bounded from svc:333-343); no executions enrichment.
+    // only (bounded from svc:333-343); executions ride along on
+    // every row (Phase 11 S3; empty until effects run).
     let mut out_rows = Vec::with_capacity(rows.len());
     for row in rows {
         let mut row = row;
@@ -1127,6 +1151,7 @@ async fn list_decisions(
         if let Some(obj) = row.as_object_mut() {
             obj.insert("targetChanged".to_owned(), Value::Object(changed));
         }
+        let row = outcome_with_executions(&state, row).await?;
         out_rows.push(row);
     }
     json_response(StatusCode::OK, Value::Array(out_rows))
@@ -1192,7 +1217,7 @@ async fn get_decision(
             "Only the origin agent may read this decision",
         ));
     }
-    json_response(StatusCode::OK, outcome(row))
+    json_response(StatusCode::OK, outcome_with_executions(&state, row).await?)
 }
 
 // -- decide / dismiss / cancel ---------------------------------------------------------
@@ -1255,17 +1280,276 @@ fn verify_row(state: &AppState, row: &Value) -> Result<(), ApiError> {
     }
 }
 
-fn claim_metadata(row: &Value) -> Map<String, Value> {
+/// Base metadata for claim ops (Phase 11 S3.3): the row's own
+/// metadata with the Phase 10 deferred markers stripped. The
+/// store claim ops merge `continuationPending=true` when the
+/// wake policy applies (contract pin).
+fn claim_base_metadata(row: &Value) -> Map<String, Value> {
     let mut meta = row
         .get("metadata")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    meta.insert("effectsDeferred".to_owned(), Value::Bool(true));
-    if row.get("continuationPolicy").and_then(Value::as_str) == Some("wake_origin_agent") {
-        meta.insert("continuationDeferred".to_owned(), Value::Bool(true));
-    }
+    meta.remove("effectsDeferred");
+    meta.remove("continuationDeferred");
     meta
+}
+
+/// `{{input.X}}` interpolation port (upstream decisions.ts
+/// `:73-75`): only `[A-Za-z0-9_-]+` keys match; missing values
+/// interpolate to empty. Applied ONLY to visible effect texts
+/// (contract S3.1; full-effect-JSON scan deferred with policy).
+fn interpolate_input(text: &str, values: &Map<String, Value>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{{input.") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "{{input.".len()..];
+        match after.find("}}") {
+            Some(end) => {
+                let key = &after[..end];
+                let valid = !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if valid {
+                    if let Some(Value::String(value)) = values.get(key) {
+                        out.push_str(value);
+                    }
+                    rest = &after[end + 2..];
+                } else {
+                    out.push_str("{{input.");
+                    rest = after;
+                }
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn row_uuid(row: &Value, key: &str) -> Option<Uuid> {
+    row.get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+/// Execute the chosen option's effects sequentially in index
+/// order (contract S3.1/S3.3): signed-spec verification already
+/// gated decide; every referenced issue is existence-checked
+/// inside each store op; strict staleness compares against the
+/// signed snapshot. Deferred types record loud failed rows.
+async fn execute_decision_effects(
+    state: &AppState,
+    company_id: Uuid,
+    claimed: &Value,
+    decided_by: &str,
+    origin_responsible: Option<String>,
+) -> Result<Vec<Value>, ApiError> {
+    let decision_id =
+        row_uuid(claimed, "id").ok_or_else(|| ApiError::internal("decision row missing id"))?;
+    let origin_run_id = row_uuid(claimed, "originRunId")
+        .ok_or_else(|| ApiError::internal("decision row missing origin run"))?;
+    let chosen_option_id = claimed
+        .get("chosenOptionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let effects: Vec<Value> = claimed
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options
+                .iter()
+                .find(|o| o.get("id").and_then(Value::as_str) == Some(chosen_option_id.as_str()))
+        })
+        .and_then(|option| option.get("effects"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let values = claimed
+        .get("inputValues")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let snapshots = claimed
+        .get("targetSnapshots")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let activity_details = json!({
+        "decidedByUserId": decided_by,
+        "originResponsibleUserId": origin_responsible,
+    });
+    let mut rows = Vec::with_capacity(effects.len());
+    for (index, effect) in effects.iter().enumerate() {
+        let effect_type = effect
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let target_issue_id = uuid_field(
+            effect
+                .get("targetIssueId")
+                .ok_or_else(|| ApiError::internal("effect missing targetIssueId"))?,
+            "targetIssueId",
+        )?;
+        let expected_updated_at: Option<String> =
+            if effect.get("staleness").and_then(Value::as_str) == Some("strict") {
+                snapshots
+                    .get(&target_issue_id.to_string())
+                    .and_then(|s| s.get("updatedAt"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+        let client_request_id = format!("decision-effect:{decision_id}:{index}");
+        let idx = index as i64;
+        let row = match effect_type.as_str() {
+            "comment_on_issue" => {
+                let raw_body = effect
+                    .get("bodyMarkdown")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let body = interpolate_input(raw_body, &values);
+                state
+                    .store
+                    .execute_decision_comment_effect(
+                        decision_id,
+                        idx,
+                        company_id,
+                        target_issue_id,
+                        &body,
+                        decided_by,
+                        origin_run_id,
+                        &client_request_id,
+                        expected_updated_at.as_deref(),
+                        &activity_details,
+                    )
+                    .await?
+            }
+            "update_issue_status" => {
+                let status = effect
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let comment = effect
+                    .get("comment")
+                    .and_then(Value::as_str)
+                    .map(|c| interpolate_input(c, &values));
+                state
+                    .store
+                    .execute_decision_status_effect(
+                        decision_id,
+                        idx,
+                        company_id,
+                        target_issue_id,
+                        &status,
+                        comment.as_deref(),
+                        decided_by,
+                        origin_run_id,
+                        &client_request_id,
+                        expected_updated_at.as_deref(),
+                        &activity_details,
+                    )
+                    .await?
+            }
+            other => {
+                state
+                    .store
+                    .record_deferred_decision_effect(
+                        decision_id,
+                        idx,
+                        other,
+                        target_issue_id,
+                        &activity_details,
+                    )
+                    .await?
+            }
+        };
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Continuation delivery attempt (contract S3.3): when policy is
+/// `wake_origin_agent` and `continuationPending` is true, enqueue
+/// the origin wake idempotently; on success flip pending off.
+/// On Conflict leave pending true (sweep DEFERRED loud, warn).
+async fn deliver_decision_continuation(state: &AppState, decision_id: Uuid) {
+    let row = match state.store.get_decision(decision_id).await {
+        Ok(row) => row,
+        Err(err) => {
+            tracing::warn!(%err, %decision_id, "decision continuation reload failed");
+            return;
+        }
+    };
+    if row.get("continuationPolicy").and_then(Value::as_str) != Some("wake_origin_agent") {
+        return;
+    }
+    let pending = row
+        .get("metadata")
+        .and_then(|m| m.get("continuationPending"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if pending != Value::Bool(true) {
+        return;
+    }
+    let outcome_str = match row.get("status").and_then(Value::as_str) {
+        Some("expired") => "expired",
+        Some("cancelled") => "cancelled",
+        Some("decided") => "decided",
+        _ => return,
+    };
+    let (Some(company_id), Some(origin_agent), Some(origin_issue)) = (
+        row_uuid(&row, "companyId"),
+        row_uuid(&row, "originAgentId"),
+        row_uuid(&row, "originIssueId"),
+    ) else {
+        return;
+    };
+    let payload = json!({
+        "decisionId": decision_id.to_string(),
+        "outcome": outcome_str,
+        "chosenOptionId": row.get("chosenOptionId").cloned().unwrap_or(Value::Null),
+        "executionStatus": row.get("executionStatus").cloned().unwrap_or(Value::Null),
+    });
+    let key = format!("decision-continuation:{decision_id}");
+    match state
+        .store
+        .enqueue_wakeup(
+            company_id,
+            origin_agent,
+            Some(origin_issue),
+            "decision_continuation",
+            None,
+            &payload,
+            Some(&key),
+            Some("system"),
+            Some("decision-executor"),
+        )
+        .await
+    {
+        Ok(_) => {
+            if let Err(err) = state
+                .store
+                .mark_decision_continuation_delivered(decision_id, &fmt_rfc3339(now()))
+                .await
+            {
+                tracing::warn!(%err, %decision_id, "decision continuation mark failed");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, %decision_id, "decision continuation delivery deferred");
+        }
+    }
 }
 
 async fn decide_inner(
@@ -1304,7 +1588,9 @@ async fn decide_inner(
                     "Decision replay belongs to a different user",
                 ));
             }
-            return Ok(outcome(row.clone()));
+            // Replay: deliver attempt only, NO re-execution.
+            deliver_decision_continuation(state, decision_id).await;
+            return fresh_outcome(state, decision_id).await;
         }
     }
     if status != "open" {
@@ -1318,10 +1604,11 @@ async fn decide_inner(
     if expires_at.is_none_or(|at| at <= now()) {
         let mut meta = metadata.clone();
         meta.insert("expiredReason".to_owned(), json!("ttl"));
-        let _ = state
+        let expired = state
             .store
             .expire_decision_if_due(decision_id, &fmt_rfc3339(now()), &Value::Object(meta))
-            .await;
+            .await
+            .unwrap_or(false);
         log_decision_activity(
             state,
             company_id,
@@ -1332,6 +1619,9 @@ async fn decide_inner(
             &json!({ "expiredReason": "ttl" }),
         )
         .await;
+        if expired {
+            deliver_decision_continuation(state, decision_id).await;
+        }
         return Err(ApiError::conflict("decision_expired"));
     }
     let options = row
@@ -1371,7 +1661,7 @@ async fn decide_inner(
             }
         }
     }
-    let meta = Value::Object(claim_metadata(row));
+    let meta = Value::Object(claim_base_metadata(row));
     let claimed = state
         .store
         .claim_decision_decide(
@@ -1407,7 +1697,7 @@ async fn decide_inner(
     let mut details = json!({
         "chosenOptionId": input.option_id,
         "decidedByUserId": decided_by,
-        "originResponsibleUserId": origin_responsible,
+        "originResponsibleUserId": origin_responsible.clone(),
     });
     if dismissed && let Some(obj) = details.as_object_mut() {
         obj.insert("dismissed".to_owned(), Value::Bool(true));
@@ -1430,7 +1720,34 @@ async fn decide_inner(
         &details,
     )
     .await;
-    Ok(outcome(claimed))
+    // Effects execution (Phase 11 S3): sequential per-effect
+    // ops, aggregate settle CAS running -> terminal, then the
+    // continuation delivery attempt. Skipped counts as
+    // not-executed; zero effects settle succeeded.
+    let executions =
+        execute_decision_effects(state, company_id, &claimed, decided_by, origin_responsible)
+            .await?;
+    let executed_count = executions
+        .iter()
+        .filter(|e| e.get("status").and_then(Value::as_str) == Some("executed"))
+        .count();
+    let aggregate = if executions.is_empty() || executed_count == executions.len() {
+        "succeeded"
+    } else if executed_count > 0 {
+        "partial"
+    } else {
+        "failed"
+    };
+    let settle_metadata = claimed
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    state
+        .store
+        .settle_decision_execution(decision_id, aggregate, &settle_metadata)
+        .await?;
+    deliver_decision_continuation(state, decision_id).await;
+    fresh_outcome(state, decision_id).await
 }
 
 async fn decide_decision(
@@ -1498,7 +1815,7 @@ async fn dismiss_decision(
         return json_response(StatusCode::OK, decided);
     }
     let decision_id = parse_decision_id(&id)?;
-    let meta = Value::Object(claim_metadata(&row));
+    let meta = Value::Object(claim_base_metadata(&row));
     let claimed = state
         .store
         .claim_decision_dismiss(decision_id, &decided_by, reason.as_deref(), &meta)
@@ -1517,7 +1834,8 @@ async fn dismiss_decision(
         }),
     )
     .await;
-    json_response(StatusCode::OK, outcome(claimed))
+    deliver_decision_continuation(&state, decision_id).await;
+    json_response(StatusCode::OK, fresh_outcome(&state, decision_id).await?)
 }
 
 async fn cancel_decision(
@@ -1551,7 +1869,7 @@ async fn cancel_decision(
     let was_cancelled = row.get("status").and_then(Value::as_str) == Some("cancelled");
     let decision_id = parse_decision_id(&id)?;
     let metadata = row.get("metadata").cloned().unwrap_or_else(|| json!({}));
-    let claimed = state
+    let _claimed = state
         .store
         .claim_decision_cancel(decision_id, decided_by.as_deref(), None, &metadata)
         .await?;
@@ -1575,7 +1893,8 @@ async fn cancel_decision(
             tracing::warn!(%err, "decision activity log failed");
         }
     }
-    json_response(StatusCode::OK, claimed)
+    deliver_decision_continuation(&state, decision_id).await;
+    json_response(StatusCode::OK, fresh_outcome(&state, decision_id).await?)
 }
 
 #[cfg(test)]
@@ -2316,7 +2635,11 @@ mod tests {
     async fn decide_verify_replay_and_conflicts() {
         let _guard = lock_env().await;
         let (router, store, seed) = setup().await;
-        let snapshots = snapshots_for(seed.issue_a, &fmt_rfc3339(now()));
+        // Snapshot carries the issue's real updatedAt (Phase 11
+        // S3 strict staleness compares against it; a fresh `now()`
+        // here would legitimately skip as target_changed).
+        let issue_now = store.get_issue(seed.issue_a).await.expect("issue");
+        let snapshots = snapshots_for(seed.issue_a, &fmt_rfc3339(issue_now.updated_at));
         let id = seed_decision(
             &store,
             &seed,
@@ -2351,7 +2674,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-        // Happy decide: honest deferred execution bookkeeping.
+        // Happy decide: the comment effect executes for real
+        // (Phase 11 S3 flip of the Phase 10 deferred assertions).
         let (status, decided) = send(
             router.clone(),
             board_request(Method::POST, &uri, Some(json!({ "optionId": "go" }))),
@@ -2361,8 +2685,16 @@ mod tests {
         assert_eq!(decided["status"], json!("decided"));
         assert_eq!(decided["chosenOptionId"], json!("go"));
         assert_eq!(decided["decidedByUserId"], json!("local-implicit-board"));
-        assert_eq!(decided["executions"], json!([]));
-        assert_eq!(decided["metadata"]["effectsDeferred"], json!(true));
+        assert_eq!(decided["executionStatus"], json!("succeeded"));
+        assert_eq!(decided["metadata"]["effectsDeferred"], Value::Null);
+        let executions = decided["executions"].as_array().expect("executions");
+        assert_eq!(executions.len(), 1, "{decided}");
+        assert_eq!(executions[0]["status"], json!("executed"));
+        assert_eq!(executions[0]["effectType"], json!("comment_on_issue"));
+        assert!(
+            executions[0]["result"]["commentId"].is_string(),
+            "{decided}"
+        );
         let decided_at = decided["decidedAt"].clone();
 
         // Same option+values replay returns the row unchanged.
@@ -2511,7 +2843,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["chosenOptionId"], json!("dismissed"));
-        assert_eq!(body["metadata"]["effectsDeferred"], json!(true));
+        assert_eq!(body["executionStatus"], json!("succeeded"));
+        assert_eq!(body["metadata"]["effectsDeferred"], Value::Null);
 
         // Second dismiss on the claimed row: 409.
         let (status, body) = send(
@@ -2752,5 +3085,390 @@ mod tests {
         assert_eq!(body["error"], json!("decision_expired"));
         let row = store.get_decision(expired_id).await.expect("row");
         assert_eq!(row["status"], json!("expired"));
+    }
+
+    // -- Phase 11 S3: effects execution matrix -------------------------
+
+    async fn decide_option(
+        router: &Router,
+        decision_id: Uuid,
+        option_id: &str,
+        input_values: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut payload = json!({ "optionId": option_id });
+        if let Some(values) = input_values {
+            payload["inputValues"] = values;
+        }
+        send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/decide", decision_uri(&decision_id.to_string())),
+                Some(payload),
+            ),
+        )
+        .await
+    }
+
+    async fn comment_count(store: &paperclip_db::Store, issue_id: Uuid) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM issue_comments WHERE issue_id = ?")
+            .bind(issue_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("comment count")
+    }
+
+    #[tokio::test]
+    async fn effects_strict_lenient_deleted_cross_and_deferred_matrix() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+        let stale_snap = snapshots_for(seed.issue_a, "2000-01-01T00:00:00Z");
+
+        // Strict + stale snapshot -> skipped/target_changed, aggregate failed, no comment.
+        let strict_opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "comment_on_issue",
+                "targetIssueId": seed.issue_a.to_string(),
+                "staleness": "strict",
+                "bodyMarkdown": "Stale comment.",
+            }],
+        }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            strict_opts,
+            None,
+            stale_snap.clone(),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
+        assert_eq!(decided["executions"][0]["status"], json!("skipped"));
+        assert_eq!(decided["executions"][0]["error"], json!("target_changed"));
+        assert_eq!(comment_count(&store, seed.issue_a).await, 0);
+
+        // Lenient + stale snapshot -> executes for real.
+        let lenient_opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "comment_on_issue",
+                "targetIssueId": seed.issue_a.to_string(),
+                "staleness": "lenient",
+                "bodyMarkdown": "Lenient comment.",
+            }],
+        }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            lenient_opts,
+            None,
+            stale_snap.clone(),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("succeeded"), "{decided}");
+        assert_eq!(decided["executions"][0]["status"], json!("executed"));
+        assert_eq!(comment_count(&store, seed.issue_a).await, 1);
+        let author: Option<String> =
+            sqlx::query_scalar("SELECT author_user_id FROM issue_comments WHERE issue_id = ?")
+                .bind(seed.issue_a.to_string())
+                .fetch_one(store.pool())
+                .await
+                .expect("author");
+        assert_eq!(author.as_deref(), Some("local-implicit-board"));
+        let run_ref: Option<String> =
+            sqlx::query_scalar("SELECT created_by_run_id FROM issue_comments WHERE issue_id = ?")
+                .bind(seed.issue_a.to_string())
+                .fetch_one(store.pool())
+                .await
+                .expect("run ref");
+        assert_eq!(run_ref.as_deref(), Some(seed.run_a.to_string().as_str()));
+        let client_key: Option<String> =
+            sqlx::query_scalar("SELECT client_request_id FROM issue_comments WHERE issue_id = ?")
+                .bind(seed.issue_a.to_string())
+                .fetch_one(store.pool())
+                .await
+                .expect("client key");
+        assert_eq!(
+            client_key.as_deref(),
+            Some(format!("decision-effect:{id}:0").as_str())
+        );
+
+        // Replay (same option+values+user): no dup comment or row.
+        let (status, replay) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["executions"].as_array().expect("execs").len(), 1);
+        assert_eq!(comment_count(&store, seed.issue_a).await, 1);
+
+        // Deleted target -> failed/invalid_effect_reference.
+        let target = make_issue(&store, seed.company_a, "Target", None).await;
+        let deleted_opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "comment_on_issue",
+                "targetIssueId": target.to_string(),
+                "staleness": "lenient",
+                "bodyMarkdown": "For a gone issue.",
+            }],
+        }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            deleted_opts,
+            None,
+            snapshots_for(target, "2000-01-01T00:00:00Z"),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        sqlx::query("DELETE FROM issues WHERE id = ?")
+            .bind(target.to_string())
+            .execute(store.pool())
+            .await
+            .expect("delete target");
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
+        assert_eq!(decided["executions"][0]["status"], json!("failed"));
+        assert_eq!(
+            decided["executions"][0]["error"],
+            json!("invalid_effect_reference")
+        );
+
+        // Cross-company target (seeded) -> failed/invalid_effect_reference.
+        let cross_opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "comment_on_issue",
+                "targetIssueId": seed.issue_b.to_string(),
+                "staleness": "lenient",
+                "bodyMarkdown": "Wrong company.",
+            }],
+        }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            cross_opts,
+            None,
+            snapshots_for(seed.issue_b, "2000-01-01T00:00:00Z"),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(
+            decided["executions"][0]["error"],
+            json!("invalid_effect_reference")
+        );
+
+        // assign_issue -> loud deferred row, NO mutation, aggregate failed.
+        let unassigned = make_issue(&store, seed.company_a, "Unassigned", None).await;
+        let assign_opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "assign_issue",
+                "targetIssueId": unassigned.to_string(),
+                "staleness": "lenient",
+                "assigneeAgentId": seed.agent_a.to_string(),
+            }],
+        }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            assign_opts,
+            None,
+            snapshots_for(unassigned, "2000-01-01T00:00:00Z"),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
+        assert_eq!(decided["executions"][0]["status"], json!("failed"));
+        assert_eq!(
+            decided["executions"][0]["error"],
+            json!("deferred_effect_type")
+        );
+        assert_eq!(
+            decided["executions"][0]["result"]["reason"],
+            json!("deferred_effect_type")
+        );
+        let after = store.get_issue(unassigned).await.expect("unassigned");
+        assert_eq!(after.assignee_agent_id, None);
+
+        // Mixed comment + assign -> partial.
+        let mixed_opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [
+                {
+                    "type": "comment_on_issue",
+                    "targetIssueId": seed.issue_a.to_string(),
+                    "staleness": "lenient",
+                    "bodyMarkdown": "Mixed comment.",
+                },
+                {
+                    "type": "assign_issue",
+                    "targetIssueId": unassigned.to_string(),
+                    "staleness": "lenient",
+                    "assigneeAgentId": seed.agent_a.to_string(),
+                },
+            ],
+        }]);
+        let mut mixed_snap = stale_snap.clone();
+        mixed_snap[unassigned.to_string()] = json!({
+            "status": "todo", "assigneeAgentId": null, "assigneeUserId": null,
+            "updatedAt": "2000-01-01T00:00:00Z",
+        });
+        let id = seed_decision(
+            &store,
+            &seed,
+            mixed_opts,
+            None,
+            mixed_snap,
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("partial"), "{decided}");
+        assert_eq!(decided["executions"][0]["status"], json!("executed"));
+        assert_eq!(decided["executions"][1]["status"], json!("failed"));
+        assert_eq!(
+            decided["executions"][1]["error"],
+            json!("deferred_effect_type")
+        );
+    }
+
+    #[tokio::test]
+    async fn effects_status_done_interpolation_and_zero_effect_option() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+        let status_opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "update_issue_status",
+                "targetIssueId": seed.issue_a.to_string(),
+                "staleness": "lenient",
+                "status": "done",
+                "comment": "Wrapped up {{input.note}}.",
+            }],
+        }]);
+        let inputs = json!([{ "id": "note", "label": "Note", "required": true }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            status_opts,
+            Some(inputs),
+            snapshots_for(seed.issue_a, "2000-01-01T00:00:00Z"),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) =
+            decide_option(&router, id, "go", Some(json!({ "note": "yes" }))).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("succeeded"), "{decided}");
+        assert_eq!(decided["executions"][0]["status"], json!("executed"));
+        assert_eq!(decided["executions"][0]["result"]["status"], json!("done"));
+        let issue = store.get_issue(seed.issue_a).await.expect("issue");
+        assert_eq!(issue.status.as_str(), "done");
+        assert!(issue.completed_at.is_some(), "completed_at stamped");
+        let body: String = sqlx::query_scalar("SELECT body FROM issue_comments WHERE issue_id = ?")
+            .bind(seed.issue_a.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("status comment body");
+        assert_eq!(body, "Wrapped up yes.");
+
+        // Zero-effect option settles succeeded with legitimately [].
+        let id = seed_decision(
+            &store,
+            &seed,
+            valid_options(seed.issue_a),
+            None,
+            snapshots_for(seed.issue_a, "2000-01-01T00:00:00Z"),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) = decide_option(&router, id, "wait", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("succeeded"));
+        assert_eq!(decided["executions"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn effects_continuation_wake_idempotent_and_pending_flipped() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+        let mut payload = create_payload(seed.issue_a);
+        payload["continuationPolicy"] = json!("wake_origin_agent");
+        payload["options"] = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "comment_on_issue",
+                "targetIssueId": seed.issue_a.to_string(),
+                "staleness": "lenient",
+                "bodyMarkdown": "Continuing.",
+            }],
+        }]);
+        let (status, created) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(payload),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id: Uuid = created["id"]
+            .as_str()
+            .expect("decision id")
+            .parse()
+            .expect("uuid");
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("succeeded"));
+        assert_eq!(decided["metadata"]["continuationPending"], json!(false));
+        assert!(decided["metadata"]["continuationDeliveredAt"].is_string());
+        let wake_key = format!("decision-continuation:{id}");
+        let wakes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_wakeup_requests \
+             WHERE company_id = ? AND idempotency_key = ? AND source = 'decision_continuation'",
+        )
+        .bind(seed.company_a.to_string())
+        .bind(&wake_key)
+        .fetch_one(store.pool())
+        .await
+        .expect("wake count");
+        assert_eq!(wakes, 1);
+
+        // Replay: no re-wake, no re-execution.
+        let (status, replay) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        let wakes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_wakeup_requests \
+             WHERE company_id = ? AND idempotency_key = ?",
+        )
+        .bind(seed.company_a.to_string())
+        .bind(&wake_key)
+        .fetch_one(store.pool())
+        .await
+        .expect("wake count replay");
+        assert_eq!(wakes, 1);
+        assert_eq!(comment_count(&store, seed.issue_a).await, 1);
     }
 }

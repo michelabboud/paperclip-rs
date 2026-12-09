@@ -13,8 +13,10 @@
 //! pinned L-DB signatures (contract S7.1); rows come from the
 //! widened `company_skill_from` projection (migration 0028).
 
+use std::collections::HashMap;
+
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -56,6 +58,14 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/companies/{cid}/skills/{skillId}/fork",
             post(fork_skill),
+        )
+        // Phase 11 S6.1 files READ (writes stay ABSENT per PIN:
+        // explicit 404 handlers, not axum's default 405; S6.2 D7).
+        .route(
+            "/api/companies/{cid}/skills/{skillId}/files",
+            get(get_skill_file)
+                .patch(skill_file_write_absent)
+                .delete(skill_file_write_absent),
         )
 }
 
@@ -500,6 +510,211 @@ async fn create_skill_version(
                 .await
                 .map_err(ApiError::from)?;
             created(version)
+        }
+        .await,
+    )
+}
+
+// -- files READ (Phase 11 contract S6.1) --------------------------------------
+//
+// DB-inventory read side only: the current version's
+// `file_inventory_json`, falling back to the single-file
+// `[{SKILL.md, markdown}]` inventory for pre-version rows.
+// `?versionId=` pins an older version's inventory (404 if absent).
+// PATCH/DELETE files stay ABSENT this phase (deferred loud, S6.1).
+
+/// Port of upstream `assertSkillSnapshotPath` (`skill-snapshot.ts:
+/// 23-28`): reject empty, leading `/`, backslash, NUL, drive
+/// prefix, and empty/`.`/`..` segments.
+fn assert_skill_snapshot_path(value: &str) -> Result<(), ApiError> {
+    let drive_prefix = value.len() >= 2
+        && value.as_bytes()[0].is_ascii_alphabetic()
+        && value.as_bytes()[1] == b':';
+    let bad_segment = value
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..");
+    if value.is_empty()
+        || value.starts_with('/')
+        || value.contains('\\')
+        || value.contains('\0')
+        || drive_prefix
+        || bad_segment
+    {
+        return Err(ApiError::validation("Invalid skill file path"));
+    }
+    Ok(())
+}
+
+/// Port of upstream `inferLanguageFromPath`
+/// (`company-skills.ts:2739-2753`).
+fn infer_language_from_path(file_path: &str) -> Option<&'static str> {
+    let file_name = file_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(file_path)
+        .to_lowercase();
+    if file_name == "skill.md" || file_name.ends_with(".md") {
+        Some("markdown")
+    } else if file_name.ends_with(".ts") {
+        Some("typescript")
+    } else if file_name.ends_with(".tsx") {
+        Some("tsx")
+    } else if file_name.ends_with(".js") {
+        Some("javascript")
+    } else if file_name.ends_with(".jsx") {
+        Some("jsx")
+    } else if file_name.ends_with(".json") {
+        Some("json")
+    } else if file_name.ends_with(".yml") || file_name.ends_with(".yaml") {
+        Some("yaml")
+    } else if file_name.ends_with(".sh") {
+        Some("bash")
+    } else if file_name.ends_with(".py") {
+        Some("python")
+    } else if file_name.ends_with(".html") {
+        Some("html")
+    } else if file_name.ends_with(".css") {
+        Some("css")
+    } else {
+        None
+    }
+}
+
+fn is_markdown_path(file_path: &str) -> bool {
+    let file_name = file_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(file_path)
+        .to_lowercase();
+    file_name == "skill.md" || file_name.ends_with(".md")
+}
+
+/// Files writes are DEFERRED LOUD (S6.1): answered 404 explicitly
+/// so the surface reads absent, never a bare method rejection.
+async fn skill_file_write_absent() -> Response {
+    ApiError::not_found("Skill file writes are not available in the bounded skills slice")
+        .into_response()
+}
+
+async fn get_skill_file(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, skill_id)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let company_id = match company_id_or_400(&cid) {
+        Ok(company_id) => company_id,
+        Err(response) => return response,
+    };
+    into_response(
+        async {
+            actor.require_company(company_id)?;
+            let (row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            // Missing `path` defaults to SKILL.md (upstream route);
+            // a present-but-empty path fails the ported validation.
+            let requested = match query.get("path") {
+                None => "SKILL.md".to_owned(),
+                Some(text) => text.clone(),
+            };
+            assert_skill_snapshot_path(&requested)?;
+            let (version_id, inventory): (Option<String>, Vec<Value>) = match query.get("versionId")
+            {
+                Some(raw) => {
+                    let version_uuid = Uuid::parse_str(raw)
+                        .map_err(|_| ApiError::not_found("Skill version not found"))?;
+                    let version = state
+                        .store
+                        .get_skill_version(company_id, skill_uuid, version_uuid)
+                        .await
+                        .map_err(ApiError::from)?;
+                    let inventory = version
+                        .get("fileInventory")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    (Some(raw.clone()), inventory)
+                }
+                None => match row.get("currentVersionId").and_then(Value::as_str) {
+                    Some(current) if !current.trim().is_empty() => {
+                        let version_uuid = Uuid::parse_str(current)
+                            .map_err(|_| ApiError::not_found("Skill version not found"))?;
+                        let version = state
+                            .store
+                            .get_skill_version(company_id, skill_uuid, version_uuid)
+                            .await
+                            .map_err(ApiError::from)?;
+                        let inventory = version
+                            .get("fileInventory")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        (Some(current.to_owned()), inventory)
+                    }
+                    _ => {
+                        let markdown = row
+                            .get("markdown")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        (
+                            None,
+                            vec![json!({
+                                "path": "SKILL.md",
+                                "kind": "skill",
+                                "content": markdown,
+                            })],
+                        )
+                    }
+                },
+            };
+            let entry = inventory
+                .iter()
+                .find(|item| item.get("path").and_then(Value::as_str) == Some(requested.as_str()))
+                .ok_or_else(|| ApiError::not_found("Skill file not found"))?;
+            let encoding = entry.get("encoding").and_then(Value::as_str);
+            let is_base64 = encoding == Some("base64");
+            let mut detail = serde_json::Map::new();
+            detail.insert("skillId".into(), json!(skill_uuid.to_string()));
+            detail.insert(
+                "versionId".into(),
+                version_id.map(Value::String).unwrap_or(Value::Null),
+            );
+            detail.insert("path".into(), json!(requested));
+            detail.insert(
+                "kind".into(),
+                entry.get("kind").cloned().unwrap_or_else(|| json!("skill")),
+            );
+            detail.insert(
+                "content".into(),
+                json!(
+                    entry
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                ),
+            );
+            if is_base64 {
+                detail.insert("encoding".into(), json!("base64"));
+            }
+            if entry.get("executable").and_then(Value::as_bool) == Some(true) {
+                detail.insert("executable".into(), json!(true));
+            }
+            detail.insert(
+                "language".into(),
+                if is_base64 {
+                    Value::Null
+                } else {
+                    infer_language_from_path(&requested)
+                        .map(|lang| json!(lang))
+                        .unwrap_or(Value::Null)
+                },
+            );
+            detail.insert(
+                "markdown".into(),
+                json!(!is_base64 && is_markdown_path(&requested)),
+            );
+            detail.insert("editable".into(), json!(!is_base64));
+            ok(Value::Object(detail))
         }
         .await,
     )
@@ -1299,5 +1514,132 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// Phase 11 S6.1: files READ over the version inventory with
+    /// pre-version fallback, path validation, version pin, and
+    /// cross-company 404. Writes stay absent (404).
+    #[tokio::test]
+    async fn skill_files_read_matrix() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let other = store.create_company("Other", "OTH").await.expect("other");
+        let skill_id = seed_company_skill(&store, company.id).await;
+        let base = format!("/api/companies/{}/skills/{skill_id}/files", company.id);
+
+        // Pre-version fallback: SKILL.md from the row markdown.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &base, json!(null)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["skillId"], json!(skill_id.to_string()));
+        assert_eq!(body["versionId"], Value::Null, "{body}");
+        assert_eq!(body["path"], json!("SKILL.md"));
+        assert_eq!(body["kind"], json!("skill"));
+        assert_eq!(body["content"], json!("# Demo\nBody."));
+        assert_eq!(body["language"], json!("markdown"));
+        assert_eq!(body["markdown"], json!(true));
+        assert_eq!(body["editable"], json!(true));
+
+        // Missing file in fallback inventory -> 404.
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{base}?path=notes.md"), json!(null)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Path validation port -> 422 (traversal/absolute/drive/empty segments).
+        for bad in [
+            "../secret.md",
+            "/etc/passwd",
+            "a//b.md",
+            "a/./b.md",
+            "a\\b.md",
+            "C:\\x.md",
+            "",
+        ] {
+            let encoded = bad.replace('\\', "%5C");
+            let (status, body) = send(
+                router.clone(),
+                board_request(Method::GET, &format!("{base}?path={encoded}"), json!(null)),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "path={bad:?}: {body}"
+            );
+        }
+
+        // Snapshot a version; current pointer now selects its inventory.
+        let (status, version) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("/api/companies/{}/skills/{skill_id}/versions", company.id),
+                json!({ "label": "v1" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{version}");
+        let version_id = version["id"].as_str().expect("version id").to_owned();
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &base, json!(null)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["versionId"], json!(version_id));
+        assert_eq!(body["content"], json!("# Demo\nBody."));
+
+        // versionId pin: present selects, unknown/malformed -> 404.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{base}?versionId={version_id}"),
+                json!(null),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["versionId"], json!(version_id));
+        for unknown in [Uuid::new_v4().to_string(), "not-a-uuid".to_owned()] {
+            let (status, _) = send(
+                router.clone(),
+                board_request(
+                    Method::GET,
+                    &format!("{base}?versionId={unknown}"),
+                    json!(null),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "versionId={unknown}");
+        }
+
+        // Cross-company -> 404.
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("/api/companies/{}/skills/{skill_id}/files", other.id),
+                json!(null),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Writes stay absent (deferred loud): PATCH/DELETE files -> 404.
+        for method in [Method::PATCH, Method::DELETE] {
+            let (status, _) = send(
+                router.clone(),
+                board_request(method, &base, json!({ "path": "SKILL.md", "content": "x" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
     }
 }

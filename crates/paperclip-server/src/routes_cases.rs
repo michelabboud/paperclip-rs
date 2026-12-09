@@ -6,19 +6,25 @@
 //!
 //! Authz is the recorded bounded divergence D3: `require_company`
 //! plus company-scoped SQL everywhere (cross-company 404).
-//! Upstream retained-source filtering and the sourceTrust write
-//! gate are DEFERRED LOUD; `case_access_sources` rows are still
+//! Phase 11 S1.4 adds the bounded sourceTrust gate (denied agent
+//! reads 403; agent patch/link writes fail closed per
+//! `assert_agent_can_write_case`); upstream retained-source
+//! filtering stays DEFERRED LOUD. `case_access_sources` rows are still
 //! written on link/project retain semantics by the store so the
-//! substrate is not re-migrated later. Case documents,
-//! attachments, labels, handoffs, the agentRead variant, and
-//! auto-linking the run issue stay deferred with no route.
+//! substrate is not re-migrated later. Attachments, handoffs (needs
+//! the authorization decide substrate), the agentRead variant, and
+//! auto-linking the run issue stay deferred with no route. Case
+//! annotations stay ABSENT (issue_id NOT NULL substrate).
 //!
-//! Detail emits the deferred embeds absent/null (`documents`,
-//! `attachments`, `labels` empty; `workIssue`, `workflow`,
-//! `pendingHandoff`, `taskRollup` null) plus `parent` and
-//! `links`. Links have no pinned store op, so one direct pool
-//! read shapes them (precedent: workspace-preferences).
-//! Wiring (`pub mod`, `app()` merge, ROUTE_CATALOG) is INT's.
+//! Phase 11 S2 adds case documents (handlers in
+//! `routes_case_documents.rs`, behind the same flag + S1 trust
+//! gate) and labels (ungated company routes below; PATCH labelIds
+//! set semantics atomic in the store). Detail embeds real
+//! `documents`/`labels`; `attachments` stays empty and
+//! `workIssue`, `workflow`, `pendingHandoff`, `taskRollup` null,
+//! plus `parent` and `links`. Links have no pinned store op, so
+//! one direct pool read shapes them (precedent:
+//! workspace-preferences).
 
 use std::collections::HashMap;
 
@@ -26,7 +32,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -55,6 +61,11 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/cases/{id}/links", post(create_case_link))
         .route("/api/cases/{id}/events", get(list_case_events))
         .route("/api/issues/{issue_id}/cases", get(list_cases_for_issue))
+        .route(
+            "/api/companies/{cid}/labels",
+            get(list_labels_handler).post(create_label_handler),
+        )
+        .route("/api/labels/{id}", delete(delete_label_handler))
 }
 
 type HandlerResult = Result<Response, ApiError>;
@@ -64,7 +75,7 @@ fn json_response(status: StatusCode, value: Value) -> HandlerResult {
 }
 
 /// Flag check FIRST on every S3 route (contract section 2.3).
-async fn assert_enabled(state: &AppState) -> Result<(), ApiError> {
+pub(crate) async fn assert_enabled(state: &AppState) -> Result<(), ApiError> {
     let settings = state.store.get_instance_settings().await?;
     let enabled = settings
         .get("experimental")
@@ -85,7 +96,7 @@ fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
 /// Actor identity for case rows/events: board user id string
 /// (`local-board` for the nil-UUID implicit board, house
 /// precedent) or the agent id.
-fn actor_values(actor: &Actor) -> (&'static str, Option<String>, Option<Uuid>) {
+pub(crate) fn actor_values(actor: &Actor) -> (&'static str, Option<String>, Option<Uuid>) {
     match actor {
         Actor::Board {
             source: BoardSource::LocalImplicit,
@@ -104,10 +115,10 @@ fn row_str(row: &Value, key: &str) -> Option<String> {
     row.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
-struct LoadedCase {
-    row: Value,
-    company_id: Uuid,
-    case_id: Uuid,
+pub(crate) struct LoadedCase {
+    pub(crate) row: Value,
+    pub(crate) company_id: Uuid,
+    pub(crate) case_id: Uuid,
 }
 
 /// Locate a case by UUID id or identifier (upstream
@@ -115,7 +126,11 @@ struct LoadedCase {
 /// gate): a pool read finds the owning company, `require_company`
 /// answers cross-company 404, then the pinned by-ref op loads
 /// the row.
-async fn load_case(state: &AppState, actor: &Actor, raw_ref: &str) -> Result<LoadedCase, ApiError> {
+pub(crate) async fn load_case(
+    state: &AppState,
+    actor: &Actor,
+    raw_ref: &str,
+) -> Result<LoadedCase, ApiError> {
     let trimmed = raw_ref.trim();
     let found = if let Ok(case_uuid) = Uuid::parse_str(trimmed) {
         sqlx::query(
@@ -154,13 +169,44 @@ async fn load_case(state: &AppState, actor: &Actor, raw_ref: &str) -> Result<Loa
     })
 }
 
-/// Detail shape: the row plus deferred embeds absent/null,
-/// `parent` summary, and issue links.
-async fn case_detail(state: &AppState, loaded: &LoadedCase) -> Result<Value, ApiError> {
+/// Detail embed bodies switch (Phase 11 S2.1): default true;
+/// `false`/`0` selects document metadata without `latestBody`.
+pub(crate) fn parse_include_document_bodies(
+    params: &HashMap<String, String>,
+) -> Result<bool, ApiError> {
+    match params.get("includeDocumentBodies") {
+        None => Ok(true),
+        Some(raw) => match raw.as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(ApiError::validation(
+                "query parameter includeDocumentBodies must be one of true, false, 1, 0",
+            )),
+        },
+    }
+}
+
+/// Detail shape: the row plus document/label embeds (Phase 11
+/// S2), deferred embeds absent/null (`attachments` empty;
+/// `workIssue`, `workflow`, `pendingHandoff`, `taskRollup`
+/// null), `parent` summary, and issue links.
+async fn case_detail(
+    state: &AppState,
+    loaded: &LoadedCase,
+    include_document_bodies: bool,
+) -> Result<Value, ApiError> {
     let mut obj = loaded.row.as_object().cloned().unwrap_or_default();
-    obj.insert("documents".to_owned(), json!([]));
+    let documents = state
+        .store
+        .list_case_documents(loaded.company_id, loaded.case_id, include_document_bodies)
+        .await?;
+    obj.insert("documents".to_owned(), Value::Array(documents));
     obj.insert("attachments".to_owned(), json!([]));
-    obj.insert("labels".to_owned(), json!([]));
+    let labels = state
+        .store
+        .list_case_labels(loaded.company_id, loaded.case_id)
+        .await?;
+    obj.insert("labels".to_owned(), Value::Array(labels));
     obj.insert("workIssue".to_owned(), Value::Null);
     obj.insert("workflow".to_owned(), Value::Null);
     obj.insert("pendingHandoff".to_owned(), Value::Null);
@@ -187,6 +233,116 @@ async fn case_detail(state: &AppState, loaded: &LoadedCase) -> Result<Value, Api
         json!(load_case_links(state, loaded).await?),
     );
     Ok(Value::Object(obj))
+}
+
+/// Work-link issue context for the trust gate, or `None` when
+/// the case has no work link (callers fall back to the
+/// pseudo-context `{company, projectId}`).
+async fn case_work_context(
+    state: &AppState,
+    loaded: &LoadedCase,
+) -> Result<Option<crate::services::trust_preset::IssueTrustContext>, ApiError> {
+    let links = load_case_links(state, loaded).await?;
+    let work_issue = links
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|link| link.get("role").and_then(Value::as_str) == Some("work"))
+        })
+        .and_then(|link| link.get("issueId"))
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok());
+    match work_issue {
+        Some(issue_id) => {
+            let issue = state.store.get_issue(issue_id).await?;
+            Ok(Some(crate::services::trust_preset::IssueTrustContext {
+                issue_id: issue.id,
+                company_id: issue.company_id,
+                project_id: issue.project_id,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+fn case_project_id(loaded: &LoadedCase) -> Option<Uuid> {
+    row_str(&loaded.row, "projectId").and_then(|raw| Uuid::parse_str(&raw).ok())
+}
+
+fn agent_trust_actor(actor: &Actor) -> Option<crate::services::trust_preset::SourceTrustActor> {
+    match actor {
+        Actor::Agent {
+            agent_id, run_id, ..
+        } => Some(crate::services::trust_preset::SourceTrustActor {
+            agent_id: Some(*agent_id),
+            run_id: *run_id,
+        }),
+        _ => None,
+    }
+}
+
+/// Denied agent readers answer 403 (contract S1.4 point 4);
+/// board and non-denied agents pass (detail embeds no bodies).
+async fn assert_case_read_trusted(
+    state: &AppState,
+    actor: &Actor,
+    ctx: &crate::services::trust_preset::IssueTrustContext,
+) -> Result<(), ApiError> {
+    let Some(trust_actor) = agent_trust_actor(actor) else {
+        return Ok(());
+    };
+    crate::services::trust_preset::resolve_actor_source_trust_state(
+        &state.store,
+        ctx,
+        &trust_actor,
+    )
+    .await
+    .map_err(|deny| ApiError::forbidden(deny.detail))?;
+    Ok(())
+}
+
+/// Read gate against a loaded case (S1.4 point 4 shape): agent
+/// readers resolve against the work-link issue, absent link the
+/// pseudo-context `{company, projectId}`. Used by case-document
+/// reads (Phase 11 S2) so the gate applies unchanged.
+pub(crate) async fn assert_case_read_trusted_for_loaded(
+    state: &AppState,
+    actor: &Actor,
+    loaded: &LoadedCase,
+) -> Result<(), ApiError> {
+    let read_ctx = match case_work_context(state, loaded).await? {
+        Some(work) => work,
+        None => crate::services::trust_preset::IssueTrustContext {
+            issue_id: loaded.company_id,
+            company_id: loaded.company_id,
+            project_id: case_project_id(loaded),
+        },
+    };
+    assert_case_read_trusted(state, actor, &read_ctx).await
+}
+
+/// Agent case writes (patch/link): run mismatch, low/unverified
+/// resolution against work-issue or pseudo-context, or denied
+/// resolution answers 403 `CASE_TRUST_ERROR` (bounded port).
+pub(crate) async fn assert_case_write_trusted(
+    state: &AppState,
+    actor: &Actor,
+    loaded: &LoadedCase,
+) -> Result<(), ApiError> {
+    let Some(trust_actor) = agent_trust_actor(actor) else {
+        return Ok(());
+    };
+    let work = case_work_context(state, loaded).await?;
+    crate::services::trust_preset::assert_agent_can_write_case(
+        &state.store,
+        loaded.company_id,
+        case_project_id(loaded),
+        work.as_ref(),
+        &trust_actor,
+    )
+    .await
+    .map_err(|deny| ApiError::forbidden(deny.detail))
 }
 
 async fn load_case_links(state: &AppState, loaded: &LoadedCase) -> Result<Value, ApiError> {
@@ -219,12 +375,12 @@ async fn load_case_links(state: &AppState, loaded: &LoadedCase) -> Result<Value,
 
 // -- body validation -------------------------------------------------------------
 
-fn body_object(body: &Value) -> Result<&Map<String, Value>, ApiError> {
+pub(crate) fn body_object(body: &Value) -> Result<&Map<String, Value>, ApiError> {
     body.as_object()
         .ok_or_else(|| ApiError::validation("request body must be a JSON object"))
 }
 
-fn reject_only_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
+pub(crate) fn reject_only_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
     if let Some(object) = body.as_object() {
         for key in object.keys() {
             if !allowed.contains(&key.as_str()) {
@@ -235,11 +391,16 @@ fn reject_only_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn present(body: &Value, key: &str) -> bool {
+pub(crate) fn present(body: &Value, key: &str) -> bool {
     body.as_object().is_some_and(|o| o.contains_key(key))
 }
 
-fn req_trimmed(body: &Value, key: &str, min: usize, max: usize) -> Result<String, ApiError> {
+pub(crate) fn req_trimmed(
+    body: &Value,
+    key: &str,
+    min: usize,
+    max: usize,
+) -> Result<String, ApiError> {
     match body.get(key) {
         Some(Value::String(raw)) => {
             let text = raw.trim();
@@ -255,7 +416,7 @@ fn req_trimmed(body: &Value, key: &str, min: usize, max: usize) -> Result<String
     }
 }
 
-fn opt_trimmed_nullable(
+pub(crate) fn opt_trimmed_nullable(
     body: &Value,
     key: &str,
     min: usize,
@@ -292,7 +453,7 @@ fn opt_raw_string_max(body: &Value, key: &str, max: usize) -> Result<Option<Stri
     }
 }
 
-fn opt_uuid(body: &Value, key: &str) -> Result<Option<Uuid>, ApiError> {
+pub(crate) fn opt_uuid(body: &Value, key: &str) -> Result<Option<Uuid>, ApiError> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => Uuid::parse_str(raw)
@@ -396,6 +557,21 @@ async fn create_case(
     if let Some(parent_id) = parent_case_id {
         assert_parent_belongs(&state, company_id, parent_id).await?;
     }
+    // Agent case creation goes through the same trust gate as
+    // patch/link writes (gap-fix LOW): low/unverified/denied
+    // resolution against the pseudo-context answers 403. Board
+    // callers pass.
+    if let Some(trust_actor) = agent_trust_actor(&actor) {
+        crate::services::trust_preset::assert_agent_can_write_case(
+            &state.store,
+            company_id,
+            project_id,
+            None,
+            &trust_actor,
+        )
+        .await
+        .map_err(|deny| ApiError::forbidden(deny.detail))?;
+    }
     let (_actor_type, user_id, agent_id) = actor_values(&actor);
     let mut input = Map::new();
     input.insert("caseType".to_owned(), json!(case_type));
@@ -438,7 +614,7 @@ async fn create_case(
         company_id,
         case_id: new_case_id,
     };
-    let detail = case_detail(&state, &loaded).await?;
+    let detail = case_detail(&state, &loaded, true).await?;
     json_response(
         if created {
             StatusCode::CREATED
@@ -461,8 +637,8 @@ async fn list_case_types(
     json_response(StatusCode::OK, json!(types))
 }
 
-const LIST_KEYS: [&str; 8] = [
-    "type", "status", "project", "q", "parent", "limit", "offset", "sort",
+const LIST_KEYS: [&str; 10] = [
+    "type", "status", "project", "q", "parent", "limit", "offset", "sort", "label", "labelId",
 ];
 
 fn query_int(
@@ -499,9 +675,10 @@ async fn list_cases(
     assert_enabled(&state).await?;
     let company_id = parse_company(&cid)?;
     actor.require_company(company_id)?;
-    // Bounded subset only: anything else (label filters,
-    // includeAncestors, groupBy, sortField/sortDir, ...) is a
-    // loud 422, never a silent empty result (contract S3.1).
+    // Bounded subset only: anything else (includeAncestors,
+    // groupBy, sortField/sortDir, ...) is a loud 422, never a
+    // silent empty result (contract S3.1). Label filters ship in
+    // Phase 11 S2.2 (`labelId ?? label`, unknown id = empty).
     for key in params.keys() {
         if !LIST_KEYS.contains(&key.as_str()) {
             return Err(ApiError::validation(format!(
@@ -565,6 +742,24 @@ async fn list_cases(
     };
     let limit = query_int(&params, "limit", 1, 200, 100)?;
     let offset = query_int(&params, "offset", 0, 100_000, 0)?;
+    // `labelId ?? label` precedence (upstream cases.ts:826);
+    // non-UUID is a 422, an unknown UUID filters to empty.
+    let label_id = match params.get("labelId").or_else(|| params.get("label")) {
+        None => None,
+        Some(raw) => {
+            Some(Uuid::parse_str(raw).map_err(|_| ApiError::validation("Invalid label id"))?)
+        }
+    };
+    assert_case_read_trusted(
+        &state,
+        &actor,
+        &crate::services::trust_preset::IssueTrustContext {
+            issue_id: company_id,
+            company_id,
+            project_id,
+        },
+    )
+    .await?;
     let mut filters = Map::new();
     if let Some(v) = case_type {
         filters.insert("caseType".to_owned(), json!(v));
@@ -580,6 +775,9 @@ async fn list_cases(
     }
     if let Some(v) = q {
         filters.insert("q".to_owned(), json!(v));
+    }
+    if let Some(v) = label_id {
+        filters.insert("labelId".to_owned(), json!(v.to_string()));
     }
     filters.insert("sort".to_owned(), json!(sort));
     let mut rows = state
@@ -613,7 +811,20 @@ async fn get_case(
         ));
     }
     let loaded = load_case(&state, &actor, &id).await?;
-    json_response(StatusCode::OK, case_detail(&state, &loaded).await?)
+    let read_ctx = match case_work_context(&state, &loaded).await? {
+        Some(work) => work,
+        None => crate::services::trust_preset::IssueTrustContext {
+            issue_id: loaded.company_id,
+            company_id: loaded.company_id,
+            project_id: case_project_id(&loaded),
+        },
+    };
+    assert_case_read_trusted(&state, &actor, &read_ctx).await?;
+    let include_bodies = parse_include_document_bodies(&params)?;
+    json_response(
+        StatusCode::OK,
+        case_detail(&state, &loaded, include_bodies).await?,
+    )
 }
 
 const PATCH_KEYS: [&str; 8] = [
@@ -627,20 +838,70 @@ const PATCH_KEYS: [&str; 8] = [
     "labelIds",
 ];
 
+/// PATCH label set (Phase 11 S2.2): `labelIds` wins over
+/// `labels` (upstream `body.labelIds ?? body.labels`); each entry
+/// must be a UUID string, at most 100. Returns the deduped ids.
+fn parse_label_ids(body: &Value) -> Result<Option<Vec<Uuid>>, ApiError> {
+    let (field, raw): (&str, Option<&Value>) = match body.get("labelIds") {
+        Some(value @ Value::Array(_)) => ("labelIds", Some(value)),
+        Some(_) if body.get("labelIds").is_some_and(|v| !v.is_null()) => {
+            return Err(ApiError::validation(
+                "field labelIds must be an array of UUID strings",
+            ));
+        }
+        _ => ("labels", body.get("labels")),
+    };
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            if items.len() > 100 {
+                return Err(ApiError::validation(format!(
+                    "field {field} must have at most 100 entries"
+                )));
+            }
+            let mut ids: Vec<Uuid> = Vec::new();
+            for item in items {
+                let parsed = item
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .ok_or_else(|| {
+                        ApiError::validation(format!(
+                            "field {field} must be an array of UUID strings"
+                        ))
+                    })?;
+                if !ids.contains(&parsed) {
+                    ids.push(parsed);
+                }
+            }
+            Ok(Some(ids))
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field {field} must be an array of UUID strings"
+        ))),
+    }
+}
+
 async fn patch_case_handler(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
     body_object(&body)?;
-    if present(&body, "labels") || present(&body, "labelIds") {
-        return Err(ApiError::validation(
-            "labels are not supported in this bounded slice",
+    // Trust gate (S1.4): an agent presenting a non-null
+    // `sourceTrust` key fails closed before any other handling.
+    if matches!(actor, Actor::Agent { .. })
+        && (body.get("sourceTrust").is_some_and(|v| !v.is_null())
+            || body.get("source_trust").is_some_and(|v| !v.is_null()))
+    {
+        return Err(ApiError::forbidden(
+            crate::services::trust_preset::CASE_TRUST_ERROR,
         ));
     }
     reject_only_keys(&body, &PATCH_KEYS)?;
+    let label_ids = parse_label_ids(&body)?;
     let mut set = Map::new();
     if present(&body, "title") {
         let title = req_trimmed(&body, "title", 1, 500)?;
@@ -688,6 +949,7 @@ async fn patch_case_handler(
     };
 
     let loaded = load_case(&state, &actor, &id).await?;
+    assert_case_write_trusted(&state, &actor, &loaded).await?;
     if let Some(project_id) = project_id {
         assert_project_belongs(&state, loaded.company_id, project_id).await?;
     }
@@ -708,10 +970,24 @@ async fn patch_case_handler(
         "actorAgentId".to_owned(),
         agent_id.map_or(Value::Null, |v| json!(v.to_string())),
     );
+    if let Some(ids) = &label_ids {
+        set.insert(
+            "labelIds".to_owned(),
+            Value::Array(ids.iter().map(|id| json!(id.to_string())).collect()),
+        );
+    }
     let updated = state
         .store
         .patch_case(loaded.company_id, loaded.case_id, &Value::Object(set))
-        .await?;
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::InvalidData(_, msg)
+                if msg.contains("do not belong to company") =>
+            {
+                ApiError::validation("One or more labels do not belong to company")
+            }
+            other => ApiError::from(other),
+        })?;
     if let Some(parent_id) = parent_case_id {
         // The pinned op writes updated/status_changed/
         // fields_changed only; record the child link with its
@@ -736,7 +1012,11 @@ async fn patch_case_handler(
         company_id: loaded.company_id,
         case_id: loaded.case_id,
     };
-    json_response(StatusCode::OK, case_detail(&state, &reloaded).await?)
+    let include_bodies = parse_include_document_bodies(&params)?;
+    json_response(
+        StatusCode::OK,
+        case_detail(&state, &reloaded, include_bodies).await?,
+    )
 }
 
 async fn create_case_link(
@@ -762,6 +1042,7 @@ async fn create_case_link(
         }
     };
     let loaded = load_case(&state, &actor, &id).await?;
+    assert_case_write_trusted(&state, &actor, &loaded).await?;
     let issue = state
         .store
         .get_issue(issue_id)
@@ -808,6 +1089,9 @@ async fn list_case_events(
     let limit = query_int(&params, "limit", 1, 500, 100)
         .map_err(|_| ApiError::validation("Invalid case events query"))?;
     let loaded = load_case(&state, &actor, &id).await?;
+    // Denied agent readers answer 403 (gap-fix LOW, same gate as
+    // case detail/list reads).
+    assert_case_read_trusted_for_loaded(&state, &actor, &loaded).await?;
     let events = state.store.list_case_events(loaded.case_id, limit).await?;
     json_response(StatusCode::OK, Value::Array(events))
 }
@@ -828,6 +1112,16 @@ async fn list_cases_for_issue(
             other => ApiError::from(other),
         })?;
     actor.require_company(issue.company_id)?;
+    assert_case_read_trusted(
+        &state,
+        &actor,
+        &crate::services::trust_preset::IssueTrustContext {
+            issue_id: issue.id,
+            company_id: issue.company_id,
+            project_id: issue.project_id,
+        },
+    )
+    .await?;
     // Bounded divergence: the pinned op returns full case rows;
     // upstream wraps each in {link id, role, createdAt, case}.
     let rows = state
@@ -835,6 +1129,112 @@ async fn list_cases_for_issue(
         .list_cases_for_issue(issue.company_id, issue.id)
         .await?;
     json_response(StatusCode::OK, Value::Array(rows))
+}
+
+// -- labels (Phase 11 S2.2; NOT behind enableCases) ----------------------------
+
+async fn log_label_activity(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    action: &str,
+    label: &Value,
+) {
+    let (actor_type, user_id, agent_id) = actor_values(actor);
+    let actor_id = user_id
+        .clone()
+        .or_else(|| agent_id.map(|id| id.to_string()))
+        .unwrap_or_default();
+    let run_id = match actor {
+        Actor::Agent { run_id, .. } => *run_id,
+        _ => None,
+    };
+    if let Err(err) = state
+        .store
+        .log_activity(
+            company_id,
+            actor_type,
+            &actor_id,
+            action,
+            "label",
+            label.get("id").and_then(Value::as_str).unwrap_or_default(),
+            agent_id,
+            run_id,
+            &json!({
+                "name": label.get("name").cloned().unwrap_or(Value::Null),
+                "color": label.get("color").cloned().unwrap_or(Value::Null),
+            }),
+        )
+        .await
+    {
+        tracing::warn!(%err, %action, "label activity log failed");
+    }
+}
+
+async fn list_labels_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> HandlerResult {
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    let labels = state.store.list_labels(company_id).await?;
+    json_response(StatusCode::OK, Value::Array(labels))
+}
+
+async fn create_label_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    body_object(&body)?;
+    reject_only_keys(&body, &["name", "color"])?;
+    let name = req_trimmed(&body, "name", 1, 48)?;
+    let color = match body.get("color") {
+        Some(Value::String(raw))
+            if raw.len() == 7
+                && raw.starts_with('#')
+                && raw[1..].bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            raw.clone()
+        }
+        _ => {
+            return Err(ApiError::validation("Color must be a 6-digit hex value"));
+        }
+    };
+    let label = state.store.create_label(company_id, &name, &color).await?;
+    log_label_activity(&state, &actor, company_id, "label.created", &label).await;
+    json_response(StatusCode::CREATED, label)
+}
+
+async fn delete_label_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    let label_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found("Label not found"))?;
+    let found = sqlx::query("SELECT company_id FROM labels WHERE id = ? LIMIT 1")
+        .bind(label_id.to_string())
+        .fetch_optional(state.store.pool())
+        .await
+        .map_err(|e| ApiError::from(paperclip_db::StoreError::Database(e)))?;
+    let Some(found) = found else {
+        return Err(ApiError::not_found("Label not found"));
+    };
+    let company_raw: String = sqlx::Row::try_get(&found, "company_id").unwrap_or_default();
+    let company_id =
+        Uuid::parse_str(&company_raw).map_err(|_| ApiError::not_found("Label not found"))?;
+    actor.require_company(company_id)?;
+    let removed = state
+        .store
+        .delete_label(company_id, label_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Label not found"))?;
+    log_label_activity(&state, &actor, company_id, "label.deleted", &removed).await;
+    json_response(StatusCode::OK, removed)
 }
 
 #[cfg(test)]
@@ -949,6 +1349,7 @@ mod tests {
         let state = AppState::new(store.clone(), config);
         let router = Router::new()
             .merge(routes())
+            .merge(crate::routes_case_documents::routes())
             .merge(crate::routes_environments::routes())
             .with_state(state);
         (
@@ -1219,7 +1620,6 @@ mod tests {
         assert_eq!(body.as_array().expect("rows").len(), 1, "{body}");
 
         for suffix in [
-            "?label=ops",
             "?includeAncestors=true",
             "?groupBy=type",
             "?limit=0",
@@ -1310,13 +1710,15 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["completedAt"], Value::Null);
 
-        // Labels are deferred loud on patch.
+        // Labels on patch: Phase 11 S2 ships the set semantics;
+        // an empty array clears (no labels set yet -> still []).
         let (status, body) = send(
             router.clone(),
             board_request(Method::PATCH, &uri, Some(json!({ "labels": [] }))),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["labels"], json!([]));
 
         // Self-parent and cross-company parent both 422.
         let (status, body) = send(
@@ -1558,5 +1960,773 @@ mod tests {
         let (status, _) =
             create_case_http(&router, seed.company_a, json!({ "caseType": "deal" })).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn s1_case_trust_gate_low_write_and_denied_read() {
+        let (router, store, seed) = setup(true).await;
+        let (status, case) = create_case_http(
+            &router,
+            seed.company_a,
+            json!({ "caseType": "deal", "title": "Trust case" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{case}");
+        let case_id = case["id"].as_str().expect("id").to_owned();
+        let uri = case_uri(&case_id);
+        // Work-link the standard issue, then make it low-trust.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{uri}/links"),
+                Some(json!({ "issueId": seed.issue_a.to_string(), "role": "work" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        store
+            .set_issue_execution_policy(
+                seed.company_a,
+                seed.issue_a,
+                &json!({
+                    "authorizationPolicy": {
+                        "trustPreset": "low_trust_review",
+                        "trustBoundary": {
+                            "mode": "low_trust_review",
+                            "companyId": seed.company_a.to_string(),
+                            "rootIssueId": seed.issue_a.to_string(),
+                        }
+                    }
+                }),
+            )
+            .await
+            .expect("low issue policy");
+
+        // Low-trust agent write fails closed with the case message.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PATCH,
+                &uri,
+                "key-a",
+                Some(json!({ "title": " agent edit" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            json!(
+                "Low-trust work must use its governed review path before writing or executing case work"
+            )
+        );
+
+        // Agent presenting a sourceTrust key also fails closed.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PATCH,
+                &uri,
+                "key-a",
+                Some(json!({ "title": "x", "sourceTrust": {"preset": "standard"} })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // Board writes unaffected.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::PATCH, &uri, Some(json!({ "title": "Board edit" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Denied resolution (low preset, no boundary): agent read 403.
+        store
+            .set_issue_execution_policy(
+                seed.company_a,
+                seed.issue_a,
+                &json!({ "trustPreset": "low_trust_review" }),
+            )
+            .await
+            .expect("denied issue policy");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::GET, &uri, "key-a", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn gapfix_case_events_and_create_trust_gates() {
+        let (router, store, seed) = setup(true).await;
+        let (status, case) = create_case_http(
+            &router,
+            seed.company_a,
+            json!({ "caseType": "deal", "title": "Gate case" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{case}");
+        let case_id = case["id"].as_str().expect("id").to_owned();
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/links", case_uri(&case_id)),
+                Some(json!({ "issueId": seed.issue_a.to_string(), "role": "work" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        // Denied resolution on the work issue: events read 403 too.
+        store
+            .set_issue_execution_policy(
+                seed.company_a,
+                seed.issue_a,
+                &json!({ "trustPreset": "low_trust_review" }),
+            )
+            .await
+            .expect("denied issue policy");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::GET,
+                &format!("{}/events", case_uri(&case_id)),
+                "key-a",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{}/events", case_uri(&case_id)), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Agent case creation under a denied project policy: 403
+        // before any row is written.
+        store
+            .set_project_execution_policy(
+                seed.company_a,
+                seed.project_a,
+                &json!({ "trustPreset": "low_trust_review" }),
+            )
+            .await
+            .expect("denied project policy");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &format!("/api/companies/{}/cases", seed.company_a),
+                "key-a",
+                Some(json!({
+                    "caseType": "deal",
+                    "title": "Denied create",
+                    "projectId": seed.project_a.to_string(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            json!(
+                "Low-trust work must use its governed review path before writing or executing case work"
+            )
+        );
+    }
+
+    // -- Phase 11 S2: case documents + labels -------------------------
+
+    fn doc_uri(case_id: &str, key: &str) -> String {
+        format!("/api/cases/{case_id}/documents/{key}")
+    }
+
+    async fn make_case(router: &Router, seed: &Seed) -> String {
+        let (status, body) = create_case_http(
+            router,
+            seed.company_a,
+            json!({ "caseType": "deal", "title": "Doc Case" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["id"].as_str().expect("case id").to_owned()
+    }
+
+    #[tokio::test]
+    async fn case_documents_flag_off_first_but_labels_ungated() {
+        let (router, _store, seed) = setup(false).await;
+        let case_id = Uuid::new_v4().to_string();
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &doc_uri(&case_id, "plan"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("cases_disabled"));
+
+        // Labels are NOT behind enableCases (upstream ungated).
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("/api/companies/{}/labels", seed.company_a),
+                Some(json!({ "name": "ops", "color": "#112233" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["name"], json!("ops"));
+    }
+
+    #[tokio::test]
+    async fn case_document_crud_lock_restore_and_revisions() {
+        let (router, _store, seed) = setup(true).await;
+        let case_id = make_case(&router, &seed).await;
+        let uri = doc_uri(&case_id, "plan");
+
+        // Create without base -> 200 {document{latestBody, no key/body}, revision}.
+        let (status, created) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({ "title": "Plan v1", "body": "first body" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["document"]["title"], json!("Plan v1"));
+        assert_eq!(created["document"]["latestBody"], json!("first body"));
+        assert_eq!(created["document"]["key"], Value::Null);
+        assert_eq!(created["document"]["body"], Value::Null);
+        assert_eq!(created["revision"]["revisionNumber"], json!(1));
+        assert_eq!(created["revision"]["body"], json!("first body"));
+        let rev1 = created["revision"]["id"].as_str().expect("rev1").to_owned();
+
+        // GET flat shape incl. BOTH latestBody and body + key.
+        let (status, got) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["key"], json!("plan"));
+        assert_eq!(got["body"], json!("first body"));
+        assert_eq!(got["latestBody"], json!("first body"));
+        assert_eq!(got["latestRevisionNumber"], json!(1));
+
+        // Update missing base -> 409; mismatched base -> 409;
+        // base on missing document -> 409.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::PUT, &uri, Some(json!({ "body": "second" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({
+                    "body": "second",
+                    "baseRevisionId": Uuid::new_v4().to_string(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &doc_uri(&case_id, "fresh"),
+                Some(json!({
+                    "body": "x",
+                    "baseRevisionId": Uuid::new_v4().to_string(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Correct base updates; title absent keeps existing title.
+        let (status, updated) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({
+                    "body": "second body",
+                    "baseRevisionId": rev1,
+                    "changeSummary": "edit",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["document"]["title"], json!("Plan v1"));
+        assert_eq!(updated["revision"]["revisionNumber"], json!(2));
+        assert_eq!(updated["revision"]["changeSummary"], json!("edit"));
+        let rev2 = updated["revision"]["id"].as_str().expect("rev2").to_owned();
+
+        // Lock: idempotent; PUT while locked -> 409.
+        let (status, locked) = send(
+            router.clone(),
+            board_request(Method::POST, &format!("{uri}/lock"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{locked}");
+        assert!(locked["lockedAt"].is_string(), "{locked}");
+        assert_eq!(locked["key"], json!("plan"));
+        let (status, locked_again) = send(
+            router.clone(),
+            board_request(Method::POST, &format!("{uri}/lock"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{locked_again}");
+        assert_eq!(locked_again["lockedAt"], locked["lockedAt"]);
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({ "body": "third", "baseRevisionId": rev2 })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        // DELETE while locked -> 409.
+        let (status, body) = send(router.clone(), board_request(Method::DELETE, &uri, None)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Unlock idempotent; restore rev1 round-trips.
+        let (status, unlocked) = send(
+            router.clone(),
+            board_request(Method::POST, &format!("{uri}/unlock"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{unlocked}");
+        assert_eq!(unlocked["lockedAt"], Value::Null);
+        let (status, restored) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{uri}/revisions/{rev1}/restore"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{restored}");
+        assert_eq!(restored["document"]["body"], json!("first body"));
+        assert_eq!(restored["document"]["latestBody"], json!("first body"));
+        assert_eq!(restored["revision"]["revisionNumber"], json!(3));
+        assert_eq!(
+            restored["revision"]["changeSummary"],
+            json!("Restored from revision 1")
+        );
+        assert_eq!(restored["restoredFromRevisionId"], json!(rev1));
+        assert_eq!(restored["restoredFromRevisionNumber"], json!(1));
+        let rev3 = restored["revision"]["id"]
+            .as_str()
+            .expect("rev3")
+            .to_owned();
+
+        // Restore already-latest -> 409; foreign revision -> 404.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{uri}/revisions/{rev3}/restore"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{uri}/revisions/{}/restore", Uuid::new_v4()),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Revisions envelope DESC with honest-null enrichment.
+        let (status, env) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{uri}/revisions"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{env}");
+        assert_eq!(env["key"], json!("plan"));
+        assert_eq!(env["document"]["latestRevisionNumber"], json!(3));
+        let revs = env["revisions"].as_array().expect("revisions");
+        assert_eq!(revs.len(), 3, "{env}");
+        assert_eq!(revs[0]["revisionNumber"], json!(3));
+        assert_eq!(revs[0]["actorAgentName"], Value::Null);
+        assert_eq!(revs[0]["issue"], Value::Null);
+        assert_eq!(revs[2]["revisionNumber"], json!(1));
+
+        // Detail embed ordered + bodies switch.
+        let (status, detail) = send(
+            router.clone(),
+            board_request(Method::GET, &case_uri(&case_id), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let docs = detail["documents"].as_array().expect("documents");
+        assert_eq!(docs.len(), 1, "{detail}");
+        assert_eq!(docs[0]["key"], json!("plan"));
+        assert_eq!(docs[0]["document"]["latestBody"], json!("first body"));
+        let (status, detail) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{}?includeDocumentBodies=false", case_uri(&case_id)),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let docs = detail["documents"].as_array().expect("documents");
+        assert_eq!(docs[0]["document"]["latestBody"], Value::Null);
+        assert_eq!(docs[0]["document"]["title"], json!("Plan v1"));
+
+        // document_revised events recorded.
+        let (status, events) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{}/events", case_uri(&case_id)), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{events}");
+        let revised = events
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter(|e| e["kind"] == json!("document_revised"))
+            .count();
+        assert_eq!(revised, 3, "{events}");
+
+        // DELETE missing -> 200 {ok:true}; then real delete -> GET 404.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::DELETE, &doc_uri(&case_id, "ghost"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({ "ok": true }));
+        let (status, body) = send(router.clone(), board_request(Method::DELETE, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Invalid key -> 422; cross-company case -> 404.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &doc_uri(&case_id, "bad%20key"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, foreign) = create_case_http(
+            &router,
+            seed.company_b,
+            json!({ "caseType": "deal", "title": "Foreign" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{foreign}");
+        let foreign_id = foreign["id"].as_str().expect("foreign id");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::GET, &doc_uri(foreign_id, "plan"), "key-a", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Standard API-key agent write passes the S1 gate (no
+        // low-trust policy applies; stamp resolves None) and is
+        // authored by the agent. Denied/low-trust run-token
+        // agents fail closed per the S1 patch gate suite.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &doc_uri(&case_id, "agent-doc"),
+                "key-a",
+                Some(json!({ "body": "agent attempt" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["document"]["createdByAgentId"],
+            json!(seed.agent_a.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn case_document_concurrent_create_exactly_one_wins() {
+        let (router, store, seed) = setup(true).await;
+        let case_id = make_case(&router, &seed).await;
+        let case_uuid: Uuid = case_id.parse().expect("case uuid");
+        let mk = |body: &'static str| {
+            store.put_case_document(
+                seed.company_a,
+                case_uuid,
+                "race-doc",
+                None,
+                "markdown",
+                body,
+                None,
+                None,
+                "user",
+                Some("local-board"),
+                None,
+            )
+        };
+        let (first, second) = tokio::join!(mk("alpha"), mk("beta"));
+        let oks = [first, second].iter().filter(|r| r.is_ok()).count();
+        assert_eq!(oks, 1, "exactly one concurrent create wins");
+    }
+
+    #[tokio::test]
+    async fn labels_crud_patch_set_filter_and_detail() {
+        let (router, _store, seed) = setup(true).await;
+        let labels_uri = format!("/api/companies/{}/labels", seed.company_a);
+
+        // Validation matrix: long name, bad color, unknown key -> 422.
+        for payload in [
+            json!({ "name": "x".repeat(49), "color": "#112233" }),
+            json!({ "name": "ok", "color": "112233" }),
+            json!({ "name": "ok", "color": "#11223g" }),
+            json!({ "name": "ok", "color": "#112233", "extra": 1 }),
+        ] {
+            let (status, body) = send(
+                router.clone(),
+                board_request(Method::POST, &labels_uri, Some(payload)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+
+        let mut label_ids = Vec::new();
+        for (name, color) in [("zeta", "#aa0000"), ("alpha", "#00bb00")] {
+            let (status, body) = send(
+                router.clone(),
+                board_request(
+                    Method::POST,
+                    &labels_uri,
+                    Some(json!({ "name": name, "color": color })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            label_ids.push(body["id"].as_str().expect("label id").to_owned());
+        }
+        // Duplicate name -> 409.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &labels_uri,
+                Some(json!({ "name": "alpha", "color": "#000000" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // List ordered by name ASC.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &labels_uri, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Vec<&str> = body
+            .as_array()
+            .expect("labels")
+            .iter()
+            .map(|l| l["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, vec!["alpha", "zeta"]);
+
+        let case_id = make_case(&router, &seed).await;
+        let uri = case_uri(&case_id);
+        // labelIds wins over labels when both present.
+        let other = {
+            let (status, body) = send(
+                router.clone(),
+                board_request(
+                    Method::POST,
+                    &labels_uri,
+                    Some(json!({ "name": "mid", "color": "#123456" })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().expect("mid id").to_owned()
+        };
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &uri,
+                Some(json!({
+                    "labels": [other],
+                    "labelIds": label_ids,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let detail_names: Vec<&str> = body["labels"]
+            .as_array()
+            .expect("detail labels")
+            .iter()
+            .map(|l| l["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(detail_names, vec!["alpha", "zeta"], "{body}");
+
+        // Foreign label rolls the whole patch back (title unchanged).
+        let (status, foreign_label) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("/api/companies/{}/labels", seed.company_b),
+                Some(json!({ "name": "foreign", "color": "#abcdef" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{foreign_label}");
+        let foreign_id = foreign_label["id"].as_str().expect("foreign label id");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &uri,
+                Some(json!({
+                    "title": "Must Not Stick",
+                    "labelIds": [foreign_id],
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("One or more labels do not belong to company")
+        );
+        let (status, after) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after["title"], json!("Doc Case"), "{after}");
+        assert_eq!(after["labels"].as_array().expect("labels").len(), 2);
+
+        // label_added events recorded.
+        let (status, events) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{uri}/events"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{events}");
+        let added = events
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter(|e| e["kind"] == json!("label_added"))
+            .count();
+        assert_eq!(added, 2, "{events}");
+
+        // List filter: labelId hits one case; unknown UUID -> empty;
+        // non-UUID -> 422; label alias works.
+        let list = |suffix: String| {
+            let router = router.clone();
+            let cid = seed.company_a;
+            async move {
+                send(
+                    router,
+                    board_request(
+                        Method::GET,
+                        &format!("/api/companies/{cid}/cases{suffix}"),
+                        None,
+                    ),
+                )
+                .await
+            }
+        };
+        let (status, body) = list(format!("?labelId={}", label_ids[0])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("rows").len(), 1, "{body}");
+        let (status, body) = list(format!("?label={}", label_ids[1])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("rows").len(), 1, "{body}");
+        let (status, body) = list(format!("?labelId={}", Uuid::new_v4())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("rows").len(), 0, "{body}");
+        let (status, body) = list("?label=ops".to_owned()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Empty array clears; label_removed events recorded.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::PATCH, &uri, Some(json!({ "labelIds": [] }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["labels"], json!([]));
+        let (status, events) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{uri}/events"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{events}");
+        let removed = events
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter(|e| e["kind"] == json!("label_removed"))
+            .count();
+        assert_eq!(removed, 2, "{events}");
+
+        // DELETE label: cross-company actor 404s; owner deletes and
+        // the row returns; second delete 404s.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::DELETE,
+                &format!("/api/labels/{}", label_ids[0]),
+                "key-b",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::DELETE,
+                &format!("/api/labels/{}", label_ids[0]),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], json!("zeta"));
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::DELETE,
+                &format!("/api/labels/{}", label_ids[0]),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 }

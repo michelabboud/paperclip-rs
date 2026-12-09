@@ -49,6 +49,9 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::services::trust_preset::{
+    Exposure, IssueTrustContext, LOW_TRUST_QUARANTINED_BODY, TrustDeny,
+};
 
 /// Phase 9 pure modules (contract 5.1/5.2): registered as
 /// crate-root modules by INT (contract 2.1) and re-exported here
@@ -349,6 +352,129 @@ fn require_write_access(actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
         }
         Actor::None => Err(ApiError::unauthorized("authentication required")),
     }
+}
+
+// -- sourceTrust helpers (Phase 11 S1.3/S1.4) -------------------
+
+fn trust_ctx(issue: &Issue) -> IssueTrustContext {
+    IssueTrustContext {
+        issue_id: issue.id,
+        company_id: issue.company_id,
+        project_id: issue.project_id,
+    }
+}
+
+async fn document_exposure(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<Exposure, TrustDeny> {
+    crate::services::trust_preset::reader_exposure(&state.store, actor, &trust_ctx(issue)).await
+}
+
+fn trust_forbidden(deny: TrustDeny) -> ApiError {
+    ApiError::forbidden(deny.detail)
+}
+
+fn doc_quarantined(document: &DocumentRow) -> bool {
+    match &document.source_trust {
+        Some(text) => {
+            let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+            crate::services::trust_preset::is_low_trust_quarantined(Some(&parsed))
+        }
+        None => false,
+    }
+}
+
+/// Revision read decision (contract S1.4 point 2): the latest
+/// revision follows the document stamp; non-latest revisions
+/// re-derive the writer's state (user-authored reads raw;
+/// cannot-derive withholds fail-closed; denied re-derive
+/// withholds, never 403s mid-list).
+async fn revision_redact(
+    state: &AppState,
+    issue: &Issue,
+    document: &DocumentRow,
+    revision: &RevisionRow,
+    exposure: &Result<Exposure, TrustDeny>,
+) -> bool {
+    if document.latest_revision_id == Some(revision.id) {
+        // Fail closed: a denied reader never sees the latest body
+        // raw (the handlers also 403 denied readers outright).
+        return match exposure {
+            Ok(Exposure::Redact) => doc_quarantined(document),
+            Ok(Exposure::Raw) => false,
+            Err(_) => true,
+        };
+    }
+    if revision.created_by_user_id.is_some() {
+        // User-authored revisions read raw for resolved readers;
+        // a denied reader is withheld fail-closed.
+        return exposure.is_err();
+    }
+    match exposure {
+        Err(_) => true,
+        Ok(Exposure::Raw) => false,
+        Ok(Exposure::Redact) => match revision.created_by_agent_id {
+            Some(writer) => {
+                let derived = crate::services::trust_preset::resolve_actor_source_trust_state(
+                    &state.store,
+                    &trust_ctx(issue),
+                    &crate::services::trust_preset::SourceTrustActor {
+                        agent_id: Some(writer),
+                        run_id: revision.created_by_run_id,
+                    },
+                )
+                .await;
+                match derived {
+                    Ok(state_) => !matches!(
+                        state_,
+                        crate::services::trust_preset::ActorSourceTrustState::Standard
+                    ),
+                    Err(_) => true,
+                }
+            }
+            None => true,
+        },
+    }
+}
+
+fn redact_revision_value(mut value: Value, redact: bool) -> Value {
+    if redact && let Some(map) = value.as_object_mut() {
+        map.insert(
+            "body".to_owned(),
+            Value::String(LOW_TRUST_QUARANTINED_BODY.to_owned()),
+        );
+        map.insert("title".to_owned(), Value::Null);
+    }
+    value
+}
+
+fn redact_thread_comments(value: &Value, exposure: Exposure, document_quarantined: bool) -> Value {
+    if exposure != Exposure::Redact {
+        return value.clone();
+    }
+    let mut out = value.clone();
+    if document_quarantined && let Some(map) = out.as_object_mut() {
+        // The selector excerpts are verbatim document text: a
+        // redacted reader must not recover the quarantined body
+        // through quote/prefix/suffix/anchorSelector.
+        for key in ["quote", "prefix", "suffix", "anchorSelector"] {
+            if let Some(slot) = map.get_mut(key) {
+                *slot = Value::Null;
+            }
+        }
+    }
+    if let Some(comments) = out
+        .as_object_mut()
+        .and_then(|map| map.get_mut("comments"))
+        .and_then(Value::as_array_mut)
+    {
+        for comment in comments.iter_mut() {
+            *comment = crate::services::trust_preset::sanitize_quarantined_comment(comment);
+        }
+    }
+    out
 }
 
 // -- documents -------------------------------------------------------------
@@ -688,6 +814,9 @@ async fn list_documents(
     Query(query): Query<HashMap<String, String>>,
 ) -> JsonResult {
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let exposure = document_exposure(&state, &actor, &issue)
+        .await
+        .map_err(trust_forbidden)?;
     let include_system = query.get("includeSystem").map(String::as_str) == Some("true");
     let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(DOCUMENT_SELECT);
     builder
@@ -707,7 +836,10 @@ async fn list_documents(
         if !include_system && SYSTEM_KEYS.contains(&document.key.as_str()) {
             continue;
         }
-        out.push(document.to_value());
+        out.push(crate::services::trust_preset::redact_document_value(
+            &document.to_value(),
+            exposure == Exposure::Redact,
+        ));
     }
     ok(Value::Array(out))
 }
@@ -720,7 +852,13 @@ async fn get_document(
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
     let key = normalize_key(&key)?;
     let document = fetch_document_required(&state, &issue, &key).await?;
-    ok(document.to_value())
+    let exposure = document_exposure(&state, &actor, &issue)
+        .await
+        .map_err(trust_forbidden)?;
+    ok(crate::services::trust_preset::redact_document_value(
+        &document.to_value(),
+        exposure == Exposure::Redact,
+    ))
 }
 
 async fn list_document_revisions(
@@ -751,9 +889,16 @@ async fn list_document_revisions(
         .fetch_all(state.store.pool())
         .await
         .map_err(db_err)?;
+    // Denied readers answer 403 exactly like document reads:
+    // never a raw (or placeholder) revision list.
+    let exposure = document_exposure(&state, &actor, &issue)
+        .await
+        .map_err(trust_forbidden)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(revision_from_row(row)?.to_value(None));
+        let revision = revision_from_row(row)?;
+        let redact = revision_redact(&state, &issue, &document, &revision, &Ok(exposure)).await;
+        out.push(redact_revision_value(revision.to_value(None), redact));
     }
     ok(Value::Array(out))
 }
@@ -776,7 +921,15 @@ async fn get_document_revision(
     .await?
     .ok_or_else(|| ApiError::not_found("document revision not found"))?;
     let is_latest = document.latest_revision_id == Some(revision.id);
-    ok(revision.to_value(Some(is_latest)))
+    // Denied readers answer 403 exactly like document reads.
+    let exposure = document_exposure(&state, &actor, &issue)
+        .await
+        .map_err(trust_forbidden)?;
+    let redact = revision_redact(&state, &issue, &document, &revision, &Ok(exposure)).await;
+    ok(redact_revision_value(
+        revision.to_value(Some(is_latest)),
+        redact,
+    ))
 }
 
 // -- document write handlers -------------------------------------------------
@@ -829,6 +982,8 @@ async fn create_document_row(
     actor_agent: Option<Uuid>,
     actor_user: &Option<String>,
     stamp: &str,
+    source_trust: &Option<String>,
+    created_by_run_id: Option<Uuid>,
 ) -> Result<(Uuid, Uuid), ApiError> {
     let document_id = new_id();
     let revision_id = new_id();
@@ -838,7 +993,7 @@ async fn create_document_row(
          created_by_user_id, updated_by_agent_id, updated_by_user_id, \
          locked_at, locked_by_agent_id, locked_by_user_id, source_trust, \
          created_at, updated_at) \
-         VALUES (?, ?, ?, 'markdown', ?, ?, 1, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)",
+         VALUES (?, ?, ?, 'markdown', ?, ?, 1, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)",
     )
     .bind(document_id.to_string())
     .bind(issue.company_id.to_string())
@@ -849,6 +1004,7 @@ async fn create_document_row(
     .bind(actor_user.clone())
     .bind(actor_agent.map(|v| v.to_string()))
     .bind(actor_user.clone())
+    .bind(source_trust.clone())
     .bind(stamp)
     .bind(stamp)
     .execute(&mut *tx)
@@ -867,6 +1023,7 @@ async fn create_document_row(
             change_summary: input.change_summary.clone(),
             actor_agent,
             actor_user: actor_user.clone(),
+            created_by_run_id,
             stamp,
         },
     )
@@ -910,6 +1067,16 @@ async fn upsert_document(
     let input = parse_upsert(&body)?;
     require_write_access(&actor, &issue)?;
     let (actor_agent, actor_user) = authorship(&actor)?;
+    // sourceTrust stamping (Phase 11 S1.3): server-derived only;
+    // body `sourceTrust`/`createdByRunId` keys are never read.
+    let write_trust = crate::services::trust_preset::resolve_document_write_source_trust(
+        &state.store,
+        &trust_ctx(&issue),
+        &actor,
+    )
+    .await
+    .map_err(trust_forbidden)?;
+    let source_trust_text = write_trust.source_trust.as_ref().map(|v| v.to_string());
     let stamp = fmt_time(now());
     let mut tx = state.store.pool().begin().await.map_err(db_err)?;
     let existing = fetch_document(&mut *tx, issue.company_id, issue.id, &key).await?;
@@ -935,6 +1102,8 @@ async fn upsert_document(
                 actor_agent,
                 &actor_user,
                 &stamp,
+                &source_trust_text,
+                write_trust.created_by_run_id,
             )
             .await?;
             (document_id, 1_i64, true, key.clone(), None)
@@ -972,6 +1141,8 @@ async fn upsert_document(
                         actor_agent,
                         &actor_user,
                         &stamp,
+                        &source_trust_text,
+                        write_trust.created_by_run_id,
                     )
                     .await
                     {
@@ -1019,6 +1190,7 @@ async fn upsert_document(
                         change_summary: input.change_summary.clone(),
                         actor_agent,
                         actor_user: actor_user.clone(),
+                        created_by_run_id: write_trust.created_by_run_id,
                         stamp: &stamp,
                     },
                 )
@@ -1026,7 +1198,8 @@ async fn upsert_document(
                 let updated = sqlx::query(
                     "UPDATE documents SET title = ?, format = 'markdown', latest_body = ?, \
                  latest_revision_id = ?, latest_revision_number = ?, \
-                 updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
+                 updated_by_agent_id = ?, updated_by_user_id = ?, source_trust = ?, \
+                 updated_at = ? \
                  WHERE id = ? AND company_id = ? AND latest_revision_id = ?",
                 )
                 .bind(input.title.clone())
@@ -1035,6 +1208,7 @@ async fn upsert_document(
                 .bind(revision_number)
                 .bind(actor_agent.map(|v| v.to_string()))
                 .bind(actor_user.clone())
+                .bind(source_trust_text.clone())
                 .bind(&stamp)
                 .bind(document.id.to_string())
                 .bind(issue.company_id.to_string())
@@ -1120,6 +1294,7 @@ struct RevisionInsert<'a> {
     change_summary: Option<String>,
     actor_agent: Option<Uuid>,
     actor_user: Option<String>,
+    created_by_run_id: Option<Uuid>,
     stamp: &'a str,
 }
 
@@ -1133,7 +1308,7 @@ async fn insert_revision_row(
         "INSERT INTO document_revisions (id, company_id, document_id, revision_number, \
          title, format, body, change_summary, created_by_agent_id, created_by_user_id, \
          created_by_run_id, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(insert.id.to_string())
     .bind(insert.company_id.to_string())
@@ -1145,6 +1320,7 @@ async fn insert_revision_row(
     .bind(insert.change_summary)
     .bind(insert.actor_agent.map(|v| v.to_string()))
     .bind(insert.actor_user)
+    .bind(insert.created_by_run_id.map(|v| v.to_string()))
     .bind(insert.stamp)
     .execute(&mut *conn)
     .await
@@ -1193,7 +1369,30 @@ async fn restore_document_revision(
             "revision is already the latest revision",
         ));
     }
-    let (actor_agent, actor_user) = authorship(&actor)?;
+    let (restoring_agent, restoring_user) = authorship(&actor)?;
+    // sourceTrust restore (Phase 11 S1.3): actor trust via the
+    // write path; board/standard restorers of an agent revision
+    // resolve original-author state; preserve-original provenance
+    // when the restorer carries no stamp (upstream port).
+    let restoring_run = match &actor {
+        Actor::Agent { run_id, .. } => *run_id,
+        _ => None,
+    };
+    let restore_trust = crate::services::trust_preset::resolve_restore_source_trust(
+        &state.store,
+        &trust_ctx(&issue),
+        restoring_agent,
+        restoring_user,
+        restoring_run,
+        source.created_by_agent_id,
+        source.created_by_run_id,
+    )
+    .await
+    .map_err(trust_forbidden)?;
+    let actor_agent = restore_trust.revision_agent_id;
+    let actor_user = restore_trust.revision_user_id.clone();
+    let restore_run_id = restore_trust.revision_run_id;
+    let restore_source_trust = restore_trust.source_trust.as_ref().map(|v| v.to_string());
     let stamp = fmt_time(now());
     let new_revision_id = new_id();
     let change_summary = format!("Restored from revision {}", source.revision_number);
@@ -1228,6 +1427,7 @@ async fn restore_document_revision(
             change_summary: Some(change_summary),
             actor_agent,
             actor_user: actor_user.clone(),
+            created_by_run_id: restore_run_id,
             stamp: &stamp,
         },
     )
@@ -1235,7 +1435,8 @@ async fn restore_document_revision(
     let updated = sqlx::query(
         "UPDATE documents SET title = ?, format = ?, latest_body = ?, \
          latest_revision_id = ?, latest_revision_number = ?, \
-         updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
+         updated_by_agent_id = ?, updated_by_user_id = ?, source_trust = ?, \
+         updated_at = ? \
          WHERE id = ? AND company_id = ? AND latest_revision_number = ?",
     )
     .bind(source.title.clone())
@@ -1245,6 +1446,7 @@ async fn restore_document_revision(
     .bind(revision_number)
     .bind(actor_agent.map(|v| v.to_string()))
     .bind(actor_user.clone())
+    .bind(restore_source_trust.clone())
     .bind(&stamp)
     .bind(document.id.to_string())
     .bind(issue.company_id.to_string())
@@ -1289,7 +1491,16 @@ async fn restore_document_revision(
         }),
     )
     .await;
-    ok(restored.to_value())
+    // Reader-relative redaction on the response too: a standard
+    // restorer must not receive the quarantined body it restored
+    // (the stored document re-quarantines; only the echo redacts).
+    let exposure = document_exposure(&state, &actor, &issue)
+        .await
+        .map_err(trust_forbidden)?;
+    ok(crate::services::trust_preset::redact_document_value(
+        &restored.to_value(),
+        exposure == Exposure::Redact,
+    ))
 }
 
 /// Board-only lock IN-LITE (contract 5.2): lock sets
@@ -1783,7 +1994,16 @@ async fn list_annotations(
         )
         .await
         .map_err(ApiError::from)?;
-    ok(Value::Array(threads))
+    let exposure = document_exposure(&state, &actor, &issue)
+        .await
+        .map_err(trust_forbidden)?;
+    let quarantined = doc_quarantined(&document);
+    ok(Value::Array(
+        threads
+            .iter()
+            .map(|t| redact_thread_comments(t, exposure, quarantined))
+            .collect::<Vec<Value>>(),
+    ))
 }
 
 async fn get_annotation_thread_handler(
@@ -1794,7 +2014,15 @@ async fn get_annotation_thread_handler(
     thread_raw: &str,
 ) -> Result<Value, ApiError> {
     let (issue, document) = load_issue_and_document(state, actor, id, key).await?;
-    load_annotation_thread(state, &issue, &document, thread_raw).await
+    let thread = load_annotation_thread(state, &issue, &document, thread_raw).await?;
+    let exposure = document_exposure(state, actor, &issue)
+        .await
+        .map_err(trust_forbidden)?;
+    Ok(redact_thread_comments(
+        &thread,
+        exposure,
+        doc_quarantined(&document),
+    ))
 }
 
 async fn get_annotation_thread(
@@ -1806,6 +2034,7 @@ async fn get_annotation_thread(
     ok(thread)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn annotation_comment_value(
     company_id: Uuid,
     thread_id: Uuid,
@@ -1813,6 +2042,8 @@ fn annotation_comment_value(
     actor: &Actor,
     linked_issue_comment_id: Option<Uuid>,
     stamp: &str,
+    created_by_run_id: Option<Uuid>,
+    source_trust: Option<Value>,
 ) -> Value {
     let (agent_id, user_id, actor_type, _actor_id) = annotation_actor_fields(actor);
     json!({
@@ -1823,9 +2054,9 @@ fn annotation_comment_value(
         "authorType": actor_type,
         "authorAgentId": agent_id,
         "authorUserId": user_id,
-        "createdByRunId": actor_run_id(actor),
+        "createdByRunId": created_by_run_id,
         "issueCommentId": linked_issue_comment_id,
-        "sourceTrust": Value::Null,
+        "sourceTrust": source_trust.unwrap_or(Value::Null),
         "createdAt": stamp,
         "updatedAt": stamp,
     })
@@ -1880,6 +2111,16 @@ async fn create_annotation_thread(
     }
     let snapshot = document_anchors::verify_anchor(&document.latest_body, &selector)?;
     let linked = assert_linked_issue_comment(&state, issue.company_id, issue.id, linked).await?;
+    // sourceTrust stamping (Phase 11 S1.3), resolved before any
+    // mutation. The store binds `sourceTrust` from the comment
+    // value (contract S1.6.7).
+    let write_trust = crate::services::trust_preset::resolve_document_write_source_trust(
+        &state.store,
+        &trust_ctx(&issue),
+        &actor,
+    )
+    .await
+    .map_err(trust_forbidden)?;
     let (agent_id, user_id, _actor_type, _actor_id) = annotation_actor_fields(&actor);
     let stamp = fmt_time(now());
     let thread_id = new_id();
@@ -1937,6 +2178,8 @@ async fn create_annotation_thread(
         &actor,
         linked,
         &stamp,
+        write_trust.created_by_run_id,
+        write_trust.source_trust,
     );
     let comment = state
         .store
@@ -1998,6 +2241,13 @@ async fn add_annotation_comment(
     load_annotation_thread(&state, &issue, &document, &thread_id).await?;
     let linked = assert_linked_issue_comment(&state, issue.company_id, issue.id, linked).await?;
     let stamp = fmt_time(now());
+    let write_trust = crate::services::trust_preset::resolve_document_write_source_trust(
+        &state.store,
+        &trust_ctx(&issue),
+        &actor,
+    )
+    .await
+    .map_err(trust_forbidden)?;
     let comment_value = annotation_comment_value(
         issue.company_id,
         path_uuid(&thread_id)?,
@@ -2005,6 +2255,8 @@ async fn add_annotation_comment(
         &actor,
         linked,
         &stamp,
+        write_trust.created_by_run_id,
+        write_trust.source_trust,
     );
     let comment = state
         .store
@@ -4604,6 +4856,7 @@ mod tests {
                 None,
                 None,
                 "first note",
+                None,
                 None,
             )
             .await
@@ -7408,5 +7661,634 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{related}");
         assert_eq!(related["outbound"], json!([]));
+    }
+
+    // -- Phase 11 S1: document stamping + reader-relative redaction --
+
+    fn low_issue_policy(company_a: Uuid, issue_a: Uuid) -> Value {
+        json!({
+            "authorizationPolicy": {
+                "trustPreset": "low_trust_review",
+                "trustBoundary": {
+                    "mode": "low_trust_review",
+                    "companyId": company_a.to_string(),
+                    "rootIssueId": issue_a.to_string(),
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn s1_low_run_put_stamps_and_reads_follow_reader_trust() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        store
+            .set_issue_execution_policy(
+                company_a,
+                seed.issue_a,
+                &low_issue_policy(company_a, seed.issue_a),
+            )
+            .await
+            .expect("low policy");
+        let (token, run_id) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+        let uri = doc_uri(seed.issue_a, "plan");
+
+        let (status, created) = send(
+            router.clone(),
+            run_request(
+                Method::PUT,
+                &uri,
+                &token,
+                run_id,
+                Some(json!({
+                    "title": "Plan",
+                    "format": "markdown",
+                    "body": "low secret body",
+                    "sourceTrust": {"preset": "standard"},
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["sourceTrust"]["preset"], json!("low_trust_review"));
+        assert_eq!(created["sourceTrust"]["disposition"], json!("quarantined"));
+        assert_eq!(
+            created["sourceTrust"]["sourceRunId"],
+            json!(run_id.to_string())
+        );
+        assert_eq!(
+            created["sourceTrust"]["sourceAgentId"],
+            json!(seed.agent_a.to_string())
+        );
+
+        // Board reads raw.
+        let (status, board_doc) =
+            send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{board_doc}");
+        assert_eq!(board_doc["body"], json!("low secret body"));
+        assert_eq!(board_doc["title"], json!("Plan"));
+
+        // Positively low-trust run-token reader reads raw.
+        let (status, low_doc) = send(
+            router.clone(),
+            run_request(Method::GET, &uri, &token, run_id, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{low_doc}");
+        assert_eq!(low_doc["body"], json!("low secret body"));
+
+        // Exposure resolves from the issue context: while the
+        // policy is low every agent reader is positively low.
+        // After the board clears the policy, a standard API-key
+        // reader redacts (placeholder + null title) while the
+        // retained stamp persists.
+        store
+            .set_issue_execution_policy(company_a, seed.issue_a, &Value::Null)
+            .await
+            .expect("clear policy");
+        let (status, std_doc) = send(
+            router.clone(),
+            agent_request(Method::GET, &uri, "key-a2", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{std_doc}");
+        assert_eq!(std_doc["body"], json!(LOW_TRUST_QUARANTINED_BODY));
+        assert_eq!(std_doc["title"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn s1_forged_body_trust_ignored_for_standard_run() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        let (token, run_id) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+        let uri = doc_uri(seed.issue_a, "notes");
+        let (status, created) = send(
+            router.clone(),
+            run_request(
+                Method::PUT,
+                &uri,
+                &token,
+                run_id,
+                Some(json!({
+                    "format": "markdown",
+                    "body": "plain body",
+                    "sourceTrust": {
+                        "preset": "low_trust_review",
+                        "disposition": "quarantined",
+                        "sourceIssueId": seed.issue_a.to_string(),
+                    },
+                    "createdByRunId": Uuid::new_v4().to_string(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["sourceTrust"], Value::Null);
+        // Revision authorship is the validated actor run, not the body.
+        let revision_id = created["latestRevisionId"].as_str().expect("revision id");
+        let (status, revision) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{uri}/revisions/{revision_id}"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{revision}");
+        assert_eq!(revision["createdByRunId"], json!(run_id.to_string()));
+    }
+
+    #[tokio::test]
+    async fn s1_board_restore_preserves_quarantine_and_authorship() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        store
+            .set_issue_execution_policy(
+                company_a,
+                seed.issue_a,
+                &low_issue_policy(company_a, seed.issue_a),
+            )
+            .await
+            .expect("low policy");
+        let (token, run_id) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+        let uri = doc_uri(seed.issue_a, "plan");
+        let (status, v1) = send(
+            router.clone(),
+            run_request(
+                Method::PUT,
+                &uri,
+                &token,
+                run_id,
+                Some(json!({"format": "markdown", "body": "v1 quarantined"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{v1}");
+        let v1_id = v1["latestRevisionId"].as_str().expect("v1 id").to_owned();
+        // Board overwrite (v2) clears the stamp.
+        let (status, v2) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({
+                    "format": "markdown",
+                    "body": "v2 board body",
+                    "baseRevisionId": v1_id,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v2}");
+        assert_eq!(v2["sourceTrust"], Value::Null);
+        // Board restore of v1 re-quarantines with original authorship.
+        let (status, restored) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{uri}/revisions/{v1_id}/restore"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{restored}");
+        assert_eq!(restored["body"], json!("v1 quarantined"));
+        assert_eq!(restored["sourceTrust"]["preset"], json!("low_trust_review"));
+        assert_eq!(
+            restored["sourceTrust"]["sourceRunId"],
+            json!(run_id.to_string())
+        );
+        assert_eq!(
+            restored["sourceTrust"]["sourceAgentId"],
+            json!(seed.agent_a.to_string())
+        );
+        let restored_rev = restored["latestRevisionId"].as_str().expect("restored rev");
+        let (status, revision) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{uri}/revisions/{restored_rev}"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{revision}");
+        assert_eq!(
+            revision["createdByAgentId"],
+            json!(seed.agent_a.to_string())
+        );
+        assert_eq!(revision["createdByRunId"], json!(run_id.to_string()));
+        assert_eq!(revision["createdByUserId"], Value::Null);
+
+        // Non-latest derive withholds fail-closed: with the issue
+        // policy cleared (standard reader) and the writer run
+        // deleted, the v1 revision cannot prove standard trust.
+        store
+            .set_issue_execution_policy(company_a, seed.issue_a, &Value::Null)
+            .await
+            .expect("clear policy");
+        sqlx::query("DELETE FROM heartbeat_runs WHERE id = ?")
+            .bind(run_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("delete writer run");
+        let (status, withheld) = send(
+            router.clone(),
+            agent_request(
+                Method::GET,
+                &format!("{uri}/revisions/{v1_id}"),
+                "key-a2",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{withheld}");
+        assert_eq!(withheld["body"], json!(LOW_TRUST_QUARANTINED_BODY));
+        assert_eq!(withheld["title"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn s1_low_annotation_comment_stamps_and_redacts() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        store
+            .set_issue_execution_policy(
+                company_a,
+                seed.issue_a,
+                &low_issue_policy(company_a, seed.issue_a),
+            )
+            .await
+            .expect("low policy");
+        let uri = doc_uri(seed.issue_a, "plan");
+        let annotations_uri = format!("{uri}/annotations");
+        let (status, doc) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({"format": "markdown", "body": "alpha beta gamma delta"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{doc}");
+        let revision_id = doc["latestRevisionId"]
+            .as_str()
+            .expect("revision id")
+            .to_owned();
+        let (token, run_id) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+
+        let (status, thread) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &annotations_uri,
+                &token,
+                run_id,
+                Some(json!({
+                    "baseRevisionId": revision_id,
+                    "baseRevisionNumber": 1,
+                    "selector": gamma_selector(),
+                    "body": "low annotation",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{thread}");
+        let comment = &thread["comments"][0];
+        assert_eq!(comment["sourceTrust"]["preset"], json!("low_trust_review"));
+        assert_eq!(
+            comment["sourceTrust"]["sourceRunId"],
+            json!(run_id.to_string())
+        );
+
+        // Board reads raw; after policy clear a standard reader
+        // sees the placeholder body.
+        let (status, listed) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{annotations_uri}?includeComments=true"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed[0]["comments"][0]["body"], json!("low annotation"));
+
+        store
+            .set_issue_execution_policy(company_a, seed.issue_a, &Value::Null)
+            .await
+            .expect("clear policy");
+        let (status, listed) = send(
+            router.clone(),
+            agent_request(
+                Method::GET,
+                &format!("{annotations_uri}?includeComments=true"),
+                "key-a2",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(
+            listed[0]["comments"][0]["body"],
+            json!(LOW_TRUST_QUARANTINED_BODY)
+        );
+    }
+
+    #[tokio::test]
+    async fn s1_denied_reader_revisions_403_never_raw() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        store
+            .set_issue_execution_policy(
+                company_a,
+                seed.issue_a,
+                &low_issue_policy(company_a, seed.issue_a),
+            )
+            .await
+            .expect("low policy");
+        let (token, run_id) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+        let uri = doc_uri(seed.issue_a, "plan");
+        let (status, v1) = send(
+            router.clone(),
+            run_request(
+                Method::PUT,
+                &uri,
+                &token,
+                run_id,
+                Some(json!({"format": "markdown", "body": "low secret body"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{v1}");
+        let v1_id = v1["latestRevisionId"].as_str().expect("v1 id").to_owned();
+        let (status, v2) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({
+                    "format": "markdown",
+                    "body": "v2 board body",
+                    "baseRevisionId": v1_id,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v2}");
+        let v2_id = v2["latestRevisionId"].as_str().expect("v2 id").to_owned();
+
+        // Denied resolution (low preset, no boundary): revision
+        // list and both revision reads answer 403, never raw —
+        // latest (document-stamp leg) and user-authored alike.
+        store
+            .set_issue_execution_policy(
+                company_a,
+                seed.issue_a,
+                &json!({"trustPreset": "low_trust_review"}),
+            )
+            .await
+            .expect("denied policy");
+        for uri in [
+            format!("{uri}/revisions"),
+            format!("{uri}/revisions/{v2_id}"),
+            format!("{uri}/revisions/{v1_id}"),
+        ] {
+            let (status, body) = send(
+                router.clone(),
+                agent_request(Method::GET, &uri, "key-a2", None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri} {body}");
+            let rendered = body.to_string();
+            assert!(!rendered.contains("low secret body"), "{rendered}");
+            assert!(!rendered.contains("v2 board body"), "{rendered}");
+        }
+
+        // Board still reads the raw revision list.
+        let (status, revisions) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{uri}/revisions"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{revisions}");
+        assert_eq!(revisions.as_array().expect("array").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn s1_standard_restore_response_redacted() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        store
+            .set_issue_execution_policy(
+                company_a,
+                seed.issue_a,
+                &low_issue_policy(company_a, seed.issue_a),
+            )
+            .await
+            .expect("low policy");
+        let (token, run_id) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+        let uri = doc_uri(seed.issue_a, "plan");
+        let (status, v1) = send(
+            router.clone(),
+            run_request(
+                Method::PUT,
+                &uri,
+                &token,
+                run_id,
+                Some(json!({"format": "markdown", "body": "v1 quarantined"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{v1}");
+        let v1_id = v1["latestRevisionId"].as_str().expect("v1 id").to_owned();
+        let (status, v2) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({
+                    "format": "markdown",
+                    "body": "v2 board body",
+                    "baseRevisionId": v1_id,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v2}");
+        // Real low-trust runs retain their resolved policy into
+        // the run snapshot before executing (S1.2); mirror that
+        // retained snapshot the test's direct run-row mint skips.
+        // Original-author re-resolution at restore reads it, so
+        // the restored stamp re-quarantines after the issue
+        // policy clears (the reviewer's scenario).
+        sqlx::query("UPDATE heartbeat_runs SET context_snapshot = ? WHERE id = ?")
+            .bind(json!({"executionPolicy": low_issue_policy(company_a, seed.issue_a)}).to_string())
+            .bind(run_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("retain snapshot fixture");
+        store
+            .set_issue_execution_policy(company_a, seed.issue_a, &Value::Null)
+            .await
+            .expect("clear policy");
+
+        // Pre-restore: a standard reader cannot read the
+        // quarantined revision body either (derived from the
+        // writer's retained snapshot).
+        let (status, withheld) = send(
+            router.clone(),
+            agent_request(
+                Method::GET,
+                &format!("{uri}/revisions/{v1_id}"),
+                "key-a2",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{withheld}");
+        assert_eq!(withheld["body"], json!(LOW_TRUST_QUARANTINED_BODY));
+
+        // Standard assignee restores: the restore succeeds, but
+        // the response echo is redacted (placeholder + null title).
+        let (status, restored) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &format!("{uri}/revisions/{v1_id}/restore"),
+                "key-a",
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{restored}");
+        assert_eq!(restored["body"], json!(LOW_TRUST_QUARANTINED_BODY));
+        assert_eq!(restored["title"], Value::Null);
+
+        // The stored document really was restored (board raw).
+        let (status, doc) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        assert_eq!(doc["body"], json!("v1 quarantined"));
+    }
+
+    #[tokio::test]
+    async fn s1_annotation_excerpts_redacted_for_standard_reader() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        store
+            .set_issue_execution_policy(
+                company_a,
+                seed.issue_a,
+                &low_issue_policy(company_a, seed.issue_a),
+            )
+            .await
+            .expect("low policy");
+        let (token, run_id) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+        let uri = doc_uri(seed.issue_a, "plan");
+        let annotations_uri = format!("{uri}/annotations");
+        let (status, doc) = send(
+            router.clone(),
+            run_request(
+                Method::PUT,
+                &uri,
+                &token,
+                run_id,
+                Some(json!({"format": "markdown", "body": "alpha beta gamma delta"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{doc}");
+        let revision_id = doc["latestRevisionId"]
+            .as_str()
+            .expect("revision id")
+            .to_owned();
+        let (status, thread) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &annotations_uri,
+                &token,
+                run_id,
+                Some(json!({
+                    "baseRevisionId": revision_id,
+                    "baseRevisionNumber": 1,
+                    "selector": gamma_selector(),
+                    "body": "low annotation",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{thread}");
+
+        // Board reads the verbatim excerpts raw.
+        let (status, listed) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{annotations_uri}?includeComments=true"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed[0]["quote"], json!("gamma"));
+        assert_eq!(listed[0]["prefix"], json!("alpha beta "));
+        assert_eq!(listed[0]["suffix"], json!(" delta"));
+        assert!(!listed[0]["anchorSelector"].is_null(), "{listed}");
+
+        // Policy cleared: standard reader gets placeholder comment
+        // body AND nulled excerpts (no quarantined text recovery).
+        store
+            .set_issue_execution_policy(company_a, seed.issue_a, &Value::Null)
+            .await
+            .expect("clear policy");
+        let (status, listed) = send(
+            router.clone(),
+            agent_request(
+                Method::GET,
+                &format!("{annotations_uri}?includeComments=true"),
+                "key-a2",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed[0]["quote"], Value::Null, "{listed}");
+        assert_eq!(listed[0]["prefix"], Value::Null, "{listed}");
+        assert_eq!(listed[0]["suffix"], Value::Null, "{listed}");
+        assert_eq!(listed[0]["anchorSelector"], Value::Null, "{listed}");
+        assert_eq!(
+            listed[0]["comments"][0]["body"],
+            json!(LOW_TRUST_QUARANTINED_BODY)
+        );
+        let rendered = listed.to_string();
+        assert!(!rendered.contains("gamma"), "{rendered}");
+        assert!(!rendered.contains("alpha beta"), "{rendered}");
     }
 }

@@ -348,6 +348,7 @@ fn comments_list_in_creation_order_and_client_request_id_is_scoped_per_author() 
                 None,
                 "first",
                 Some("req-1"),
+                None,
             )
             .await
             .expect("first comment");
@@ -360,6 +361,7 @@ fn comments_list_in_creation_order_and_client_request_id_is_scoped_per_author() 
                 None,
                 "second",
                 Some("req-2"),
+                None,
             )
             .await
             .expect("second comment");
@@ -383,6 +385,7 @@ fn comments_list_in_creation_order_and_client_request_id_is_scoped_per_author() 
                 None,
                 "duplicate retry",
                 Some("req-1"),
+                None,
             )
             .await
             .expect_err("duplicate client_request_id must fail");
@@ -398,6 +401,7 @@ fn comments_list_in_creation_order_and_client_request_id_is_scoped_per_author() 
                 None,
                 "bob reuses req-1",
                 Some("req-1"),
+                None,
             )
             .await
             .expect("other author same key");
@@ -413,6 +417,7 @@ fn comments_list_in_creation_order_and_client_request_id_is_scoped_per_author() 
                 None,
                 "no key a",
                 None,
+                None,
             )
             .await
             .expect("no-key comment a");
@@ -424,6 +429,7 @@ fn comments_list_in_creation_order_and_client_request_id_is_scoped_per_author() 
                 None,
                 None,
                 "no key b",
+                None,
                 None,
             )
             .await
@@ -954,21 +960,21 @@ async fn seed_document(store: &Store, company_id: Uuid, issue_id: Uuid) -> Uuid 
 }
 
 #[test]
-fn fresh_migrate_applies_0001_through_0028() {
+fn fresh_migrate_applies_0001_through_0033() {
     run(async {
         let store = Store::connect_memory().await.expect("connect memory");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
             .fetch_one(store.pool())
             .await
             .expect("migration count");
-        // Phase 10 ledger: 0021-0028 added (contract section 3).
-        assert_eq!(count, 28);
+        // Phase 11 ledger: 0029-0033 added (contract section 3).
+        assert_eq!(count, 33);
         let latest: String =
-            sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version LIKE '0028%'")
+            sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version LIKE '0033%'")
                 .fetch_one(store.pool())
                 .await
-                .expect("0028 ledger row");
-        assert_eq!(latest, "0028_company_skill_widening");
+                .expect("0033 ledger row");
+        assert_eq!(latest, "0033_decision_effect_executions");
     });
 }
 
@@ -1274,7 +1280,11 @@ fn annotation_thread_comment_reaction_vertical() {
             .expect("comment id")
             .parse()
             .expect("uuid");
-        assert_eq!(comment["sourceTrust"], Value::Null);
+        // Phase 11 S1.6: the caller-supplied `sourceTrust`
+        // object now binds at the store layer (the S1 handler
+        // resolves it server-side; forged body keys never reach
+        // this op). Supersedes the Phase 9 section 5.3 rule.
+        assert_eq!(comment["sourceTrust"], json!({ "forged": true }));
         assert_eq!(comment["body"], json!("first note"));
 
         store

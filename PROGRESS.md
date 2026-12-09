@@ -214,3 +214,22 @@
   clippy `-D warnings` clean, cargo audit 0 vulnerabilities
   (1 unmaintained warning: chrono via rmcp), both live smokes
   PASS. See docs/reviews/2026-12-09-phase10-review.md.
+- 2026-12-09 — Phase 11 built via Workflow max fan-out (16 agents):
+  S10 sourceTrust FUSED (resolver, snapshot retain-writer with
+  enqueue forge-strip, board-only policy writers, stamping,
+  reader-relative redaction; 0029), cases documents+labels
+  (0030/0031), decisions effects bounded core (comment +
+  status types execute; rest loud), import apply bounded
+  single-tx company+agents (; secret rebind gap-fixed),
+  teams install agents-only over vendored bodies (31 dirs,
+  sha256-pinned), skills files read, static CIMD route,
+  final inventory audit artifact (1282 upstream routes:
+  187 present + 28 divergent-bounded, 752 absent-feasible
+  in 102 slices, 252 substrate-deferred). Runner production
+  NO-GO (Phase-12 gate checklist). Security BLOCKERs
+  (workspace-policy self-escalation, effects flag, secret
+  rebind) fixed in gap-fix with mutation proofs. 850 tests
+  enumerated; two known parallel-load flakes isolated-green
+  (adapters 222-suite; ETXTBSY plugin spawn). Clippy clean,
+  audit 0 vulnerabilities, both smokes PASS. See
+  docs/reviews/2026-12-09-phase11-review.md.

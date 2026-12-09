@@ -63,8 +63,8 @@ async fn seed_run(store: &Store, company_id: Uuid, agent_id: Uuid, issue_id: Opt
     let id = Uuid::now_v7();
     let stamp = "2026-01-01T00:00:00.000Z";
     sqlx::query(
-        "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, \
-         context_snapshot, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, \
+         context_snapshot, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(company_id.to_string())
@@ -337,7 +337,7 @@ fn trust_policy_roundtrip_and_snapshot_stamp() {
         // Snapshot stamp overwrites executionPolicy, keeps other keys.
         let run_id = seed_run(&store, company.id, agent.id, Some(issue.id)).await;
         store
-            .stamp_run_execution_policy(run_id, &json!({ "mode": "locked" }))
+            .stamp_run_execution_policy(company.id, agent.id, run_id, &json!({ "mode": "locked" }))
             .await
             .expect("stamp");
         let snapshot = store
@@ -349,7 +349,7 @@ fn trust_policy_roundtrip_and_snapshot_stamp() {
         assert_eq!(snapshot["origin"], "test");
         // Re-stamp overwrites (never merges caller policy).
         store
-            .stamp_run_execution_policy(run_id, &json!({ "mode": "other" }))
+            .stamp_run_execution_policy(company.id, agent.id, run_id, &json!({ "mode": "other" }))
             .await
             .expect("re-stamp");
         let snapshot = store
@@ -359,7 +359,7 @@ fn trust_policy_roundtrip_and_snapshot_stamp() {
             .expect("present");
         assert_eq!(snapshot["executionPolicy"], json!({ "mode": "other" }));
         let err = store
-            .stamp_run_execution_policy(Uuid::now_v7(), &json!({}))
+            .stamp_run_execution_policy(company.id, agent.id, Uuid::now_v7(), &json!({}))
             .await
             .expect_err("missing run");
         assert!(matches!(err, StoreError::NotFound(_)), "{err:?}");
@@ -638,7 +638,8 @@ fn decisions_claims_expire_and_stats() {
                 .expect("count"),
             4
         );
-        // Decide the first; execution_status stays NULL (bounded).
+        // Decide the first; execution_status flips to running
+        // (Phase 11 S3 claim lifecycle).
         let decided = store
             .claim_decision_decide(
                 ids[0],
@@ -654,7 +655,7 @@ fn decisions_claims_expire_and_stats() {
             .expect("decide");
         assert_eq!(decided["status"], "decided");
         assert_eq!(decided["chosenOptionId"], "approve");
-        assert!(decided["executionStatus"].is_null());
+        assert_eq!(decided["executionStatus"], "running");
         assert_eq!(decided["metadata"]["decideIdempotencyKey"], "decide-1");
         // Second claim conflicts.
         let err = store
@@ -677,6 +678,7 @@ fn decisions_claims_expire_and_stats() {
             .await
             .expect("dismiss");
         assert_eq!(dismissed["chosenOptionId"], "dismissed");
+        assert_eq!(dismissed["executionStatus"], "succeeded");
         assert_eq!(dismissed["metadata"]["dismissed"], true);
         // Cancel the third twice (idempotent).
         let cancelled = store
@@ -802,10 +804,18 @@ fn cases_upsert_patch_events_and_links() {
             .await
             .expect("filtered");
         assert_eq!(filtered.len(), 1);
-        let err = store
-            .list_cases(company.id, &json!({ "labelIds": ["x"] }), 10, 0)
+        // Phase 11 S2.2: label filtering is supported via
+        // `labelId`/`label`; an unknown label id yields an
+        // empty list (upstream parity, not 422).
+        let by_unknown_label = store
+            .list_cases(company.id, &json!({ "labelId": Uuid::now_v7() }), 10, 0)
             .await
-            .expect_err("label filter");
+            .expect("unknown label filter");
+        assert!(by_unknown_label.is_empty());
+        let err = store
+            .list_cases(company.id, &json!({ "labelId": "not-a-uuid" }), 10, 0)
+            .await
+            .expect_err("non-uuid label filter");
         assert!(matches!(err, StoreError::InvalidData(_, _)), "{err:?}");
         // Link is idempotent and writes one issue_linked event.
         let link = store

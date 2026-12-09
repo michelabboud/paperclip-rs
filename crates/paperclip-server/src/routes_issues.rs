@@ -223,6 +223,45 @@ struct PatchIssueBody {
     assignee_agent_id: Option<Option<String>>,
     assignee_user_id: Option<Option<String>>,
     status: Option<String>,
+    // Phase 11 S1.5: absent `None` / null `Some(None)` (clear) /
+    // value `Some(Some(..))`. Board-only (D2 pin). Plain derive
+    // cannot distinguish absent from null for Option<Option<_>>
+    // (serde_json maps null to the outer None), hence the custom
+    // deserializer below.
+    #[serde(default, deserialize_with = "de_opt_opt_value")]
+    execution_policy: Option<Option<Value>>,
+}
+
+/// Present-null → `Some(None)`; present value → `Some(Some(v))`;
+/// absent field never reaches here (`#[serde(default)]` → `None`).
+fn de_opt_opt_value<'de, D>(deserializer: D) -> Result<Option<Option<Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptOptVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptOptVisitor {
+        type Value = Option<Option<Value>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null or a JSON value")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(None))
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(None))
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            Value::deserialize(deserializer).map(|value| Some(Some(value)))
+        }
+    }
+    deserializer.deserialize_option(OptOptVisitor)
 }
 
 #[derive(Deserialize)]
@@ -496,6 +535,27 @@ async fn patch_issue(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
+    // sourceTrust writer gate (Phase 11 S1.5, D2 board-only):
+    // an agent presenting `executionPolicy` (any value incl.
+    // null) answers 403 before the assignee gate; board values
+    // validate the trust subtree (stages/monitor stay opaque).
+    // Null clears via the widened setter (S1.6.2).
+    if body.execution_policy.is_some() {
+        if matches!(actor, Actor::Agent { .. }) {
+            return Err(ApiError::forbidden(
+                "executionPolicy can only be set by board users",
+            ));
+        }
+        if let Some(Some(value)) = &body.execution_policy {
+            if !value.is_object() {
+                return Err(validation(
+                    "field executionPolicy must be an object or null",
+                ));
+            }
+            crate::services::trust_preset::validate_trust_policy(value)
+                .map_err(|reason| validation(format!("invalid executionPolicy: {reason}")))?;
+        }
+    }
     let agent_value = match &body.assignee_agent_id {
         Some(Some(raw)) => Some(
             Uuid::parse_str(raw.trim())
@@ -583,9 +643,35 @@ async fn patch_issue(
             .await
             .map_err(ApiError::from)?;
     }
+    if body.execution_policy.is_some() {
+        let clear = Value::Null;
+        let policy: &Value = match &body.execution_policy {
+            Some(Some(value)) => value,
+            _ => &clear,
+        };
+        state
+            .store
+            .set_issue_execution_policy(issue.company_id, id, policy)
+            .await
+            .map_err(ApiError::from)?;
+    }
     let updated = state.store.get_issue(id).await.map_err(ApiError::from)?;
     // RS1: re-sync title + description references after update.
     sync_issue_title_description(&state, &updated).await?;
+    if body.execution_policy.is_some() {
+        let mut value = serde_json::to_value(&updated)
+            .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
+        let read_back = state
+            .store
+            .get_issue_execution_policy(id)
+            .await
+            .map_err(ApiError::from)?
+            .unwrap_or(Value::Null);
+        if let Some(map) = value.as_object_mut() {
+            map.insert("executionPolicy".to_owned(), read_back);
+        }
+        return Ok(json_response(StatusCode::OK, value));
+    }
     issue_response(StatusCode::OK, &updated)
 }
 
@@ -696,7 +782,7 @@ async fn checkout_issue(
             Actor::Board { .. } => ("board".to_owned(), board_user_id(&actor)),
             Actor::None => ("board".to_owned(), board_user_id(&actor)),
         };
-        let (_run, checked_out) = state
+        let (run, checked_out) = state
             .store
             .enqueue_and_checkout(
                 issue.company_id,
@@ -711,6 +797,44 @@ async fn checkout_issue(
             )
             .await
             .map_err(ApiError::from)?;
+        // sourceTrust retain (Phase 11 S1.2): run_once retains
+        // again at claim; retain here too so a denied checkout
+        // never stands. Explicit-runId arm does not re-retain.
+        match crate::services::trust_preset::resolve_and_retain_run_trust_preset(
+            &state.store,
+            issue.company_id,
+            agent_id,
+            run.id,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(
+                err @ (crate::services::trust_preset::RetainError::Denied { .. }
+                | crate::services::trust_preset::RetainError::Conflict(_)),
+            ) => {
+                let message = err.to_string();
+                let _ = state
+                    .store
+                    .settle_run(
+                        run.id,
+                        paperclip_domain::HeartbeatRunStatus::Failed,
+                        None,
+                        None,
+                        Some(&message),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                return Err(ApiError::forbidden(message));
+            }
+            Err(crate::services::trust_preset::RetainError::Store(err)) => {
+                return Err(ApiError::from(err));
+            }
+        }
         return issue_response(StatusCode::CREATED, &checked_out);
     }
     let run_id = match &body.run_id {
@@ -759,6 +883,38 @@ async fn release_issue(
 
 // -- comments ----------------------------------------------------------------
 
+/// Reader-relative comment exposure (Phase 11 S1.4): denied
+/// readers answer 403; standard readers redact quarantined
+/// bodies (`sourceTrust` projection per S1.6.5 / migration 0029).
+async fn comment_exposure(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<crate::services::trust_preset::Exposure, ApiError> {
+    let ctx = crate::services::trust_preset::IssueTrustContext {
+        issue_id: issue.id,
+        company_id: issue.company_id,
+        project_id: issue.project_id,
+    };
+    crate::services::trust_preset::reader_exposure(&state.store, actor, &ctx)
+        .await
+        .map_err(|deny| ApiError::forbidden(deny.detail))
+}
+
+fn redact_comment_values(
+    comments: Vec<Value>,
+    exposure: crate::services::trust_preset::Exposure,
+) -> Vec<Value> {
+    if exposure == crate::services::trust_preset::Exposure::Redact {
+        comments
+            .iter()
+            .map(crate::services::trust_preset::sanitize_quarantined_comment)
+            .collect()
+    } else {
+        comments
+    }
+}
+
 async fn list_comments(
     State(state): State<AppState>,
     actor: Actor,
@@ -766,12 +922,16 @@ async fn list_comments(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
+    let exposure = comment_exposure(&state, &actor, &issue).await?;
     let comments = state
         .store
         .list_comments(issue.id)
         .await
         .map_err(ApiError::from)?;
-    Ok(json_response(StatusCode::OK, Value::Array(comments)))
+    Ok(json_response(
+        StatusCode::OK,
+        Value::Array(redact_comment_values(comments, exposure)),
+    ))
 }
 
 async fn create_comment(
@@ -786,7 +946,22 @@ async fn create_comment(
     if text.trim().is_empty() {
         return Err(validation("body is required"));
     }
-    let created_by_run_id = parse_opt_uuid(&body.run_id, "runId")?;
+    // sourceTrust stamping (Phase 11 S1.3): the stored run is
+    // the validated actor run; body `runId` is parsed for shape
+    // compatibility but ignored for storage and trust.
+    let _body_run_id = parse_opt_uuid(&body.run_id, "runId")?;
+    let write_trust = crate::services::trust_preset::resolve_document_write_source_trust(
+        &state.store,
+        &crate::services::trust_preset::IssueTrustContext {
+            issue_id: issue.id,
+            company_id: issue.company_id,
+            project_id: issue.project_id,
+        },
+        &actor,
+    )
+    .await
+    .map_err(|deny| ApiError::forbidden(deny.detail))?;
+    let created_by_run_id = write_trust.created_by_run_id;
     let (author_agent_id, author_user_id) = match &actor {
         Actor::Agent { agent_id, .. } => (Some(*agent_id), None),
         Actor::Board { .. } => (None, Some(board_user_id(&actor))),
@@ -803,6 +978,7 @@ async fn create_comment(
             created_by_run_id,
             &text,
             body.client_request_id.as_deref(),
+            write_trust.source_trust.as_ref(),
         )
         .await
         .map_err(ApiError::from)?;
@@ -816,11 +992,13 @@ async fn create_comment(
         &text,
     )
     .await?;
+    let exposure = comment_exposure(&state, &actor, &issue).await?;
     let comments = state
         .store
         .list_comments(issue.id)
         .await
         .map_err(ApiError::from)?;
+    let comments = redact_comment_values(comments, exposure);
     let created = comments
         .into_iter()
         .find(|c| c.get("id").and_then(Value::as_str) == Some(comment_id.to_string().as_str()))
@@ -837,11 +1015,13 @@ async fn get_comment(
     let id = path_uuid(&id)?;
     let comment_id = path_uuid(&comment_id)?;
     let issue = load_issue(&state, &actor, id).await?;
+    let exposure = comment_exposure(&state, &actor, &issue).await?;
     let comments = state
         .store
         .list_comments(issue.id)
         .await
         .map_err(ApiError::from)?;
+    let comments = redact_comment_values(comments, exposure);
     let comment = comments
         .iter()
         .find(|c| c.get("id").and_then(Value::as_str) == Some(comment_id.to_string().as_str()))

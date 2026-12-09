@@ -135,6 +135,23 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0028_company_skill_widening",
         include_str!("../migrations/0028_company_skill_widening.sql"),
     ),
+    (
+        "0029_issue_comment_trust",
+        include_str!("../migrations/0029_issue_comment_trust.sql"),
+    ),
+    (
+        "0030_case_documents",
+        include_str!("../migrations/0030_case_documents.sql"),
+    ),
+    ("0031_labels", include_str!("../migrations/0031_labels.sql")),
+    (
+        "0032_company_skill_policies",
+        include_str!("../migrations/0032_company_skill_policies.sql"),
+    ),
+    (
+        "0033_decision_effect_executions",
+        include_str!("../migrations/0033_decision_effect_executions.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -225,6 +242,12 @@ fn opt_json(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Option<Value>>
             .map_err(|e| StoreError::InvalidJson(column.to_owned(), e.to_string())),
         None => Ok(None),
     }
+}
+
+/// Parsed JSON column or `Value::Null` (Phase 11 S1 trust
+/// projections: `sourceTrust` is null when no stamp is stored).
+fn opt_json_or_null(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Value> {
+    Ok(opt_json(row, column)?.unwrap_or(Value::Null))
 }
 
 fn status<T>(what: &str, value: &str) -> StoreResult<T>
@@ -716,6 +739,350 @@ impl Store {
         self.get_agent(id).await
     }
 
+    /// Atomic agent materializer for import apply + teams install
+    /// (Phase 11 contract S4.2/S5.2, shared by both lanes). Lane C
+    /// implemented this op because the L-DB lane had not landed it
+    /// when the lane ran (ownership deviation flagged by the lane;
+    /// coordinator to re-own at integration). One transaction: agent
+    /// inserts + secret rows + env-binding sync + the reportsTo
+    /// second pass. Any failure rolls the whole batch back — zero
+    /// partial agents, zero orphan secrets.
+    ///
+    /// Input element shape (lane-internal, JSON):
+    /// `{slug, name, role, title?, capabilities?, adapter_type,
+    /// adapter_config?, runtime_config?, permissions?,
+    /// budget_monthly_cents?, env_bindings?, reports_to_slug?,
+    /// reports_to_id?, pending_approval?, collision_strategy?,
+    /// created_by_user_id?}` where `env_bindings` maps a KEY to
+    /// `{"kind":"plain","value":...}` or
+    /// `{"kind":"secret","secret_key":<slot>}`; `secret_ciphertexts`
+    /// maps slot -> ciphertext (computed server-side pre-tx).
+    /// Collision identity is the slugified name (agents carry no
+    /// slug column): `skip` returns the existing agent untouched
+    /// (no secret rows), `rename` suffix-dedupes the display name
+    /// deterministically (`Name`, `Name (2)`, ...). Returns, in
+    /// input order, `[{slug, id, name, action}]` with action
+    /// `created` | `skipped`.
+    pub async fn import_agents_atomic(
+        &self,
+        company_id: Uuid,
+        inputs: &[Value],
+        secret_ciphertexts: &std::collections::BTreeMap<String, String>,
+    ) -> StoreResult<Vec<Value>> {
+        fn slugify(input: &str) -> String {
+            let mut slug = String::with_capacity(input.len());
+            let mut last_was_dash = true;
+            for ch in input.trim().chars() {
+                if ch.is_ascii_alphanumeric() {
+                    slug.push(ch.to_ascii_lowercase());
+                    last_was_dash = false;
+                } else if !last_was_dash {
+                    slug.push('-');
+                }
+            }
+            while slug.ends_with('-') {
+                slug.pop();
+            }
+            slug
+        }
+        fn invalid(message: String) -> StoreError {
+            StoreError::InvalidData("importAgentsAtomic".into(), message)
+        }
+
+        // Pre-validate every element before opening the transaction.
+        let mut parsed: Vec<(String, AgentRole)> = Vec::with_capacity(inputs.len());
+        for (index, input) in inputs.iter().enumerate() {
+            let slug = input
+                .get("slug")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .ok_or_else(|| invalid(format!("inputs[{index}].slug is required")))?;
+            let role_raw = input
+                .get("role")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid(format!("inputs[{index}].role is required")))?;
+            let role = AgentRole::from_str(role_raw).map_err(|_| {
+                invalid(format!(
+                    "inputs[{index}].role \"{role_raw}\" is not a known agent role"
+                ))
+            })?;
+            if input
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(invalid(format!("inputs[{index}].name is required")));
+            }
+            if input
+                .get("adapter_type")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(invalid(format!("inputs[{index}].adapter_type is required")));
+            }
+            parsed.push((slug.to_owned(), role));
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let company = sqlx::query("SELECT id FROM companies WHERE id = ?")
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("company {company_id}")))?;
+        let _ = company;
+
+        // Live slug -> (id, name) map: existing roster + batch creates.
+        let existing = sqlx::query("SELECT id, name FROM agents WHERE company_id = ?")
+            .bind(company_id.to_string())
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut by_slug: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        for row in &existing {
+            let id = text(row, "id")?;
+            let name = text(row, "name")?;
+            let slug = {
+                let candidate = slugify(&name);
+                if candidate.is_empty() {
+                    id.clone()
+                } else {
+                    candidate
+                }
+            };
+            by_slug.entry(slug).or_insert((id, name));
+        }
+        let secret_rows = sqlx::query(
+            "SELECT name FROM company_secrets WHERE company_id = ? AND scope = 'company'",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut taken_secret_names: std::collections::HashSet<String> = secret_rows
+            .iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .collect();
+
+        let stamp = fmt_time(now());
+        let mut results: Vec<Value> = Vec::with_capacity(inputs.len());
+        let mut created: Vec<(String, usize)> = Vec::new();
+        for (index, input) in inputs.iter().enumerate() {
+            let (slug, role) = &parsed[index];
+            let planned_name = input
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let strategy = input
+                .get("collision_strategy")
+                .and_then(Value::as_str)
+                .unwrap_or("rename");
+            if let Some((existing_id, existing_name)) = by_slug.get(slug)
+                && strategy == "skip"
+            {
+                results.push(serde_json::json!({
+                    "slug": slug, "id": existing_id, "name": existing_name, "action": "skipped",
+                }));
+                continue;
+            }
+            // rename: deterministic display-name dedupe below.
+            let mut final_name = planned_name.to_owned();
+            if by_slug.contains_key(slug) {
+                let mut suffix = 2u64;
+                loop {
+                    let candidate = format!("{planned_name} ({suffix})");
+                    let candidate_slug = slugify(&candidate);
+                    if !by_slug.contains_key(&candidate_slug) {
+                        final_name = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+
+            // Env bindings: plain values land as plain bindings;
+            // secret slots get a fresh secret row in this tx.
+            let mut adapter_config = input
+                .get("adapter_config")
+                .cloned()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            let mut env_out = adapter_config
+                .get("env")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let created_by = input.get("created_by_user_id").and_then(Value::as_str);
+            // Agent id is minted before bindings so secret_ref
+            // binding rows can target it in this same tx.
+            let agent_id = new_id().to_string();
+            if let Some(bindings) = input.get("env_bindings").and_then(Value::as_object) {
+                for (key, binding) in bindings {
+                    let kind = binding
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    match kind {
+                        "plain" => {
+                            let value = binding
+                                .get("value")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            env_out.insert(
+                                key.clone(),
+                                serde_json::json!({"type": "plain", "value": value}),
+                            );
+                        }
+                        "secret" => {
+                            let slot = binding
+                                .get("secret_key")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    invalid(format!(
+                                        "inputs[{index}].env_bindings.{key} missing secret_key"
+                                    ))
+                                })?;
+                            let ciphertext = secret_ciphertexts.get(slot).ok_or_else(|| {
+                                invalid(format!("missing ciphertext for secret slot {slot}"))
+                            })?;
+                            let base = format!("Imported {key} for {slug}");
+                            let mut secret_name = base.clone();
+                            let mut suffix = 2u64;
+                            while taken_secret_names.contains(&secret_name) {
+                                secret_name = format!("{base} ({suffix})");
+                                suffix += 1;
+                            }
+                            taken_secret_names.insert(secret_name.clone());
+                            let secret_id = new_id().to_string();
+                            sqlx::query(
+                                "INSERT INTO company_secrets (id, company_id, name, scope, ciphertext, version, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, 'company', ?, 1, ?, ?, ?)",
+                            )
+                            .bind(&secret_id)
+                            .bind(company_id.to_string())
+                            .bind(&secret_name)
+                            .bind(ciphertext)
+                            .bind(created_by)
+                            .bind(&stamp)
+                            .bind(&stamp)
+                            .execute(&mut *tx)
+                            .await?;
+                            env_out.insert(key.clone(), serde_json::json!({
+                                "type": "secret_ref", "secretId": secret_id, "version": "latest",
+                            }));
+                            // Env-binding sync (Phase 11 S4.2, L-DB
+                            // re-owned): the secret_ref also lands
+                            // as a company_secret_bindings row for
+                            // this agent, mirroring upstream
+                            // syncEnvBindingsForTarget. Plain
+                            // entries stay adapter_config-only.
+                            sqlx::query(
+                                "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
+                                 target_id, config_path, version_selector, required, label, projection_class, \
+                                 projection_allowlist_key, created_at, updated_at) \
+                                 VALUES (?, ?, ?, 'agent', ?, ?, 'latest', 1, NULL, 'unclassified', NULL, ?, ?)",
+                            )
+                            .bind(new_id().to_string())
+                            .bind(company_id.to_string())
+                            .bind(&secret_id)
+                            .bind(&agent_id)
+                            .bind(key)
+                            .bind(&stamp)
+                            .bind(&stamp)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        other => {
+                            return Err(invalid(format!(
+                                "inputs[{index}].env_bindings.{key} kind \"{other}\" is not plain or secret"
+                            )));
+                        }
+                    }
+                }
+            }
+            if !env_out.is_empty() {
+                adapter_config["env"] = Value::Object(env_out);
+            }
+
+            let status = if input.get("pending_approval").and_then(Value::as_bool) == Some(true) {
+                AgentStatus::PendingApproval.as_str()
+            } else {
+                AgentStatus::Idle.as_str()
+            };
+            let adapter_type = input
+                .get("adapter_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let runtime_config = input
+                .get("runtime_config")
+                .cloned()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            let permissions = input
+                .get("permissions")
+                .cloned()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            let budget = input
+                .get("budget_monthly_cents")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            sqlx::query(
+                "INSERT INTO agents (id, company_id, name, role, title, status, adapter_type, adapter_config, runtime_config, permissions, budget_monthly_cents, capabilities, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&agent_id)
+            .bind(company_id.to_string())
+            .bind(&final_name)
+            .bind(role.as_str())
+            .bind(input.get("title").and_then(Value::as_str))
+            .bind(status)
+            .bind(adapter_type)
+            .bind(adapter_config.to_string())
+            .bind(runtime_config.to_string())
+            .bind(permissions.to_string())
+            .bind(budget)
+            .bind(input.get("capabilities").and_then(Value::as_str))
+            .bind(created_by)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+            by_slug
+                .entry(slug.clone())
+                .or_insert_with(|| (agent_id.clone(), final_name.clone()));
+            created.push((agent_id.clone(), index));
+            results.push(serde_json::json!({
+                "slug": slug, "id": agent_id, "name": final_name, "action": "created",
+            }));
+        }
+
+        // Second pass: reportsTo inside the same transaction. A bad
+        // target id trips the FK and rolls the whole batch back.
+        for (agent_id, index) in &created {
+            let input = &inputs[*index];
+            let target: Option<String> = match input.get("reports_to_slug").and_then(Value::as_str)
+            {
+                Some(want) => by_slug.get(want).map(|(id, _)| id.clone()),
+                None => input
+                    .get("reports_to_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            let Some(target) = target else { continue };
+            if &target == agent_id {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE agents SET reports_to = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+            )
+            .bind(&target)
+            .bind(&stamp)
+            .bind(agent_id)
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(results)
+    }
+
     pub async fn get_agent(&self, id: Uuid) -> StoreResult<Agent> {
         let row = sqlx::query("SELECT * FROM agents WHERE id = ?")
             .bind(id.to_string())
@@ -1100,13 +1467,14 @@ impl Store {
         created_by_run_id: Option<Uuid>,
         body: &str,
         client_request_id: Option<&str>,
+        source_trust: Option<&Value>,
     ) -> StoreResult<uuid::Uuid> {
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
-             created_by_run_id, client_request_id, body, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_by_run_id, client_request_id, body, source_trust, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -1116,6 +1484,7 @@ impl Store {
         .bind(created_by_run_id.map(|u| u.to_string()))
         .bind(client_request_id)
         .bind(body)
+        .bind(source_trust.map(p10_encode).transpose()?)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
@@ -1131,7 +1500,7 @@ impl Store {
 
     pub async fn list_comments(&self, issue_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, created_at \
+            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, source_trust, created_at \
              FROM issue_comments WHERE issue_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
         )
         .bind(issue_id.to_string())
@@ -1151,6 +1520,7 @@ impl Store {
                     "authorAgentId": opt_text(row, "author_agent_id")?,
                     "authorUserId": opt_text(row, "author_user_id")?,
                     "body": text(row, "body")?,
+                    "sourceTrust": opt_json_or_null(row, "source_trust")?,
                     "createdAt": text(row, "created_at")?,
                 }),
             ));
@@ -1169,7 +1539,7 @@ impl Store {
     /// corrupt cross-company comment row never surfaces at all.
     pub async fn get_issue_comment(&self, comment_id: Uuid) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, created_at \
+            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, source_trust, created_at \
              FROM issue_comments WHERE id = ? AND deleted_at IS NULL \
              AND EXISTS (SELECT 1 FROM issues \
                          WHERE issues.id = issue_comments.issue_id \
@@ -1187,6 +1557,7 @@ impl Store {
                     "authorAgentId": opt_text(&row, "author_agent_id")?,
                     "authorUserId": opt_text(&row, "author_user_id")?,
                     "body": text(&row, "body")?,
+                    "sourceTrust": opt_json_or_null(&row, "source_trust")?,
                     "createdAt": text(&row, "created_at")?,
                 }),
             ))),
@@ -1332,7 +1703,7 @@ impl Store {
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
             "SELECT idoc.key AS doc_key, d.title, d.latest_body, \
-                    d.latest_revision_id, d.latest_revision_number, d.updated_at \
+                    d.latest_revision_id, d.latest_revision_number, d.source_trust, d.updated_at \
              FROM issue_documents idoc \
              JOIN documents d ON d.id = idoc.document_id \
              WHERE idoc.issue_id = ? AND idoc.key = ?",
@@ -1348,6 +1719,7 @@ impl Store {
                 "body": text(&row, "latest_body")?,
                 "latestRevisionId": opt_text(&row, "latest_revision_id")?,
                 "latestRevisionNumber": int(&row, "latest_revision_number")?,
+                "sourceTrust": opt_json_or_null(&row, "source_trust")?,
                 "updatedAt": text(&row, "updated_at")?,
             }))),
             None => Ok(None),
@@ -1768,6 +2140,18 @@ impl Store {
         } else {
             "company"
         };
+        // Phase 11 S1.2 forge strip: the top-level
+        // `executionPolicy` key is server-owned. Clone the
+        // payload, drop the forged key, and bind the stripped
+        // value to BOTH inserts (wakeup payload + run snapshot);
+        // the retain writer is the only later writer of the key.
+        let stripped_payload = {
+            let mut cloned = payload.clone();
+            if let Value::Object(map) = &mut cloned {
+                map.remove("executionPolicy");
+            }
+            cloned.to_string()
+        };
         let wakeup_insert = sqlx::query(
             "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, trigger_detail, payload, status, \
              requested_by_actor_type, requested_by_actor_id, idempotency_key, run_id, requested_at, created_at, updated_at) \
@@ -1778,7 +2162,7 @@ impl Store {
         .bind(agent_id.to_string())
         .bind(source)
         .bind(trigger_detail)
-        .bind(payload.to_string())
+        .bind(&stripped_payload)
         .bind(requested_by_actor_type)
         .bind(requested_by_actor_id)
         .bind(idempotency_key)
@@ -1818,7 +2202,7 @@ impl Store {
         .bind(trigger_detail)
         .bind(initial_run_status)
         .bind(wakeup_id.to_string())
-        .bind(payload.to_string())
+        .bind(&stripped_payload)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
@@ -6013,6 +6397,111 @@ fn case_link_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     }))
 }
 
+fn label_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "name": text(row, "name")?,
+        "color": text(row, "color")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+/// Case-document joined row (Phase 11 S2): `doc_*` aliases for the
+/// `documents` columns plus `link_key`. `with_key_body` adds the
+/// upstream `caseDocumentResponse` shape (`key` + `body` alias);
+/// `with_latest_body` controls the `latestBody` field (detail
+/// embed with bodies excluded upstream selects metadata only).
+fn case_document_value(
+    row: &sqlx::any::AnyRow,
+    with_key_body: bool,
+    with_latest_body: bool,
+) -> StoreResult<Value> {
+    let source_trust: Value = match opt_text(row, "doc_source_trust")? {
+        Some(raw) => serde_json::from_str(&raw).unwrap_or(Value::Null),
+        None => Value::Null,
+    };
+    let mut obj = serde_json::json!({
+        "id": text(row, "doc_id")?,
+        "companyId": text(row, "doc_company_id")?,
+        "title": opt_text(row, "doc_title")?,
+        "format": text(row, "doc_format")?,
+        "latestRevisionId": opt_text(row, "doc_latest_revision_id")?,
+        "latestRevisionNumber": int(row, "doc_latest_revision_number")?,
+        "createdByAgentId": opt_text(row, "doc_created_by_agent_id")?,
+        "createdByUserId": opt_text(row, "doc_created_by_user_id")?,
+        "updatedByAgentId": opt_text(row, "doc_updated_by_agent_id")?,
+        "updatedByUserId": opt_text(row, "doc_updated_by_user_id")?,
+        "lockedAt": opt_text(row, "doc_locked_at")?,
+        "lockedByAgentId": opt_text(row, "doc_locked_by_agent_id")?,
+        "lockedByUserId": opt_text(row, "doc_locked_by_user_id")?,
+        "sourceTrust": source_trust,
+        "createdAt": text(row, "doc_created_at")?,
+        "updatedAt": text(row, "doc_updated_at")?,
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    if with_latest_body {
+        let latest = text(row, "doc_latest_body")?;
+        obj.insert("latestBody".to_owned(), Value::String(latest.clone()));
+        if with_key_body {
+            obj.insert("body".to_owned(), Value::String(latest));
+        }
+    }
+    if with_key_body {
+        obj.insert("key".to_owned(), Value::String(text(row, "link_key")?));
+    }
+    Ok(Value::Object(obj))
+}
+
+const CASE_DOCUMENT_SELECT: &str = "SELECT d.id AS doc_id, d.company_id AS doc_company_id, \
+     d.title AS doc_title, d.format AS doc_format, d.latest_body AS doc_latest_body, \
+     d.latest_revision_id AS doc_latest_revision_id, \
+     d.latest_revision_number AS doc_latest_revision_number, \
+     d.created_by_agent_id AS doc_created_by_agent_id, \
+     d.created_by_user_id AS doc_created_by_user_id, \
+     d.updated_by_agent_id AS doc_updated_by_agent_id, \
+     d.updated_by_user_id AS doc_updated_by_user_id, \
+     d.locked_at AS doc_locked_at, d.locked_by_agent_id AS doc_locked_by_agent_id, \
+     d.locked_by_user_id AS doc_locked_by_user_id, d.source_trust AS doc_source_trust, \
+     d.created_at AS doc_created_at, d.updated_at AS doc_updated_at, cd.key AS link_key \
+     FROM case_documents cd JOIN documents d ON d.id = cd.document_id \
+     WHERE cd.company_id = ? AND d.company_id = cd.company_id";
+
+fn case_revision_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "documentId": text(row, "document_id")?,
+        "revisionNumber": int(row, "revision_number")?,
+        "title": opt_text(row, "title")?,
+        "format": text(row, "format")?,
+        "body": text(row, "body")?,
+        "changeSummary": opt_text(row, "change_summary")?,
+        "createdByAgentId": opt_text(row, "created_by_agent_id")?,
+        "createdByUserId": opt_text(row, "created_by_user_id")?,
+        "createdByRunId": opt_text(row, "created_by_run_id")?,
+        "createdAt": text(row, "created_at")?,
+    }))
+}
+
+fn decision_execution_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "decisionId": text(row, "decision_id")?,
+        "effectIndex": int(row, "effect_index")?,
+        "effectType": text(row, "effect_type")?,
+        "targetIssueId": text(row, "target_issue_id")?,
+        "status": text(row, "status")?,
+        "result": opt_json(row, "result_json")?,
+        "error": opt_text(row, "error")?,
+        "activityLogId": opt_text(row, "activity_log_id")?,
+        "executedAt": opt_text(row, "executed_at")?,
+    }))
+}
+
 fn secret_binding_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     Ok(serde_json::json!({
         "id": text(row, "id")?,
@@ -6636,6 +7125,22 @@ impl Store {
         project_id: Uuid,
         policy: &Value,
     ) -> StoreResult<Value> {
+        // Phase 11 S1.6: explicit null clears the policy.
+        if policy.is_null() {
+            let result = sqlx::query(
+                "UPDATE projects SET execution_workspace_policy = NULL, updated_at = ? \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(fmt_time(now()))
+            .bind(project_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&self.pool)
+            .await?;
+            if result.rows_affected() == 0 {
+                return Err(StoreError::NotFound(format!("project {project_id}")));
+            }
+            return Ok(Value::Null);
+        }
         if !policy.is_object() {
             return Err(p10_invalid("executionPolicy", "must be a JSON object"));
         }
@@ -6662,6 +7167,22 @@ impl Store {
         issue_id: Uuid,
         policy: &Value,
     ) -> StoreResult<Value> {
+        // Phase 11 S1.6: explicit null clears the policy.
+        if policy.is_null() {
+            let result = sqlx::query(
+                "UPDATE issues SET execution_policy = NULL, updated_at = ? \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(fmt_time(now()))
+            .bind(issue_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&self.pool)
+            .await?;
+            if result.rows_affected() == 0 {
+                return Err(StoreError::NotFound(format!("issue {issue_id}")));
+            }
+            return Ok(Value::Null);
+        }
         if !policy.is_object() {
             return Err(p10_invalid("executionPolicy", "must be a JSON object"));
         }
@@ -6684,17 +7205,34 @@ impl Store {
 
     pub async fn stamp_run_execution_policy(
         &self,
+        company_id: Uuid,
+        agent_id: Uuid,
         run_id: Uuid,
         policy: &Value,
     ) -> StoreResult<()> {
         if !policy.is_object() {
             return Err(p10_invalid("executionPolicy", "must be a JSON object"));
         }
-        let row = sqlx::query("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
-            .bind(run_id.to_string())
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {run_id}")))?;
+        // Phase 11 S1.6: single tx, scoped to the running run of
+        // this company+agent. Missing run -> NotFound; any scope
+        // or status mismatch -> Conflict (inactive execution).
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT company_id, agent_id, status, context_snapshot \
+             FROM heartbeat_runs WHERE id = ?",
+        )
+        .bind(run_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {run_id}")))?;
+        let inactive =
+            || StoreError::Conflict("Cannot retain policy for an inactive execution".to_owned());
+        if text(&row, "company_id")? != company_id.to_string()
+            || text(&row, "agent_id")? != agent_id.to_string()
+            || text(&row, "status")? != "running"
+        {
+            return Err(inactive());
+        }
         let mut snapshot = match opt_text(&row, "context_snapshot")? {
             Some(raw) => {
                 serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| serde_json::json!({}))
@@ -6706,12 +7244,21 @@ impl Store {
         }
         snapshot["executionPolicy"] = policy.clone();
         let encoded = p10_encode(&snapshot)?;
-        sqlx::query("UPDATE heartbeat_runs SET context_snapshot = ?, updated_at = ? WHERE id = ?")
-            .bind(&encoded)
-            .bind(fmt_time(now()))
-            .bind(run_id.to_string())
-            .execute(&self.pool)
-            .await?;
+        let result = sqlx::query(
+            "UPDATE heartbeat_runs SET context_snapshot = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ? AND agent_id = ? AND status = 'running'",
+        )
+        .bind(&encoded)
+        .bind(fmt_time(now()))
+        .bind(run_id.to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(inactive());
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -7758,6 +8305,33 @@ impl Store {
         rows.iter().map(decision_from).collect()
     }
 
+    /// Claim metadata merge (Phase 11 S3.3): strips the Phase 10
+    /// deferred markers and merges `continuationPending=true`
+    /// when the decision policy wakes the origin agent.
+    async fn decision_claim_metadata(
+        &self,
+        id: Uuid,
+        base: &Value,
+        extras: &[(&str, Value)],
+    ) -> StoreResult<Value> {
+        let policy = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT continuation_policy FROM decisions WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        let mut merged = p10_merge_meta(base, extras);
+        if let Some(obj) = merged.as_object_mut() {
+            obj.remove("effectsDeferred");
+            obj.remove("continuationDeferred");
+            if policy.as_deref() == Some("wake_origin_agent") {
+                obj.insert("continuationPending".to_owned(), Value::Bool(true));
+            }
+        }
+        Ok(merged)
+    }
+
     async fn decision_claim_conflict(&self, id: Uuid) -> StoreResult<StoreError> {
         match self.get_decision(id).await {
             Ok(_) => Ok(StoreError::Conflict("decision_already_resolved".to_owned())),
@@ -7788,10 +8362,11 @@ impl Store {
                 dismiss_reason.map_or(Value::Null, |r| Value::String(r.to_owned())),
             ));
         }
-        let merged = p10_merge_meta(metadata, &extras);
+        let merged = self.decision_claim_metadata(id, metadata, &extras).await?;
         let stamp = fmt_time(now());
         let result = sqlx::query(
-            "UPDATE decisions SET status = 'decided', chosen_option_id = ?, \
+            "UPDATE decisions SET status = 'decided', execution_status = 'running', \
+             chosen_option_id = ?, \
              input_values_json = ?, decided_by_user_id = ?, decided_at = ?, \
              metadata_json = ?, updated_at = ? WHERE id = ? AND status = 'open'",
         )
@@ -7805,8 +8380,6 @@ impl Store {
         .execute(&self.pool)
         .await?;
         if result.rows_affected() == 0 {
-            // execution_status intentionally stays NULL (bounded:
-            // effects deferred loud, contract S2 honesty verdict).
             return Err(self.decision_claim_conflict(id).await?);
         }
         self.get_decision(id).await
@@ -7819,19 +8392,23 @@ impl Store {
         dismiss_reason: Option<&str>,
         metadata: &Value,
     ) -> StoreResult<Value> {
-        let merged = p10_merge_meta(
-            metadata,
-            &[
-                ("dismissed", Value::Bool(true)),
-                (
-                    "dismissReason",
-                    dismiss_reason.map_or(Value::Null, |r| Value::String(r.to_owned())),
-                ),
-            ],
-        );
+        let merged = self
+            .decision_claim_metadata(
+                id,
+                metadata,
+                &[
+                    ("dismissed", Value::Bool(true)),
+                    (
+                        "dismissReason",
+                        dismiss_reason.map_or(Value::Null, |r| Value::String(r.to_owned())),
+                    ),
+                ],
+            )
+            .await?;
         let stamp = fmt_time(now());
         let result = sqlx::query(
-            "UPDATE decisions SET status = 'decided', chosen_option_id = 'dismissed', \
+            "UPDATE decisions SET status = 'decided', execution_status = 'succeeded', \
+             chosen_option_id = 'dismissed', \
              decided_by_user_id = ?, decided_at = ?, metadata_json = ?, updated_at = ? \
              WHERE id = ? AND status = 'open'",
         )
@@ -7861,7 +8438,7 @@ impl Store {
             }
             _ => Vec::new(),
         };
-        let merged = p10_merge_meta(metadata, &extras);
+        let merged = self.decision_claim_metadata(id, metadata, &extras).await?;
         let stamp = fmt_time(now());
         let result = match decided_by_user_id {
             Some(user_id) => {
@@ -7908,17 +8485,669 @@ impl Store {
         metadata: &Value,
     ) -> StoreResult<bool> {
         let due = fmt_time(parse_time("now", now_rfc3339)?);
+        let merged = self.decision_claim_metadata(id, metadata, &[]).await?;
         let stamp = fmt_time(now());
         let result = sqlx::query(
             "UPDATE decisions SET status = 'expired', metadata_json = ?, updated_at = ? \
              WHERE id = ? AND status = 'open' AND expires_at <= ?",
         )
-        .bind(p10_encode(metadata)?)
+        .bind(p10_encode(&merged)?)
         .bind(&stamp)
         .bind(id.to_string())
         .bind(&due)
         .execute(&self.pool)
         .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // -- decision effect executions (Phase 11 S3, migration 0033) ----
+    // Lane P implemented these pinned ops because the L-DB lane had
+    // not landed them when the lane ran (ownership deviation;
+    // coordinator to re-own at integration, same pattern as Lane C).
+
+    fn decision_norm_ts(raw: &str) -> String {
+        // Phase 11 S3.1 strict-compare normalization: snapshot
+        // timestamps are seconds-form while stored form is
+        // millisecond-form, so both sides truncate to seconds
+        // before comparing (raw or ms-exact compares false-skip).
+        parse_time("ts", raw)
+            .map(|value| {
+                value
+                    .to_offset(time::UtcOffset::UTC)
+                    .format(&time::macros::format_description!(
+                        "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+                    ))
+                    .expect("OffsetDateTime formats canonically")
+            })
+            .unwrap_or_else(|_| raw.to_owned())
+    }
+
+    /// Claim-or-return-terminal for one effect index inside `conn`:
+    /// `Ok(exec_id)` = claimed (new or crashed-claimed), `Err(row)` =
+    /// terminal row already recorded (replay, no re-execution).
+    async fn decision_execution_claim(
+        conn: &mut sqlx::AnyConnection,
+        decision_id: Uuid,
+        effect_index: i64,
+        effect_type: &str,
+        target_issue_id: Uuid,
+    ) -> StoreResult<Result<String, Value>> {
+        let existing = sqlx::query(
+            "SELECT * FROM decision_effect_executions \
+             WHERE decision_id = ? AND effect_index = ?",
+        )
+        .bind(decision_id.to_string())
+        .bind(effect_index)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(row) = existing {
+            if text(&row, "status")? != "claimed" {
+                return Ok(Err(decision_execution_from(&row)?));
+            }
+            return Ok(Ok(text(&row, "id")?));
+        }
+        let id = new_id();
+        let inserted = sqlx::query(
+            "INSERT INTO decision_effect_executions \
+             (id, decision_id, effect_index, effect_type, target_issue_id, status) \
+             VALUES (?, ?, ?, ?, ?, 'claimed')",
+        )
+        .bind(id.to_string())
+        .bind(decision_id.to_string())
+        .bind(effect_index)
+        .bind(effect_type)
+        .bind(target_issue_id.to_string())
+        .execute(&mut *conn)
+        .await;
+        match inserted {
+            Ok(_) => Ok(Ok(id.to_string())),
+            Err(e) => {
+                let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
+                if !unique {
+                    return Err(StoreError::Database(e));
+                }
+                let row = sqlx::query(
+                    "SELECT * FROM decision_effect_executions \
+                     WHERE decision_id = ? AND effect_index = ?",
+                )
+                .bind(decision_id.to_string())
+                .bind(effect_index)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| StoreError::Database(e))?;
+                if text(&row, "status")? != "claimed" {
+                    return Ok(Err(decision_execution_from(&row)?));
+                }
+                Ok(Ok(text(&row, "id")?))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn decision_effect_finish(
+        conn: &mut sqlx::AnyConnection,
+        exec_id: &str,
+        status: &str,
+        error: Option<&str>,
+        result: &Value,
+        company_id: Uuid,
+        decision_id: Uuid,
+        origin_agent_id: Uuid,
+        origin_issue_id: Uuid,
+        chosen_option_id: Option<&str>,
+        origin_run_id: Uuid,
+        effect_type: &str,
+        target_issue_id: Uuid,
+        activity_details: &Value,
+        stamp: &str,
+    ) -> StoreResult<Value> {
+        let mut details = activity_details.as_object().cloned().unwrap_or_default();
+        details.insert(
+            "effectType".to_owned(),
+            Value::String(effect_type.to_owned()),
+        );
+        details.insert(
+            "targetIssueId".to_owned(),
+            Value::String(target_issue_id.to_string()),
+        );
+        details.insert(
+            "originIssueId".to_owned(),
+            Value::String(origin_issue_id.to_string()),
+        );
+        details.insert(
+            "originAgentId".to_owned(),
+            Value::String(origin_agent_id.to_string()),
+        );
+        details.insert(
+            "chosenOptionId".to_owned(),
+            chosen_option_id.map_or(Value::Null, |v| Value::String(v.to_owned())),
+        );
+        details.insert("executionId".to_owned(), Value::String(exec_id.to_owned()));
+        let activity_id = new_id();
+        sqlx::query(
+            "INSERT INTO activity_log (id, company_id, actor_type, actor_id, action, \
+             entity_type, entity_id, agent_id, run_id, details, created_at) \
+             VALUES (?, ?, 'system', 'decision-executor', ?, 'decision', ?, ?, ?, ?, ?)",
+        )
+        .bind(activity_id.to_string())
+        .bind(company_id.to_string())
+        .bind(format!("decision.effect_{status}"))
+        .bind(decision_id.to_string())
+        .bind(origin_agent_id.to_string())
+        .bind(origin_run_id.to_string())
+        .bind(paperclip_domain::redaction::redact_value(&Value::Object(details)).to_string())
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE decision_effect_executions SET status = ?, result_json = ?, error = ?, \
+             activity_log_id = ?, executed_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(p10_encode(result)?)
+        .bind(error)
+        .bind(activity_id.to_string())
+        .bind(stamp)
+        .bind(exec_id)
+        .execute(&mut *conn)
+        .await?;
+        let row = sqlx::query("SELECT * FROM decision_effect_executions WHERE id = ?")
+            .bind(exec_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        decision_execution_from(&row)
+    }
+
+    async fn decision_effect_issue(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Option<sqlx::any::AnyRow>> {
+        let row = sqlx::query(
+            "SELECT id, company_id, status, updated_at FROM issues \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(row)
+    }
+
+    async fn decision_effect_insert_comment(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        issue_id: Uuid,
+        decided_by_user_id: &str,
+        origin_run_id: Uuid,
+        client_request_id: &str,
+        body: &str,
+        stamp: &str,
+    ) -> StoreResult<String> {
+        let id = new_id();
+        let inserted = sqlx::query(
+            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, \
+             author_user_id, created_by_run_id, client_request_id, body, created_at, updated_at) \
+             VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(decided_by_user_id)
+        .bind(origin_run_id.to_string())
+        .bind(client_request_id)
+        .bind(body)
+        .bind(stamp)
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await;
+        match inserted {
+            Ok(_) => Ok(id.to_string()),
+            Err(e) => {
+                let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
+                if !unique {
+                    return Err(StoreError::Database(e));
+                }
+                let existing = sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT id FROM issue_comments WHERE issue_id = ? \
+                     AND author_user_id = ? AND client_request_id = ?",
+                )
+                .bind(issue_id.to_string())
+                .bind(decided_by_user_id)
+                .bind(client_request_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten()
+                .ok_or_else(|| StoreError::Database(e))?;
+                Ok(existing)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_decision_comment_effect(
+        &self,
+        decision_id: Uuid,
+        effect_index: i64,
+        company_id: Uuid,
+        issue_id: Uuid,
+        body: &str,
+        decided_by_user_id: &str,
+        origin_run_id: Uuid,
+        client_request_id: &str,
+        expected_updated_at: Option<&str>,
+        activity_details: &Value,
+    ) -> StoreResult<Value> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let decision = sqlx::query(
+            "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
+             FROM decisions WHERE id = ? AND company_id = ?",
+        )
+        .bind(decision_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("decision {decision_id}")))?;
+        let origin_agent = parse_uuid("origin_agent_id", &text(&decision, "origin_agent_id")?)?;
+        let origin_issue = parse_uuid("origin_issue_id", &text(&decision, "origin_issue_id")?)?;
+        let chosen = opt_text(&decision, "chosen_option_id")?;
+        let stamp = fmt_time(now());
+        let exec_id = match Self::decision_execution_claim(
+            conn,
+            decision_id,
+            effect_index,
+            "comment_on_issue",
+            issue_id,
+        )
+        .await?
+        {
+            Ok(id) => id,
+            Err(terminal) => return Ok(terminal),
+        };
+        let Some(issue) = Self::decision_effect_issue(conn, company_id, issue_id).await? else {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "failed",
+                Some("invalid_effect_reference"),
+                &serde_json::json!({ "reason": "invalid_effect_reference" }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "comment_on_issue",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        };
+        if let Some(expected) = expected_updated_at
+            && Self::decision_norm_ts(expected)
+                != Self::decision_norm_ts(&text(&issue, "updated_at")?)
+        {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "skipped",
+                Some("target_changed"),
+                &serde_json::json!({ "reason": "target_changed" }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "comment_on_issue",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
+        let comment_id = Self::decision_effect_insert_comment(
+            conn,
+            company_id,
+            issue_id,
+            decided_by_user_id,
+            origin_run_id,
+            client_request_id,
+            body,
+            &stamp,
+        )
+        .await?;
+        let row = Self::decision_effect_finish(
+            conn,
+            &exec_id,
+            "executed",
+            None,
+            &serde_json::json!({ "commentId": comment_id }),
+            company_id,
+            decision_id,
+            origin_agent,
+            origin_issue,
+            chosen.as_deref(),
+            origin_run_id,
+            "comment_on_issue",
+            issue_id,
+            activity_details,
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_decision_status_effect(
+        &self,
+        decision_id: Uuid,
+        effect_index: i64,
+        company_id: Uuid,
+        issue_id: Uuid,
+        status: &str,
+        comment: Option<&str>,
+        decided_by_user_id: &str,
+        origin_run_id: Uuid,
+        client_request_id: &str,
+        expected_updated_at: Option<&str>,
+        activity_details: &Value,
+    ) -> StoreResult<Value> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let decision = sqlx::query(
+            "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
+             FROM decisions WHERE id = ? AND company_id = ?",
+        )
+        .bind(decision_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("decision {decision_id}")))?;
+        let origin_agent = parse_uuid("origin_agent_id", &text(&decision, "origin_agent_id")?)?;
+        let origin_issue = parse_uuid("origin_issue_id", &text(&decision, "origin_issue_id")?)?;
+        let chosen = opt_text(&decision, "chosen_option_id")?;
+        let stamp = fmt_time(now());
+        let exec_id = match Self::decision_execution_claim(
+            conn,
+            decision_id,
+            effect_index,
+            "update_issue_status",
+            issue_id,
+        )
+        .await?
+        {
+            Ok(id) => id,
+            Err(terminal) => return Ok(terminal),
+        };
+        let Some(issue) = Self::decision_effect_issue(conn, company_id, issue_id).await? else {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "failed",
+                Some("invalid_effect_reference"),
+                &serde_json::json!({ "reason": "invalid_effect_reference" }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "update_issue_status",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        };
+        if let Some(expected) = expected_updated_at
+            && Self::decision_norm_ts(expected)
+                != Self::decision_norm_ts(&text(&issue, "updated_at")?)
+        {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "skipped",
+                Some("target_changed"),
+                &serde_json::json!({ "reason": "target_changed" }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "update_issue_status",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
+        // Replicates set_issue_status stamp semantics in-tx.
+        if !matches!(
+            status,
+            "backlog" | "todo" | "in_progress" | "in_review" | "done" | "blocked" | "cancelled"
+        ) {
+            return Err(p10_invalid("status", "unsupported issue status"));
+        }
+        let completed_at = if status == "done" {
+            Some(stamp.as_str())
+        } else {
+            None
+        };
+        let cancelled_at = if status == "cancelled" {
+            Some(stamp.as_str())
+        } else {
+            None
+        };
+        sqlx::query(
+            "UPDATE issues SET status = ?, completed_at = ?, cancelled_at = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(status)
+        .bind(completed_at)
+        .bind(cancelled_at)
+        .bind(&stamp)
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        if let Some(text) = comment {
+            Self::decision_effect_insert_comment(
+                conn,
+                company_id,
+                issue_id,
+                decided_by_user_id,
+                origin_run_id,
+                client_request_id,
+                text,
+                &stamp,
+            )
+            .await?;
+        }
+        let row = Self::decision_effect_finish(
+            conn,
+            &exec_id,
+            "executed",
+            None,
+            &serde_json::json!({ "issueId": issue_id.to_string(), "status": status }),
+            company_id,
+            decision_id,
+            origin_agent,
+            origin_issue,
+            chosen.as_deref(),
+            origin_run_id,
+            "update_issue_status",
+            issue_id,
+            activity_details,
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn record_deferred_decision_effect(
+        &self,
+        decision_id: Uuid,
+        effect_index: i64,
+        effect_type: &str,
+        target_issue_id: Uuid,
+        activity_details: &Value,
+    ) -> StoreResult<Value> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let decision = sqlx::query(
+            "SELECT company_id, origin_agent_id, origin_issue_id, origin_run_id, \
+             chosen_option_id FROM decisions WHERE id = ?",
+        )
+        .bind(decision_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("decision {decision_id}")))?;
+        let company_id = parse_uuid("company_id", &text(&decision, "company_id")?)?;
+        let origin_agent = parse_uuid("origin_agent_id", &text(&decision, "origin_agent_id")?)?;
+        let origin_issue = parse_uuid("origin_issue_id", &text(&decision, "origin_issue_id")?)?;
+        let origin_run = parse_uuid("origin_run_id", &text(&decision, "origin_run_id")?)?;
+        let chosen = opt_text(&decision, "chosen_option_id")?;
+        let stamp = fmt_time(now());
+        let exec_id = match Self::decision_execution_claim(
+            conn,
+            decision_id,
+            effect_index,
+            effect_type,
+            target_issue_id,
+        )
+        .await?
+        {
+            Ok(id) => id,
+            Err(terminal) => return Ok(terminal),
+        };
+        let row = Self::decision_effect_finish(
+            conn,
+            &exec_id,
+            "failed",
+            Some("deferred_effect_type"),
+            &serde_json::json!({
+                "reason": "deferred_effect_type",
+                "effectType": effect_type,
+            }),
+            company_id,
+            decision_id,
+            origin_agent,
+            origin_issue,
+            chosen.as_deref(),
+            origin_run,
+            effect_type,
+            target_issue_id,
+            activity_details,
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn list_decision_effect_executions(
+        &self,
+        decision_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM decision_effect_executions WHERE decision_id = ? \
+             ORDER BY effect_index ASC",
+        )
+        .bind(decision_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(decision_execution_from).collect()
+    }
+
+    pub async fn settle_decision_execution(
+        &self,
+        decision_id: Uuid,
+        execution_status: &str,
+        metadata: &Value,
+    ) -> StoreResult<Value> {
+        if !matches!(execution_status, "succeeded" | "partial" | "failed") {
+            return Err(p10_invalid(
+                "executionStatus",
+                "must be succeeded, partial, or failed",
+            ));
+        }
+        // CAS `running -> settled`; provided metadata merges into
+        // the stored document (claim extras such as
+        // `continuationPending` survive a settle that carries
+        // only its own keys). Missing decision -> NotFound;
+        // not-running -> Conflict.
+        let current = self.get_decision(decision_id).await?;
+        let mut base = current
+            .get("metadata")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(extra) = metadata.as_object() {
+            for (key, value) in extra {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+        let merged = Value::Object(base);
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE decisions SET execution_status = ?, metadata_json = ?, updated_at = ? \
+             WHERE id = ? AND execution_status = 'running'",
+        )
+        .bind(execution_status)
+        .bind(p10_encode(&merged)?)
+        .bind(&stamp)
+        .bind(decision_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Conflict(
+                "decision execution is not running".to_owned(),
+            ));
+        }
+        self.get_decision(decision_id).await
+    }
+
+    pub async fn mark_decision_continuation_delivered(
+        &self,
+        decision_id: Uuid,
+        delivered_at_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let current = self.get_decision(decision_id).await?;
+        let mut metadata = current
+            .get("metadata")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if metadata.get("continuationPending") != Some(&Value::Bool(true)) {
+            return Ok(false);
+        }
+        metadata.insert("continuationPending".to_owned(), Value::Bool(false));
+        metadata.insert(
+            "continuationDeliveredAt".to_owned(),
+            Value::String(fmt_time(parse_time("delivered_at", delivered_at_rfc3339)?)),
+        );
+        let stamp = fmt_time(now());
+        let result =
+            sqlx::query("UPDATE decisions SET metadata_json = ?, updated_at = ? WHERE id = ?")
+                .bind(p10_encode(&Value::Object(metadata))?)
+                .bind(&stamp)
+                .bind(decision_id.to_string())
+                .execute(&self.pool)
+                .await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -8308,14 +9537,17 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> StoreResult<Vec<Value>> {
-        for unsupported in ["label", "labels", "labelIds", "includeAncestors", "groupBy"] {
+        for unsupported in ["includeAncestors", "groupBy"] {
             if filters.get(unsupported).is_some_and(|v| !v.is_null()) {
                 return Err(p10_invalid(
                     unsupported,
-                    "case filter is deferred loud (no labels substrate)",
+                    "case filter is deferred loud (no substrate)",
                 ));
             }
         }
+        // Label filter (Phase 11 S2.2): `labelId ?? label` keyed
+        // via case_labels; unknown label id yields an empty list.
+        let label_id = p10_uuid(filters, "labelId")?.or(p10_uuid(filters, "label")?);
         let case_type = p10_str(filters, "caseType")?
             .or(p10_str(filters, "type")?)
             .map(str::to_owned);
@@ -8353,6 +9585,8 @@ impl Store {
              AND (? IS NULL OR lower(title) LIKE ? ESCAPE '\\' \
                   OR lower(COALESCE(summary, '')) LIKE ? ESCAPE '\\' \
                   OR lower(identifier) LIKE ? ESCAPE '\\') \
+             AND (? IS NULL OR EXISTS (SELECT 1 FROM case_labels cl \
+                  WHERE cl.company_id = ? AND cl.case_id = cases.id AND cl.label_id = ?)) \
              {order} LIMIT ? OFFSET ?"
         );
         // `order` is an internal match literal above (sort key
@@ -8372,6 +9606,9 @@ impl Store {
             .bind(&pattern)
             .bind(&pattern)
             .bind(&pattern)
+            .bind(label_id.map(|u| u.to_string()))
+            .bind(company_id.to_string())
+            .bind(label_id.map(|u| u.to_string()))
             .bind(limit)
             .bind(offset)
             .fetch_all(&self.pool)
@@ -8480,6 +9717,38 @@ impl Store {
         } else {
             opt_uuid(&row, "parent_case_id")?
         };
+        // Label set (Phase 11 S2.2): `labelIds` wins over
+        // `labels`; entries must be UUID strings (handler also
+        // validates). Belong-check + swap run inside the patch tx.
+        let desired_labels: Option<Vec<Uuid>> = if has("labelIds") || has("labels") {
+            let raw = if has("labelIds") {
+                set.get("labelIds")
+            } else {
+                set.get("labels")
+            };
+            match raw {
+                Some(Value::Array(items)) => {
+                    let mut ids: Vec<Uuid> = Vec::new();
+                    for item in items {
+                        let parsed = item
+                            .as_str()
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                            .ok_or_else(|| {
+                                p10_invalid("labelIds", "each label id must be a UUID string")
+                            })?;
+                        if !ids.contains(&parsed) {
+                            ids.push(parsed);
+                        }
+                    }
+                    Some(ids)
+                }
+                _ => {
+                    return Err(p10_invalid("labelIds", "must be an array of UUID strings"));
+                }
+            }
+        } else {
+            None
+        };
         let stamp = fmt_time(now());
         let completed_at = if has("status") {
             Self::case_completed_at(&status, opt_text(&row, "completed_at")?, &stamp)
@@ -8487,6 +9756,23 @@ impl Store {
             opt_text(&row, "completed_at")?
         };
         let mut tx = self.pool.begin().await?;
+        if let Some(desired) = &desired_labels {
+            for label_id in desired {
+                let exists = sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM labels WHERE id = ? AND company_id = ?",
+                )
+                .bind(label_id.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+                if exists.is_none() {
+                    return Err(p10_invalid(
+                        "labels",
+                        "One or more labels do not belong to company",
+                    ));
+                }
+            }
+        }
         sqlx::query(
             "UPDATE cases SET project_id = ?, title = ?, summary = ?, status = ?, \
              fields_json = ?, parent_case_id = ?, completed_at = ?, updated_at = ? \
@@ -8511,6 +9797,84 @@ impl Store {
         let actor_type = p10_str(set, "actorType")?.unwrap_or("system");
         let actor_agent_id = p10_uuid(set, "actorAgentId")?;
         let actor_user_id = p10_str(set, "actorUserId")?.map(str::to_owned);
+        // Label swap before the main event (upstream order):
+        // removals then additions, each with its own event.
+        if let Some(desired) = &desired_labels {
+            let current_rows = sqlx::query(
+                "SELECT label_id FROM case_labels WHERE company_id = ? AND case_id = ? \
+                 ORDER BY label_id ASC",
+            )
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut current_ids: Vec<Uuid> = Vec::new();
+            for crow in &current_rows {
+                if let Some(id) = opt_uuid(crow, "label_id")? {
+                    current_ids.push(id);
+                }
+            }
+            for removed in current_ids.iter().filter(|id| !desired.contains(id)) {
+                sqlx::query(
+                    "DELETE FROM case_labels WHERE company_id = ? AND case_id = ? AND label_id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(case_id.to_string())
+                .bind(removed.to_string())
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
+                     actor_user_id, actor_agent_id, run_id, payload_json, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'label_removed', ?, ?, ?, NULL, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(company_id.to_string())
+                .bind(case_id.to_string())
+                .bind(actor_type)
+                .bind(&actor_user_id)
+                .bind(actor_agent_id.map(|u| u.to_string()))
+                .bind(p10_encode(
+                    &serde_json::json!({ "labelId": removed.to_string() }),
+                )?)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+            }
+            for added in desired.iter().filter(|id| !current_ids.contains(id)) {
+                sqlx::query(
+                    "INSERT INTO case_labels (id, company_id, case_id, label_id, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (case_id, label_id) DO NOTHING",
+                )
+                .bind(new_id().to_string())
+                .bind(company_id.to_string())
+                .bind(case_id.to_string())
+                .bind(added.to_string())
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
+                     actor_user_id, actor_agent_id, run_id, payload_json, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'label_added', ?, ?, ?, NULL, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(company_id.to_string())
+                .bind(case_id.to_string())
+                .bind(actor_type)
+                .bind(&actor_user_id)
+                .bind(actor_agent_id.map(|u| u.to_string()))
+                .bind(p10_encode(
+                    &serde_json::json!({ "labelId": added.to_string() }),
+                )?)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         let (kind, payload): (&str, Value) = if has("status") && status != current_status {
             (
                 "status_changed",
@@ -8702,6 +10066,682 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(case_from).collect()
+    }
+
+    // -- case documents + labels (Phase 11 S2, migrations 0030/0031)--
+    // Lane P implemented these pinned ops because the L-DB lane had
+    // not landed them when the lane ran (ownership deviation;
+    // coordinator to re-own at integration, same pattern as Lane C).
+
+    async fn case_document_link_row(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        key: &str,
+    ) -> StoreResult<Option<sqlx::any::AnyRow>> {
+        let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    pub async fn get_case_document(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        key: &str,
+    ) -> StoreResult<Option<Value>> {
+        self.case_row_in_company(company_id, case_id).await?;
+        match self
+            .case_document_link_row(company_id, case_id, key)
+            .await?
+        {
+            Some(row) => Ok(Some(case_document_value(&row, true, true)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list_case_documents(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        include_bodies: bool,
+    ) -> StoreResult<Vec<Value>> {
+        self.case_row_in_company(company_id, case_id).await?;
+        let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? ORDER BY cd.key ASC");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "key": text(row, "link_key")?,
+                "document": case_document_value(row, false, include_bodies)?,
+            }));
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_case_document(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        key: &str,
+        title: Option<&str>,
+        format: &str,
+        body: &str,
+        change_summary: Option<&str>,
+        base_revision_id: Option<Uuid>,
+        actor_type: &str,
+        actor_user_id: Option<&str>,
+        actor_agent_id: Option<Uuid>,
+    ) -> StoreResult<Value> {
+        self.case_row_in_company(company_id, case_id).await?;
+        let mut tx = self.pool.begin().await?;
+        let stamp = fmt_time(now());
+        let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
+        let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+        // Locked checked before base-revision rules (upstream order).
+        if let Some(row) = &existing
+            && opt_text(row, "doc_locked_at")?.is_some()
+        {
+            return Err(StoreError::Conflict("Document is locked".to_owned()));
+        }
+        let (document_id, next_number, effective_title) = match &existing {
+            Some(row) => {
+                let latest_id = opt_text(row, "doc_latest_revision_id")?;
+                let latest_uuid = latest_id.as_deref().and_then(|s| Uuid::parse_str(s).ok());
+                match base_revision_id {
+                    None => {
+                        return Err(StoreError::Conflict(
+                            "Case document update requires baseRevisionId".to_owned(),
+                        ));
+                    }
+                    Some(base) if Some(base) != latest_uuid => {
+                        return Err(StoreError::Conflict(
+                            "Case document was updated by someone else".to_owned(),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                let eff_title = match title {
+                    Some(t) => t.to_owned(),
+                    None => opt_text(row, "doc_title")?.unwrap_or_else(|| key.to_owned()),
+                };
+                (
+                    parse_uuid("doc_id", &text(row, "doc_id")?)?,
+                    int(row, "doc_latest_revision_number")? + 1,
+                    eff_title,
+                )
+            }
+            None => {
+                if base_revision_id.is_some() {
+                    return Err(StoreError::Conflict(
+                        "Case document does not exist yet".to_owned(),
+                    ));
+                }
+                (
+                    new_id(),
+                    1,
+                    title.map(str::to_owned).unwrap_or_else(|| key.to_owned()),
+                )
+            }
+        };
+        let revision_id = new_id();
+        if existing.is_none() {
+            let inserted = sqlx::query(
+                "INSERT INTO documents (id, company_id, title, format, latest_body, \
+                 latest_revision_id, latest_revision_number, created_by_agent_id, \
+                 created_by_user_id, updated_by_agent_id, updated_by_user_id, \
+                 source_trust, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?) \
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(document_id.to_string())
+            .bind(company_id.to_string())
+            .bind(&effective_title)
+            .bind(format)
+            .bind(body)
+            .bind(revision_id.to_string())
+            .bind(next_number)
+            .bind(actor_agent_id.map(|u| u.to_string()))
+            .bind(actor_user_id)
+            .bind(actor_agent_id.map(|u| u.to_string()))
+            .bind(actor_user_id)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await;
+            match inserted {
+                Ok(result) if result.rows_affected() == 1 => {}
+                Ok(_) => {
+                    return Err(StoreError::Conflict(
+                        "Case document was created concurrently".to_owned(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(constraint_conflict(
+                        e,
+                        "Case document was created concurrently".to_owned(),
+                    ));
+                }
+            }
+            // Unique arbiter: a concurrent create of the same key
+            // collides here and surfaces as Conflict (409).
+            let link_inserted = sqlx::query(
+                "INSERT INTO case_documents (id, company_id, case_id, document_id, key, \
+                 created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(document_id.to_string())
+            .bind(key)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await;
+            if let Err(e) = link_inserted {
+                return Err(constraint_conflict(
+                    e,
+                    "Case document was created concurrently".to_owned(),
+                ));
+            }
+        } else {
+            let expected_latest = match &existing {
+                Some(row) => opt_text(row, "doc_latest_revision_id")?,
+                None => None,
+            };
+            let updated = sqlx::query(
+                "UPDATE documents SET title = ?, format = ?, latest_body = ?, \
+                 latest_revision_id = ?, latest_revision_number = ?, \
+                 updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
+                 WHERE id = ? AND company_id = ? \
+                 AND ((? IS NULL AND latest_revision_id IS NULL) \
+                      OR latest_revision_id = ?)",
+            )
+            .bind(&effective_title)
+            .bind(format)
+            .bind(body)
+            .bind(revision_id.to_string())
+            .bind(next_number)
+            .bind(actor_agent_id.map(|u| u.to_string()))
+            .bind(actor_user_id)
+            .bind(&stamp)
+            .bind(document_id.to_string())
+            .bind(company_id.to_string())
+            .bind(&expected_latest)
+            .bind(&expected_latest)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Err(StoreError::Conflict(
+                    "Case document was updated by someone else".to_owned(),
+                ));
+            }
+            sqlx::query(
+                "UPDATE case_documents SET updated_at = ? \
+                 WHERE company_id = ? AND case_id = ? AND key = ?",
+            )
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO document_revisions (id, company_id, document_id, revision_number, \
+             title, format, body, change_summary, created_by_agent_id, created_by_user_id, \
+             created_by_run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        )
+        .bind(revision_id.to_string())
+        .bind(company_id.to_string())
+        .bind(document_id.to_string())
+        .bind(next_number)
+        .bind(&effective_title)
+        .bind(format)
+        .bind(body)
+        .bind(change_summary)
+        .bind(actor_agent_id.map(|u| u.to_string()))
+        .bind(actor_user_id)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
+             actor_user_id, actor_agent_id, run_id, payload_json, created_at, updated_at) \
+             VALUES (?, ?, ?, 'document_revised', ?, ?, ?, NULL, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(case_id.to_string())
+        .bind(actor_type)
+        .bind(actor_user_id)
+        .bind(actor_agent_id.map(|u| u.to_string()))
+        .bind(p10_encode(&serde_json::json!({
+            "key": key,
+            "documentId": document_id.to_string(),
+            "revisionId": revision_id.to_string(),
+            "revisionNumber": next_number,
+        }))?)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let doc_row = self
+            .case_document_link_row(company_id, case_id, key)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Case document not found".to_owned()))?;
+        let document = case_document_value(&doc_row, false, true)?;
+        let rev_row = sqlx::query("SELECT * FROM document_revisions WHERE id = ?")
+            .bind(revision_id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(serde_json::json!({
+            "document": document,
+            "revision": case_revision_from(&rev_row)?,
+        }))
+    }
+
+    pub async fn set_case_document_lock(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        key: &str,
+        locked: bool,
+        actor_agent_id: Option<Uuid>,
+        actor_user_id: Option<&str>,
+    ) -> StoreResult<Value> {
+        self.case_row_in_company(company_id, case_id).await?;
+        let mut tx = self.pool.begin().await?;
+        let stamp = fmt_time(now());
+        let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
+        let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Case document not found".to_owned()))?;
+        let document_id = text(&existing, "doc_id")?;
+        let is_locked = opt_text(&existing, "doc_locked_at")?.is_some();
+        if is_locked != locked {
+            if locked {
+                sqlx::query(
+                    "UPDATE documents SET locked_at = ?, locked_by_agent_id = ?, \
+                     locked_by_user_id = ?, updated_at = ? \
+                     WHERE id = ? AND company_id = ? AND locked_at IS NULL",
+                )
+                .bind(&stamp)
+                .bind(actor_agent_id.map(|u| u.to_string()))
+                .bind(actor_user_id)
+                .bind(&stamp)
+                .bind(&document_id)
+                .bind(company_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE documents SET locked_at = NULL, locked_by_agent_id = NULL, \
+                     locked_by_user_id = NULL, updated_at = ? \
+                     WHERE id = ? AND company_id = ? AND locked_at IS NOT NULL",
+                )
+                .bind(&stamp)
+                .bind(&document_id)
+                .bind(company_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query(
+                "UPDATE case_documents SET updated_at = ? WHERE document_id = ? AND company_id = ?",
+            )
+            .bind(&stamp)
+            .bind(&document_id)
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        let row = self
+            .case_document_link_row(company_id, case_id, key)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Case document not found".to_owned()))?;
+        case_document_value(&row, true, true)
+    }
+
+    pub async fn list_case_document_revisions(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        key: &str,
+    ) -> StoreResult<Option<Value>> {
+        self.case_row_in_company(company_id, case_id).await?;
+        let Some(link) = self
+            .case_document_link_row(company_id, case_id, key)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let document_id = text(&link, "doc_id")?;
+        let rows = sqlx::query(
+            "SELECT * FROM document_revisions WHERE company_id = ? AND document_id = ? \
+             ORDER BY revision_number DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(&document_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut revisions = Vec::with_capacity(rows.len());
+        for row in &rows {
+            // Enrichment deferred honest nulls (Phase 11 S2.1):
+            // actorAgentName and issue resolve in a later slice.
+            revisions.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "companyId": text(row, "company_id")?,
+                "documentId": text(row, "document_id")?,
+                "revisionNumber": int(row, "revision_number")?,
+                "title": opt_text(row, "title")?,
+                "format": text(row, "format")?,
+                "body": text(row, "body")?,
+                "changeSummary": opt_text(row, "change_summary")?,
+                "createdAt": text(row, "created_at")?,
+                "createdByAgentId": opt_text(row, "created_by_agent_id")?,
+                "createdByUserId": opt_text(row, "created_by_user_id")?,
+                "createdByRunId": opt_text(row, "created_by_run_id")?,
+                "actorAgentName": Value::Null,
+                "issue": Value::Null,
+            }));
+        }
+        Ok(Some(serde_json::json!({
+            "key": key,
+            "document": {
+                "id": document_id,
+                "title": opt_text(&link, "doc_title")?,
+                "format": text(&link, "doc_format")?,
+                "latestRevisionId": opt_text(&link, "doc_latest_revision_id")?,
+                "latestRevisionNumber": int(&link, "doc_latest_revision_number")?,
+            },
+            "revisions": revisions,
+        })))
+    }
+
+    pub async fn restore_case_document(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        key: &str,
+        revision_id: Uuid,
+        actor_type: &str,
+        actor_user_id: Option<&str>,
+        actor_agent_id: Option<Uuid>,
+    ) -> StoreResult<Value> {
+        self.case_row_in_company(company_id, case_id).await?;
+        let mut tx = self.pool.begin().await?;
+        let stamp = fmt_time(now());
+        let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
+        let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Case document not found".to_owned()))?;
+        if opt_text(&existing, "doc_locked_at")?.is_some() {
+            return Err(StoreError::Conflict("Document is locked".to_owned()));
+        }
+        let document_id = text(&existing, "doc_id")?;
+        let source = sqlx::query(
+            "SELECT * FROM document_revisions WHERE id = ? AND document_id = ? AND company_id = ?",
+        )
+        .bind(revision_id.to_string())
+        .bind(&document_id)
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("Case document revision not found".to_owned()))?;
+        if opt_text(&existing, "doc_latest_revision_id")?.as_deref()
+            == Some(revision_id.to_string().as_str())
+        {
+            return Err(StoreError::Conflict(
+                "Selected revision is already the latest revision".to_owned(),
+            ));
+        }
+        let source_number = int(&source, "revision_number")?;
+        let source_title = opt_text(&source, "title")?;
+        let source_format = text(&source, "format")?;
+        let source_body = text(&source, "body")?;
+        let next_number = int(&existing, "doc_latest_revision_number")? + 1;
+        let expected_latest = opt_text(&existing, "doc_latest_revision_id")?;
+        let new_revision_id = new_id();
+        sqlx::query(
+            "INSERT INTO document_revisions (id, company_id, document_id, revision_number, \
+             title, format, body, change_summary, created_by_agent_id, created_by_user_id, \
+             created_by_run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        )
+        .bind(new_revision_id.to_string())
+        .bind(company_id.to_string())
+        .bind(&document_id)
+        .bind(next_number)
+        .bind(&source_title)
+        .bind(&source_format)
+        .bind(&source_body)
+        .bind(format!("Restored from revision {source_number}"))
+        .bind(actor_agent_id.map(|u| u.to_string()))
+        .bind(actor_user_id)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let updated = sqlx::query(
+            "UPDATE documents SET title = ?, format = ?, latest_body = ?, \
+             latest_revision_id = ?, latest_revision_number = ?, \
+             updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ? \
+             AND ((? IS NULL AND latest_revision_id IS NULL) \
+                  OR latest_revision_id = ?)",
+        )
+        .bind(&source_title)
+        .bind(&source_format)
+        .bind(&source_body)
+        .bind(new_revision_id.to_string())
+        .bind(next_number)
+        .bind(actor_agent_id.map(|u| u.to_string()))
+        .bind(actor_user_id)
+        .bind(&stamp)
+        .bind(&document_id)
+        .bind(company_id.to_string())
+        .bind(&expected_latest)
+        .bind(&expected_latest)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Conflict(
+                "Case document was updated by someone else".to_owned(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE case_documents SET updated_at = ? WHERE document_id = ? AND company_id = ?",
+        )
+        .bind(&stamp)
+        .bind(&document_id)
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
+             actor_user_id, actor_agent_id, run_id, payload_json, created_at, updated_at) \
+             VALUES (?, ?, ?, 'document_revised', ?, ?, ?, NULL, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(case_id.to_string())
+        .bind(actor_type)
+        .bind(actor_user_id)
+        .bind(actor_agent_id.map(|u| u.to_string()))
+        .bind(p10_encode(&serde_json::json!({
+            "key": key,
+            "documentId": document_id,
+            "revisionId": new_revision_id.to_string(),
+            "revisionNumber": next_number,
+            "restoredFromRevisionId": revision_id.to_string(),
+            "restoredFromRevisionNumber": source_number,
+        }))?)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let doc_row = self
+            .case_document_link_row(company_id, case_id, key)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Case document not found".to_owned()))?;
+        let rev_row = sqlx::query("SELECT * FROM document_revisions WHERE id = ?")
+            .bind(new_revision_id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(serde_json::json!({
+            "document": case_document_value(&doc_row, true, true)?,
+            "revision": case_revision_from(&rev_row)?,
+            "restoredFromRevisionId": revision_id.to_string(),
+            "restoredFromRevisionNumber": source_number,
+        }))
+    }
+
+    pub async fn delete_case_document(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        key: &str,
+    ) -> StoreResult<bool> {
+        self.case_row_in_company(company_id, case_id).await?;
+        let mut tx = self.pool.begin().await?;
+        let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
+        let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = existing else {
+            return Ok(false);
+        };
+        if opt_text(&row, "doc_locked_at")?.is_some() {
+            return Err(StoreError::Conflict("Document is locked".to_owned()));
+        }
+        let document_id = text(&row, "doc_id")?;
+        sqlx::query("DELETE FROM document_revisions WHERE document_id = ?")
+            .bind(&document_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM case_documents WHERE document_id = ?")
+            .bind(&document_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM documents WHERE id = ? AND company_id = ?")
+            .bind(&document_id)
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn list_labels(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows =
+            sqlx::query("SELECT * FROM labels WHERE company_id = ? ORDER BY name ASC, id ASC")
+                .bind(company_id.to_string())
+                .fetch_all(&self.pool)
+                .await?;
+        rows.iter().map(label_from).collect()
+    }
+
+    pub async fn create_label(
+        &self,
+        company_id: Uuid,
+        name: &str,
+        color: &str,
+    ) -> StoreResult<Value> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let inserted = sqlx::query(
+            "INSERT INTO labels (id, company_id, name, color, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(name)
+        .bind(color)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await;
+        if let Err(e) = inserted {
+            return Err(constraint_conflict(
+                e,
+                "A label with this name already exists".to_owned(),
+            ));
+        }
+        let row = sqlx::query("SELECT * FROM labels WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        label_from(&row)
+    }
+
+    pub async fn delete_label(&self, company_id: Uuid, id: Uuid) -> StoreResult<Option<Value>> {
+        let row = sqlx::query("SELECT * FROM labels WHERE id = ? AND company_id = ?")
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let removed = label_from(&row)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM case_labels WHERE label_id = ? AND company_id = ?")
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM labels WHERE id = ? AND company_id = ?")
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(removed))
+    }
+
+    pub async fn list_case_labels(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        self.case_row_in_company(company_id, case_id).await?;
+        let rows = sqlx::query(
+            "SELECT l.* FROM case_labels cl JOIN labels l ON l.id = cl.label_id \
+             WHERE cl.company_id = ? AND l.company_id = cl.company_id AND cl.case_id = ? \
+             ORDER BY l.name ASC, l.id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(case_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(label_from).collect()
     }
 
     // -- portability fidelity (Phase 10 S4) ---------------------------
@@ -9318,6 +11358,128 @@ impl Store {
         tx.commit().await?;
         self.get_company_skill(company_id, id).await
     }
+
+    // -- company skill policy (Phase 11 S6.2, migration 0032) -----
+    //
+    // Store+evaluate only: no gate wiring this phase (decision
+    // D7). Document validation/evaluation lives in the server
+    // pure module; these ops own persistence + OCC. No row is
+    // the upstream open default, reported honestly with
+    // `materialized: false` at revision 0.
+
+    pub async fn get_skill_policy(&self, company_id: Uuid) -> StoreResult<Value> {
+        let row = sqlx::query("SELECT * FROM company_skill_policies WHERE company_id = ?")
+            .bind(company_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(serde_json::json!({
+                "companyId": text(&row, "company_id")?,
+                "schemaVersion": int(&row, "schema_version")?,
+                "revision": int(&row, "revision")?,
+                "defaultEffect": text(&row, "default_effect")?,
+                "rules": json_text(&row, "rules_json")?,
+                "materialized": true,
+                "createdAt": text(&row, "created_at")?,
+                "updatedAt": text(&row, "updated_at")?,
+            })),
+            None => Ok(serde_json::json!({
+                "companyId": company_id.to_string(),
+                "schemaVersion": 1,
+                "revision": 0,
+                "defaultEffect": "allow",
+                "rules": [],
+                "materialized": false,
+            })),
+        }
+    }
+
+    pub async fn replace_skill_policy(
+        &self,
+        company_id: Uuid,
+        expected_revision: i64,
+        document: &Value,
+    ) -> StoreResult<Value> {
+        if expected_revision < 0 {
+            return Err(p10_invalid("expectedRevision", "must not be negative"));
+        }
+        let default_effect = p10_str(document, "defaultEffect")?
+            .ok_or_else(|| p10_invalid("defaultEffect", "is required"))?;
+        if !matches!(default_effect, "allow" | "deny") {
+            return Err(p10_invalid("defaultEffect", "must be allow or deny"));
+        }
+        let schema_version = p10_i64(document, "schemaVersion")?.unwrap_or(1);
+        let rules = match document.get("rules") {
+            None | Some(Value::Null) => serde_json::json!([]),
+            Some(v @ Value::Array(_)) => v.clone(),
+            Some(_) => return Err(p10_invalid("rules", "must be an array")),
+        };
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM company_skill_policies WHERE company_id = ?",
+        )
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let current_revision = current.unwrap_or(0);
+        if current_revision != expected_revision {
+            return Err(StoreError::Conflict(format!(
+                "skill policy revision conflict: expected {expected_revision}, stored {current_revision}"
+            )));
+        }
+        let next_revision = expected_revision + 1;
+        if current.is_none() {
+            // Insert-if-absent (expected_revision == 0 here).
+            sqlx::query(
+                "INSERT INTO company_skill_policies (company_id, schema_version, revision, \
+                 default_effect, rules_json, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(company_id.to_string())
+            .bind(schema_version)
+            .bind(next_revision)
+            .bind(default_effect)
+            .bind(p10_encode(&rules)?)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                constraint_conflict(e, "skill policy was created concurrently; retry".to_owned())
+            })?;
+        } else {
+            let updated = sqlx::query(
+                "UPDATE company_skill_policies SET schema_version = ?, revision = ?, \
+                 default_effect = ?, rules_json = ?, updated_at = ? \
+                 WHERE company_id = ? AND revision = ?",
+            )
+            .bind(schema_version)
+            .bind(next_revision)
+            .bind(default_effect)
+            .bind(p10_encode(&rules)?)
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(expected_revision)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Err(StoreError::Conflict(
+                    "skill policy revision conflict".to_owned(),
+                ));
+            }
+        }
+        tx.commit().await?;
+        self.get_skill_policy(company_id).await
+    }
+
+    pub async fn reset_skill_policy(&self, company_id: Uuid) -> StoreResult<bool> {
+        let result = sqlx::query("DELETE FROM company_skill_policies WHERE company_id = ?")
+            .bind(company_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 // -- document annotations (Phase 9 contract section 5.1, migration
@@ -9334,8 +11496,11 @@ impl Store {
 // Derived quote/position/prefix/suffix columns fall back to the
 // selector (`quote.exact/prefix/suffix`, `position`). Comment
 // keys: `companyId, threadId, body` (+ optional author/run/
-// issue-comment ids); a body-supplied `sourceTrust` is IGNORED
-// and always stored NULL (contract section 5.3).
+// issue-comment ids). Phase 11 S1.6 supersedes the Phase 9
+// section 5.3 store rule: the S1 handler resolves trust
+// server-side and supplies the stamp as `sourceTrust`
+// (object -> stored JSON text, null/absent -> NULL); raw body
+// keys never reach this op.
 
 impl Store {
     async fn annotation_document_company(
@@ -9597,12 +11762,25 @@ impl Store {
             Some(id) => id,
             None => new_id(),
         };
+        // Phase 11 S1.6: caller supplies the server-resolved
+        // stamp under `sourceTrust` (object -> JSON text,
+        // null/absent -> NULL); anything else is refused loudly.
+        let source_trust = match comment.get("sourceTrust") {
+            None | Some(Value::Null) => None,
+            Some(v @ Value::Object(_)) => Some(p10_encode(v)?),
+            Some(_) => {
+                return Err(StoreError::InvalidData(
+                    "sourceTrust".to_owned(),
+                    "must be an object or null".to_owned(),
+                ));
+            }
+        };
         let stamp = fmt_time(now());
         sqlx::query(
             "INSERT INTO document_annotation_comments \
                  (id, company_id, thread_id, body, author_agent_id, author_user_id, \
                   created_by_run_id, issue_comment_id, source_trust, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -9612,6 +11790,7 @@ impl Store {
         .bind(comment.get("authorUserId").and_then(Value::as_str))
         .bind(comment.get("createdByRunId").and_then(Value::as_str))
         .bind(ann_opt_uuid(comment, "issueCommentId")?.map(|u| u.to_string()))
+        .bind(&source_trust)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
@@ -10104,7 +12283,7 @@ fn annotation_comment_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "authorUserId": opt_text(row, "author_user_id")?,
         "createdByRunId": opt_text(row, "created_by_run_id")?,
         "issueCommentId": opt_text(row, "issue_comment_id")?,
-        "sourceTrust": opt_text(row, "source_trust")?,
+        "sourceTrust": opt_json_or_null(row, "source_trust")?,
         "createdAt": text(row, "created_at")?,
         "updatedAt": text(row, "updated_at")?,
     }))
