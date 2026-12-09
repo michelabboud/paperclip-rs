@@ -16,6 +16,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use paperclip_server::config::Config;
+use paperclip_server::plugin_host::{UNKNOWN_ERROR, WorkerHostCallContext};
 use paperclip_server::plugin_worker::{PluginApiRequest, PluginManager};
 use paperclip_server::{AppState, app};
 use serde_json::{Value, json};
@@ -465,6 +466,7 @@ async fn state_and_entities_round_trip_via_ndjson_worker_isolated_per_plugin() {
                     query: Vec::new(),
                     body: Value::Null,
                     headers: Vec::new(),
+                    company_id: None,
                 },
             )
             .await
@@ -967,6 +969,7 @@ async fn call_echo(manager: &PluginManager, id: &str) -> Value {
                 query: Vec::new(),
                 body: Value::Null,
                 headers: Vec::new(),
+                company_id: None,
             },
         )
         .await
@@ -1024,5 +1027,134 @@ async fn events_bus_delivers_between_workers_and_clears_on_stop() {
 
     manager.stop("acme.a").await.expect("stop emitter");
     manager.stop("acme.b").await.expect("stop subscriber again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 7 S4: board PUT writes per-company config; the host
+/// reads it back only under a matching call context (worker
+/// calls during initialize still see the global config), a
+/// params spoof is refused, unknown plugins 404, agents 403.
+#[tokio::test]
+async fn plugin_config_board_put_ctx_read_and_agent_forbidden() {
+    let dir = temp_plugins_dir("config-s4");
+    write_plugin(&dir, "acme.fake", true);
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let company = store
+        .create_company("ConfigCo", "CFG")
+        .await
+        .expect("company");
+    let cid = company.id.to_string();
+    let manager = PluginManager::new_with_store(Some(dir.clone()), Some(store.clone()));
+    let state = AppState::new(store, config_with_plugin_dir(Some(&dir)));
+    let router = app(state);
+    let put_uri = "/api/plugins/acme.fake/config";
+
+    let (status, body, _) = send(
+        &router,
+        request(
+            "PUT",
+            put_uri,
+            Some(json!({ "companyId": cid, "config": { "theme": "company" } })),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "put body: {body}");
+    assert_eq!(body["companyId"], cid);
+    assert_eq!(body["config"], json!({ "theme": "company" }));
+
+    let (status, _, _) = send(
+        &router,
+        request(
+            "PUT",
+            "/api/plugins/acme.missing/config",
+            Some(json!({ "companyId": cid, "config": {} })),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Host ctx hit, fallback, spoof, and None-context global pin.
+    let host = &manager.host;
+    let hit = host
+        .handle_request_with_ctx(
+            WorkerHostCallContext::new("acme.fake", Some(company.id)),
+            "config.get",
+            json!({}),
+        )
+        .await;
+    assert_eq!(hit["result"], json!({ "theme": "company" }), "{hit}");
+    let miss = host
+        .handle_request_with_ctx(
+            WorkerHostCallContext::new("acme.fake", Some(uuid::Uuid::new_v4())),
+            "config.get",
+            json!({}),
+        )
+        .await;
+    assert_eq!(miss["result"], json!({}), "{miss}");
+    let spoof = host
+        .handle_request_with_ctx(
+            WorkerHostCallContext::new("acme.fake", Some(uuid::Uuid::new_v4())),
+            "config.get",
+            json!({ "companyId": cid }),
+        )
+        .await;
+    assert_eq!(spoof["error"]["code"], UNKNOWN_ERROR, "{spoof}");
+    let none_ctx = host
+        .handle_request_with_ctx(
+            WorkerHostCallContext::new("acme.fake", None),
+            "config.get",
+            json!({ "companyId": cid }),
+        )
+        .await;
+    assert_eq!(none_ctx["result"], json!({}), "{none_ctx}");
+
+    // Agent write is 403 (board-only route).
+    let (status, agent, _) = send(
+        &router,
+        request(
+            "POST",
+            &format!("/api/companies/{cid}/agents"),
+            Some(json!({ "name": "Worker" })),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = agent["id"].as_str().expect("agent id");
+    let (status, key_body, _) = send(
+        &router,
+        request(
+            "POST",
+            &format!("/api/agents/{agent_id}/keys"),
+            Some(json!({ "name": "k1", "responsibleUserId": "user-1" })),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{key_body}");
+    let key = key_body["key"].as_str().expect("plaintext key");
+    let mut agent_put = request(
+        "PUT",
+        put_uri,
+        Some(json!({ "companyId": cid, "config": { "theme": "hacked" } })),
+        false,
+    );
+    agent_put.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {key}").parse().expect("auth header"),
+    );
+    let (status, _, _) = send(&router, agent_put).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Worker-initiated config.get during initialize still reads
+    // the global seeded config, not the per-company row.
+    manager.start("acme.fake").await.expect("start");
+    let body = call_echo(&manager, "acme.fake").await;
+    assert_eq!(body["seenConfig"], json!({}), "body: {body}");
+    manager.stop("acme.fake").await.expect("stop");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -109,11 +109,13 @@ async fn list_contains_implemented_types_sorted() {
         assert_eq!(entry["modelCatalogRefreshable"], false);
         assert_eq!(entry["loaded"], true);
         assert_eq!(entry["disabled"], false);
-        // Phase 5 section 5.4: only the four spawn-table vendors
-        // advertise ACP support.
+        // Phase 5 section 5.4: only the four proven spawn-table
+        // vendors advertise ACP support. Phase 7 sections 0/11
+        // gate `grok_local` on the section 4.4(B) coordinator
+        // real-handshake pass, which has not run yet.
         let expected_acp = matches!(
             entry["type"].as_str(),
-            Some("claude_local" | "codex_local" | "gemini_local" | "kimi_local")
+            Some("claude_local" | "codex_local" | "gemini_local" | "kimi_local" | "grok_local",)
         );
         assert_eq!(
             entry["capabilities"]["supportsAcp"], expected_acp,

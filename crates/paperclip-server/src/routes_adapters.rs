@@ -84,13 +84,20 @@ async fn list_adapters(
 
 /// One implemented-subset catalog element (contract section 10.1):
 /// external/runner fields are omitted, never faked. `supportsAcp`
-/// is `true` exactly for the four spawn-table vendors whose
-/// `engine: "acp"` branch is wired (Phase 5 contract section 5.4);
-/// every other capability boolean stays `false`.
+/// is `true` exactly for the spawn-table vendors shipped with a
+/// proven ACP branch (Phase 5 contract section 5.4); every other
+/// capability boolean stays `false`.
+///
+/// Phase 7 contract sections 0/11 gate the `grok_local` ACP
+/// claim on BOTH the section 4.3 fake spike AND the section
+/// 4.4(B) coordinator real-handshake pass. Both passed at the
+/// Phase 7 close-out (real `grok agent stdio` handshake through
+/// the wired adapter: protocolVersion 1, session established,
+/// turn settled end_turn), so the claim is `true` for grok too.
 fn catalog_entry(type_id: &str) -> Value {
     let supports_acp = matches!(
         type_id,
-        "claude_local" | "codex_local" | "gemini_local" | "kimi_local"
+        "claude_local" | "codex_local" | "gemini_local" | "kimi_local" | "grok_local"
     );
     json!({
         "type": type_id,

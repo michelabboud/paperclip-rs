@@ -1,7 +1,9 @@
 //! Plugin host endpoints (Phase 4 contract section 7.1/7.4).
 //!
 //! `GET /api/plugins` discovers from the configured plugin dir
-//! (empty when unset — nothing spawns), start/stop/restart drive
+//! (empty when unset — nothing spawns), `PUT
+//! /api/plugins/{id}/config` writes per-company plugin config
+//! (Phase 7 S4), start/stop/restart drive
 //! the worker lifecycle, and `/api/plugins/{id}/api/{*path}`
 //! forwards to the running worker's `handleApiRequest` — only
 //! when the manifest declared `apiRoutes` and the worker
@@ -18,7 +20,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -32,6 +34,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/plugins/{id}/start", post(start_plugin))
         .route("/api/plugins/{id}/stop", post(stop_plugin))
         .route("/api/plugins/{id}/restart", post(restart_plugin))
+        .route("/api/plugins/{id}/config", put(set_plugin_config))
         .route(
             "/api/plugins/{id}/api/{*path}",
             get(proxy_api_get).post(proxy_api_post),
@@ -114,6 +117,51 @@ async fn restart_plugin(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     lifecycle(&state, &actor, &id, "restart").await
+}
+
+/// `PUT /api/plugins/{id}/config` (Phase 7 S4, contract section
+/// 7.2): board-gated per-company plugin config write. Body is
+/// `{companyId, config}`; the manifest must be
+/// discovered/registered (unknown plugin 404), the actor must
+/// reach the company (`require_company`, cross-company 404),
+/// and agents answer 403 via `require_board` first. The row is
+/// read back by `config.get` only under a matching call
+/// context — never by params.
+async fn set_plugin_config(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    actor.require_board()?;
+    let manifests = state.plugins.discover().await.map_err(plugin_error)?;
+    if !manifests.iter().any(|manifest| manifest.id == id) {
+        return Err(ApiError::not_found(format!("plugin {id} not found")));
+    }
+    if !body.is_object() {
+        return Err(ApiError::validation("request body must be a JSON object"));
+    }
+    let company_id = body
+        .get("companyId")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<uuid::Uuid>().ok())
+        .ok_or_else(|| ApiError::validation("companyId must be a UUID"))?;
+    let config = body
+        .get("config")
+        .cloned()
+        .ok_or_else(|| ApiError::validation("config is required"))?;
+    actor.require_company(company_id)?;
+    state
+        .plugins
+        .host
+        .set_plugin_config(&id, company_id, &config)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "pluginId": id,
+        "companyId": company_id.to_string(),
+        "config": config,
+    })))
 }
 
 async fn proxy_api_root_get(
@@ -243,6 +291,14 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
                 .map(|value| (name.as_str().to_owned(), value.to_owned()))
         })
         .collect();
+    // Host-sourced company scope for the worker params (Phase 7
+    // S4 groundwork): a company-scoped board key supplies its
+    // company; unscoped actors supply none. This never binds
+    // the worker's later worker-to-host calls.
+    let company_id = match &actor {
+        Actor::Board { company_scope, .. } => *company_scope,
+        _ => None,
+    };
     let response = state
         .plugins
         .call_api(
@@ -253,6 +309,7 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
                 query: query.into_iter().collect(),
                 body: parsed_body,
                 headers: header_pairs,
+                company_id,
             },
         )
         .await

@@ -14,6 +14,15 @@
 //! is ever involved; every config-derived value is one argv entry.
 //! The probe runs the read-only `<command> --version` (bounded)
 //! and rejects legacy non-unified binaries loudly.
+//!
+//! The CLI lane above is the default; config `engine: "acp"`
+//! instead runs the shared ACP engine (`grok agent stdio` spawn,
+//! phase 7 contract section 4.3) with deny-all permissions —
+//! `dangerouslySkipPermissions` keeps its CLI meaning only and
+//! never auto-approves ACP permission requests. The ACP lane
+//! forwards no model/effort/permission/web-search flags (the
+//! `stdio` surface takes none); those keys stay CLI-lane only.
+//! Any other engine value is a `Config` error at parse time.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,7 +36,10 @@ use crate::{
     merged_config, resolve_binary,
 };
 
-use super::acp_engine::parse_engine;
+use super::acp_engine::{
+    Engine, parse_acp_cancel_grace, parse_acp_command, parse_engine, resolve_builtin,
+    split_custom_command,
+};
 use super::cli_common::{
     ChildRunSpec, LineParser, ParseOutcome, UsageFields, check_bypass_denylist, contains_token,
     get_bool, get_string_array, get_trimmed_string, meta_value, output_session_id, run_child,
@@ -66,12 +78,17 @@ fn valid_token(value: &str, max_len: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-/// Parsed `grok_local` config (phase 6 contract sections 4.2-4.4).
+/// Parsed `grok_local` config (phase 6 contract sections 4.2-4.4;
+/// phase 7 contract section 4.3 for the ACP fields).
 /// `command` is `None` when absent (vendor default applies) and
 /// `Some("")` when present but empty (error at execute time, allowed
 /// at construction). `model` is the configured model verbatim
-/// (the old `grok-build` omit-sentinel is retired: omitting
-/// `--model` now silently runs whatever `[models] default` says).
+/// (the old omit-sentinel is retired: omitting `--model` now
+/// silently runs whatever the binary default says). A configured
+/// model is an explicitly configured unlisted id — `grok models`
+/// lists only `grok-4.7`/`4.6`/`4.5` plus routed ids (phase 7
+/// section 4.1); verbatim-pass is operator intent, not a
+/// listed-id claim.
 #[derive(Debug, Clone, PartialEq)]
 struct GrokConfig {
     command: Option<String>,
@@ -90,18 +107,25 @@ struct GrokConfig {
     new_session_id: Option<String>,
     fork_session: bool,
     continue_session: bool,
+    engine: Engine,
+    acp_command: Option<String>,
+    acp_cancel_grace_sec: Option<f64>,
 }
 
 impl GrokConfig {
     fn parse(config: &Value) -> Result<Self, AdapterError> {
         let obj = as_object(config, "grok")?;
-        // ACP stays spike-gated OFF (phase 6 contract section 4.5):
-        // forensics shows `grok agent stdio` plus ACP-shaped
-        // `streaming-json` updates but does NOT prove the ACP
-        // `protocolVersion=1` handshake, and no spawn-table entry
-        // exists for this type. `engine: "acp"` (and any invalid
-        // value) is a loud Config error, never silent CLI execution.
-        let _ = parse_engine(&obj, TYPE_ID, false)?;
+        // Engine selection (phase 7 contract section 4.3; landed
+        // on the fake-harness spike pass, phase 6 section 4.5
+        // discipline): absent/empty/`cli` runs the CLI lane below;
+        // `acp` runs the ACP engine (`grok agent stdio`); any other
+        // value is a Config error so an ACP-intended agent never
+        // silently runs the wrong engine. The real-server
+        // handshake stays coordinator-check territory (contract
+        // 4.4) — nothing here claims it proven.
+        let engine = parse_engine(&obj, TYPE_ID, true)?;
+        let acp_command = parse_acp_command(&obj)?;
+        let acp_cancel_grace_sec = parse_acp_cancel_grace(&obj)?;
         let command = match obj.get("command") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.trim().to_owned()),
@@ -109,9 +133,11 @@ impl GrokConfig {
                 return Err(AdapterError::Config("command must be a string".into()));
             }
         };
-        // No sentinel: a configured model (including the literal
-        // `grok-build`, now a model id) passes verbatim; absent
-        // omits `--model` and the binary default applies.
+        // No sentinel: a configured model passes verbatim as
+        // operator intent — an explicitly configured unlisted id
+        // (`grok models` lists only `grok-4.7`/`4.6`/`4.5` plus
+        // routed ids; phase 7 section 4.1); absent omits
+        // `--model` and the binary default applies.
         let model = match get_trimmed_string(&obj, "model")? {
             None => None,
             Some(m) => {
@@ -216,6 +242,9 @@ impl GrokConfig {
             new_session_id,
             fork_session,
             continue_session,
+            engine,
+            acp_command,
+            acp_cancel_grace_sec,
         })
     }
 
@@ -400,6 +429,19 @@ impl Adapter for GrokAdapter {
     }
 
     async fn probe(&self, ctx: &ExecCtx) -> Result<ProbeOk, AdapterError> {
+        let cfg = GrokConfig::parse(&merged_config(&self.config, &ctx.config))?;
+        if matches!(cfg.engine, Engine::Acp) {
+            // Shape-only ACP probe (phase 7 contract section 4.3):
+            // validate a custom command's tokens, spawn nothing.
+            // The CLI `--version` probe below is byte-unchanged.
+            if let Some(custom) = &cfg.acp_command {
+                split_custom_command(custom)?;
+            }
+            return Ok(ProbeOk::with_details(
+                "acp command configured".to_owned(),
+                json!({"adapterType": TYPE_ID, "engine": "acp"}),
+            ));
+        }
         let (_, command, _) = self.resolved(ctx)?;
         let path_env = ctx.env.get("PATH").map(String::as_str);
         let Some(path) = resolve_binary(&command, path_env) else {
@@ -469,6 +511,18 @@ impl Adapter for GrokAdapter {
         ctx: &ExecCtx,
         events: mpsc::Sender<AdapterEvent>,
     ) -> Result<crate::ExecResult, AdapterError> {
+        let merged = merged_config(&self.config, &ctx.config);
+        let cfg = GrokConfig::parse(&merged)?;
+        if matches!(cfg.engine, Engine::Acp) {
+            let spec = resolve_builtin(TYPE_ID, &ctx.cwd, cfg.acp_command.as_deref()).await?;
+            // The ACP engine reads sessionId/timeoutSec/
+            // acpCancelGraceSec from `ctx.config`; pass the merged
+            // config so adapter-level values take effect exactly as
+            // they do on the CLI lane.
+            let mut acp_ctx = ctx.clone();
+            acp_ctx.config = merged;
+            return super::acp_engine::execute(&acp_ctx, &spec, events).await;
+        }
         let (cfg, command, cwd) = self.resolved(ctx)?;
         let timeout = ctx.effective_timeout(cfg.timeout_sec);
         let grace = cfg.grace();
@@ -708,7 +762,10 @@ impl GrokParser {
     /// carries no `usage` object.
     fn record_result(&mut self, event: &Map<String, Value>) {
         self.saw_result = true;
-        if let Some(raw) = event.get("requestId").and_then(Value::as_str)
+        if let Some(raw) = event
+            .get("requestId")
+            .or_else(|| event.get("request_id"))
+            .and_then(Value::as_str)
             && let Some(valid) = output_session_id(raw)
         {
             self.request_id = Some(valid);
@@ -732,6 +789,7 @@ impl GrokParser {
                         "cached_input_tokens",
                         "cachedInputTokens",
                         "cache_read_input_tokens",
+                        "cacheReadTokens",
                     ],
                 )
             })
@@ -941,6 +999,10 @@ mod tests {
 
     #[test]
     fn argv_model_sentinel_retired_grok_build_passes_verbatim() {
+        // Phase 7 section 4.1: `grok-build` is NOT in `grok models`
+        // (only grok-4.7/4.6/4.5 plus routed ids). Verbatim-pass is
+        // retained as operator intent for an explicitly configured
+        // unlisted id, not a listed-id claim; assertion unchanged.
         let cfg = parse_ok(json!({ "model": "grok-build" }));
         assert_eq!(cfg.model.as_deref(), Some("grok-build"));
         let argv = cfg.build_argv(&PathBuf::from("/tmp/work"), "hi");
@@ -1007,7 +1069,11 @@ mod tests {
         assert!(GrokConfig::parse(&json!({ "alwaysApprove": 1 })).is_err());
         assert!(GrokConfig::parse(&json!({ "extraArgs": [1] })).is_err());
         assert!(GrokConfig::parse(&json!({ "command": 7 })).is_err());
-        // Sentinel retired: "Grok-Build" is just a configured model.
+        // Sentinel retired: "Grok-Build" is just an explicitly
+        // configured unlisted id passed verbatim (phase 7 section
+        // 4.1 — `grok models` lists only grok-4.7/4.6/4.5 plus
+        // routed ids; verbatim-pass is operator intent, not a
+        // listed-id claim).
         assert_eq!(
             parse_ok(json!({ "model": "Grok-Build" })).model.as_deref(),
             Some("Grok-Build")
@@ -1067,6 +1133,55 @@ mod tests {
             }))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn config_engine_matrix_grok_acp() {
+        // Default/absent/null and explicit cli stay CLI.
+        assert_eq!(parse_ok(json!({})).engine, Engine::Cli);
+        assert_eq!(parse_ok(json!({ "engine": "cli" })).engine, Engine::Cli);
+        assert_eq!(parse_ok(json!({ "engine": null })).engine, Engine::Cli);
+        // acp is accepted (spawn arm landed on the fake spike
+        // pass); CLI-only keys keep their validation on this lane.
+        let acp = parse_ok(json!({
+            "engine": "acp",
+            "acpCommand": "grok agent stdio",
+            "acpCancelGraceSec": 5,
+            "sessionId": "sess-1",
+        }));
+        assert_eq!(acp.engine, Engine::Acp);
+        assert_eq!(acp.acp_command.as_deref(), Some("grok agent stdio"));
+        assert_eq!(acp.acp_cancel_grace_sec, Some(5.0));
+        assert_eq!(parse_ok(json!({ "engine": "acp" })).engine, Engine::Acp);
+        assert_eq!(
+            parse_ok(json!({ "engine": "acp", "acpCancelGraceSec": 0 })).acp_cancel_grace_sec,
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_ok(json!({ "engine": "acp", "acpCancelGraceSec": 120 })).acp_cancel_grace_sec,
+            Some(120.0)
+        );
+        // Invalid engine values are loud Config errors (exact-case).
+        for bad in [
+            json!({ "engine": "ACP" }),
+            json!({ "engine": "turbo" }),
+            json!({ "engine": 3 }),
+            json!({ "engine": "acp", "acpCommand": "" }),
+            json!({ "engine": "acp", "acpCommand": "   " }),
+            json!({ "engine": "acp", "acpCommand": 3 }),
+            json!({ "engine": "acp", "acpCancelGraceSec": 121 }),
+            json!({ "engine": "acp", "acpCancelGraceSec": -1 }),
+            json!({ "engine": "acp", "acpCancelGraceSec": "5" }),
+        ] {
+            assert!(
+                matches!(GrokConfig::parse(&bad), Err(AdapterError::Config(_))),
+                "expected Config error for {bad}"
+            );
+        }
+        // The loud-reject message for unsupported vendors is the
+        // parse_engine helper's, unchanged (cursor still rejects).
+        assert!(GrokAdapter::new(json!({ "engine": "acp" })).is_ok());
+        assert!(GrokAdapter::new(json!({ "engine": "turbo" })).is_err());
     }
 
     #[test]
@@ -1210,6 +1325,36 @@ mod tests {
         assert_eq!(usage["cachedInputTokens"], json!(40));
         assert_eq!(usage["costUsd"], json!(0.09));
         assert_eq!(usage["amountSubCents"], json!(90_000_000));
+        assert_eq!(usage["complete"], json!(true));
+    }
+
+    #[test]
+    fn parse_live_captured_shape_cache_read_tokens_and_request_id() {
+        // Sanitized shapes from the consented Phase 7 close-out
+        // 4.4(A) real-binary capture (values redacted): snake_case
+        // session_id/request_id, camelCase usage with
+        // cacheReadTokens, no stopReason, no cost field.
+        let mut p = parser();
+        feed_all(
+            &mut p,
+            &[
+                r#"{"type":"system","subtype":"init","session_id":"sess-live-1"}"#,
+                r#"{"type":"assistant","session_id":"sess-live-1","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}"#,
+                r#"{"type":"result","subtype":"success","is_error":false,"session_id":"sess-live-1","request_id":"req-live-9","result":"ok","usage":{"inputTokens":97869,"outputTokens":40,"cacheReadTokens":4399,"cacheWriteTokens":0,"reasoningTokens":38}}"#,
+            ],
+        );
+        let out = p.finish();
+        assert_eq!(out.error, None);
+        assert!(out.final_text_seen);
+        let meta = out.meta.unwrap();
+        assert_eq!(meta["sessionId"], json!("sess-live-1"));
+        assert_eq!(meta["requestId"], json!("req-live-9"));
+        assert!(meta.get("stopReason").is_none());
+        let usage = out.usage.unwrap();
+        assert_eq!(usage["inputTokens"], json!(97869));
+        assert_eq!(usage["outputTokens"], json!(40));
+        assert_eq!(usage["cachedInputTokens"], json!(4399));
+        assert!(usage["costUsd"].is_null());
         assert_eq!(usage["complete"], json!(true));
     }
 

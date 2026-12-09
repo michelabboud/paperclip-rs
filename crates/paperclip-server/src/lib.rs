@@ -16,9 +16,11 @@ pub mod routes_environments;
 pub mod routes_issues;
 pub mod routes_live;
 pub mod routes_mcp3;
+pub mod routes_mcp4;
 pub mod routes_plugins;
 pub mod routes_routines;
 pub mod routes_secrets;
+pub mod routes_workspace_preferences;
 pub mod services;
 
 use axum::Json;
@@ -98,6 +100,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_secrets::routes())
         .merge(routes_environments::routes())
         .merge(routes_mcp3::routes())
+        .merge(routes_mcp4::routes())
+        .merge(routes_workspace_preferences::routes())
         .merge(routes_plugins::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
@@ -675,6 +679,56 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List or add approval comments",
     ),
     (
+        "/api/issues/{id}/documents",
+        &["get"],
+        "List issue documents",
+    ),
+    (
+        "/api/issues/{id}/documents/{key}",
+        &["get", "put"],
+        "Get or upsert an issue document",
+    ),
+    (
+        "/api/issues/{id}/documents/{key}/revisions",
+        &["get"],
+        "List an issue document's revisions",
+    ),
+    (
+        "/api/issues/{id}/documents/{key}/revisions/{revisionId}",
+        &["get"],
+        "Get an issue document revision",
+    ),
+    (
+        "/api/issues/{id}/documents/{key}/revisions/{revisionId}/restore",
+        &["post"],
+        "Restore an issue document revision",
+    ),
+    (
+        "/api/issues/{id}/documents/{key}/lock",
+        &["post"],
+        "Lock an issue document",
+    ),
+    (
+        "/api/issues/{id}/documents/{key}/unlock",
+        &["post"],
+        "Unlock an issue document",
+    ),
+    (
+        "/api/issues/{id}/interactions",
+        &["get", "post"],
+        "List or create issue thread interactions",
+    ),
+    (
+        "/api/workspace-preferences/me",
+        &["get"],
+        "Current user's workspace preferences",
+    ),
+    (
+        "/api/companies/{cid}/workspace-preferences/me",
+        &["put"],
+        "Update current user's workspace preferences in a company",
+    ),
+    (
         "/api/companies/{cid}/events/ws",
         &["get"],
         "Company live events WebSocket",
@@ -684,6 +738,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/plugins/{id}/start",
         &["post"],
         "Start a plugin worker",
+    ),
+    (
+        "/api/plugins/{id}/config",
+        &["put"],
+        "Write per-company plugin config",
     ),
     ("/api/plugins/{id}/stop", &["post"], "Stop a plugin worker"),
     (

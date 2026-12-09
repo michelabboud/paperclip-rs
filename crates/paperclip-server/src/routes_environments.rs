@@ -15,11 +15,11 @@
 //! A non-UUID `{cid}` answers 400 (contract 7.4); a non-UUID `{id}`
 //! answers 404 like every other path id in this crate.
 //!
-//! Data layer: handlers run SQL through `Store::pool()` against
-//! the contract-pinned 0009 schema, mirroring the pinned store-op
-//! semantics (single-`local` rule, duplicate-name 409,
-//! `updated_at` bump on update, delete-absent = false/404). Wired
-//! by INT in `lib.rs` over migration `0009_environments.sql`.
+//! Data layer: handlers run only through the pinned Lane D store
+//! ops (Phase 7 section 6.1 swap) over migration
+//! `0009_environments.sql`: single-`local` rule, duplicate-name
+//! 409, `updated_at` bump on update, delete-absent = false/404.
+//! Wired by INT in `lib.rs`.
 //!
 //! Pinned-signature limits surfaced honestly instead of faked:
 //! create has no `status` input (always `active`; any other value
@@ -39,11 +39,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use paperclip_db::StoreError;
+use paperclip_db::{EnvironmentRow, StoreError};
 use serde_json::{Value, json};
-use sqlx::Row;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -71,66 +68,18 @@ pub fn routes() -> axum::Router<AppState> {
 
 // -- row shape ---------------------------------------------------------------
 
-struct Environment {
-    id: String,
-    name: String,
-    description: Option<String>,
-    driver: String,
-    status: String,
-    config: Value,
-    env_vars: Value,
-    metadata: Value,
-    created_at: String,
-    updated_at: String,
-}
-
-impl Environment {
-    fn to_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "name": self.name,
-            "description": self.description,
-            "driver": self.driver,
-            "status": self.status,
-            "config": self.config,
-            "envVars": self.env_vars,
-            "metadata": self.metadata,
-            "createdAt": self.created_at,
-            "updatedAt": self.updated_at,
-        })
-    }
-}
-
-fn db_err(err: sqlx::Error) -> ApiError {
-    ApiError::from(StoreError::Database(err))
-}
-
-fn text_col(row: &sqlx::any::AnyRow, column: &str) -> Result<String, ApiError> {
-    row.try_get::<String, _>(column).map_err(db_err)
-}
-
-/// Stored JSON text parses to a value; unparseable text is a 500,
-/// never a fabricated `{}` (contract 7.2).
-fn json_col(row: &sqlx::any::AnyRow, column: &str) -> Result<Value, ApiError> {
-    let raw = text_col(row, column)?;
-    serde_json::from_str(&raw)
-        .map_err(|err| ApiError::internal(format!("stored {column} is not valid JSON: {err}")))
-}
-
-fn row_to_environment(row: &sqlx::any::AnyRow) -> Result<Environment, ApiError> {
-    Ok(Environment {
-        id: text_col(row, "id")?,
-        name: text_col(row, "name")?,
-        description: row
-            .try_get::<Option<String>, _>("description")
-            .map_err(db_err)?,
-        driver: text_col(row, "driver")?,
-        status: text_col(row, "status")?,
-        config: json_col(row, "config_json")?,
-        env_vars: json_col(row, "env_vars_json")?,
-        metadata: json_col(row, "metadata_json")?,
-        created_at: text_col(row, "created_at")?,
-        updated_at: text_col(row, "updated_at")?,
+fn environment_to_json(env: &EnvironmentRow) -> Value {
+    json!({
+        "id": env.id.to_string(),
+        "name": env.name,
+        "description": env.description,
+        "driver": env.driver,
+        "status": env.status,
+        "config": env.config,
+        "envVars": env.env_vars,
+        "metadata": env.metadata,
+        "createdAt": env.created_at,
+        "updatedAt": env.updated_at,
     })
 }
 
@@ -233,117 +182,6 @@ fn opt_json_object(body: &Value, field: &str) -> Result<Option<Value>, ApiError>
     }
 }
 
-fn stamp() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default()
-}
-
-fn conflict_name() -> ApiError {
-    ApiError::conflict("an environment with this name already exists")
-}
-
-fn conflict_local() -> ApiError {
-    ApiError::conflict("A local environment already exists for this instance.")
-}
-
-// -- data helpers ------------------------------------------------------------
-// INT swap point: replace each helper with the pinned Lane D store
-// op of the same semantics (contract 7.1) once it lands.
-
-async fn fetch_environment(state: &AppState, id: &str) -> Result<Option<Environment>, ApiError> {
-    let row = sqlx::query(
-        "SELECT id, name, description, driver, status, config_json, \
-         env_vars_json, metadata_json, created_at, updated_at \
-         FROM environments WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(state.store.pool())
-    .await
-    .map_err(db_err)?;
-    row.as_ref().map(row_to_environment).transpose()
-}
-
-async fn list_environment_rows(
-    state: &AppState,
-    status: Option<&str>,
-    driver: Option<&str>,
-) -> Result<Vec<Environment>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT id, name, description, driver, status, config_json, \
-         env_vars_json, metadata_json, created_at, updated_at \
-         FROM environments \
-         WHERE (? IS NULL OR status = ?) AND (? IS NULL OR driver = ?) \
-         ORDER BY created_at ASC, name ASC",
-    )
-    .bind(status)
-    .bind(status)
-    .bind(driver)
-    .bind(driver)
-    .fetch_all(state.store.pool())
-    .await
-    .map_err(db_err)?;
-    rows.iter().map(row_to_environment).collect()
-}
-
-async fn name_exists(state: &AppState, name: &str) -> Result<bool, ApiError> {
-    let row = sqlx::query("SELECT id FROM environments WHERE name = ?")
-        .bind(name)
-        .fetch_optional(state.store.pool())
-        .await
-        .map_err(db_err)?;
-    Ok(row.is_some())
-}
-
-/// Single-`local` rule (contract 7.1, upstream conflict): when
-/// `except_id` is set, the row being updated does not count.
-async fn local_exists(state: &AppState, except_id: Option<&str>) -> Result<bool, ApiError> {
-    let row = sqlx::query(
-        "SELECT id FROM environments WHERE driver = ? AND (? IS NULL OR id != ?) LIMIT 1",
-    )
-    .bind(LOCAL_DRIVER)
-    .bind(except_id)
-    .bind(except_id)
-    .fetch_optional(state.store.pool())
-    .await
-    .map_err(db_err)?;
-    Ok(row.is_some())
-}
-
-/// Insert one row: duplicate-name and second-`local` conflicts are
-/// pre-checked by the caller; the UNIQUE constraint race maps here.
-async fn insert_environment(state: &AppState, env: &Environment) -> Result<(), ApiError> {
-    let config =
-        serde_json::to_string(&env.config).map_err(|err| ApiError::internal(err.to_string()))?;
-    let env_vars =
-        serde_json::to_string(&env.env_vars).map_err(|err| ApiError::internal(err.to_string()))?;
-    let metadata =
-        serde_json::to_string(&env.metadata).map_err(|err| ApiError::internal(err.to_string()))?;
-    sqlx::query(
-        "INSERT INTO environments \
-         (id, name, description, driver, status, config_json, env_vars_json, \
-          metadata_json, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&env.id)
-    .bind(&env.name)
-    .bind(&env.description)
-    .bind(&env.driver)
-    .bind(&env.status)
-    .bind(&config)
-    .bind(&env_vars)
-    .bind(&metadata)
-    .bind(&env.created_at)
-    .bind(&env.updated_at)
-    .execute(state.store.pool())
-    .await
-    .map_err(|err| match err {
-        sqlx::Error::Database(ref db) if db.is_unique_violation() => conflict_name(),
-        other => db_err(other),
-    })?;
-    Ok(())
-}
-
 // -- handlers ----------------------------------------------------------------
 
 async fn list_environments(
@@ -365,8 +203,8 @@ async fn list_environments(
         .get("driver")
         .map(String::as_str)
         .filter(|v| !v.is_empty());
-    let rows = list_environment_rows(&state, status, driver).await?;
-    let items: Vec<Value> = rows.iter().map(Environment::to_json).collect();
+    let rows = state.store.list_environments(status, driver).await?;
+    let items: Vec<Value> = rows.iter().map(environment_to_json).collect();
     json_response(StatusCode::OK, Value::Array(items))
 }
 
@@ -398,30 +236,20 @@ async fn create_environment(
     let config = opt_json_object(&body, "config")?.unwrap_or_else(|| json!({}));
     let env_vars = opt_json_object(&body, "envVars")?.unwrap_or_else(|| json!({}));
     let metadata = opt_json_object(&body, "metadata")?.unwrap_or_else(|| json!({}));
-    if name_exists(&state, &name).await? {
-        return Err(conflict_name());
-    }
-    if driver == LOCAL_DRIVER && local_exists(&state, None).await? {
-        return Err(conflict_local());
-    }
-    let now = stamp();
-    let env = Environment {
-        id: Uuid::new_v4().to_string(),
-        name,
-        description,
-        driver,
-        status: DEFAULT_STATUS.to_owned(),
-        config,
-        env_vars,
-        metadata,
-        created_at: now.clone(),
-        updated_at: now,
-    };
-    insert_environment(&state, &env).await?;
-    let created = fetch_environment(&state, &env.id)
-        .await?
-        .ok_or_else(|| ApiError::internal("created environment not found"))?;
-    json_response(StatusCode::CREATED, created.to_json())
+    // Duplicate-name and second-`local` conflicts come from the
+    // store (409 with the pinned messages).
+    let created = state
+        .store
+        .create_environment(
+            &name,
+            description.as_deref(),
+            &driver,
+            &config,
+            &env_vars,
+            &metadata,
+        )
+        .await?;
+    json_response(StatusCode::CREATED, environment_to_json(&created))
 }
 
 async fn get_environment(
@@ -431,10 +259,12 @@ async fn get_environment(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     actor.require_board()?;
-    let env = fetch_environment(&state, &id.to_string())
+    let env = state
+        .store
+        .get_environment(id)
         .await?
         .ok_or_else(|| ApiError::not_found("environment not found"))?;
-    json_response(StatusCode::OK, env.to_json())
+    json_response(StatusCode::OK, environment_to_json(&env))
 }
 
 async fn patch_environment(
@@ -459,60 +289,27 @@ async fn patch_environment(
     let config = opt_json_object(&body, "config")?;
     let env_vars = opt_json_object(&body, "envVars")?;
     let metadata = opt_json_object(&body, "metadata")?;
-    let id_text = id.to_string();
-    let existing = fetch_environment(&state, &id_text)
-        .await?
-        .ok_or_else(|| ApiError::not_found("environment not found"))?;
-    let next_driver = driver.clone().unwrap_or_else(|| existing.driver.clone());
-    if next_driver == LOCAL_DRIVER && local_exists(&state, Some(&id_text)).await? {
-        return Err(conflict_local());
-    }
-    let config_json = config
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let env_vars_json = env_vars
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let metadata_json = metadata
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    // Absent/null patch fields bind NULL; COALESCE keeps the stored
-    // value, so every field is "leave unchanged" unless provided.
-    let updated = sqlx::query(
-        "UPDATE environments SET \
-         description = COALESCE(?, description), \
-         driver = COALESCE(?, driver), \
-         status = COALESCE(?, status), \
-         config_json = COALESCE(?, config_json), \
-         env_vars_json = COALESCE(?, env_vars_json), \
-         metadata_json = COALESCE(?, metadata_json), \
-         updated_at = ? \
-         WHERE id = ?",
-    )
-    .bind(&description)
-    .bind(&driver)
-    .bind(&status)
-    .bind(&config_json)
-    .bind(&env_vars_json)
-    .bind(&metadata_json)
-    .bind(stamp())
-    .bind(&id_text)
-    .execute(state.store.pool())
-    .await
-    .map_err(db_err)?;
-    if updated.rows_affected() == 0 {
-        return Err(ApiError::not_found("environment not found"));
-    }
-    let env = fetch_environment(&state, &id_text)
-        .await?
-        .ok_or_else(|| ApiError::not_found("environment not found"))?;
-    json_response(StatusCode::OK, env.to_json())
+    // Absent/null patch fields are None here; the store's COALESCE
+    // keeps the stored value, so every field is "leave unchanged"
+    // unless provided. Second-`local` conflicts come from the store;
+    // absent rows keep this route's 404 message byte-identical.
+    let env = state
+        .store
+        .update_environment(
+            id,
+            description.as_deref(),
+            driver.as_deref(),
+            status.as_deref(),
+            config.as_ref(),
+            env_vars.as_ref(),
+            metadata.as_ref(),
+        )
+        .await
+        .map_err(|err| match err {
+            StoreError::NotFound(_) => ApiError::not_found("environment not found"),
+            other => ApiError::from(other),
+        })?;
+    json_response(StatusCode::OK, environment_to_json(&env))
 }
 
 async fn delete_environment(
@@ -522,12 +319,7 @@ async fn delete_environment(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     actor.require_board()?;
-    let deleted = sqlx::query("DELETE FROM environments WHERE id = ?")
-        .bind(id.to_string())
-        .execute(state.store.pool())
-        .await
-        .map_err(db_err)?;
-    if deleted.rows_affected() == 0 {
+    if !state.store.delete_environment(id).await? {
         return Err(ApiError::not_found("environment not found"));
     }
     json_response(StatusCode::OK, json!({ "ok": true }))

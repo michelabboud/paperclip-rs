@@ -15,7 +15,16 @@
 //! `http.outbound` gate (section 6.2, owner decision pending).
 //! Every other worker-to-host method is method-not-implemented.
 //! The plugin id is bound from the worker session, never from
-//! params. Handlers
+//! params.
+//!
+//! Phase 7 S4 (contract section 7): `config.get` resolves
+//! per-company config from the call context only — never from
+//! params. Worker-initiated calls carry no company (the
+//! long-running worker has no trustworthy company source), so
+//! they read the global seeded config, byte-unchanged; host-API
+//! calls may carry a context company, and then a params
+//! `companyId` that disagrees is `UNKNOWN_ERROR`. Capability
+//! gates still run first in every gated handler. Handlers
 //! return the contract reply
 //! envelope `{ok:true, result}` or `{ok:false, error:{code,
 //! message}}`; the worker reader wraps it with the request id in
@@ -51,6 +60,36 @@ pub const EVENTS_SUBSCRIBE_CAPABILITY: &str = "events.subscribe";
 /// contract section 6.2). The method stays
 /// method-not-implemented until the owner SSRF-seam decision.
 pub const HTTP_OUTBOUND_CAPABILITY: &str = "http.outbound";
+
+/// Invocation context for one worker-to-host call (Phase 7
+/// contract section 7.1). `plugin_id` is bound from the worker
+/// session by the caller, never taken from params.
+/// `company_id` is host-sourced only: worker-initiated calls
+/// (the `plugin_worker` reader demux, the one production
+/// dispatch path) carry `None` — a long-running singleton
+/// worker has no trustworthy company — while host-API callers
+/// may supply the server actor's company scope. Context
+/// threading therefore binds only host-API calls; it does not
+/// claim worker-initiated calls are company-bound (that needs
+/// spawn-per-company workers, out of scope). `delivery` is the
+/// calling incarnation's stdin-writer sender for
+/// `events.subscribe`.
+#[derive(Debug, Clone)]
+pub struct WorkerHostCallContext {
+    pub plugin_id: String,
+    pub company_id: Option<uuid::Uuid>,
+    pub delivery: Option<tokio::sync::mpsc::Sender<String>>,
+}
+
+impl WorkerHostCallContext {
+    pub fn new(plugin_id: impl Into<String>, company_id: Option<uuid::Uuid>) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            company_id,
+            delivery: None,
+        }
+    }
+}
 
 /// Bounds for the events bus (Phase 6 contract section 6.1).
 const EVENT_NAME_MAX_CHARS: usize = 128;
@@ -165,10 +204,12 @@ impl PluginHost {
     /// Worker-to-host request dispatch. Always answers with a real
     /// reply envelope; a denied or unimplemented method is an error
     /// reply, never a fabricated success payload. Delegates with
-    /// no delivery channel, so `events.subscribe` here answers
-    /// `UNKNOWN_ERROR` (no delivery channel).
+    /// the instance context (no company, no delivery channel), so
+    /// `events.subscribe` here answers `UNKNOWN_ERROR` (no
+    /// delivery channel) and `config.get` reads the global seeded
+    /// config.
     pub async fn handle_request(&self, plugin_id: &str, method: &str, params: Value) -> Value {
-        self.handle_request_with_delivery(plugin_id, method, params, None)
+        self.handle_request_with_ctx(WorkerHostCallContext::new(plugin_id, None), method, params)
             .await
     }
 
@@ -184,8 +225,29 @@ impl PluginHost {
         params: Value,
         delivery: Option<tokio::sync::mpsc::Sender<String>>,
     ) -> Value {
+        let mut ctx = WorkerHostCallContext::new(plugin_id, None);
+        ctx.delivery = delivery;
+        self.handle_request_with_ctx(ctx, method, params).await
+    }
+
+    /// Dispatch under an explicit [`WorkerHostCallContext`]
+    /// (Phase 7 S4). The context's plugin id is authoritative;
+    /// gated handlers check their capability before any
+    /// context-company rule applies.
+    pub async fn handle_request_with_ctx(
+        &self,
+        ctx: WorkerHostCallContext,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let WorkerHostCallContext {
+            plugin_id,
+            company_id,
+            delivery,
+        } = ctx;
+        let plugin_id = plugin_id.as_str();
         match method {
-            "config.get" => ok_envelope(self.config.clone()),
+            "config.get" => self.handle_config_get(plugin_id, company_id, &params).await,
             "log" => {
                 let message = params
                     .get("message")
@@ -207,15 +269,83 @@ impl PluginHost {
                 self.handle_state(plugin_id, method, &params).await
             }
             "entities.upsert" | "entities.list" => {
-                self.handle_entities(plugin_id, method, &params).await
+                self.handle_entities(plugin_id, company_id, method, &params)
+                    .await
             }
-            "events.emit" => self.handle_events_emit(plugin_id, &params),
+            "events.emit" => self.handle_events_emit(plugin_id, company_id, &params),
             "events.subscribe" => self.handle_events_subscribe(plugin_id, &params, delivery),
             other => err_envelope(
                 METHOD_NOT_IMPLEMENTED,
                 format!("worker-to-host method {other} is not implemented in this slice"),
             ),
         }
+    }
+
+    /// `config.get` (ungated, Phase 7 S4): keys off the call
+    /// context ONLY, never params. Context company `Some` reads
+    /// that company's row, falling back to the global seeded
+    /// config when no row exists; a params `companyId` that
+    /// disagrees with the context is `UNKNOWN_ERROR`. Context
+    /// `None` (every worker-initiated call) reads the global
+    /// seeded config exactly as before — a params `companyId`
+    /// never falls through to a per-company row.
+    async fn handle_config_get(
+        &self,
+        plugin_id: &str,
+        company_id: Option<uuid::Uuid>,
+        params: &Value,
+    ) -> Value {
+        let Some(company_id) = company_id else {
+            return ok_envelope(self.config.clone());
+        };
+        if params_company_mismatch(params, company_id) {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                "params companyId does not match the call context company",
+            );
+        }
+        let Some(store) = self.store.as_ref() else {
+            return ok_envelope(self.config.clone());
+        };
+        match store.get_plugin_config(plugin_id, company_id).await {
+            Ok(Some(value)) => ok_envelope(value),
+            Ok(None) => ok_envelope(self.config.clone()),
+            Err(err) => err_envelope(UNKNOWN_ERROR, err.to_string()),
+        }
+    }
+
+    /// Per-company config row read via Lane D's pinned store op
+    /// (migration 0013).
+    pub async fn get_plugin_config(
+        &self,
+        plugin_id: &str,
+        company_id: uuid::Uuid,
+    ) -> Result<Option<Value>, String> {
+        let Some(store) = self.store.as_ref() else {
+            return Err("no plugin config store configured".to_owned());
+        };
+        store
+            .get_plugin_config(plugin_id, company_id)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    /// Per-company config upsert (board write path, Phase 7 S4)
+    /// via Lane D's pinned store op: inserts or replaces the row
+    /// and bumps `updated_at`.
+    pub async fn set_plugin_config(
+        &self,
+        plugin_id: &str,
+        company_id: uuid::Uuid,
+        config: &Value,
+    ) -> Result<(), String> {
+        let Some(store) = self.store.as_ref() else {
+            return Err("no plugin config store configured".to_owned());
+        };
+        store
+            .set_plugin_config(plugin_id, company_id, config)
+            .await
+            .map_err(|err| err.to_string())
     }
 
     fn is_registered(&self, plugin_id: &str) -> bool {
@@ -324,7 +454,13 @@ impl PluginHost {
         }
     }
 
-    async fn handle_entities(&self, plugin_id: &str, method: &str, params: &Value) -> Value {
+    async fn handle_entities(
+        &self,
+        plugin_id: &str,
+        ctx_company_id: Option<uuid::Uuid>,
+        method: &str,
+        params: &Value,
+    ) -> Value {
         let Some(store) = self.store.as_ref() else {
             return err_envelope(
                 METHOD_NOT_IMPLEMENTED,
@@ -382,6 +518,17 @@ impl PluginHost {
                 },
                 Err(message) => return err_envelope(UNKNOWN_ERROR, message),
             };
+            // Ungated method: with a context company, a params
+            // companyId that disagrees is refused (Phase 7 S4
+            // handler rule). Absent params stay self-asserted.
+            if let Some(expected) = ctx_company_id
+                && company_id.is_some_and(|actual| actual != expected)
+            {
+                return err_envelope(
+                    UNKNOWN_ERROR,
+                    "params companyId does not match the call context company",
+                );
+            }
             return match store
                 .upsert_plugin_entity(
                     plugin_id,
@@ -416,6 +563,14 @@ impl PluginHost {
             Ok(value) => value,
             Err(message) => return err_envelope(UNKNOWN_ERROR, message),
         };
+        if let Some(expected) = ctx_company_id
+            && params_company_mismatch(params, expected)
+        {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                "params companyId does not match the call context company",
+            );
+        }
         let limit = params
             .get("limit")
             .and_then(Value::as_i64)
@@ -531,11 +686,26 @@ impl PluginHost {
         ok_envelope(Value::Null)
     }
 
-    fn handle_events_emit(&self, plugin_id: &str, params: &Value) -> Value {
+    fn handle_events_emit(
+        &self,
+        plugin_id: &str,
+        ctx_company_id: Option<uuid::Uuid>,
+        params: &Value,
+    ) -> Value {
+        // Capability gate first (Phase 7 S4 ordering): a denied
+        // caller learns nothing about context-company rules.
         if !self.capability_allowed(plugin_id, EVENTS_EMIT_CAPABILITY) {
             return err_envelope(
                 CAPABILITY_DENIED,
                 format!("events.emit requires capability {EVENTS_EMIT_CAPABILITY}"),
+            );
+        }
+        if let Some(expected) = ctx_company_id
+            && params_company_mismatch(params, expected)
+        {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                "params companyId does not match the call context company",
             );
         }
         let name = match params.get("name").and_then(Value::as_str) {
@@ -673,6 +843,23 @@ fn namespace_param(params: &Value) -> Result<String, String> {
         None | Some(Value::Null) => Ok("default".to_owned()),
         Some(Value::String(text)) => Ok(text.clone()),
         Some(_) => Err("namespace must be a string".to_owned()),
+    }
+}
+
+/// True when params carry a `companyId` that is not exactly the
+/// context company (unparseable or non-string counts as mismatch;
+/// absent/null params do not — callers requiring the field report
+/// that separately). Phase 7 S4 handler rule.
+fn params_company_mismatch(params: &Value, expected: uuid::Uuid) -> bool {
+    match params.get("companyId") {
+        None | Some(Value::Null) => false,
+        Some(value) => match value
+            .as_str()
+            .and_then(|text| text.parse::<uuid::Uuid>().ok())
+        {
+            Some(actual) => actual != expected,
+            None => true,
+        },
     }
 }
 
@@ -1403,5 +1590,130 @@ mod tests {
                 "{method}: {reply}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn config_get_context_company_row_fallback_and_spoof() {
+        let (host, store) = host_with_store(&[]).await;
+        // Real companies: migration 0013 carries a company FK.
+        let company = store
+            .create_company("CfgCo", "CFG")
+            .await
+            .expect("company")
+            .id;
+        let other = store
+            .create_company("OtherCo", "OTH")
+            .await
+            .expect("other company")
+            .id;
+        host.set_plugin_config("acme.test", company, &json!({ "theme": "company" }))
+            .await
+            .expect("set company config");
+        // Upsert replaces in place.
+        host.set_plugin_config("acme.test", company, &json!({ "theme": "v2" }))
+            .await
+            .expect("upsert company config");
+        assert_eq!(
+            host.get_plugin_config("acme.test", company)
+                .await
+                .expect("get row"),
+            Some(json!({ "theme": "v2" }))
+        );
+        // Context company reads its row (global seeded config is {}).
+        let ctx_hit = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "config.get",
+                json!({}),
+            )
+            .await;
+        assert_eq!(ctx_hit["result"], json!({ "theme": "v2" }), "{ctx_hit}");
+        // Context company without a row falls back to global.
+        let ctx_miss = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(other)),
+                "config.get",
+                json!({}),
+            )
+            .await;
+        assert_eq!(ctx_miss["result"], json!({}), "{ctx_miss}");
+        // Params spoof against a Some context is UNKNOWN_ERROR.
+        let spoof = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "config.get",
+                json!({ "companyId": other.to_string() }),
+            )
+            .await;
+        assert_eq!(error_code(&spoof), UNKNOWN_ERROR, "{spoof}");
+        // None context never falls through to params: global wins
+        // even when a per-company row exists (worker-initiated pin).
+        let none_ctx = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", None),
+                "config.get",
+                json!({ "companyId": company.to_string() }),
+            )
+            .await;
+        assert_eq!(none_ctx["result"], json!({}), "{none_ctx}");
+        // Plugin id is session-bound: another plugin sees no row.
+        let other_plugin = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.other", Some(company)),
+                "config.get",
+                json!({}),
+            )
+            .await;
+        assert_eq!(other_plugin["result"], json!({}), "{other_plugin}");
+        // Params companyId equal to the context is accepted.
+        let agreeing = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "config.get",
+                json!({ "companyId": company.to_string() }),
+            )
+            .await;
+        assert_eq!(agreeing["result"], json!({ "theme": "v2" }), "{agreeing}");
+    }
+
+    #[tokio::test]
+    async fn capability_gates_run_before_context_company_rules() {
+        let company = uuid::Uuid::parse_str(TEST_COMPANY).expect("company id");
+        let other = "22222222-2222-4222-8222-222222222222";
+        let (host, _store) = host_with_store(&[]).await;
+        // events.emit without the capability: denied even though
+        // the params company also mismatches the context.
+        let emit = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "events.emit",
+                json!({ "name": "x", "companyId": other }),
+            )
+            .await;
+        assert_eq!(error_code(&emit), CAPABILITY_DENIED, "{emit}");
+        // state.get without the capability stays denied via ctx.
+        let state = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "state.get",
+                json!({ "scopeKind": "instance", "stateKey": "k" }),
+            )
+            .await;
+        assert_eq!(error_code(&state), CAPABILITY_DENIED, "{state}");
+    }
+
+    #[tokio::test]
+    async fn http_fetch_stays_method_not_implemented_with_capability() {
+        let host = PluginHost::new(json!({}));
+        host.register(event_manifest("acme.test", &[HTTP_OUTBOUND_CAPABILITY]));
+        let company = uuid::Uuid::parse_str(TEST_COMPANY).expect("company id");
+        let reply = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "http.fetch",
+                json!({ "url": "http://127.0.0.1/never-called" }),
+            )
+            .await;
+        assert_eq!(error_code(&reply), METHOD_NOT_IMPLEMENTED, "{reply}");
     }
 }

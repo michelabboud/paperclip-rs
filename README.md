@@ -128,6 +128,16 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   deferred: grok ACP (spike-gated), plugin http.fetch (owner
   SSRF-seam decision), 16 MCP tools, remaining UI groups,
   paperclip_runner.
+- **Phase 7 (done):** grok ACP enabled (`grok agent stdio`,
+  deny-all; fake spike + consented real-handshake proof),
+  MCP tranche 4 (9 tools, 37 total: issue documents +
+  interactions core, migrations 0010/0011), Lane D store-op
+  swap with approval-link gate tightened to upstream parity,
+  plugin per-company `config.get` (migration 0013), and
+  workspace preferences (migration 0012). Still deferred:
+  heartbeat-context, skills catalog, interaction resolve/wake,
+  plugin `http.fetch` and spawn-per-company binding, remaining
+  UI groups, paperclip_runner.
 - **Later:** full UI parity and the deferred slices above.
 
 ## Credits and license

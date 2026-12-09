@@ -61,6 +61,22 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0009_environments",
         include_str!("../migrations/0009_environments.sql"),
     ),
+    (
+        "0010_issue_documents",
+        include_str!("../migrations/0010_issue_documents.sql"),
+    ),
+    (
+        "0011_issue_thread_interactions",
+        include_str!("../migrations/0011_issue_thread_interactions.sql"),
+    ),
+    (
+        "0012_user_workspace_preferences",
+        include_str!("../migrations/0012_user_workspace_preferences.sql"),
+    ),
+    (
+        "0013_plugin_configs",
+        include_str!("../migrations/0013_plugin_configs.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -433,6 +449,21 @@ fn issue_from(row: &sqlx::any::AnyRow) -> StoreResult<Issue> {
         started_at: opt_time(row, "started_at")?,
         completed_at: opt_time(row, "completed_at")?,
         cancelled_at: opt_time(row, "cancelled_at")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+fn approval_from(row: &sqlx::any::AnyRow) -> StoreResult<Approval> {
+    Ok(Approval {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        approval_type: status("type", &text(row, "type")?)?,
+        status: status("status", &text(row, "status")?)?,
+        requested_by_agent_id: opt_uuid(row, "requested_by_agent_id")?,
+        decided_by_user_id: opt_text(row, "decided_by_user_id")?,
+        decided_at: opt_time(row, "decided_at")?,
+        payload: json_text(row, "payload")?,
         created_at: parse_time("created_at", &text(row, "created_at")?)?,
         updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
     })
@@ -1098,6 +1129,178 @@ impl Store {
             }
         }
         self.get_approval(id).await
+    }
+
+    // -- approval links & comments (Phase 7 contract section 6.1) ---------
+    //
+    // The eleven pinned Lane D ops (Phase 6 section 5.1 signatures as
+    // repeated in Phase 7 section 6.1; domain `Approval`/`Issue`
+    // returns, `author_user_id: Option<String>` deviation for the
+    // TEXT sentinel column). Link runs in one tx: both parents load,
+    // triple same-company else `NotFound`, idempotent insert.
+
+    /// Parsed `agents.permissions` JSON. The domain `Agent` does not
+    /// project the column; the approval-link gate (Phase 7 section
+    /// 6.2) reads `canCreateAgents` through here.
+    pub async fn get_agent_permissions(&self, id: Uuid) -> StoreResult<Value> {
+        let row = sqlx::query("SELECT permissions FROM agents WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))?;
+        json_text(&row, "permissions")
+    }
+
+    pub async fn link_issue_approval(
+        &self,
+        issue_id: Uuid,
+        approval_id: Uuid,
+        company_id: Uuid,
+        created_by_agent_id: Option<Uuid>,
+        created_by_user_id: Option<String>,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        let issue_company =
+            sqlx::query_scalar::<_, String>("SELECT company_id FROM issues WHERE id = ?")
+                .bind(issue_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| StoreError::NotFound(format!("issue {issue_id}")))?;
+        let approval_company =
+            sqlx::query_scalar::<_, String>("SELECT company_id FROM approvals WHERE id = ?")
+                .bind(approval_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| StoreError::NotFound(format!("approval {approval_id}")))?;
+        let company_text = company_id.to_string();
+        if issue_company != company_text || approval_company != company_text {
+            return Err(StoreError::NotFound("resource not found".to_owned()));
+        }
+        sqlx::query(
+            "INSERT INTO issue_approvals \
+                 (issue_id, approval_id, company_id, created_by_agent_id, created_by_user_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issue_id, approval_id) DO NOTHING",
+        )
+        .bind(issue_id.to_string())
+        .bind(approval_id.to_string())
+        .bind(&company_text)
+        .bind(created_by_agent_id.map(|id| id.to_string()))
+        .bind(created_by_user_id)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn unlink_issue_approval(
+        &self,
+        issue_id: Uuid,
+        approval_id: Uuid,
+    ) -> StoreResult<bool> {
+        let result =
+            sqlx::query("DELETE FROM issue_approvals WHERE issue_id = ? AND approval_id = ?")
+                .bind(issue_id.to_string())
+                .bind(approval_id.to_string())
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Approvals linked to an issue, newest link first. The JOIN
+    /// requires the link row's company to match both parents'
+    /// companies, so a corrupted/hand-seeded cross-company row is
+    /// excluded in SQL (replacing the per-row fetch loop).
+    pub async fn list_approvals_for_issue(&self, issue_id: Uuid) -> StoreResult<Vec<Approval>> {
+        let rows = sqlx::query(
+            "SELECT a.* FROM issue_approvals ia \
+             JOIN approvals a ON a.id = ia.approval_id \
+             JOIN issues i ON i.id = ia.issue_id \
+             WHERE ia.issue_id = ? \
+               AND ia.company_id = a.company_id \
+               AND ia.company_id = i.company_id \
+             ORDER BY ia.created_at DESC, ia.approval_id ASC",
+        )
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(approval_from).collect()
+    }
+
+    /// Issues linked to an approval, newest link first (mirror of
+    /// `list_approvals_for_issue`).
+    pub async fn list_issues_for_approval(&self, approval_id: Uuid) -> StoreResult<Vec<Issue>> {
+        let rows = sqlx::query(
+            "SELECT i.* FROM issue_approvals ia \
+             JOIN issues i ON i.id = ia.issue_id \
+             JOIN approvals a ON a.id = ia.approval_id \
+             WHERE ia.approval_id = ? \
+               AND ia.company_id = i.company_id \
+               AND ia.company_id = a.company_id \
+             ORDER BY ia.created_at DESC, ia.issue_id ASC",
+        )
+        .bind(approval_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(issue_from).collect()
+    }
+
+    pub async fn list_approval_comments(
+        &self,
+        approval_id: Uuid,
+    ) -> StoreResult<Vec<ApprovalCommentRow>> {
+        let rows = sqlx::query(
+            "SELECT id, approval_id, author_agent_id, author_user_id, body, created_at \
+             FROM approval_comments WHERE approval_id = ? \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(approval_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(approval_comment_from).collect()
+    }
+
+    /// Append a comment; the store mints the id and timestamp.
+    /// `author_user_id` is TEXT (including the local-board sentinel
+    /// `local-board`), not a UUID — see Phase 7 section 6.1.
+    pub async fn add_approval_comment(
+        &self,
+        approval_id: Uuid,
+        author_agent_id: Option<Uuid>,
+        author_user_id: Option<String>,
+        body: &str,
+    ) -> StoreResult<ApprovalCommentRow> {
+        let exists = sqlx::query_scalar::<_, i64>("SELECT 1 FROM approvals WHERE id = ?")
+            .bind(approval_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound(format!("approval {approval_id}")));
+        }
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO approval_comments \
+                 (id, approval_id, author_agent_id, author_user_id, body, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(approval_id.to_string())
+        .bind(author_agent_id.map(|value| value.to_string()))
+        .bind(author_user_id.as_deref())
+        .bind(body)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        Ok(ApprovalCommentRow {
+            id,
+            approval_id,
+            author_agent_id,
+            author_user_id,
+            body: body.to_owned(),
+            created_at: stamp,
+        })
     }
 
     // -- wakeups, runs, events --------------------------------------------
@@ -3179,6 +3382,365 @@ impl Store {
         }
     }
 
+    // -- environments (Phase 7 contract section 6.1, migration 0009) ------
+    //
+    // Instance-scoped registry ops mirroring the pinned semantics the
+    // handlers ran as pool SQL: duplicate name -> `Conflict`, second
+    // `local` driver (create or patch-to-local excluding self) ->
+    // `Conflict`, COALESCE keep-unchanged update with `updated_at`
+    // bump, unparseable stored JSON -> `InvalidJson`.
+
+    pub async fn create_environment(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        driver: &str,
+        config: &Value,
+        env_vars: &Value,
+        metadata: &Value,
+    ) -> StoreResult<EnvironmentRow> {
+        let config_text = serde_json::to_string(config)
+            .map_err(|e| StoreError::InvalidData("config".to_owned(), e.to_string()))?;
+        let env_vars_text = serde_json::to_string(env_vars)
+            .map_err(|e| StoreError::InvalidData("env_vars".to_owned(), e.to_string()))?;
+        let metadata_text = serde_json::to_string(metadata)
+            .map_err(|e| StoreError::InvalidData("metadata".to_owned(), e.to_string()))?;
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        let name_taken = sqlx::query_scalar::<_, i64>("SELECT 1 FROM environments WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if name_taken.is_some() {
+            return Err(StoreError::Conflict(
+                "an environment with this name already exists".to_owned(),
+            ));
+        }
+        if driver == "local" {
+            let local_taken = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM environments WHERE driver = 'local' LIMIT 1",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            if local_taken.is_some() {
+                return Err(StoreError::Conflict(
+                    "A local environment already exists for this instance.".to_owned(),
+                ));
+            }
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO environments \
+                 (id, name, description, driver, status, config_json, env_vars_json, metadata_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(name)
+        .bind(description)
+        .bind(driver)
+        .bind(&config_text)
+        .bind(&env_vars_text)
+        .bind(&metadata_text)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await;
+        match &inserted {
+            Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+                return Err(StoreError::Conflict(
+                    "an environment with this name already exists".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        inserted?;
+        tx.commit().await?;
+        self.get_environment(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("environment {id}")))
+    }
+
+    pub async fn get_environment(&self, id: Uuid) -> StoreResult<Option<EnvironmentRow>> {
+        let row = sqlx::query("SELECT * FROM environments WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(environment_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list_environments(
+        &self,
+        status: Option<&str>,
+        driver: Option<&str>,
+    ) -> StoreResult<Vec<EnvironmentRow>> {
+        let rows = sqlx::query(
+            "SELECT * FROM environments \
+             WHERE (? IS NULL OR status = ?) AND (? IS NULL OR driver = ?) \
+             ORDER BY created_at ASC, name ASC",
+        )
+        .bind(status)
+        .bind(status)
+        .bind(driver)
+        .bind(driver)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(environment_from).collect()
+    }
+
+    /// COALESCE keep-unchanged update: a `None` field keeps the
+    /// stored value. Patching an absent row is `NotFound`; moving
+    /// the row to `driver='local'` while another local row exists
+    /// is `Conflict` (the row itself never counts).
+    pub async fn update_environment(
+        &self,
+        id: Uuid,
+        description: Option<&str>,
+        driver: Option<&str>,
+        status: Option<&str>,
+        config: Option<&Value>,
+        env_vars: Option<&Value>,
+        metadata: Option<&Value>,
+    ) -> StoreResult<EnvironmentRow> {
+        let config_text = match config {
+            Some(value) => Some(
+                serde_json::to_string(value)
+                    .map_err(|e| StoreError::InvalidData("config".to_owned(), e.to_string()))?,
+            ),
+            None => None,
+        };
+        let env_vars_text = match env_vars {
+            Some(value) => Some(
+                serde_json::to_string(value)
+                    .map_err(|e| StoreError::InvalidData("env_vars".to_owned(), e.to_string()))?,
+            ),
+            None => None,
+        };
+        let metadata_text = match metadata {
+            Some(value) => Some(
+                serde_json::to_string(value)
+                    .map_err(|e| StoreError::InvalidData("metadata".to_owned(), e.to_string()))?,
+            ),
+            None => None,
+        };
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query("SELECT * FROM environments WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("environment {id}")))?;
+        let current = environment_from(&existing)?;
+        let next_driver = driver.unwrap_or(&current.driver);
+        if next_driver == "local" {
+            let other_local = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM environments WHERE driver = 'local' AND id != ? LIMIT 1",
+            )
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if other_local.is_some() {
+                return Err(StoreError::Conflict(
+                    "A local environment already exists for this instance.".to_owned(),
+                ));
+            }
+        }
+        sqlx::query(
+            "UPDATE environments SET \
+                 description = COALESCE(?, description), \
+                 driver = COALESCE(?, driver), \
+                 status = COALESCE(?, status), \
+                 config_json = COALESCE(?, config_json), \
+                 env_vars_json = COALESCE(?, env_vars_json), \
+                 metadata_json = COALESCE(?, metadata_json), \
+                 updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(description)
+        .bind(driver)
+        .bind(status)
+        .bind(config_text.as_deref())
+        .bind(env_vars_text.as_deref())
+        .bind(metadata_text.as_deref())
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query("SELECT * FROM environments WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+        let updated = environment_from(&row)?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    pub async fn delete_environment(&self, id: Uuid) -> StoreResult<bool> {
+        let result = sqlx::query("DELETE FROM environments WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // -- plugin configs (Phase 7 contract section 7.2, migration 0013) ---
+
+    pub async fn get_plugin_config(
+        &self,
+        plugin_id: &str,
+        company_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT config_json FROM plugin_configs \
+             WHERE plugin_id = ? AND company_id = ?",
+        )
+        .bind(plugin_id)
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(json_text(&row, "config_json")?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn set_plugin_config(
+        &self,
+        plugin_id: &str,
+        company_id: Uuid,
+        config: &Value,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let encoded = serde_json::to_string(config)
+            .map_err(|e| StoreError::InvalidData("config".to_owned(), e.to_string()))?;
+        let company_text = company_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM plugin_configs WHERE plugin_id = ? AND company_id = ?",
+        )
+        .bind(plugin_id)
+        .bind(&company_text)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if existing.is_some() {
+            sqlx::query(
+                "UPDATE plugin_configs SET config_json = ?, updated_at = ? \
+                 WHERE plugin_id = ? AND company_id = ?",
+            )
+            .bind(&encoded)
+            .bind(&stamp)
+            .bind(plugin_id)
+            .bind(&company_text)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO plugin_configs \
+                     (plugin_id, company_id, config_json, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(plugin_id)
+            .bind(&company_text)
+            .bind(&encoded)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    // -- workspace preferences (Phase 7 contract section 8.1, migration
+    //    0012) ----------------------------------------------------------
+    //
+    // Instance-wide per-user row (no company scope). `None` means
+    // "not supplied": on update the stored value is kept (so the
+    // timezone cannot be cleared through this op — pinned shape);
+    // on insert the defaults are coordinator=true/classic=false,
+    // time_zone=NULL. `classic` always mirrors `!coordinator`.
+
+    pub async fn get_workspace_preference(
+        &self,
+        user_id: Uuid,
+    ) -> StoreResult<Option<WorkspacePreferenceRow>> {
+        let row = sqlx::query("SELECT * FROM user_workspace_preferences WHERE user_id = ?")
+            .bind(user_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(workspace_preference_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn set_workspace_preference(
+        &self,
+        user_id: Uuid,
+        coordinator: Option<bool>,
+        time_zone: Option<String>,
+    ) -> StoreResult<WorkspacePreferenceRow> {
+        let stamp = fmt_time(now());
+        let user_text = user_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query("SELECT * FROM user_workspace_preferences WHERE user_id = ?")
+            .bind(&user_text)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let row_id = match existing {
+            Some(row) => {
+                let current = workspace_preference_from(&row)?;
+                let coordinator_next = coordinator.unwrap_or(current.coordinator_workspace_enabled);
+                let classic_next = !coordinator_next;
+                let time_zone_next = time_zone.or(current.time_zone);
+                sqlx::query(
+                    "UPDATE user_workspace_preferences SET \
+                         coordinator_workspace_enabled = ?, \
+                         classic_workspace_enabled = ?, \
+                         time_zone = ?, updated_at = ? \
+                     WHERE user_id = ?",
+                )
+                .bind(i64::from(coordinator_next))
+                .bind(i64::from(classic_next))
+                .bind(time_zone_next)
+                .bind(&stamp)
+                .bind(&user_text)
+                .execute(&mut *tx)
+                .await?;
+                current.id
+            }
+            None => {
+                let coordinator_next = coordinator.unwrap_or(true);
+                let classic_next = !coordinator_next;
+                let id = new_id();
+                sqlx::query(
+                    "INSERT INTO user_workspace_preferences \
+                         (id, user_id, coordinator_workspace_enabled, classic_workspace_enabled, time_zone, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(id.to_string())
+                .bind(&user_text)
+                .bind(i64::from(coordinator_next))
+                .bind(i64::from(classic_next))
+                .bind(time_zone)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+                id
+            }
+        };
+        let row = sqlx::query("SELECT * FROM user_workspace_preferences WHERE id = ?")
+            .bind(row_id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+        let saved = workspace_preference_from(&row)?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
     // -- plugin state (Phase 5 contract section 6A) ---------------------------
 
     pub async fn get_plugin_state(
@@ -3444,6 +4006,87 @@ fn plugin_entity_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginEntityRow> {
         title: opt_text(row, "title")?,
         status: opt_text(row, "status")?,
         data: json_text(row, "data_json")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// One approval-comment row (Phase 7 contract section 6.1).
+/// `author_user_id` is TEXT including the local-board sentinel.
+#[derive(Debug, Clone)]
+pub struct ApprovalCommentRow {
+    pub id: Uuid,
+    pub approval_id: Uuid,
+    pub author_agent_id: Option<Uuid>,
+    pub author_user_id: Option<String>,
+    pub body: String,
+    pub created_at: String,
+}
+
+fn approval_comment_from(row: &sqlx::any::AnyRow) -> StoreResult<ApprovalCommentRow> {
+    Ok(ApprovalCommentRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        approval_id: parse_uuid("approval_id", &text(row, "approval_id")?)?,
+        author_agent_id: opt_uuid(row, "author_agent_id")?,
+        author_user_id: opt_text(row, "author_user_id")?,
+        body: text(row, "body")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One environment registry row (Phase 7 contract section 6.1).
+/// Timestamps are the store's canonical RFC3339 TEXT stamps;
+/// stored JSON parses strictly (`InvalidJson` on bad text).
+#[derive(Debug, Clone)]
+pub struct EnvironmentRow {
+    pub id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+    pub driver: String,
+    pub status: String,
+    pub config: Value,
+    pub env_vars: Value,
+    pub metadata: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn environment_from(row: &sqlx::any::AnyRow) -> StoreResult<EnvironmentRow> {
+    Ok(EnvironmentRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        name: text(row, "name")?,
+        description: opt_text(row, "description")?,
+        driver: text(row, "driver")?,
+        status: text(row, "status")?,
+        config: json_text(row, "config_json")?,
+        env_vars: json_text(row, "env_vars_json")?,
+        metadata: json_text(row, "metadata_json")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// One user-workspace-preference row (Phase 7 contract section 8.1).
+/// Instance-wide per-user (no company scope; the path company is
+/// audit context only at the route layer).
+#[derive(Debug, Clone)]
+pub struct WorkspacePreferenceRow {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub coordinator_workspace_enabled: bool,
+    pub classic_workspace_enabled: bool,
+    pub time_zone: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn workspace_preference_from(row: &sqlx::any::AnyRow) -> StoreResult<WorkspacePreferenceRow> {
+    Ok(WorkspacePreferenceRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        user_id: parse_uuid("user_id", &text(row, "user_id")?)?,
+        coordinator_workspace_enabled: int(row, "coordinator_workspace_enabled")? != 0,
+        classic_workspace_enabled: int(row, "classic_workspace_enabled")? != 0,
+        time_zone: opt_text(row, "time_zone")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })

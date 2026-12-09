@@ -119,6 +119,13 @@ pub struct PluginApiRequest {
     pub query: Vec<(String, String)>,
     pub body: Value,
     pub headers: Vec<(String, String)>,
+    /// Host-sourced company scope (Phase 7 S4): the server
+    /// actor's company scope on the proxy path, forwarded to the
+    /// worker as params `companyId`. This does NOT bind later
+    /// worker-to-host calls from that worker (they arrive via
+    /// the reader with no company) — it is context groundwork
+    /// only. `None` omits the field, preserving the prior wire.
+    pub company_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -883,13 +890,16 @@ impl Supervisor {
             .filter(|(k, _)| !is_credential_header(k))
             .map(|(k, v)| (k.clone(), json!(v)))
             .collect();
-        let params = json!({
+        let mut params = json!({
             "method": req.method,
             "path": req.path,
             "query": Value::Object(query),
             "body": req.body,
             "headers": Value::Object(headers),
         });
+        if let Some(company_id) = req.company_id {
+            params["companyId"] = json!(company_id.to_string());
+        }
         let result = session
             .call("handleApiRequest", params, self.cfg.call_timeout)
             .await?;
@@ -1242,8 +1252,19 @@ async fn read_worker_stdout(
                 let params = parsed.get("params").cloned().unwrap_or(Value::Null);
                 // Pass this incarnation's writer sender so
                 // events.subscribe can register onEvent delivery.
+                // Plugin id is session-bound (captured at spawn);
+                // company stays None — worker-initiated calls have
+                // no trustworthy company source (Phase 7 S4).
                 let envelope = host
-                    .handle_request_with_delivery(&plugin_id, &method, params, Some(tx.clone()))
+                    .handle_request_with_ctx(
+                        super::plugin_host::WorkerHostCallContext {
+                            plugin_id: plugin_id.clone(),
+                            company_id: None,
+                            delivery: Some(tx.clone()),
+                        },
+                        &method,
+                        params,
+                    )
                     .await;
                 let reply = envelope_to_wire(&id, &envelope).to_string();
                 if tx.send(reply).await.is_err() {
@@ -1521,6 +1542,7 @@ for line in sys.stdin:
                     query: vec![("x".to_owned(), "1".to_owned())],
                     body: json!({ "a": 1 }),
                     headers: vec![("x-test".to_owned(), "yes".to_owned())],
+                    company_id: None,
                 },
             )
             .await
@@ -1601,6 +1623,7 @@ for line in sys.stdin:
                         ),
                         ("x-test".to_owned(), "yes".to_owned()),
                     ],
+                    company_id: None,
                 },
             )
             .await

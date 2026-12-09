@@ -132,3 +132,28 @@
   `-D warnings` clean, cargo audit 0 vulnerabilities (1
   unmaintained warning: chrono via rmcp), both live smokes PASS.
   See docs/reviews/2026-12-09-phase6-review.md.
+- 2026-12-09 — Phase 7 built via Workflow max fan-out (16 agents):
+  grok `models` forensics (grok-build not a listed model id;
+  APPLY-NARROW verbatim-pass), grok ACP fake spike PASS then
+  wiring (`grok agent stdio` spawn arm, deny-all), catalog claim
+  reverted by gap-fix pending the real-handshake gate. MCP
+  tranche 4: 9 tools → 37 (documents core + board locks,
+  interactions create/list core; migrations 0010/0011).
+  Lane D store swap landed: 11 pinned db ops + handler swaps +
+  DB-half tests; approval-link gate tightened to upstream
+  parity (board/CEO/canCreateAgents). Plugin per-company
+  `config.get` on minimal invocation context (migration 0013,
+  board PUT route). Workspace-preferences API slice (0012).
+  Security review: no blockers. Correctness: supportsAcp
+  two-gate violation fixed by revert; document write races now
+  409 with regression tests. Coordinator ran both consented
+  grok checks at close-out: 4.4A stream-json live run exit 0
+  (parser widened additively for `cacheReadTokens` +
+  `request_id`, recorded deviation); 4.4B real ACP handshake
+  through the wired adapter PASS (protocolVersion 1, session,
+  end_turn, no usage fabricated) → `supportsAcp` re-flipped
+  true for grok_local. Zero new deps. 576 workspace tests
+  green, clippy `-D warnings` clean, cargo audit 0
+  vulnerabilities (1 unmaintained warning: chrono via rmcp),
+  both live smokes PASS. See
+  docs/reviews/2026-12-09-phase7-review.md.

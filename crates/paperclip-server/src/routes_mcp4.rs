@@ -1,0 +1,3677 @@
+//! Phase 7 S2 MCP tranche-4 core routes (contract section 5):
+//! issue documents (full read/write core + board locks IN-LITE)
+//! and issue-thread interactions (create + list only).
+//!
+//! Integration: wired by INT in `lib.rs` (`pub mod routes_mcp4;`,
+//! `app()` merge, `ROUTE_CATALOG` rows) over migrations
+//! `0010_issue_documents.sql` / `0011_issue_thread_interactions.sql`.
+//! Until Lane D lands those migrations this lane writes handlers
+//! against the contract DDL (section 5.1) via raw SQL over
+//! `Store::pool()` — the `routes_mcp3` precedent — with the DDL
+//! fixture applied in the inline tests. When 0010/0011 register,
+//! INT drops the fixture (the swap need is recorded in the lane
+//! evidence); SQL text is unchanged.
+//!
+//! Auth (contract 5.2): every handler fetches the issue first, then
+//! `actor.require_company(issue.company_id)` — cross-tenant answers
+//! 404, never 403; malformed issue UUIDs answer 404. Key validation
+//! runs AFTER the load. Authorship is always server-derived from the
+//! `Actor`; body author fields are ignored. Document/interaction
+//! writes are CORE-lite: board always; an agent only when it is the
+//! issue assignee or the issue has no agent assignee (403 otherwise).
+//! Document bodies are stored VERBATIM by decision (contract 5.2);
+//! the caps are the abuse bound, and bodies never enter activity
+//! details. `sourceTrust` is column-only, always NULL. No resolve
+//! endpoints, no DELETE document route, no wake: deferred items stay
+//! unregistered (contract sections 5.2/10), never stubbed.
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use paperclip_domain::{Issue, new_id, now};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::Actor;
+use crate::error::ApiError;
+
+type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
+
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route("/api/issues/{id}/documents", get(list_documents))
+        .route(
+            "/api/issues/{id}/documents/{key}",
+            get(get_document).put(upsert_document),
+        )
+        .route(
+            "/api/issues/{id}/documents/{key}/revisions",
+            get(list_document_revisions),
+        )
+        .route(
+            "/api/issues/{id}/documents/{key}/revisions/{revisionId}",
+            get(get_document_revision),
+        )
+        .route(
+            "/api/issues/{id}/documents/{key}/revisions/{revisionId}/restore",
+            post(restore_document_revision),
+        )
+        .route("/api/issues/{id}/documents/{key}/lock", post(lock_document))
+        .route(
+            "/api/issues/{id}/documents/{key}/unlock",
+            post(unlock_document),
+        )
+        .route(
+            "/api/issues/{id}/interactions",
+            get(list_interactions).post(create_interaction),
+        )
+}
+
+// -- helpers ---------------------------------------------------------------
+
+fn db_err(err: sqlx::Error) -> ApiError {
+    ApiError::from(paperclip_db::StoreError::Database(err))
+}
+
+fn ok(value: Value) -> JsonResult {
+    Ok((StatusCode::OK, Json(value)))
+}
+
+fn created(value: Value) -> JsonResult {
+    Ok((StatusCode::CREATED, Json(value)))
+}
+
+/// Path UUIDs: anything unparseable is 404 (no oracle about the shape).
+fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
+}
+
+fn fmt_time(value: OffsetDateTime) -> String {
+    // Canonical form matching the store (UTC, fixed millisecond
+    // width, trailing Z): lexical order equals chronological order.
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    value
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .expect("OffsetDateTime formats canonically")
+}
+
+fn board_user_id(actor: &Actor) -> String {
+    match actor {
+        Actor::Board { user_id, .. } if !user_id.is_nil() => user_id.to_string(),
+        _ => "local-board".to_owned(),
+    }
+}
+
+/// Server-derived authorship for writes: agents stamp their agent
+/// id, board actors stamp their user id. Request-body author fields
+/// are never consulted.
+fn authorship(actor: &Actor) -> Result<(Option<Uuid>, Option<String>), ApiError> {
+    match actor {
+        Actor::Agent { agent_id, .. } => Ok((Some(*agent_id), None)),
+        Actor::Board { .. } => Ok((None, Some(board_user_id(actor)))),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+/// Best-effort activity write mirroring upstream `logActivity`
+/// calls. The mutation is already committed when this runs, so a
+/// failure is logged loudly and never converts success into an
+/// error (a retry would duplicate the write). Details carry ids
+/// only — never document bodies (contract 5.2).
+async fn log_activity_best_effort(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    action: &str,
+    entity_type: &str,
+    entity_id: Uuid,
+    details: Value,
+) {
+    let (actor_type, actor_id, agent_id) = match actor {
+        Actor::Agent { agent_id: own, .. } => ("agent", own.to_string(), Some(*own)),
+        Actor::Board { .. } => ("user", board_user_id(actor), None),
+        Actor::None => return,
+    };
+    if let Err(err) = state
+        .store
+        .log_activity(
+            company_id,
+            actor_type,
+            &actor_id,
+            action,
+            entity_type,
+            &entity_id.to_string(),
+            agent_id,
+            None,
+            &details,
+        )
+        .await
+    {
+        tracing::error!(%err, action, %entity_id, "mcp4 activity log failed");
+    }
+}
+
+/// Fetch by id, then cross-company actors get 404 via
+/// `require_company` (sibling pattern, e.g. `load_issue` in
+/// `routes_mcp3`).
+async fn load_issue(state: &AppState, actor: &Actor, id: Uuid) -> Result<Issue, ApiError> {
+    let issue = state.store.get_issue(id).await?;
+    actor.require_company(issue.company_id)?;
+    Ok(issue)
+}
+
+fn row_text(row: &sqlx::any::AnyRow, column: &str) -> Result<String, ApiError> {
+    row.try_get::<String, _>(column).map_err(db_err)
+}
+
+fn row_opt_text(row: &sqlx::any::AnyRow, column: &str) -> Result<Option<String>, ApiError> {
+    row.try_get::<Option<String>, _>(column).map_err(db_err)
+}
+
+fn row_uuid(row: &sqlx::any::AnyRow, column: &str) -> Result<Uuid, ApiError> {
+    let text = row_text(row, column)?;
+    Uuid::parse_str(&text).map_err(|_| ApiError::internal("stored id is not a UUID"))
+}
+
+fn row_opt_uuid(row: &sqlx::any::AnyRow, column: &str) -> Result<Option<Uuid>, ApiError> {
+    match row_opt_text(row, column)? {
+        Some(text) => Uuid::parse_str(&text)
+            .map(Some)
+            .map_err(|_| ApiError::internal("stored id is not a UUID")),
+        None => Ok(None),
+    }
+}
+
+/// Character count (Unicode code points), matching upstream zod
+/// `.length` semantics on trimmed strings.
+fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn validation(message: impl Into<String>) -> ApiError {
+    ApiError::validation(message)
+}
+
+/// Document key: trim + lowercase, then 1-64 chars matching
+/// `^[a-z0-9][a-z0-9_-]*$` (hand byte-scan; contract 5.2). Invalid
+/// answers 422 — upstream splits 400 (route) / 422 (service); the
+/// 422 keeps tranche consistency, recorded deviation.
+fn normalize_key(raw: &str) -> Result<String, ApiError> {
+    let normalized = raw.trim().to_lowercase();
+    let mut chars = normalized.chars();
+    let valid = match (chars.next(), normalized.chars().count()) {
+        (Some(first), len) if (1..=64).contains(&len) => {
+            (first.is_ascii_lowercase() || first.is_ascii_digit())
+                && normalized
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(normalized)
+    } else {
+        Err(validation("invalid document key"))
+    }
+}
+
+/// Upstream `normalizeEscapedLineBreaks` (validators/text.ts): a
+/// body with no real CR/LF recovers literal `\r\n`/`\n`/`\r`
+/// escapes; a real multiline body is returned untouched.
+fn normalize_multiline(raw: &str) -> String {
+    if raw.contains('\n') || raw.contains('\r') {
+        return raw.to_owned();
+    }
+    raw.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\r", "\n")
+}
+
+/// Optional nullable string field: absent/null -> None; a string is
+/// trimmed and its trimmed length must be <= `max`; any other type
+/// is 422. Returns the trimmed value (stored form for scalar
+/// fields like title/summary).
+fn opt_trimmed_field(body: &Value, field: &str, max: usize) -> Result<Option<String>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if char_count(trimmed) > max {
+                return Err(validation(format!(
+                    "field {field} exceeds {max} characters"
+                )));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(validation(format!("field {field} must be a string"))),
+    }
+}
+
+/// Optional nullable UUID field: absent/null -> None; a string must
+/// parse as a UUID (after trim) else 422.
+fn opt_uuid_field(body: &Value, field: &str) -> Result<Option<Uuid>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Uuid::parse_str(text.trim())
+            .map(Some)
+            .map_err(|_| validation(format!("field {field} must be a UUID"))),
+        Some(_) => Err(validation(format!("field {field} must be a UUID"))),
+    }
+}
+
+/// CORE-lite write gate (contract 5.2): board always; an agent only
+/// when it is the issue's agent assignee or the issue has no agent
+/// assignee. Runs after `load_issue` + `require_company`.
+fn require_write_access(actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
+    match actor {
+        Actor::Board { .. } => Ok(()),
+        Actor::Agent { agent_id, .. } => {
+            if issue.assignee_agent_id == Some(*agent_id) || issue.assignee_agent_id.is_none() {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden(
+                    "agent is not the assignee of this issue",
+                ))
+            }
+        }
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+// -- documents -------------------------------------------------------------
+
+const SYSTEM_KEYS: [&str; 2] = ["continuation-summary", "pipeline-case-body"];
+
+struct DocumentRow {
+    id: Uuid,
+    company_id: Uuid,
+    issue_id: Uuid,
+    key: String,
+    title: Option<String>,
+    format: String,
+    latest_body: String,
+    latest_revision_id: Option<Uuid>,
+    latest_revision_number: i64,
+    created_by_agent_id: Option<Uuid>,
+    created_by_user_id: Option<String>,
+    updated_by_agent_id: Option<Uuid>,
+    updated_by_user_id: Option<String>,
+    locked_at: Option<String>,
+    locked_by_agent_id: Option<Uuid>,
+    locked_by_user_id: Option<String>,
+    source_trust: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl DocumentRow {
+    /// Upstream `mapIssueDocumentRow` shape (contract 5.2).
+    /// `sourceTrust` is column-only in CORE (always NULL); a stored
+    /// JSON text, if one ever appears, is returned parsed.
+    fn to_value(&self) -> Value {
+        let source_trust: Value = match &self.source_trust {
+            Some(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        json!({
+            "id": self.id,
+            "companyId": self.company_id,
+            "issueId": self.issue_id,
+            "key": self.key,
+            "title": self.title,
+            "format": self.format,
+            "body": self.latest_body,
+            "latestRevisionId": self.latest_revision_id,
+            "latestRevisionNumber": self.latest_revision_number,
+            "createdByAgentId": self.created_by_agent_id,
+            "createdByUserId": self.created_by_user_id,
+            "updatedByAgentId": self.updated_by_agent_id,
+            "updatedByUserId": self.updated_by_user_id,
+            "lockedAt": self.locked_at,
+            "lockedByAgentId": self.locked_by_agent_id,
+            "lockedByUserId": self.locked_by_user_id,
+            "sourceTrust": source_trust,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+        })
+    }
+}
+
+fn document_from_row(row: &sqlx::any::AnyRow) -> Result<DocumentRow, ApiError> {
+    Ok(DocumentRow {
+        id: row_uuid(row, "id")?,
+        company_id: row_uuid(row, "company_id")?,
+        issue_id: row_uuid(row, "issue_id")?,
+        key: row_text(row, "key")?,
+        title: row_opt_text(row, "title")?,
+        format: row_text(row, "format")?,
+        latest_body: row_text(row, "latest_body")?,
+        latest_revision_id: row_opt_uuid(row, "latest_revision_id")?,
+        latest_revision_number: row
+            .try_get::<i64, _>("latest_revision_number")
+            .map_err(db_err)?,
+        created_by_agent_id: row_opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: row_opt_text(row, "created_by_user_id")?,
+        updated_by_agent_id: row_opt_uuid(row, "updated_by_agent_id")?,
+        updated_by_user_id: row_opt_text(row, "updated_by_user_id")?,
+        locked_at: row_opt_text(row, "locked_at")?,
+        locked_by_agent_id: row_opt_uuid(row, "locked_by_agent_id")?,
+        locked_by_user_id: row_opt_text(row, "locked_by_user_id")?,
+        source_trust: row_opt_text(row, "source_trust")?,
+        created_at: row_text(row, "created_at")?,
+        updated_at: row_text(row, "updated_at")?,
+    })
+}
+
+const DOCUMENT_SELECT: &str = "SELECT d.id AS id, d.company_id AS company_id, \
+     idoc.issue_id AS issue_id, idoc.key AS key, d.title AS title, \
+     d.format AS format, d.latest_body AS latest_body, \
+     d.latest_revision_id AS latest_revision_id, \
+     d.latest_revision_number AS latest_revision_number, \
+     d.created_by_agent_id AS created_by_agent_id, \
+     d.created_by_user_id AS created_by_user_id, \
+     d.updated_by_agent_id AS updated_by_agent_id, \
+     d.updated_by_user_id AS updated_by_user_id, \
+     d.locked_at AS locked_at, d.locked_by_agent_id AS locked_by_agent_id, \
+     d.locked_by_user_id AS locked_by_user_id, d.source_trust AS source_trust, \
+     d.created_at AS created_at, d.updated_at AS updated_at \
+     FROM issue_documents idoc JOIN documents d ON d.id = idoc.document_id";
+
+struct RevisionRow {
+    id: Uuid,
+    company_id: Uuid,
+    document_id: Uuid,
+    issue_id: Uuid,
+    key: String,
+    revision_number: i64,
+    title: Option<String>,
+    format: String,
+    body: String,
+    change_summary: Option<String>,
+    created_by_agent_id: Option<Uuid>,
+    created_by_user_id: Option<String>,
+    created_by_run_id: Option<Uuid>,
+    created_at: String,
+}
+
+impl RevisionRow {
+    fn to_value(&self, is_latest: Option<bool>) -> Value {
+        let mut value = json!({
+            "id": self.id,
+            "companyId": self.company_id,
+            "documentId": self.document_id,
+            "issueId": self.issue_id,
+            "key": self.key,
+            "revisionNumber": self.revision_number,
+            "title": self.title,
+            "format": self.format,
+            "body": self.body,
+            "changeSummary": self.change_summary,
+            "createdByAgentId": self.created_by_agent_id,
+            "createdByUserId": self.created_by_user_id,
+            "createdByRunId": self.created_by_run_id,
+            "createdAt": self.created_at,
+        });
+        if let Some(latest) = is_latest {
+            value["isLatest"] = json!(latest);
+        }
+        value
+    }
+}
+
+fn revision_from_row(row: &sqlx::any::AnyRow) -> Result<RevisionRow, ApiError> {
+    Ok(RevisionRow {
+        id: row_uuid(row, "id")?,
+        company_id: row_uuid(row, "company_id")?,
+        document_id: row_uuid(row, "document_id")?,
+        issue_id: row_uuid(row, "issue_id")?,
+        key: row_text(row, "key")?,
+        revision_number: row.try_get::<i64, _>("revision_number").map_err(db_err)?,
+        title: row_opt_text(row, "title")?,
+        format: row_text(row, "format")?,
+        body: row_text(row, "body")?,
+        change_summary: row_opt_text(row, "change_summary")?,
+        created_by_agent_id: row_opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: row_opt_text(row, "created_by_user_id")?,
+        created_by_run_id: row_opt_uuid(row, "created_by_run_id")?,
+        created_at: row_text(row, "created_at")?,
+    })
+}
+
+const REVISION_SELECT: &str = "SELECT r.id AS id, r.company_id AS company_id, \
+     r.document_id AS document_id, idoc.issue_id AS issue_id, idoc.key AS key, \
+     r.revision_number AS revision_number, r.title AS title, r.format AS format, \
+     r.body AS body, r.change_summary AS change_summary, \
+     r.created_by_agent_id AS created_by_agent_id, \
+     r.created_by_user_id AS created_by_user_id, \
+     r.created_by_run_id AS created_by_run_id, r.created_at AS created_at \
+     FROM document_revisions r \
+     JOIN issue_documents idoc ON idoc.document_id = r.document_id";
+
+async fn fetch_document<'e, E>(
+    executor: E,
+    company_id: Uuid,
+    issue_id: Uuid,
+    key: &str,
+) -> Result<Option<DocumentRow>, ApiError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
+    let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(DOCUMENT_SELECT);
+    builder
+        .push(" WHERE idoc.company_id = ")
+        .push_bind(company_id.to_string())
+        .push(" AND idoc.issue_id = ")
+        .push_bind(issue_id.to_string())
+        .push(" AND idoc.key = ")
+        .push_bind(key.to_owned());
+    let row = builder
+        .build()
+        .fetch_optional(executor)
+        .await
+        .map_err(db_err)?;
+    match row {
+        Some(row) => Ok(Some(document_from_row(&row)?)),
+        None => Ok(None),
+    }
+}
+
+async fn fetch_document_required(
+    state: &AppState,
+    issue: &Issue,
+    key: &str,
+) -> Result<DocumentRow, ApiError> {
+    fetch_document(state.store.pool(), issue.company_id, issue.id, key)
+        .await?
+        .ok_or_else(|| ApiError::not_found("document not found"))
+}
+
+async fn fetch_revision<'e, E>(
+    executor: E,
+    company_id: Uuid,
+    document_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<RevisionRow>, ApiError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
+    let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(REVISION_SELECT);
+    builder
+        .push(" WHERE r.company_id = ")
+        .push_bind(company_id.to_string())
+        .push(" AND r.document_id = ")
+        .push_bind(document_id.to_string())
+        .push(" AND r.id = ")
+        .push_bind(revision_id.to_string());
+    let row = builder
+        .build()
+        .fetch_optional(executor)
+        .await
+        .map_err(db_err)?;
+    match row {
+        Some(row) => Ok(Some(revision_from_row(&row)?)),
+        None => Ok(None),
+    }
+}
+
+/// Stale-target expiry, IN-lite (contract 5.2): after a successful
+/// document PUT/restore, pending confirmation/checkbox rows whose
+/// payload target names this key on this issue with a superseded
+/// revisionId flip to `expired` with a `stale_target` result. Runs
+/// on the caller's transaction connection; target parsing is
+/// read-tolerant (unparseable payloads are skipped, never fatal).
+async fn flip_stale_targets(
+    conn: &mut sqlx::AnyConnection,
+    issue: &Issue,
+    key: &str,
+    current_revision_id: Uuid,
+    actor: &Actor,
+    stamp: &str,
+) -> Result<(), ApiError> {
+    let rows = sqlx::query(
+        "SELECT id, kind, payload FROM issue_thread_interactions \
+         WHERE company_id = ? AND issue_id = ? AND status = 'pending' \
+           AND kind IN ('request_confirmation', 'request_checkbox_confirmation')",
+    )
+    .bind(issue.company_id.to_string())
+    .bind(issue.id.to_string())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let (actor_agent, actor_user) = authorship(actor)?;
+    for row in &rows {
+        let payload: Value = match serde_json::from_str(&row_text(row, "payload")?) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let Some(target) = payload.get("target").filter(|t| t.is_object()) else {
+            continue;
+        };
+        if target.get("type").and_then(Value::as_str) != Some("issue_document") {
+            continue;
+        }
+        // Target keys are stored normalized on write (see create
+        // validation); compare trimmed+lowercased defensively.
+        let target_key = target
+            .get("key")
+            .and_then(Value::as_str)
+            .map(|k| k.trim().to_lowercase());
+        if target_key.as_deref() != Some(key) {
+            continue;
+        }
+        let target_issue = match target.get("issueId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => match Uuid::parse_str(text.trim()) {
+                Ok(parsed) => Some(parsed),
+                Err(_) => continue,
+            },
+            Some(_) => continue,
+        };
+        if target_issue.is_some_and(|id| id != issue.id) {
+            continue;
+        }
+        let target_revision = match target.get("revisionId").and_then(Value::as_str) {
+            Some(text) => match Uuid::parse_str(text.trim()) {
+                Ok(parsed) => parsed,
+                Err(_) => continue,
+            },
+            None => continue,
+        };
+        if target_revision == current_revision_id {
+            continue;
+        }
+        let interaction_id = row_uuid(row, "id")?;
+        let result = json!({
+            "version": 1,
+            "outcome": "stale_target",
+            "staleTarget": target.clone(),
+        });
+        sqlx::query(
+            "UPDATE issue_thread_interactions SET status = 'expired', result = ?, \
+             resolved_by_agent_id = ?, resolved_by_user_id = ?, resolved_at = ?, \
+             updated_at = ? WHERE id = ? AND status = 'pending'",
+        )
+        .bind(result.to_string())
+        .bind(actor_agent.map(|id| id.to_string()))
+        .bind(actor_user.clone())
+        .bind(stamp)
+        .bind(stamp)
+        .bind(interaction_id.to_string())
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+// -- document read handlers --------------------------------------------------
+
+async fn list_documents(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let include_system = query.get("includeSystem").map(String::as_str) == Some("true");
+    let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(DOCUMENT_SELECT);
+    builder
+        .push(" WHERE idoc.company_id = ")
+        .push_bind(issue.company_id.to_string())
+        .push(" AND idoc.issue_id = ")
+        .push_bind(issue.id.to_string())
+        .push(" ORDER BY idoc.key ASC, d.updated_at DESC, d.id ASC");
+    let rows = builder
+        .build()
+        .fetch_all(state.store.pool())
+        .await
+        .map_err(db_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let document = document_from_row(row)?;
+        if !include_system && SYSTEM_KEYS.contains(&document.key.as_str()) {
+            continue;
+        }
+        out.push(document.to_value());
+    }
+    ok(Value::Array(out))
+}
+
+async fn get_document(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key)): Path<(String, String)>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    let document = fetch_document_required(&state, &issue, &key).await?;
+    ok(document.to_value())
+}
+
+async fn list_document_revisions(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key)): Path<(String, String)>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    // Upstream parity: revisions of a missing document answer
+    // 200 [] (no existence check), unlike single-document GET.
+    let Some(document) =
+        fetch_document(state.store.pool(), issue.company_id, issue.id, &key).await?
+    else {
+        return ok(Value::Array(Vec::new()));
+    };
+    // Bodies included, no limit — upstream parity (contract 5.2,
+    // unbounded-bodies risk recorded in contract section 10).
+    let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(REVISION_SELECT);
+    builder
+        .push(" WHERE r.company_id = ")
+        .push_bind(issue.company_id.to_string())
+        .push(" AND r.document_id = ")
+        .push_bind(document.id.to_string())
+        .push(" ORDER BY r.revision_number DESC");
+    let rows = builder
+        .build()
+        .fetch_all(state.store.pool())
+        .await
+        .map_err(db_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(revision_from_row(row)?.to_value(None));
+    }
+    ok(Value::Array(out))
+}
+
+async fn get_document_revision(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key, revision_id)): Path<(String, String, String)>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    let document = fetch_document_required(&state, &issue, &key).await?;
+    let revision_id = path_uuid(&revision_id)?;
+    let revision = fetch_revision(
+        state.store.pool(),
+        issue.company_id,
+        document.id,
+        revision_id,
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found("document revision not found"))?;
+    let is_latest = document.latest_revision_id == Some(revision.id);
+    ok(revision.to_value(Some(is_latest)))
+}
+
+// -- document write handlers -------------------------------------------------
+
+struct UpsertInput {
+    title: Option<String>,
+    body: String,
+    change_summary: Option<String>,
+    base_revision_id: Option<Uuid>,
+}
+
+/// PUT body validation (contract 5.2, all 422): format required and
+/// only `markdown`; body required string <=524288 chars AFTER
+/// multiline normalization; title/changeSummary optional nullable
+/// trimmed caps (title fully replaced each PUT, absent = null);
+/// baseRevisionId optional nullable UUID. Unknown fields ignored.
+fn parse_upsert(body: &Value) -> Result<UpsertInput, ApiError> {
+    match body.get("format") {
+        Some(Value::String(format)) if format == "markdown" => {}
+        _ => return Err(validation("field format must be \"markdown\"")),
+    }
+    let raw_body = match body.get("body") {
+        Some(Value::String(text)) => text.clone(),
+        _ => return Err(validation("missing or invalid required field: body")),
+    };
+    let normalized = normalize_multiline(&raw_body);
+    if char_count(&normalized) > 524_288 {
+        return Err(validation("field body exceeds 524288 characters"));
+    }
+    Ok(UpsertInput {
+        title: opt_trimmed_field(body, "title", 200)?,
+        body: normalized,
+        change_summary: opt_trimmed_field(body, "changeSummary", 500)?,
+        base_revision_id: opt_uuid_field(body, "baseRevisionId")?,
+    })
+}
+
+async fn upsert_document(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    // Order (contract 5.2): load -> key -> validation -> write gate
+    // -> locked -> baseRevision (inside the transaction).
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    if body.as_object().is_none() {
+        return Err(validation("request body must be a JSON object"));
+    }
+    let input = parse_upsert(&body)?;
+    require_write_access(&actor, &issue)?;
+    let (actor_agent, actor_user) = authorship(&actor)?;
+    let stamp = fmt_time(now());
+    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    let existing = fetch_document(&mut *tx, issue.company_id, issue.id, &key).await?;
+    let (document_id, revision_number, is_create) = match &existing {
+        None => {
+            if input.base_revision_id.is_some() {
+                return Err(ApiError::conflict(
+                    "baseRevisionId supplied for a document that does not exist",
+                ));
+            }
+            let document_id = new_id();
+            let revision_id = new_id();
+            sqlx::query(
+                "INSERT INTO documents (id, company_id, title, format, latest_body, \
+                 latest_revision_id, latest_revision_number, created_by_agent_id, \
+                 created_by_user_id, updated_by_agent_id, updated_by_user_id, \
+                 locked_at, locked_by_agent_id, locked_by_user_id, source_trust, \
+                 created_at, updated_at) \
+                 VALUES (?, ?, ?, 'markdown', ?, ?, 1, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)",
+            )
+            .bind(document_id.to_string())
+            .bind(issue.company_id.to_string())
+            .bind(input.title.clone())
+            .bind(input.body.clone())
+            .bind(revision_id.to_string())
+            .bind(actor_agent.map(|v| v.to_string()))
+            .bind(actor_user.clone())
+            .bind(actor_agent.map(|v| v.to_string()))
+            .bind(actor_user.clone())
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            insert_revision_row(
+                &mut tx,
+                RevisionInsert {
+                    id: revision_id,
+                    company_id: issue.company_id,
+                    document_id,
+                    revision_number: 1,
+                    title: input.title.clone(),
+                    format: "markdown".to_owned(),
+                    body: input.body.clone(),
+                    change_summary: input.change_summary.clone(),
+                    actor_agent,
+                    actor_user: actor_user.clone(),
+                    stamp: &stamp,
+                },
+            )
+            .await?;
+            sqlx::query(
+                "INSERT INTO issue_documents (id, company_id, issue_id, document_id, key, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(issue.company_id.to_string())
+            .bind(issue.id.to_string())
+            .bind(document_id.to_string())
+            .bind(key.clone())
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| match err {
+                sqlx::Error::Database(db) if db.is_unique_violation() => ApiError::conflict(
+                    "document was created concurrently; re-GET and retry with baseRevisionId",
+                ),
+                other => db_err(other),
+            })?;
+            flip_stale_targets(&mut tx, &issue, &key, revision_id, &actor, &stamp).await?;
+            (document_id, 1_i64, true)
+        }
+        Some(document) => {
+            if document.locked_at.is_some() {
+                return Err(ApiError::conflict("document is locked"));
+            }
+            let base = match input.base_revision_id {
+                Some(base) => base,
+                None => {
+                    return Err(ApiError::conflict(
+                        "baseRevisionId is required to update this document",
+                    ));
+                }
+            };
+            if Some(base) != document.latest_revision_id {
+                return Err(ApiError::conflict(
+                    "document was updated by someone else; re-GET before writing",
+                ));
+            }
+            let revision_id = new_id();
+            let revision_number = document.latest_revision_number + 1;
+            insert_revision_row(
+                &mut tx,
+                RevisionInsert {
+                    id: revision_id,
+                    company_id: issue.company_id,
+                    document_id: document.id,
+                    revision_number,
+                    title: input.title.clone(),
+                    format: "markdown".to_owned(),
+                    body: input.body.clone(),
+                    change_summary: input.change_summary.clone(),
+                    actor_agent,
+                    actor_user: actor_user.clone(),
+                    stamp: &stamp,
+                },
+            )
+            .await?;
+            let updated = sqlx::query(
+                "UPDATE documents SET title = ?, format = 'markdown', latest_body = ?, \
+                 latest_revision_id = ?, latest_revision_number = ?, \
+                 updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
+                 WHERE id = ? AND company_id = ? AND latest_revision_id = ?",
+            )
+            .bind(input.title.clone())
+            .bind(input.body.clone())
+            .bind(revision_id.to_string())
+            .bind(revision_number)
+            .bind(actor_agent.map(|v| v.to_string()))
+            .bind(actor_user.clone())
+            .bind(&stamp)
+            .bind(document.id.to_string())
+            .bind(issue.company_id.to_string())
+            .bind(base.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            // CAS guard above: a concurrent writer that moved latest
+            // first makes this update match zero rows. Answer 409
+            // and let the tx drop roll back the inserted revision
+            // (an orphan revision would wedge every later write).
+            if updated.rows_affected() != 1 {
+                return Err(ApiError::conflict(
+                    "document was updated by someone else; re-GET before writing",
+                ));
+            }
+            flip_stale_targets(&mut tx, &issue, &key, revision_id, &actor, &stamp).await?;
+            (document.id, revision_number, false)
+        }
+    };
+    tx.commit().await.map_err(db_err)?;
+    let document = fetch_document_required(&state, &issue, &key).await?;
+    debug_assert_eq!(document.id, document_id);
+    log_activity_best_effort(
+        &state,
+        &actor,
+        issue.company_id,
+        if is_create {
+            "issue.document_created"
+        } else {
+            "issue.document_updated"
+        },
+        "issue",
+        issue.id,
+        json!({ "key": key, "documentId": document_id, "revisionNumber": revision_number }),
+    )
+    .await;
+    if is_create {
+        created(document.to_value())
+    } else {
+        ok(document.to_value())
+    }
+}
+
+struct RevisionInsert<'a> {
+    id: Uuid,
+    company_id: Uuid,
+    document_id: Uuid,
+    revision_number: i64,
+    title: Option<String>,
+    format: String,
+    body: String,
+    change_summary: Option<String>,
+    actor_agent: Option<Uuid>,
+    actor_user: Option<String>,
+    stamp: &'a str,
+}
+
+/// Revision rows are immutable; `created_by_run_id` is always NULL
+/// in CORE (Rust `Actor` carries no run id — contract 5.1).
+async fn insert_revision_row(
+    conn: &mut sqlx::AnyConnection,
+    insert: RevisionInsert<'_>,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO document_revisions (id, company_id, document_id, revision_number, \
+         title, format, body, change_summary, created_by_agent_id, created_by_user_id, \
+         created_by_run_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+    )
+    .bind(insert.id.to_string())
+    .bind(insert.company_id.to_string())
+    .bind(insert.document_id.to_string())
+    .bind(insert.revision_number)
+    .bind(insert.title)
+    .bind(insert.format)
+    .bind(insert.body)
+    .bind(insert.change_summary)
+    .bind(insert.actor_agent.map(|v| v.to_string()))
+    .bind(insert.actor_user)
+    .bind(insert.stamp)
+    .execute(&mut *conn)
+    .await
+    .map_err(|err| match err {
+        sqlx::Error::Database(db) if db.is_unique_violation() => {
+            ApiError::conflict("document was updated concurrently; re-GET and retry")
+        }
+        other => db_err(other),
+    })?;
+    Ok(())
+}
+
+/// Restore (contract 5.2): body must be a JSON object (`{}` upstream
+/// parity); 404 doc/revision mismatch; 409 if the revision is
+/// already latest or the document is locked; else a NEW revision
+/// copying the source title/format/body with
+/// `changeSummary='Restored from revision {n}'`, denormalized
+/// latest pointers updated, 200 document.
+async fn restore_document_revision(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key, revision_id)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    if body.as_object().is_none() {
+        return Err(validation("request body must be a JSON object"));
+    }
+    require_write_access(&actor, &issue)?;
+    let revision_id = path_uuid(&revision_id)?;
+    let document = fetch_document_required(&state, &issue, &key).await?;
+    if document.locked_at.is_some() {
+        return Err(ApiError::conflict("document is locked"));
+    }
+    let source = fetch_revision(
+        state.store.pool(),
+        issue.company_id,
+        document.id,
+        revision_id,
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found("document revision not found"))?;
+    if document.latest_revision_id == Some(source.id) {
+        return Err(ApiError::conflict(
+            "revision is already the latest revision",
+        ));
+    }
+    let (actor_agent, actor_user) = authorship(&actor)?;
+    let stamp = fmt_time(now());
+    let new_revision_id = new_id();
+    let change_summary = format!("Restored from revision {}", source.revision_number);
+    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    // Re-read inside the tx: the pre-tx locked/latest checks can go
+    // stale before this point, and the revision number must be
+    // computed from the in-tx latest so a concurrent write loses
+    // with 409 (below) instead of a unique-violation 500.
+    let current = fetch_document(&mut *tx, issue.company_id, issue.id, &key)
+        .await?
+        .ok_or_else(|| ApiError::not_found("document not found"))?;
+    if current.locked_at.is_some() {
+        return Err(ApiError::conflict("document is locked"));
+    }
+    if current.latest_revision_id == Some(source.id) {
+        return Err(ApiError::conflict(
+            "revision is already the latest revision",
+        ));
+    }
+    let revision_number = current.latest_revision_number + 1;
+    insert_revision_row(
+        &mut tx,
+        RevisionInsert {
+            id: new_revision_id,
+            company_id: issue.company_id,
+            document_id: document.id,
+            revision_number,
+            title: source.title.clone(),
+            format: source.format.clone(),
+            body: source.body.clone(),
+            change_summary: Some(change_summary),
+            actor_agent,
+            actor_user: actor_user.clone(),
+            stamp: &stamp,
+        },
+    )
+    .await?;
+    let updated = sqlx::query(
+        "UPDATE documents SET title = ?, format = ?, latest_body = ?, \
+         latest_revision_id = ?, latest_revision_number = ?, \
+         updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
+         WHERE id = ? AND company_id = ? AND latest_revision_number = ?",
+    )
+    .bind(source.title.clone())
+    .bind(source.format.clone())
+    .bind(source.body.clone())
+    .bind(new_revision_id.to_string())
+    .bind(revision_number)
+    .bind(actor_agent.map(|v| v.to_string()))
+    .bind(actor_user.clone())
+    .bind(&stamp)
+    .bind(document.id.to_string())
+    .bind(issue.company_id.to_string())
+    .bind(current.latest_revision_number)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError::conflict(
+            "document was updated concurrently; re-GET and retry",
+        ));
+    }
+    flip_stale_targets(&mut tx, &issue, &key, new_revision_id, &actor, &stamp).await?;
+    tx.commit().await.map_err(db_err)?;
+    let restored = fetch_document_required(&state, &issue, &key).await?;
+    log_activity_best_effort(
+        &state,
+        &actor,
+        issue.company_id,
+        "issue.document_restored",
+        "issue",
+        issue.id,
+        json!({
+            "key": key,
+            "documentId": document.id,
+            "revisionNumber": revision_number,
+            "restoredFromRevisionId": source.id,
+            "restoredFromRevisionNumber": source.revision_number,
+        }),
+    )
+    .await;
+    ok(restored.to_value())
+}
+
+/// Board-only lock IN-LITE (contract 5.2): lock sets
+/// `locked_at`/by-actor, unlock clears; an idempotent no-change
+/// returns the document 200. Agent locked-redirect and document
+/// DELETE stay out (no route).
+async fn lock_document(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key)): Path<(String, String)>,
+) -> JsonResult {
+    set_document_lock(state, actor, id, key, true).await
+}
+
+async fn unlock_document(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key)): Path<(String, String)>,
+) -> JsonResult {
+    set_document_lock(state, actor, id, key, false).await
+}
+
+async fn set_document_lock(
+    state: AppState,
+    actor: Actor,
+    id: String,
+    raw_key: String,
+    lock: bool,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&raw_key)?;
+    actor.require_board()?;
+    let document = fetch_document_required(&state, &issue, &key).await?;
+    let is_locked = document.locked_at.is_some();
+    if is_locked == lock {
+        return ok(document.to_value());
+    }
+    let (actor_agent, actor_user) = authorship(&actor)?;
+    let stamp = fmt_time(now());
+    if lock {
+        sqlx::query(
+            "UPDATE documents SET locked_at = ?, locked_by_agent_id = ?, \
+             locked_by_user_id = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(&stamp)
+        .bind(actor_agent.map(|v| v.to_string()))
+        .bind(actor_user)
+        .bind(&stamp)
+        .bind(document.id.to_string())
+        .bind(issue.company_id.to_string())
+        .execute(state.store.pool())
+        .await
+        .map_err(db_err)?;
+    } else {
+        sqlx::query(
+            "UPDATE documents SET locked_at = NULL, locked_by_agent_id = NULL, \
+             locked_by_user_id = NULL, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(&stamp)
+        .bind(document.id.to_string())
+        .bind(issue.company_id.to_string())
+        .execute(state.store.pool())
+        .await
+        .map_err(db_err)?;
+    }
+    let updated = fetch_document_required(&state, &issue, &key).await?;
+    ok(updated.to_value())
+}
+
+// -- interactions --------------------------------------------------------------
+
+const CORE_KINDS: [&str; 4] = [
+    "suggest_tasks",
+    "ask_user_questions",
+    "request_confirmation",
+    "request_checkbox_confirmation",
+];
+
+struct InteractionRow {
+    id: Uuid,
+    company_id: Uuid,
+    issue_id: Uuid,
+    kind: String,
+    status: String,
+    continuation_policy: String,
+    requested_resolver_policy: String,
+    effective_resolver_policy: String,
+    resolver_policy_provenance: String,
+    effective_resolver_policy_source: String,
+    idempotency_key: Option<String>,
+    origin_comment_ids: String,
+    source_comment_id: Option<Uuid>,
+    source_run_id: Option<Uuid>,
+    title: Option<String>,
+    summary: Option<String>,
+    created_by_agent_id: Option<Uuid>,
+    addressee_agent_id: Option<Uuid>,
+    addressee_user_id: Option<String>,
+    created_by_user_id: Option<String>,
+    resolved_by_agent_id: Option<Uuid>,
+    resolved_by_run_id: Option<Uuid>,
+    resolved_by_user_id: Option<String>,
+    payload: Value,
+    result: Option<Value>,
+    resolved_at: Option<String>,
+    dismissed_at: Option<String>,
+    dismissed_by_user_id: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+fn interaction_from_row(row: &sqlx::any::AnyRow) -> Result<InteractionRow, ApiError> {
+    let payload_text = row_text(row, "payload")?;
+    let payload: Value = serde_json::from_str(&payload_text)
+        .map_err(|_| ApiError::internal("stored interaction payload is not JSON"))?;
+    let result = match row_opt_text(row, "result")? {
+        Some(text) => Some(
+            serde_json::from_str(&text)
+                .map_err(|_| ApiError::internal("stored interaction result is not JSON"))?,
+        ),
+        None => None,
+    };
+    Ok(InteractionRow {
+        id: row_uuid(row, "id")?,
+        company_id: row_uuid(row, "company_id")?,
+        issue_id: row_uuid(row, "issue_id")?,
+        kind: row_text(row, "kind")?,
+        status: row_text(row, "status")?,
+        continuation_policy: row_text(row, "continuation_policy")?,
+        requested_resolver_policy: row_text(row, "requested_resolver_policy")?,
+        effective_resolver_policy: row_text(row, "effective_resolver_policy")?,
+        resolver_policy_provenance: row_text(row, "resolver_policy_provenance")?,
+        effective_resolver_policy_source: row_text(row, "effective_resolver_policy_source")?,
+        idempotency_key: row_opt_text(row, "idempotency_key")?,
+        origin_comment_ids: row_text(row, "origin_comment_ids")?,
+        source_comment_id: row_opt_uuid(row, "source_comment_id")?,
+        source_run_id: row_opt_uuid(row, "source_run_id")?,
+        title: row_opt_text(row, "title")?,
+        summary: row_opt_text(row, "summary")?,
+        created_by_agent_id: row_opt_uuid(row, "created_by_agent_id")?,
+        addressee_agent_id: row_opt_uuid(row, "addressee_agent_id")?,
+        addressee_user_id: row_opt_text(row, "addressee_user_id")?,
+        created_by_user_id: row_opt_text(row, "created_by_user_id")?,
+        resolved_by_agent_id: row_opt_uuid(row, "resolved_by_agent_id")?,
+        resolved_by_run_id: row_opt_uuid(row, "resolved_by_run_id")?,
+        resolved_by_user_id: row_opt_text(row, "resolved_by_user_id")?,
+        payload,
+        result,
+        resolved_at: row_opt_text(row, "resolved_at")?,
+        dismissed_at: row_opt_text(row, "dismissed_at")?,
+        dismissed_by_user_id: row_opt_text(row, "dismissed_by_user_id")?,
+        created_at: row_text(row, "created_at")?,
+        updated_at: row_text(row, "updated_at")?,
+    })
+}
+
+/// Synthetic administrative outcome for a pending row presented on
+/// a terminal issue (upstream `buildAdministrativeOutcomeResult`):
+/// ask_user_questions carries the answers form, the other CORE
+/// kinds the outcome form.
+fn administrative_outcome(kind: &str) -> Value {
+    if kind == "ask_user_questions" {
+        json!({
+            "version": 1,
+            "outcome": "issue_closed",
+            "reason": Value::Null,
+            "answers": [],
+            "summaryMarkdown": Value::Null,
+        })
+    } else {
+        json!({ "version": 1, "outcome": "issue_closed", "reason": Value::Null })
+    }
+}
+
+impl InteractionRow {
+    /// Full row shape (camelCase) with read-time presentation: a
+    /// pending row on a terminal issue reads as `expired` with a
+    /// synthetic result and `resolvedAt` = stored `updatedAt`,
+    /// WITHOUT writing (contract 5.2 expiry (i); every CORE kind
+    /// expires — upstream's stays-open kinds are server-authored).
+    /// `legacyResolverPolicyAliases` is omitted in CORE (recorded
+    /// deviation).
+    fn to_value(&self, issue_terminal: bool) -> Value {
+        let expire = issue_terminal && self.status == "pending";
+        let origin: Value =
+            serde_json::from_str(&self.origin_comment_ids).unwrap_or_else(|_| json!([]));
+        json!({
+            "id": self.id,
+            "companyId": self.company_id,
+            "issueId": self.issue_id,
+            "kind": self.kind,
+            "status": if expire { "expired" } else { self.status.as_str() },
+            "continuationPolicy": self.continuation_policy,
+            "resolverPolicy": self.requested_resolver_policy,
+            "requestedResolverPolicy": self.requested_resolver_policy,
+            "effectiveResolverPolicy": self.effective_resolver_policy,
+            "resolverPolicyProvenance": self.resolver_policy_provenance,
+            "effectiveResolverPolicySource": self.effective_resolver_policy_source,
+            "idempotencyKey": self.idempotency_key,
+            "originCommentIds": origin,
+            "sourceCommentId": self.source_comment_id,
+            "sourceRunId": self.source_run_id,
+            "title": self.title,
+            "summary": self.summary,
+            "createdByAgentId": self.created_by_agent_id,
+            "addresseeAgentId": self.addressee_agent_id,
+            "addresseeUserId": self.addressee_user_id,
+            "createdByUserId": self.created_by_user_id,
+            "resolvedByAgentId": self.resolved_by_agent_id,
+            "resolvedByRunId": self.resolved_by_run_id,
+            "resolvedByUserId": self.resolved_by_user_id,
+            "payload": self.payload,
+            "result": if expire {
+                administrative_outcome(&self.kind)
+            } else {
+                self.result.clone().unwrap_or(Value::Null)
+            },
+            "resolvedAt": if expire {
+                Value::String(self.updated_at.clone())
+            } else {
+                self.resolved_at
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null)
+            },
+            "dismissedAt": self.dismissed_at,
+            "dismissedByUserId": self.dismissed_by_user_id,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+        })
+    }
+}
+
+const INTERACTION_SELECT: &str = "SELECT id, company_id, issue_id, kind, status, \
+     continuation_policy, requested_resolver_policy, effective_resolver_policy, \
+     resolver_policy_provenance, effective_resolver_policy_source, idempotency_key, \
+     origin_comment_ids, source_comment_id, source_run_id, title, summary, \
+     created_by_agent_id, addressee_agent_id, addressee_user_id, created_by_user_id, \
+     resolved_by_agent_id, resolved_by_run_id, resolved_by_user_id, payload, result, \
+     resolved_at, dismissed_at, dismissed_by_user_id, created_at, updated_at \
+     FROM issue_thread_interactions";
+
+// Payload validation (contract 5.2): hand-written, 422 on any
+// violation; `version == 1` enforced literally. Payloads are stored
+// VERBATIM after validation with only the named defaults applied
+// (supersedeOnUserComment=false, allowDeclineReason=true, checkbox
+// defaultSelectedOptionIds=[] / minSelected=0), so stored =
+// returned. Null inner fields count as absent (CORE-lite; upstream
+// zod is stricter on some nullable fields — recorded deviation).
+// Unknown fields pass through unvalidated.
+
+fn p_version_one(payload: &Value) -> Result<(), ApiError> {
+    match payload.get("version").and_then(Value::as_i64) {
+        Some(1) => Ok(()),
+        _ => Err(validation("payload.version must be 1")),
+    }
+}
+
+fn p_check_trimmed(text: &str, field: &str, min: usize, max: usize) -> Result<String, ApiError> {
+    let trimmed = text.trim();
+    let len = char_count(trimmed);
+    if len < min || len > max {
+        return Err(validation(format!(
+            "payload field {field} must be {min}..={max} characters after trimming"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Optional payload string, trimmed-length checked. Absent/null ->
+/// None; present empty-after-trim violates when min >= 1.
+fn p_opt_trimmed(
+    obj: &Value,
+    field: &str,
+    min: usize,
+    max: usize,
+) -> Result<Option<String>, ApiError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(p_check_trimmed(text, field, min, max)?)),
+        Some(_) => Err(validation(format!(
+            "payload field {field} must be a string"
+        ))),
+    }
+}
+
+fn p_req_trimmed(obj: &Value, field: &str, min: usize, max: usize) -> Result<String, ApiError> {
+    match obj.get(field) {
+        Some(Value::String(text)) => p_check_trimmed(text, field, min, max),
+        _ => Err(validation(format!(
+            "missing or invalid required payload field: {field}"
+        ))),
+    }
+}
+
+fn p_opt_guid(obj: &Value, field: &str) -> Result<Option<Uuid>, ApiError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Uuid::parse_str(text.trim())
+            .map(Some)
+            .map_err(|_| validation(format!("payload field {field} must be a UUID"))),
+        Some(_) => Err(validation(format!("payload field {field} must be a UUID"))),
+    }
+}
+
+fn p_req_guid(obj: &Value, field: &str) -> Result<Uuid, ApiError> {
+    match p_opt_guid(obj, field)? {
+        Some(id) => Ok(id),
+        None => Err(validation(format!(
+            "missing or invalid required payload field: {field}"
+        ))),
+    }
+}
+
+fn p_opt_bool(obj: &Value, field: &str) -> Result<Option<bool>, ApiError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(validation(format!(
+            "payload field {field} must be a boolean"
+        ))),
+    }
+}
+
+fn p_req_array<'a>(obj: &'a Value, field: &str) -> Result<&'a Vec<Value>, ApiError> {
+    match obj.get(field) {
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err(validation(format!(
+            "missing or invalid required payload field: {field}"
+        ))),
+    }
+}
+
+fn p_check_len(len: usize, field: &str, min: usize, max: usize) -> Result<(), ApiError> {
+    if len < min || len > max {
+        return Err(validation(format!(
+            "payload field {field} must contain {min}..={max} items"
+        )));
+    }
+    Ok(())
+}
+
+/// Insert `default` when `field` is absent; a present value must be
+/// a boolean (null counts as wrong type, matching zod defaults).
+fn p_apply_bool_default(payload: &mut Value, field: &str, default: bool) -> Result<(), ApiError> {
+    match payload.get(field) {
+        None => {
+            payload
+                .as_object_mut()
+                .expect("payload object")
+                .insert(field.to_owned(), json!(default));
+            Ok(())
+        }
+        Some(Value::Bool(_)) => Ok(()),
+        Some(_) => Err(validation(format!(
+            "payload field {field} must be a boolean"
+        ))),
+    }
+}
+
+fn p_opt_positive_int(obj: &Value, field: &str) -> Result<Option<i64>, ApiError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_i64() {
+            Some(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(validation(format!(
+                "payload field {field} must be a positive integer"
+            ))),
+        },
+    }
+}
+
+fn validate_suggest_tasks(payload: &Value) -> Result<(), ApiError> {
+    p_version_one(payload)?;
+    p_opt_guid(payload, "defaultParentId")?;
+    let tasks = p_req_array(payload, "tasks")?;
+    p_check_len(tasks.len(), "tasks", 1, 50)?;
+    let mut seen: Vec<String> = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        if task.as_object().is_none() {
+            return Err(validation("payload tasks entries must be objects"));
+        }
+        let client_key = p_req_trimmed(task, "clientKey", 1, 120)?;
+        if seen.contains(&client_key) {
+            return Err(validation("payload tasks clientKey must be unique"));
+        }
+        seen.push(client_key);
+        p_req_trimmed(task, "title", 1, 240)?;
+        // Description: multiline-normalized, then trimmed <=20000
+        // (upstream pipe). Null/absent allowed.
+        match task.get("description") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(raw)) => {
+                let normalized = normalize_multiline(raw);
+                if char_count(normalized.trim()) > 20_000 {
+                    return Err(validation(
+                        "payload field description exceeds 20000 characters",
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(validation("payload field description must be a string"));
+            }
+        }
+        p_opt_trimmed(task, "initialPlan", 1, 200_000)?;
+        p_opt_trimmed(task, "parentClientKey", 1, 120)?;
+        p_opt_guid(task, "parentId")?;
+        let assignee_agent = p_opt_guid(task, "assigneeAgentId")?;
+        let assignee_user = p_opt_trimmed(task, "assigneeUserId", 1, usize::MAX)?;
+        if assignee_agent.is_some() && assignee_user.is_some() {
+            return Err(validation("payload tasks can only target one assignee"));
+        }
+        if let Some(priority) = p_opt_trimmed(task, "priority", 1, 16)?
+            && !matches!(priority.as_str(), "critical" | "high" | "medium" | "low")
+        {
+            return Err(validation("payload field priority is not a known priority"));
+        }
+        if let Some(work_mode) = p_opt_trimmed(task, "workMode", 1, 16)?
+            && !matches!(
+                work_mode.as_str(),
+                "standard" | "ask" | "planning" | "skill_test"
+            )
+        {
+            return Err(validation(
+                "payload field workMode is not a known work mode",
+            ));
+        }
+        p_opt_guid(task, "projectId")?;
+        p_opt_guid(task, "goalId")?;
+        p_opt_trimmed(task, "billingCode", 0, 120)?;
+        p_opt_bool(task, "hiddenInPreview")?;
+        if let Some(labels) = task.get("labels").filter(|v| !v.is_null()) {
+            let items = labels
+                .as_array()
+                .ok_or_else(|| validation("payload field labels must be an array"))?;
+            p_check_len(items.len(), "labels", 0, 20)?;
+            for label in items {
+                match label.as_str() {
+                    Some(text) => {
+                        p_check_trimmed(text, "labels", 1, 48)?;
+                    }
+                    None => {
+                        return Err(validation("payload labels entries must be strings"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_ask_user_questions(payload: &mut Value) -> Result<(), ApiError> {
+    p_version_one(payload)?;
+    p_opt_trimmed(payload, "title", 0, 240)?;
+    p_opt_trimmed(payload, "submitLabel", 0, 120)?;
+    p_opt_trimmed(payload, "runtimeRequestId", 1, 255)?;
+    p_apply_bool_default(payload, "supersedeOnUserComment", false)?;
+    // Legacy `questions` form only (contract 5.2): the dual-
+    // representation `questionSet` cross-check is OUT; a payload
+    // carrying only `questionSet` fails the required questions.
+    let questions = p_req_array(payload, "questions")?;
+    p_check_len(questions.len(), "questions", 1, 64)?;
+    let mut seen_questions: Vec<String> = Vec::with_capacity(questions.len());
+    for question in questions {
+        if question.as_object().is_none() {
+            return Err(validation("payload questions entries must be objects"));
+        }
+        let qid = p_req_trimmed(question, "id", 1, 160)?;
+        if seen_questions.contains(&qid) {
+            return Err(validation("payload question ids must be unique"));
+        }
+        seen_questions.push(qid);
+        p_req_trimmed(question, "prompt", 1, 4000)?;
+        p_opt_trimmed(question, "helpText", 0, 4000)?;
+        match question.get("selectionMode").and_then(Value::as_str) {
+            Some("single") | Some("multi") => {}
+            _ => {
+                return Err(validation(
+                    "payload field selectionMode must be single or multi",
+                ));
+            }
+        }
+        p_opt_bool(question, "required")?;
+        p_opt_bool(question, "allowOther")?;
+        let options = p_req_array(question, "options")?;
+        p_check_len(options.len(), "options", 1, 129)?;
+        let mut seen_options: Vec<String> = Vec::with_capacity(options.len());
+        let mut free_text_count = 0usize;
+        for option in options {
+            if option.as_object().is_none() {
+                return Err(validation("payload options entries must be objects"));
+            }
+            let oid = p_req_trimmed(option, "id", 1, 160)?;
+            if seen_options.contains(&oid) {
+                return Err(validation("payload option ids must be unique per question"));
+            }
+            seen_options.push(oid);
+            p_req_trimmed(option, "label", 1, 1000)?;
+            p_opt_trimmed(option, "description", 0, 4000)?;
+            if p_opt_bool(option, "freeText")? == Some(true) {
+                free_text_count += 1;
+                if free_text_count > 1 {
+                    return Err(validation(
+                        "payload question may declare at most one free-text option",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Confirmation target shape only (contract 5.2): the in-tx
+/// current-revision check is OUT; staleness is covered by the
+/// stale-target flip after document writes.
+fn validate_target(target: &Value) -> Result<(), ApiError> {
+    if target.as_object().is_none() {
+        return Err(validation("payload field target must be an object"));
+    }
+    p_opt_trimmed(target, "label", 1, 120)?;
+    if let Some(href) = p_opt_trimmed(target, "href", 1, 2000)? {
+        let lower = href.to_ascii_lowercase();
+        let ok_href = href.starts_with('#')
+            || (href.starts_with('/') && !href.starts_with("//"))
+            || lower.starts_with("http://")
+            || lower.starts_with("https://");
+        if !ok_href {
+            return Err(validation(
+                "payload target href must be a root-relative path, same-page fragment, or http(s) URL",
+            ));
+        }
+    }
+    match target.get("type").and_then(Value::as_str) {
+        Some("issue_document") => {
+            let key_text = match target.get("key") {
+                Some(Value::String(text)) => text.clone(),
+                _ => return Err(validation("missing or invalid required payload field: key")),
+            };
+            normalize_key(&key_text)?;
+            p_opt_guid(target, "issueId")?;
+            p_opt_guid(target, "documentId")?;
+            p_req_guid(target, "revisionId")?;
+            p_opt_positive_int(target, "revisionNumber")?;
+        }
+        Some("custom") => {
+            p_req_trimmed(target, "key", 1, 120)?;
+            p_opt_trimmed(target, "revisionId", 1, 255)?;
+            p_opt_positive_int(target, "revisionNumber")?;
+        }
+        Some("issue_attachment") => {
+            p_opt_guid(target, "issueId")?;
+            p_req_guid(target, "attachmentId")?;
+            p_req_guid(target, "assetId")?;
+            let sha = match target.get("sha256") {
+                Some(Value::String(text)) => text.clone(),
+                _ => {
+                    return Err(validation(
+                        "missing or invalid required payload field: sha256",
+                    ));
+                }
+            };
+            let valid_sha = sha.len() == 64
+                && sha
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+            if !valid_sha {
+                return Err(validation(
+                    "payload target sha256 must be 64 lowercase hex characters",
+                ));
+            }
+        }
+        _ => return Err(validation("payload field target type is not supported")),
+    }
+    Ok(())
+}
+
+fn validate_confirmation_common(payload: &mut Value, checkbox: bool) -> Result<(), ApiError> {
+    p_version_one(payload)?;
+    p_req_trimmed(payload, "prompt", 1, 1000)?;
+    // detailsMarkdown: raw length, no trim (upstream z.string().max).
+    match payload.get("detailsMarkdown") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            if char_count(text) > 20_000 {
+                return Err(validation(
+                    "payload field detailsMarkdown exceeds 20000 characters",
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(validation("payload field detailsMarkdown must be a string"));
+        }
+    }
+    p_opt_trimmed(payload, "acceptLabel", 1, 80)?;
+    p_opt_trimmed(payload, "rejectLabel", 1, 80)?;
+    p_opt_bool(payload, "rejectRequiresReason")?;
+    p_opt_trimmed(payload, "rejectReasonLabel", 1, 160)?;
+    p_opt_trimmed(payload, "declineReasonPlaceholder", 1, 240)?;
+    p_apply_bool_default(payload, "allowDeclineReason", true)?;
+    p_apply_bool_default(payload, "supersedeOnUserComment", false)?;
+    match payload.get("target") {
+        None | Some(Value::Null) => {}
+        Some(target) => validate_target(&target.clone())?,
+    }
+    if checkbox {
+        return Ok(());
+    }
+    // Server-owned governed payloads are rejected on create
+    // (upstream parity; present-and-non-null counts as supplied).
+    for field in ["toolAction", "secretProposal"] {
+        if payload.get(field).is_some_and(|value| !value.is_null()) {
+            return Err(validation(format!(
+                "payload field {field} is server-owned and cannot be supplied on create"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_request_confirmation(payload: &mut Value) -> Result<(), ApiError> {
+    validate_confirmation_common(payload, false)
+}
+
+fn validate_request_checkbox(payload: &mut Value) -> Result<(), ApiError> {
+    validate_confirmation_common(payload, true)?;
+    let options = p_req_array(payload, "options")?;
+    p_check_len(options.len(), "options", 1, 200)?;
+    let option_count = options.len();
+    let mut option_ids: Vec<String> = Vec::with_capacity(option_count);
+    for option in options {
+        if option.as_object().is_none() {
+            return Err(validation("payload options entries must be objects"));
+        }
+        let oid = p_req_trimmed(option, "id", 1, 120)?;
+        if option_ids.contains(&oid) {
+            return Err(validation("payload option ids must be unique"));
+        }
+        option_ids.push(oid);
+        p_req_trimmed(option, "label", 1, 120)?;
+        p_opt_trimmed(option, "description", 0, 500)?;
+    }
+    // defaultSelectedOptionIds: default [] when absent.
+    if payload.get("defaultSelectedOptionIds").is_none() {
+        payload
+            .as_object_mut()
+            .expect("payload object")
+            .insert("defaultSelectedOptionIds".to_owned(), json!([]));
+    }
+    let defaults = match payload.get("defaultSelectedOptionIds") {
+        Some(Value::Array(items)) => items.clone(),
+        _ => {
+            return Err(validation(
+                "payload field defaultSelectedOptionIds must be an array",
+            ));
+        }
+    };
+    p_check_len(defaults.len(), "defaultSelectedOptionIds", 0, 200)?;
+    let mut default_ids: Vec<String> = Vec::with_capacity(defaults.len());
+    for item in &defaults {
+        match item.as_str() {
+            Some(text) => {
+                let trimmed = p_check_trimmed(text, "defaultSelectedOptionIds", 1, 120)?;
+                if default_ids.contains(&trimmed) {
+                    return Err(validation(
+                        "payload defaultSelectedOptionIds must be unique",
+                    ));
+                }
+                if !option_ids.contains(&trimmed) {
+                    return Err(validation(
+                        "payload defaultSelectedOptionIds must reference existing option ids",
+                    ));
+                }
+                default_ids.push(trimmed);
+            }
+            None => {
+                return Err(validation(
+                    "payload defaultSelectedOptionIds entries must be strings",
+                ));
+            }
+        }
+    }
+    // minSelected: default 0 when absent.
+    if payload.get("minSelected").is_none() {
+        payload
+            .as_object_mut()
+            .expect("payload object")
+            .insert("minSelected".to_owned(), json!(0));
+    }
+    let min_selected = match payload.get("minSelected").and_then(Value::as_i64) {
+        Some(n) if n >= 0 => n as usize,
+        _ => {
+            return Err(validation(
+                "payload field minSelected must be a non-negative integer",
+            ));
+        }
+    };
+    let max_selected: Option<usize> = match payload.get("maxSelected") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(n) if n >= 0 => Some(n as usize),
+            _ => {
+                return Err(validation(
+                    "payload field maxSelected must be a non-negative integer",
+                ));
+            }
+        },
+    };
+    if min_selected > option_count {
+        return Err(validation(
+            "payload minSelected cannot exceed the option count",
+        ));
+    }
+    if default_ids.len() < min_selected {
+        return Err(validation(
+            "payload defaultSelectedOptionIds must satisfy minSelected",
+        ));
+    }
+    if let Some(max) = max_selected {
+        if max < min_selected {
+            return Err(validation(
+                "payload maxSelected must be greater than or equal to minSelected",
+            ));
+        }
+        if max > option_count {
+            return Err(validation(
+                "payload maxSelected cannot exceed the option count",
+            ));
+        }
+        if default_ids.len() > max {
+            return Err(validation(
+                "payload defaultSelectedOptionIds cannot exceed maxSelected",
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct PreparedCreate {
+    kind: String,
+    requested_resolver_policy: String,
+    resolver_policy_provenance: String,
+    addressee_agent_id: Option<Uuid>,
+    addressee_user_id: Option<String>,
+    idempotency_key: Option<String>,
+    source_comment_id: Option<Uuid>,
+    source_run_id: Option<Uuid>,
+    title: Option<String>,
+    summary: Option<String>,
+    continuation_policy: String,
+    payload: Value,
+}
+
+fn default_continuation(kind: &str) -> &'static str {
+    match kind {
+        "request_confirmation" => "none",
+        _ => "wake_assignee",
+    }
+}
+
+/// Common create fields (contract 5.2): resolver policy
+/// canonicalization (legacy board_or_agents -> anyone,
+/// board_only -> human_only; provenance explicit when supplied,
+/// else inherited; effective = requested, source = requested —
+/// no company governance column exists), addressees, idempotency
+/// key trimming, title/summary caps, per-kind continuation
+/// defaults. Payload is validated per kind with defaults applied.
+fn parse_create(body: &Value) -> Result<PreparedCreate, ApiError> {
+    let kind = match body.get("kind").and_then(Value::as_str) {
+        Some(kind) if CORE_KINDS.contains(&kind) => kind.to_owned(),
+        _ => return Err(validation("unsupported interaction kind")),
+    };
+    let (requested_resolver_policy, resolver_policy_provenance) = match body.get("resolverPolicy") {
+        None | Some(Value::Null) => ("anyone".to_owned(), "inherited".to_owned()),
+        Some(Value::String(text)) => {
+            let canonical = match text.as_str() {
+                "anyone" | "not_creator" | "human_only" => text.clone(),
+                "board_or_agents" => "anyone".to_owned(),
+                "board_only" => "human_only".to_owned(),
+                _ => {
+                    return Err(validation(
+                        "field resolverPolicy is not a known resolver policy",
+                    ));
+                }
+            };
+            (canonical, "explicit".to_owned())
+        }
+        Some(_) => {
+            return Err(validation("field resolverPolicy must be a string"));
+        }
+    };
+    let continuation_policy = match body.get("continuationPolicy") {
+        None | Some(Value::Null) => default_continuation(&kind).to_owned(),
+        Some(Value::String(text))
+            if matches!(
+                text.as_str(),
+                "none" | "wake_assignee" | "wake_assignee_on_accept"
+            ) =>
+        {
+            text.clone()
+        }
+        _ => {
+            return Err(validation(
+                "field continuationPolicy is not a known continuation policy",
+            ));
+        }
+    };
+    let addressee_agent_id = opt_uuid_field(body, "addresseeAgentId")?;
+    let addressee_user_id = match body.get("addresseeUserId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(validation("field addresseeUserId must not be empty"));
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => {
+            return Err(validation("field addresseeUserId must be a string"));
+        }
+    };
+    if addressee_agent_id.is_some() && addressee_user_id.is_some() {
+        return Err(validation(
+            "addresseeAgentId and addresseeUserId are mutually exclusive",
+        ));
+    }
+    let idempotency_key = match body.get("idempotencyKey") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if char_count(trimmed) > 255 {
+                return Err(validation("field idempotencyKey exceeds 255 characters"));
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(_) => {
+            return Err(validation("field idempotencyKey must be a string"));
+        }
+    };
+    let mut payload = match body.get("payload") {
+        Some(value @ Value::Object(_)) => value.clone(),
+        _ => return Err(validation("missing or invalid required field: payload")),
+    };
+    match kind.as_str() {
+        "suggest_tasks" => validate_suggest_tasks(&payload)?,
+        "ask_user_questions" => validate_ask_user_questions(&mut payload)?,
+        "request_confirmation" => validate_request_confirmation(&mut payload)?,
+        "request_checkbox_confirmation" => validate_request_checkbox(&mut payload)?,
+        _ => unreachable!("kind checked against CORE_KINDS"),
+    }
+    Ok(PreparedCreate {
+        kind,
+        requested_resolver_policy,
+        resolver_policy_provenance,
+        addressee_agent_id,
+        addressee_user_id,
+        idempotency_key,
+        source_comment_id: opt_uuid_field(body, "sourceCommentId")?,
+        source_run_id: opt_uuid_field(body, "sourceRunId")?,
+        title: opt_trimmed_field(body, "title", 240)?,
+        summary: opt_trimmed_field(body, "summary", 1000)?,
+        continuation_policy,
+        payload,
+    })
+}
+
+/// Idempotency equivalence (contract 5.2): deep-equal on kind,
+/// canonical requested policy, addressees, continuation policy,
+/// source ids, title/summary, creator ids, and payload (`Value`
+/// equality). Provenance/effective columns are derived from the
+/// requested policy, so they need no separate comparison.
+fn equivalent(
+    row: &InteractionRow,
+    prepared: &PreparedCreate,
+    creator_agent: Option<Uuid>,
+    creator_user: Option<String>,
+) -> bool {
+    row.kind == prepared.kind
+        && row.requested_resolver_policy == prepared.requested_resolver_policy
+        && row.addressee_agent_id == prepared.addressee_agent_id
+        && row.addressee_user_id == prepared.addressee_user_id
+        && row.continuation_policy == prepared.continuation_policy
+        && row.source_comment_id == prepared.source_comment_id
+        && row.source_run_id == prepared.source_run_id
+        && row.title == prepared.title
+        && row.summary == prepared.summary
+        && row.created_by_agent_id == creator_agent
+        && row.created_by_user_id == creator_user
+        && row.payload == prepared.payload
+}
+
+async fn fetch_interaction_by_idempotency<'e, E>(
+    executor: E,
+    company_id: Uuid,
+    issue_id: Uuid,
+    key: &str,
+) -> Result<Option<InteractionRow>, ApiError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
+    let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(INTERACTION_SELECT);
+    builder
+        .push(" WHERE company_id = ")
+        .push_bind(company_id.to_string())
+        .push(" AND issue_id = ")
+        .push_bind(issue_id.to_string())
+        .push(" AND idempotency_key = ")
+        .push_bind(key.to_owned());
+    let row = builder
+        .build()
+        .fetch_optional(executor)
+        .await
+        .map_err(db_err)?;
+    match row {
+        Some(row) => Ok(Some(interaction_from_row(&row)?)),
+        None => Ok(None),
+    }
+}
+
+async fn fetch_interaction_by_id(state: &AppState, id: Uuid) -> Result<InteractionRow, ApiError> {
+    let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(INTERACTION_SELECT);
+    builder.push(" WHERE id = ").push_bind(id.to_string());
+    let row = builder
+        .build()
+        .fetch_optional(state.store.pool())
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ApiError::internal("created interaction row missing"))?;
+    interaction_from_row(&row)
+}
+
+async fn list_interactions(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(INTERACTION_SELECT);
+    builder
+        .push(" WHERE company_id = ")
+        .push_bind(issue.company_id.to_string())
+        .push(" AND issue_id = ")
+        .push_bind(issue.id.to_string())
+        .push(" ORDER BY created_at ASC, id ASC");
+    let rows = builder
+        .build()
+        .fetch_all(state.store.pool())
+        .await
+        .map_err(db_err)?;
+    let terminal = issue.status.is_terminal();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(interaction_from_row(row)?.to_value(terminal));
+    }
+    ok(Value::Array(out))
+}
+
+/// Create (contract 5.2 CORE): load -> parse/validate (422) ->
+/// addressee/source checks (422) -> agent write gate (403) ->
+/// tx { idempotency pre-check -> terminal guard (409) -> insert }.
+/// Idempotency is checked BEFORE the terminal guard so a replay of
+/// a pre-close create still returns its row. No wake, no sibling
+/// supersede, no governed side-effects in CORE.
+async fn create_interaction(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    if body.as_object().is_none() {
+        return Err(validation("request body must be a JSON object"));
+    }
+    let prepared = parse_create(&body)?;
+    let (creator_agent, creator_user) = authorship(&actor)?;
+    // Addressee checks: self-addressee 422; addressee agent must
+    // exist in the same company (invokability stays OUT).
+    if let Some(addressee) = prepared.addressee_agent_id {
+        if creator_agent == Some(addressee) {
+            return Err(validation(
+                "addresseeAgentId must not be the creating agent",
+            ));
+        }
+        match state.store.get_agent(addressee).await {
+            Ok(agent) if agent.company_id == issue.company_id => {}
+            Ok(_) => {
+                return Err(validation(
+                    "addresseeAgentId does not belong to this company",
+                ));
+            }
+            Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(validation("addresseeAgentId was not found"));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
+    if let Some(comment_id) = prepared.source_comment_id {
+        let found = sqlx::query(
+            "SELECT id FROM issue_comments WHERE id = ? AND issue_id = ? AND company_id = ?",
+        )
+        .bind(comment_id.to_string())
+        .bind(issue.id.to_string())
+        .bind(issue.company_id.to_string())
+        .fetch_optional(state.store.pool())
+        .await
+        .map_err(db_err)?;
+        if found.is_none() {
+            return Err(validation("sourceCommentId does not belong to this issue"));
+        }
+    }
+    // sourceRunId: accepted from the BODY and validated against the
+    // store (company match; for ask_user_questions by an agent actor
+    // also agent match) — never trusted as attribution proof, and
+    // the upstream run-token requirement stays OUT (contract 5.2).
+    if let Some(run_id) = prepared.source_run_id {
+        let row = sqlx::query("SELECT company_id, agent_id FROM heartbeat_runs WHERE id = ?")
+            .bind(run_id.to_string())
+            .fetch_optional(state.store.pool())
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
+            return Err(validation("sourceRunId was not found"));
+        };
+        if row_uuid(&row, "company_id")? != issue.company_id {
+            return Err(validation("sourceRunId does not belong to this company"));
+        }
+        if prepared.kind == "ask_user_questions"
+            && let Actor::Agent { agent_id, .. } = &actor
+            && row_uuid(&row, "agent_id")? != *agent_id
+        {
+            return Err(validation(
+                "sourceRunId does not belong to the creating agent",
+            ));
+        }
+    }
+    require_write_access(&actor, &issue)?;
+    let stamp = fmt_time(now());
+    let interaction_id = new_id();
+    let origin_comment_ids = match prepared.source_comment_id {
+        Some(comment_id) => json!([comment_id]).to_string(),
+        None => "[]".to_owned(),
+    };
+    let payload_text = prepared.payload.to_string();
+    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    if let Some(key) = &prepared.idempotency_key
+        && let Some(existing) =
+            fetch_interaction_by_idempotency(&mut *tx, issue.company_id, issue.id, key).await?
+    {
+        if equivalent(&existing, &prepared, creator_agent, creator_user.clone()) {
+            // Replay: return the existing row (route still 201).
+            return created(existing.to_value(false));
+        }
+        return Err(ApiError::conflict(
+            "idempotencyKey was already used with a different request",
+        ));
+    }
+    // Terminal recheck inside the tx (the pre-tx snapshot can go
+    // stale): replay above already returned, per contract order.
+    let terminal: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM issues \
+         WHERE id = ? AND company_id = ? AND status IN ('done', 'cancelled')",
+    )
+    .bind(issue.id.to_string())
+    .bind(issue.company_id.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if terminal.is_some() {
+        return Err(ApiError::conflict(
+            "Cannot create an interaction on a closed issue",
+        ));
+    }
+    let insert = sqlx::query(
+        "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, status, \
+         continuation_policy, requested_resolver_policy, effective_resolver_policy, \
+         resolver_policy_provenance, effective_resolver_policy_source, idempotency_key, \
+         origin_comment_ids, source_comment_id, source_run_id, title, summary, \
+         created_by_agent_id, addressee_agent_id, addressee_user_id, created_by_user_id, \
+         resolved_by_agent_id, resolved_by_run_id, resolved_by_user_id, payload, result, \
+         resolved_at, dismissed_at, dismissed_by_user_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+         NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, ?)",
+    )
+    .bind(interaction_id.to_string())
+    .bind(issue.company_id.to_string())
+    .bind(issue.id.to_string())
+    .bind(prepared.kind.clone())
+    .bind(prepared.continuation_policy.clone())
+    .bind(prepared.requested_resolver_policy.clone())
+    .bind(prepared.requested_resolver_policy.clone())
+    .bind(prepared.resolver_policy_provenance.clone())
+    .bind(prepared.idempotency_key.clone())
+    .bind(origin_comment_ids)
+    .bind(prepared.source_comment_id.map(|v| v.to_string()))
+    .bind(prepared.source_run_id.map(|v| v.to_string()))
+    .bind(prepared.title.clone())
+    .bind(prepared.summary.clone())
+    .bind(creator_agent.map(|v| v.to_string()))
+    .bind(prepared.addressee_agent_id.map(|v| v.to_string()))
+    .bind(prepared.addressee_user_id.clone())
+    .bind(creator_user.clone())
+    .bind(payload_text)
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(&mut *tx)
+    .await;
+    match insert {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(db_err_inner)) if db_err_inner.is_unique_violation() => {
+            // Concurrent same-key insert won the race: roll back,
+            // re-read, and answer equivalent-or-409.
+            let _ = tx.rollback().await;
+            if let Some(key) = &prepared.idempotency_key
+                && let Some(existing) = fetch_interaction_by_idempotency(
+                    state.store.pool(),
+                    issue.company_id,
+                    issue.id,
+                    key,
+                )
+                .await?
+                && equivalent(&existing, &prepared, creator_agent, creator_user.clone())
+            {
+                return created(existing.to_value(false));
+            }
+            return Err(ApiError::conflict(
+                "idempotencyKey was already used with a different request",
+            ));
+        }
+        Err(err) => return Err(db_err(err)),
+    }
+    tx.commit().await.map_err(db_err)?;
+    let created_row = fetch_interaction_by_id(&state, interaction_id).await?;
+    log_activity_best_effort(
+        &state,
+        &actor,
+        issue.company_id,
+        "issue.thread_interaction_created",
+        "issue_thread_interaction",
+        interaction_id,
+        json!({
+            "interactionId": interaction_id,
+            "kind": prepared.kind,
+            "status": "pending",
+            "continuationPolicy": prepared.continuation_policy,
+            "addresseeAgentId": prepared.addressee_agent_id,
+            "addresseeUserId": prepared.addressee_user_id,
+        }),
+    )
+    .await;
+    created(created_row.to_value(false))
+}
+
+// -- tests -----------------------------------------------------------------
+//
+// Direct router assembly (no lib.rs wiring yet — INT owns that):
+// in-memory SQLite, the contract 0010/0011 DDL applied by the
+// fixture below (drop it when Lane D registers the migrations),
+// board via the local_trusted loopback-peer seam, agents via
+// Bearer keys. Ports: none bound (oneshot).
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, SocketAddr};
+
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Method, Request, StatusCode};
+    use paperclip_db::NewIssue;
+    use paperclip_domain::{AdapterType, AgentRole, IssuePriority, IssueStatus};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::auth::hash_agent_key;
+    use crate::config::Config;
+
+    struct Seed {
+        agent_a: Uuid,
+        agent_a2: Uuid,
+        agent_b: Uuid,
+        issue_a: Uuid,
+        issue_unassigned: Uuid,
+        issue_terminal: Uuid,
+        issue_b: Uuid,
+        comment_a: Uuid,
+        run_a2: Uuid,
+        run_b: Uuid,
+    }
+
+    async fn make_agent(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        name: &str,
+        key: &str,
+    ) -> Uuid {
+        let agent = store
+            .create_agent(
+                company_id,
+                name,
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("agent");
+        store
+            .insert_agent_key(agent.id, company_id, "t", &hash_agent_key(key), "user-1")
+            .await
+            .expect("agent key");
+        agent.id
+    }
+
+    async fn make_issue(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        title: &str,
+        assignee: Option<Uuid>,
+    ) -> Uuid {
+        store
+            .create_issue(
+                company_id,
+                NewIssue {
+                    project_id: None,
+                    goal_id: None,
+                    parent_id: None,
+                    title: title.to_owned(),
+                    description: None,
+                    priority: IssuePriority::Medium,
+                    assignee_agent_id: assignee,
+                    assignee_user_id: None,
+                },
+            )
+            .await
+            .expect("issue")
+            .id
+    }
+
+    async fn make_run(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        agent_id: Uuid,
+        issue_id: Uuid,
+    ) -> Uuid {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, created_at, updated_at) \
+             VALUES (?, ?, ?, 'issue', ?, 'running', ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(store.pool())
+        .await
+        .expect("run row");
+        id
+    }
+
+    async fn setup() -> (axum::Router, paperclip_db::Store, Seed) {
+        let store = paperclip_db::Store::connect_memory()
+            .await
+            .expect("memory store");
+        let company_a = store
+            .create_company("Alpha", "ALA")
+            .await
+            .expect("company a");
+        let company_b = store
+            .create_company("Beta", "BET")
+            .await
+            .expect("company b");
+        let agent_a = make_agent(&store, company_a.id, "Worker", "key-a").await;
+        let agent_a2 = make_agent(&store, company_a.id, "Reviewer", "key-a2").await;
+        let agent_b = make_agent(&store, company_b.id, "Outsider", "key-b").await;
+        let issue_a = make_issue(&store, company_a.id, "Issue A", Some(agent_a)).await;
+        let issue_unassigned = make_issue(&store, company_a.id, "Open Issue", None).await;
+        let issue_terminal = make_issue(&store, company_a.id, "Closing Issue", Some(agent_a)).await;
+        let issue_b = make_issue(&store, company_b.id, "Issue B", None).await;
+        let comment_a = store
+            .create_comment(
+                company_a.id,
+                issue_a,
+                Some(agent_a),
+                None,
+                None,
+                "first note",
+                None,
+            )
+            .await
+            .expect("comment a");
+        let run_a2 = make_run(&store, company_a.id, agent_a2, issue_a).await;
+        let run_b = make_run(&store, company_b.id, agent_b, issue_b).await;
+        let config = Config::from_getter(|_| None).expect("local_trusted config");
+        let state = AppState::new(store.clone(), config);
+        let seed = Seed {
+            agent_a,
+            agent_a2,
+            agent_b,
+            issue_a,
+            issue_unassigned,
+            issue_terminal,
+            issue_b,
+            comment_a,
+            run_a2,
+            run_b,
+        };
+        (routes().with_state(state), store, seed)
+    }
+
+    fn peer() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 49152)
+    }
+
+    fn board_request(method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(value) => Body::from(value.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request");
+        req.extensions_mut().insert(ConnectInfo(peer()));
+        req
+    }
+
+    fn agent_request(method: Method, uri: &str, key: &str, body: Option<Value>) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(value) => Body::from(value.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request")
+    }
+
+    async fn send(router: axum::Router, req: Request<Body>) -> (StatusCode, Value) {
+        let response = router.oneshot(req).await.expect("oneshot");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    fn doc_uri(issue: Uuid, key: &str) -> String {
+        format!("/api/issues/{issue}/documents/{key}")
+    }
+
+    fn docs_uri(issue: Uuid) -> String {
+        format!("/api/issues/{issue}/documents")
+    }
+
+    fn interactions_uri(issue: Uuid) -> String {
+        format!("/api/issues/{issue}/interactions")
+    }
+
+    /// Raw revision row insert simulating a concurrent writer whose
+    /// revision committed inside our write window (the race the
+    /// guarded UPDATE + unique-violation mapping must answer 409,
+    /// never 500-with-orphan-revision).
+    async fn insert_raw_revision(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        document_id: Uuid,
+        revision_number: i64,
+    ) {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO document_revisions (id, company_id, document_id, revision_number, \
+             title, format, body, change_summary, created_by_agent_id, created_by_user_id, \
+             created_by_run_id, created_at) \
+             VALUES (?, ?, ?, ?, 'r', 'markdown', 'race', NULL, NULL, NULL, NULL, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(document_id.to_string())
+        .bind(revision_number)
+        .bind(&stamp)
+        .execute(store.pool())
+        .await
+        .expect("raw revision row");
+    }
+
+    #[tokio::test]
+    async fn document_update_race_collision_answers_409() {
+        let (router, store, seed) = setup().await;
+        let uri = doc_uri(seed.issue_a, "race-doc");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &uri,
+                "key-a",
+                Some(json!({"format": "markdown", "body": "v1"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let document_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+        let company_id: Uuid = body["companyId"].as_str().unwrap().parse().unwrap();
+        let rev1 = body["latestRevisionId"].as_str().unwrap().to_owned();
+        insert_raw_revision(&store, company_id, document_id, 2).await;
+        // Base still matches the denormalized latest, but revision 2
+        // already exists: the write must lose with 409, not 500.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &uri,
+                "key-a",
+                Some(json!({
+                    "format": "markdown", "body": "v2",
+                    "baseRevisionId": rev1,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["latestRevisionNumber"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn document_restore_race_collision_answers_409() {
+        let (router, store, seed) = setup().await;
+        let uri = doc_uri(seed.issue_a, "restore-race");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &uri,
+                "key-a",
+                Some(json!({"format": "markdown", "body": "v1"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let document_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+        let company_id: Uuid = body["companyId"].as_str().unwrap().parse().unwrap();
+        let rev1 = body["latestRevisionId"].as_str().unwrap().to_owned();
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &uri,
+                "key-a",
+                Some(json!({
+                    "format": "markdown", "body": "v2",
+                    "baseRevisionId": rev1,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Concurrent winner's revision 3 lands first; restoring
+        // revision 1 must lose with 409, not 500.
+        insert_raw_revision(&store, company_id, document_id, 3).await;
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &format!("{uri}/revisions/{rev1}/restore"),
+                "key-a",
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn document_create_update_restore_round_trip() {
+        let (router, _store, seed) = setup().await;
+        let uri = doc_uri(seed.issue_a, "plan");
+
+        // Create: 201, revision 1, exact shape keys, server authorship
+        // (spoofed author fields in the body are ignored).
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &uri,
+                "key-a",
+                Some(json!({
+                    "title": " Plan ",
+                    "format": "markdown",
+                    "body": "hello\\nworld",
+                    "changeSummary": "first",
+                    "createdByAgentId": seed.agent_b.to_string(),
+                    "createdByUserId": "spoofed",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let expected_keys: std::collections::BTreeSet<&str> = [
+            "id",
+            "companyId",
+            "issueId",
+            "key",
+            "title",
+            "format",
+            "body",
+            "latestRevisionId",
+            "latestRevisionNumber",
+            "createdByAgentId",
+            "createdByUserId",
+            "updatedByAgentId",
+            "updatedByUserId",
+            "lockedAt",
+            "lockedByAgentId",
+            "lockedByUserId",
+            "sourceTrust",
+            "createdAt",
+            "updatedAt",
+        ]
+        .into_iter()
+        .collect();
+        let keys: std::collections::BTreeSet<&str> = body
+            .as_object()
+            .expect("document object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, expected_keys);
+        assert_eq!(body["key"], json!("plan"));
+        assert_eq!(body["title"], json!("Plan"), "title stored trimmed");
+        assert_eq!(
+            body["body"],
+            json!("hello\nworld"),
+            "multiline normalization"
+        );
+        assert_eq!(body["latestRevisionNumber"], json!(1));
+        assert_eq!(body["createdByAgentId"], json!(seed.agent_a.to_string()));
+        assert_eq!(body["createdByUserId"], Value::Null);
+        assert_eq!(body["sourceTrust"], Value::Null);
+        assert_eq!(body["lockedAt"], Value::Null);
+        let rev1 = body["latestRevisionId"]
+            .as_str()
+            .expect("rev1 id")
+            .to_owned();
+
+        // GET one (uppercase key normalizes) + GET missing 404.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &doc_uri(seed.issue_a, "PLAN"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["latestRevisionId"], json!(rev1));
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::GET, &doc_uri(seed.issue_a, "nope"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Revisions of a missing document: upstream parity 200 [].
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &doc_uri(seed.issue_a, "nope"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{}/revisions", doc_uri(seed.issue_a, "nope")),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!([]));
+
+        // Update without baseRevisionId -> 409; stale base -> 409 and
+        // no new revision; create-with-base on a new key -> 409.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({"format": "markdown", "body": "v2"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({
+                    "format": "markdown", "body": "v2",
+                    "baseRevisionId": Uuid::new_v4(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &doc_uri(seed.issue_a, "other-doc"),
+                Some(json!({
+                    "format": "markdown", "body": "x",
+                    "baseRevisionId": rev1,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Correct base -> 200 revision 2; revisions list DESC; single
+        // revision carries isLatest.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({
+                    "format": "markdown", "body": "v2 body",
+                    "baseRevisionId": rev1,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["latestRevisionNumber"], json!(2));
+        assert_eq!(body["body"], json!("v2 body"));
+        assert_eq!(
+            body["title"],
+            Value::Null,
+            "title fully replaced (absent = null)"
+        );
+        let rev2 = body["latestRevisionId"]
+            .as_str()
+            .expect("rev2 id")
+            .to_owned();
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{uri}/revisions"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let revisions = body.as_array().expect("revisions array");
+        assert_eq!(revisions.len(), 2, "stale-base attempts wrote no revision");
+        assert_eq!(revisions[0]["revisionNumber"], json!(2));
+        assert_eq!(revisions[1]["revisionNumber"], json!(1));
+        assert_eq!(revisions[1]["changeSummary"], json!("first"));
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{uri}/revisions/{rev1}"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["isLatest"], json!(false));
+        assert_eq!(body["createdByRunId"], Value::Null);
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &format!("{uri}/revisions/{rev2}"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["isLatest"], json!(true));
+
+        // Restore rev1 -> new revision 3 with summary; restoring the
+        // latest revision 409s; foreign revision 404s.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{uri}/revisions/{rev1}/restore"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["latestRevisionNumber"], json!(3));
+        assert_eq!(body["body"], json!("hello\nworld"));
+        assert_eq!(body["title"], json!("Plan"));
+        let rev3 = body["latestRevisionId"]
+            .as_str()
+            .expect("rev3 id")
+            .to_owned();
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{uri}/revisions/{rev3}/restore"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &doc_uri(seed.issue_a, "second-doc"),
+                Some(json!({"format": "markdown", "body": "second"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let foreign_rev = body["latestRevisionId"]
+            .as_str()
+            .expect("foreign rev")
+            .to_owned();
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{uri}/revisions/{foreign_rev}/restore"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // List ordering (key ASC) + system-key filter.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &doc_uri(seed.issue_a, "continuation-summary"),
+                Some(json!({"format": "markdown", "body": "sys"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &docs_uri(seed.issue_a), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let keys: Vec<&str> = body
+            .as_array()
+            .expect("documents array")
+            .iter()
+            .map(|d| d["key"].as_str().expect("key"))
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["plan", "second-doc"],
+            "system keys filtered by default"
+        );
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{}?includeSystem=true", docs_uri(seed.issue_a)),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let keys: Vec<&str> = body
+            .as_array()
+            .expect("documents array")
+            .iter()
+            .map(|d| d["key"].as_str().expect("key"))
+            .collect();
+        assert_eq!(keys, vec!["continuation-summary", "plan", "second-doc"]);
+    }
+
+    #[tokio::test]
+    async fn document_validation_matrix() {
+        let (router, _store, seed) = setup().await;
+        let good = json!({"format": "markdown", "body": "x"});
+
+        // Invalid keys: bad chars (URL-encoded space), 65 chars.
+        for uri in [
+            doc_uri(seed.issue_a, "bad%20key!"),
+            doc_uri(seed.issue_a, &"a".repeat(65)),
+            doc_uri(seed.issue_a, "-leading-dash"),
+        ] {
+            let (status, body) = send(
+                router.clone(),
+                board_request(Method::PUT, &uri, Some(good.clone())),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {body}");
+        }
+
+        // PUT validation: format, body cap (post-normalization),
+        // title/changeSummary caps, malformed baseRevisionId.
+        let uri = doc_uri(seed.issue_a, "caps");
+        let cases: Vec<Value> = vec![
+            json!({"body": "x"}),
+            json!({"format": "html", "body": "x"}),
+            json!({"format": "markdown", "body": "x".repeat(524_289)}),
+            json!({"format": "markdown", "body": "x", "title": "t".repeat(201)}),
+            json!({"format": "markdown", "body": "x", "changeSummary": "c".repeat(501)}),
+            json!({"format": "markdown", "body": "x", "baseRevisionId": "not-a-uuid"}),
+            json!({"format": "markdown"}),
+        ];
+        for payload in cases {
+            let (status, body) = send(
+                router.clone(),
+                board_request(Method::PUT, &uri, Some(payload)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+
+        // Exactly at the body cap is accepted.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({"format": "markdown", "body": "x".repeat(524_288)})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["latestRevisionNumber"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn document_locks_and_write_auth() {
+        let (router, _store, seed) = setup().await;
+        let uri = doc_uri(seed.issue_a, "locked-doc");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({"format": "markdown", "body": "v1"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let rev1 = body["latestRevisionId"].as_str().expect("rev1").to_owned();
+
+        // Non-assignee agent PUT -> 403; assignee agent PUT on the
+        // unassigned issue -> ok (covered again below via board).
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &uri,
+                "key-a2",
+                Some(json!({"format": "markdown", "body": "v2", "baseRevisionId": rev1})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // Agent lock -> 403 (board-only, after load).
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::POST, &format!("{uri}/lock"), "key-a", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // Board lock 200 + lockedAt; idempotent re-lock 200.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &format!("{uri}/lock"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["lockedAt"].is_string(), "{body}");
+        assert_eq!(body["lockedByUserId"], json!("local-board"));
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &format!("{uri}/lock"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // PUT + restore on a locked document -> 409 (board and agent).
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({"format": "markdown", "body": "v2", "baseRevisionId": rev1})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &uri,
+                "key-a",
+                Some(json!({"format": "markdown", "body": "v2", "baseRevisionId": rev1})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{uri}/revisions/{rev1}/restore"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Unlock clears; idempotent re-unlock 200; PUT works again.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &format!("{uri}/unlock"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["lockedAt"], Value::Null);
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &format!("{uri}/unlock"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({"format": "markdown", "body": "v2", "baseRevisionId": rev1})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["latestRevisionNumber"], json!(2));
+
+        // Unassigned issue: any same-company agent may write.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &doc_uri(seed.issue_unassigned, "open-doc"),
+                "key-a2",
+                Some(json!({"format": "markdown", "body": "open"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        // Cross-company: 404 on reads and writes, never 403.
+        for req in [
+            agent_request(
+                Method::GET,
+                &doc_uri(seed.issue_b, "locked-doc"),
+                "key-a",
+                None,
+            ),
+            agent_request(
+                Method::PUT,
+                &doc_uri(seed.issue_b, "x-doc"),
+                "key-a",
+                Some(json!({"format": "markdown", "body": "x"})),
+            ),
+            agent_request(Method::GET, &docs_uri(seed.issue_b), "key-a", None),
+            agent_request(
+                Method::POST,
+                &format!("{}/lock", doc_uri(seed.issue_b, "x-doc")),
+                "key-a",
+                None,
+            ),
+        ] {
+            let (status, body) = send(router.clone(), req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        }
+        // Malformed issue UUID -> 404.
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::GET, "/api/issues/not-a-uuid/documents", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    fn suggest_payload() -> Value {
+        json!({
+            "version": 1,
+            "tasks": [
+                {"clientKey": "t1", "title": "Do the thing"},
+                {"clientKey": "t2", "title": "Second", "priority": "high"},
+            ],
+        })
+    }
+
+    fn ask_payload() -> Value {
+        json!({
+            "version": 1,
+            "questions": [{
+                "id": "q1",
+                "prompt": "Which color?",
+                "selectionMode": "single",
+                "options": [
+                    {"id": "red", "label": "Red"},
+                    {"id": "other", "label": "Other", "freeText": true},
+                ],
+            }],
+        })
+    }
+
+    fn confirmation_payload() -> Value {
+        json!({"version": 1, "prompt": "Ship it?"})
+    }
+
+    fn checkbox_payload() -> Value {
+        json!({
+            "version": 1,
+            "prompt": "Pick extras",
+            "options": [
+                {"id": "a", "label": "A"},
+                {"id": "b", "label": "B"},
+            ],
+        })
+    }
+
+    #[tokio::test]
+    async fn interactions_create_each_kind_with_defaults() {
+        let (router, _store, seed) = setup().await;
+        let uri = interactions_uri(seed.issue_a);
+
+        // suggest_tasks: wake_assignee default, payload verbatim.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &uri,
+                "key-a",
+                Some(json!({"kind": "suggest_tasks", "payload": suggest_payload()})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["kind"], json!("suggest_tasks"));
+        assert_eq!(body["status"], json!("pending"));
+        assert_eq!(body["continuationPolicy"], json!("wake_assignee"));
+        assert_eq!(body["resolverPolicy"], json!("anyone"));
+        assert_eq!(body["requestedResolverPolicy"], json!("anyone"));
+        assert_eq!(body["effectiveResolverPolicy"], json!("anyone"));
+        assert_eq!(body["resolverPolicyProvenance"], json!("inherited"));
+        assert_eq!(body["effectiveResolverPolicySource"], json!("requested"));
+        assert_eq!(body["createdByAgentId"], json!(seed.agent_a.to_string()));
+        assert_eq!(body["createdByUserId"], Value::Null);
+        assert_eq!(body["payload"], suggest_payload());
+        assert_eq!(body["result"], Value::Null);
+        assert_eq!(body["originCommentIds"], json!([]));
+        assert!(body.get("legacyResolverPolicyAliases").is_none(), "{body}");
+
+        // ask_user_questions: supersedeOnUserComment default applied.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                Some(json!({"kind": "ask_user_questions", "payload": ask_payload()})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["continuationPolicy"], json!("wake_assignee"));
+        assert_eq!(body["createdByUserId"], json!("local-board"));
+        assert_eq!(body["payload"]["supersedeOnUserComment"], json!(false));
+
+        // request_confirmation: continuation none; allowDeclineReason
+        // default true; legacy resolver alias canonicalized.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                Some(json!({
+                    "kind": "request_confirmation",
+                    "resolverPolicy": "board_only",
+                    "payload": confirmation_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["continuationPolicy"], json!("none"));
+        assert_eq!(body["resolverPolicy"], json!("human_only"));
+        assert_eq!(body["requestedResolverPolicy"], json!("human_only"));
+        assert_eq!(body["resolverPolicyProvenance"], json!("explicit"));
+        assert_eq!(body["payload"]["allowDeclineReason"], json!(true));
+        assert_eq!(body["payload"]["supersedeOnUserComment"], json!(false));
+
+        // request_checkbox_confirmation: checkbox defaults applied.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                Some(json!({
+                    "kind": "request_checkbox_confirmation",
+                    "payload": checkbox_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["continuationPolicy"], json!("wake_assignee"));
+        assert_eq!(body["payload"]["defaultSelectedOptionIds"], json!([]));
+        assert_eq!(body["payload"]["minSelected"], json!(0));
+        assert_eq!(body["payload"]["allowDeclineReason"], json!(true));
+
+        // List order = creation order (created_at ASC, id ASC).
+        let (status, body) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let kinds: Vec<&str> = body
+            .as_array()
+            .expect("interactions array")
+            .iter()
+            .map(|i| i["kind"].as_str().expect("kind"))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "suggest_tasks",
+                "ask_user_questions",
+                "request_confirmation",
+                "request_checkbox_confirmation",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn interactions_idempotency_and_terminal_rules() {
+        let (router, store, seed) = setup().await;
+        let uri = interactions_uri(seed.issue_a);
+        let request_body = json!({
+            "kind": "suggest_tasks",
+            "idempotencyKey": "key-1",
+            "payload": suggest_payload(),
+        });
+
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::POST, &uri, "key-a", Some(request_body.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let first_id = body["id"].clone();
+        assert_eq!(body["idempotencyKey"], json!("key-1"));
+
+        // Replay (same creator + equivalent request): same id, no dup.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::POST, &uri, "key-a", Some(request_body.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["id"], first_id);
+        let (status, body) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("array").len(), 1);
+
+        // Same key, different payload -> 409. Same key, different
+        // creator (board) -> 409.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &uri,
+                "key-a",
+                Some(json!({
+                    "kind": "suggest_tasks",
+                    "idempotencyKey": "key-1",
+                    "payload": {"version": 1, "tasks": [{"clientKey": "z", "title": "Other"}]},
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, Some(request_body.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Terminal issue: fresh create 409; replay-after-close of a
+        // pre-close create returns the existing row (201).
+        let term_uri = interactions_uri(seed.issue_terminal);
+        let term_body = json!({
+            "kind": "request_confirmation",
+            "idempotencyKey": "term-1",
+            "payload": confirmation_payload(),
+        });
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::POST, &term_uri, "key-a", Some(term_body.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let term_id = body["id"].clone();
+
+        store
+            .set_issue_status(seed.issue_terminal, IssueStatus::Done, None)
+            .await
+            .expect("close issue");
+
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::POST, &term_uri, "key-a", Some(term_body.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "replay after close: {body}");
+        assert_eq!(body["id"], term_id);
+        assert_eq!(
+            body["status"],
+            json!("pending"),
+            "stored row returned as-is on POST"
+        );
+
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &term_uri,
+                "key-a",
+                Some(json!({
+                    "kind": "request_confirmation",
+                    "payload": confirmation_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // GET list presents the pending row on a terminal issue as
+        // synthetic-expired without writing.
+        let (status, body) =
+            send(router.clone(), board_request(Method::GET, &term_uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body.as_array().expect("array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["status"], json!("expired"));
+        assert_eq!(items[0]["result"]["outcome"], json!("issue_closed"));
+        assert_eq!(items[0]["result"]["version"], json!(1));
+        assert!(items[0]["resolvedAt"].is_string(), "{body}");
+        let stored_status: String =
+            sqlx::query_scalar("SELECT status FROM issue_thread_interactions WHERE id = ?")
+                .bind(term_id.as_str().expect("term id"))
+                .fetch_one(store.pool())
+                .await
+                .expect("stored status");
+        assert_eq!(stored_status, "pending", "presentation must not write");
+    }
+
+    #[tokio::test]
+    async fn interactions_create_guards() {
+        let (router, _store, seed) = setup().await;
+        let uri = interactions_uri(seed.issue_a);
+
+        // Both addressees -> 422 (parse-level).
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                Some(json!({
+                    "kind": "suggest_tasks",
+                    "addresseeAgentId": seed.agent_a2,
+                    "addresseeUserId": "user-9",
+                    "payload": suggest_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Self-addressee by the creating agent -> 422.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &uri,
+                "key-a",
+                Some(json!({
+                    "kind": "suggest_tasks",
+                    "addresseeAgentId": seed.agent_a,
+                    "payload": suggest_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Foreign-company / unknown addressee agent -> 422. Valid
+        // same-company addressee -> 201.
+        for addressee in [seed.agent_b, Uuid::new_v4()] {
+            let (status, body) = send(
+                router.clone(),
+                board_request(
+                    Method::POST,
+                    &uri,
+                    Some(json!({
+                        "kind": "suggest_tasks",
+                        "addresseeAgentId": addressee,
+                        "payload": suggest_payload(),
+                    })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &uri,
+                "key-a",
+                Some(json!({
+                    "kind": "suggest_tasks",
+                    "addresseeAgentId": seed.agent_a2,
+                    "sourceCommentId": seed.comment_a,
+                    "payload": suggest_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["addresseeAgentId"], json!(seed.agent_a2.to_string()));
+        assert_eq!(
+            body["originCommentIds"],
+            json!([seed.comment_a.to_string()])
+        );
+
+        // Bad sourceCommentId / sourceRunId -> 422; foreign run -> 422;
+        // ask_user_questions run owned by another agent -> 422; the
+        // owning agent's own run is accepted.
+        for (key, extra) in [
+            ("key-a", json!({"sourceCommentId": Uuid::new_v4()})),
+            ("key-a", json!({"sourceRunId": Uuid::new_v4()})),
+            ("key-a", json!({"sourceRunId": seed.run_b})),
+        ] {
+            let mut payload = json!({"kind": "suggest_tasks", "payload": suggest_payload()});
+            payload
+                .as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("extra object").clone());
+            let (status, body) = send(
+                router.clone(),
+                agent_request(Method::POST, &uri, key, Some(payload)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &uri,
+                "key-a",
+                Some(json!({
+                    "kind": "ask_user_questions",
+                    "sourceRunId": seed.run_a2,
+                    "payload": ask_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &uri,
+                "key-a2",
+                Some(json!({
+                    "kind": "ask_user_questions",
+                    "sourceRunId": seed.run_a2,
+                    "payload": ask_payload(),
+                })),
+            ),
+        )
+        .await;
+        // key-a2 is not the assignee of issue_a: the run check passes
+        // (422 would fire first otherwise), the write gate answers 403.
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // toolAction server-owned -> 422.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                Some(json!({
+                    "kind": "request_confirmation",
+                    "payload": {"version": 1, "prompt": "Go?", "toolAction": {"x": 1}},
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Non-assignee agent create -> 403; cross-company -> 404.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &uri,
+                "key-a2",
+                Some(json!({"kind": "suggest_tasks", "payload": suggest_payload()})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &interactions_uri(seed.issue_b),
+                "key-a",
+                Some(json!({"kind": "suggest_tasks", "payload": suggest_payload()})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    #[tokio::test]
+    async fn interactions_payload_validation_matrix() {
+        let (router, _store, seed) = setup().await;
+        let uri = interactions_uri(seed.issue_a);
+        let many_tasks: Vec<Value> = (0..51)
+            .map(|i| json!({"clientKey": format!("t{i}"), "title": "x"}))
+            .collect();
+        let cases: Vec<Value> = vec![
+            // Unsupported / missing kind, bad continuation, missing payload.
+            json!({"kind": "request_item_verdicts", "payload": {"version": 1}}),
+            json!({"payload": suggest_payload()}),
+            json!({"kind": "suggest_tasks", "continuationPolicy": "sometimes", "payload": suggest_payload()}),
+            json!({"kind": "suggest_tasks"}),
+            json!({"kind": "suggest_tasks", "payload": {"version": 2, "tasks": []}}),
+            // suggest_tasks violations.
+            json!({"kind": "suggest_tasks", "payload": {"version": 1, "tasks": [
+                {"clientKey": "dup", "title": "a"}, {"clientKey": "dup", "title": "b"}]}}),
+            json!({"kind": "suggest_tasks", "payload": {"version": 1, "tasks": many_tasks}}),
+            json!({"kind": "suggest_tasks", "payload": {"version": 1, "tasks": [
+                {"clientKey": "a", "title": "t", "assigneeAgentId": seed.agent_a2, "assigneeUserId": "u1"}]}}),
+            // ask_user_questions violations.
+            json!({"kind": "ask_user_questions", "payload": {"version": 1, "questions": [
+                {"id": "q", "prompt": "p", "selectionMode": "single", "options": [{"id": "o", "label": "l"}]},
+                {"id": "q", "prompt": "p", "selectionMode": "single", "options": [{"id": "o", "label": "l"}]}]}}),
+            json!({"kind": "ask_user_questions", "payload": {"version": 1, "questions": [
+                {"id": "q", "prompt": "p", "selectionMode": "single", "options": [
+                    {"id": "o", "label": "l"}, {"id": "o", "label": "l2"}]}]}}),
+            json!({"kind": "ask_user_questions", "payload": {"version": 1, "questions": [
+                {"id": "q", "prompt": "p", "selectionMode": "single", "options": [
+                    {"id": "o1", "label": "l", "freeText": true},
+                    {"id": "o2", "label": "l2", "freeText": true}]}]}}),
+            json!({"kind": "ask_user_questions", "payload": {"version": 1, "questionSet": {"schema": "paperclip.question_set.v1", "questions": []}}}),
+            // request_confirmation violations.
+            json!({"kind": "request_confirmation", "payload": {"version": 1, "prompt": "p", "secretProposal": {"x": 1}}}),
+            json!({"kind": "request_confirmation", "payload": {"version": 1, "prompt": "   "}}),
+            json!({"kind": "request_confirmation", "payload": {"version": 1, "prompt": "p", "target": {"type": "issue_document", "key": "bad key!", "revisionId": Uuid::new_v4()}}}),
+            // checkbox violations.
+            json!({"kind": "request_checkbox_confirmation", "payload": {"version": 1, "prompt": "p",
+                "options": [{"id": "a", "label": "A"}], "minSelected": 1, "maxSelected": 0}}),
+            json!({"kind": "request_checkbox_confirmation", "payload": {"version": 1, "prompt": "p",
+                "options": [{"id": "a", "label": "A"}], "defaultSelectedOptionIds": ["nope"]}}),
+            json!({"kind": "request_checkbox_confirmation", "payload": {"version": 1, "prompt": "p",
+                "options": [{"id": "a", "label": "A"}], "minSelected": 2}}),
+        ];
+        for payload in cases {
+            let (status, body) = send(
+                router.clone(),
+                board_request(Method::POST, &uri, Some(payload)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+
+        // A well-formed targeted confirmation is accepted (shape
+        // validation only; the revision need not exist yet).
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                Some(json!({
+                    "kind": "request_confirmation",
+                    "payload": {"version": 1, "prompt": "Review plan",
+                        "target": {"type": "issue_document", "key": "plan",
+                                   "revisionId": Uuid::new_v4()}},
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    #[tokio::test]
+    async fn document_put_flips_stale_confirmation_targets() {
+        let (router, _store, seed) = setup().await;
+        let doc = doc_uri(seed.issue_a, "plan");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &doc,
+                Some(json!({"format": "markdown", "body": "v1"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let rev1 = body["latestRevisionId"].as_str().expect("rev1").to_owned();
+
+        let uri = interactions_uri(seed.issue_a);
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                Some(json!({
+                    "kind": "request_confirmation",
+                    "payload": {"version": 1, "prompt": "Approve plan",
+                        "target": {"type": "issue_document", "key": "plan",
+                                   "revisionId": rev1}},
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["status"], json!("pending"));
+
+        // PUT rev2 supersedes rev1: the pending confirmation flips.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &doc,
+                Some(json!({
+                    "format": "markdown", "body": "v2",
+                    "baseRevisionId": rev1,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body.as_array().expect("array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["status"], json!("expired"));
+        assert_eq!(items[0]["result"]["outcome"], json!("stale_target"));
+        assert_eq!(items[0]["result"]["staleTarget"]["revisionId"], json!(rev1));
+        assert_eq!(items[0]["result"]["staleTarget"]["key"], json!("plan"));
+        assert!(items[0]["resolvedAt"].is_string(), "{body}");
+        assert_eq!(items[0]["resolvedByUserId"], json!("local-board"));
+    }
+}

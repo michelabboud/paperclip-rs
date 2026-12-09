@@ -1475,7 +1475,20 @@ async fn grok_probe_requires_unified_version() {
         .from_config("grok_local", json!({ "command": fake.to_string_lossy() }))
         .expect("build adapter");
     let ctx = ctx_for(dir.path(), &capture, "prompt");
-    let probe = adapter.probe(&ctx).await.expect("unified probe");
+    // Retry only the ETXTBSY spawn race on the just-written fake
+    // (same class `run_via_registry` guards; probe spawns nothing
+    // else, so a retry cannot duplicate side effects).
+    let mut attempt = 0;
+    let probe = loop {
+        attempt += 1;
+        match adapter.probe(&ctx).await {
+            Ok(p) => break p,
+            Err(AdapterError::Probe(m)) if attempt < 3 && m.contains("Text file busy") => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("unified probe: {e:?}"),
+        }
+    };
     assert!(probe.message.contains("found"), "probe: {}", probe.message);
     assert_eq!(probe.details["adapterType"], json!("grok_local"));
     assert_eq!(
@@ -1502,6 +1515,176 @@ async fn grok_probe_requires_unified_version() {
         matches!(err, AdapterError::Probe(_)),
         "legacy probe expected Probe error, got: {err:?}"
     );
+}
+
+/// Fake ACP agent for the grok ACP dispatch test (phase 7 contract
+/// section 4.3): argv[1] = capture file, argv[2] = mode (`happy`
+/// streams chunks + a usage checkpoint + a permission request,
+/// then ends the turn). Mirrors the `acp_client.rs` fake shape.
+fn write_grok_acp_fake(dir: &TestDir, name: &str) -> (PathBuf, PathBuf) {
+    let script_path = dir.path().join(name);
+    let capture_path = dir.path().join("grok-acp-capture.jsonl");
+    let script = format!(
+        "#!{}\n{}",
+        python3_path().display(),
+        r#"import sys, json
+
+capture_path = sys.argv[1]
+mode = sys.argv[2] if len(sys.argv) > 2 else "happy"
+cap = open(capture_path, "a", buffering=1)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def notif(update):
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": "sess-1", "update": update}})
+
+def read_msg():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    cap.write(line.rstrip("\n") + "\n")
+    try:
+        return json.loads(line)
+    except Exception:
+        return {}
+
+def result(mid, value):
+    send({"jsonrpc": "2.0", "id": mid, "result": value})
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        result(mid, {"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/load":
+        result(mid, {"sessionId": params.get("sessionId", "sess-1")})
+    elif method == "session/new":
+        result(mid, {"sessionId": "sess-1"})
+    elif method == "session/prompt":
+        notif({"sessionUpdate": "agent_message_chunk",
+               "content": {"type": "text", "text": "Hello "}})
+        notif({"sessionUpdate": "usage_update", "used": 42, "size": 100})
+        send({"jsonrpc": "2.0", "id": 9001,
+              "method": "session/request_permission",
+              "params": {"sessionId": "sess-1",
+                         "toolCall": {"toolCallId": "t1"}}})
+        read_msg()
+        notif({"sessionUpdate": "agent_message_chunk",
+               "content": {"type": "text", "text": "world"}})
+        result(mid, {"stopReason": "end_turn"})
+    elif method is not None and mid is not None:
+        send({"jsonrpc": "2.0", "id": mid,
+              "error": {"code": -32601, "message": "unknown method"}})
+"#
+    );
+    write_executable(&script_path, &script);
+    (script_path, capture_path)
+}
+
+#[tokio::test]
+async fn grok_acp_engine_through_registry_denies_streams_and_probes() {
+    let dir = TestDir::new("grok-acp");
+    let (fake, capture) = write_grok_acp_fake(&dir, "fake-grok-acp");
+    let custom = format!("{} {} happy", fake.display(), capture.display());
+    let registry = Registry::new();
+    let config = json!({
+        "engine": "acp",
+        "acpCommand": custom,
+        // CLI-only keys keep CLI validation on the ACP lane, and
+        // the skip gate never auto-approves (deny-all divergence).
+        "dangerouslySkipPermissions": true,
+    });
+    let adapter = registry
+        .from_config("grok_local", config.clone())
+        .expect("grok acp adapter builds");
+
+    // Shape-only ACP probe: no spawn, engine details.
+    let cap_json = dir.path().join("probe-capture.json");
+    let ctx = ctx_for(dir.path(), &cap_json, "grok acp prompt");
+    let probe = adapter.probe(&ctx).await.expect("acp probe ok");
+    assert_eq!(probe.details["engine"], json!("acp"));
+    assert_eq!(probe.details["adapterType"], json!("grok_local"));
+
+    let (result, events) = run_via_registry("grok_local", config, &ctx)
+        .await
+        .expect("grok acp execute");
+    assert_eq!(result.exit_code, Some(0), "result: {result:?}");
+    assert_eq!(result.error, None);
+
+    let stdout_chunks: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AdapterEvent::Log { stream, chunk } if *stream == "stdout" => Some(chunk.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        stdout_chunks.iter().any(|c| c.contains("Hello"))
+            && stdout_chunks.iter().any(|c| c.contains("world")),
+        "streamed chunks missing: {stdout_chunks:?}"
+    );
+
+    let usage = usages(&events);
+    assert_eq!(usage.len(), 2, "provisional + terminal: {usage:?}");
+    assert_eq!(usage[0]["provider"], json!("grok_local"));
+    assert_eq!(usage[0]["complete"], json!(false));
+    assert_eq!(usage[1]["complete"], json!(true));
+
+    let metas = metas(&events);
+    assert!(
+        metas.iter().any(
+            |m| m["adapterType"] == json!("grok_local") && m["acpSessionId"] == json!("sess-1")
+        ),
+        "meta missing: {metas:?}"
+    );
+
+    // Wire capture: initialize -> session/new -> session/prompt,
+    // permission answered cancelled (never approved) despite the
+    // skip gate, prompt verbatim, mcpServers always empty.
+    let text = std::fs::read_to_string(&capture).expect("acp capture");
+    let lines: Vec<Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    let methods: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.get("method").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        methods,
+        ["initialize", "session/new", "session/prompt"],
+        "wire sequence"
+    );
+    assert_eq!(lines[1]["params"]["mcpServers"], json!([]));
+    let reply = lines
+        .iter()
+        .find(|l| l.get("id").and_then(Value::as_u64) == Some(9001))
+        .expect("permission reply captured");
+    assert_eq!(reply["result"]["outcome"]["outcome"], json!("cancelled"));
+    assert!(reply.get("error").is_none());
+
+    // Invalid engine values stay loud Config errors through the
+    // registry (never silent CLI fallback).
+    for bad in [
+        json!({ "engine": "turbo" }),
+        json!({ "engine": "ACP" }),
+        json!({ "engine": "acp", "acpCommand": "" }),
+    ] {
+        assert!(
+            matches!(
+                registry.from_config("grok_local", bad.clone()),
+                Err(AdapterError::Config(_))
+            ),
+            "expected Config error for {bad}"
+        );
+    }
 }
 
 const KIMI_HAPPY_LINES: &[&str] = &[

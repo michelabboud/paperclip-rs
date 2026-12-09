@@ -4,8 +4,10 @@
 //! `probe`) against a fake python ACP agent in a temp dir. No real
 //! vendor CLI, network, or port is touched. The in-module engine
 //! suite (`vendor/acp_engine.rs`) proves wire details; these tests
-//! prove each vendor actually dispatches to it, and that the two
-//! vendors without a spawn-table entry fail loudly.
+//! prove each vendor actually dispatches to it, and that the one
+//! vendor without a spawn-table entry (`cursor`) fails loudly.
+//! `grok_local` joined the dispatch set on the phase 7 section
+//! 4.3 fake-spike pass (its loud-reject row inverted to accept).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -177,7 +179,13 @@ fn drain(rx: &mut mpsc::Receiver<AdapterEvent>) -> Vec<AdapterEvent> {
 
 #[tokio::test]
 async fn acp_dispatch_through_each_vendor_entry_point() {
-    for type_id in ["claude_local", "codex_local", "gemini_local", "kimi_local"] {
+    for type_id in [
+        "claude_local",
+        "codex_local",
+        "gemini_local",
+        "kimi_local",
+        "grok_local",
+    ] {
         let dir = TestDir::new("dispatch");
         let script = &dir.path.join("fake_acp.py");
         write_executable(script, &fake_agent_script());
@@ -308,12 +316,10 @@ async fn acp_session_load_retries_once_with_new_through_vendor() {
 #[tokio::test]
 async fn acp_unsupported_vendors_and_bad_engine_values_are_loud_config_errors() {
     let registry = Registry::new();
+    // Grok's former loud-reject row inverted on the phase 7
+    // section 4.3 spike pass: `engine: "acp"` now builds (see the
+    // dispatch test). Cursor stays the loud-reject regression.
     for (type_id, config, expected) in [
-        (
-            "grok_local",
-            json!({ "engine": "acp" }),
-            "grok_local engine \"acp\" is not supported; set engine \"cli\" or remove it",
-        ),
         (
             "cursor",
             json!({ "engine": "acp" }),

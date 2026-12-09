@@ -278,12 +278,16 @@ async fn gemini_acp_args(cwd: &Path) -> Vec<String> {
     }
 }
 
-/// Resolve the spawn for one of the four spawn-table vendors
-/// (`claude_local`, `codex_local`, `gemini_local`, `kimi_local`;
-/// bare names also accepted). A custom `acpCommand` wins for any
-/// vendor and skips the ancestor walk (contract 5.1). Resolution
-/// never spawns the agent itself; the Gemini version probe is the
-/// only process run here, and only inside this resolution.
+/// Resolve the spawn for one of the five spawn-table vendors
+/// (`claude_local`, `codex_local`, `gemini_local`, `kimi_local`,
+/// `grok_local`; bare names also accepted). A custom `acpCommand`
+/// wins for any vendor and skips the ancestor walk (contract 5.1).
+/// Resolution never spawns the agent itself; the Gemini version
+/// probe is the only process run here, and only inside this
+/// resolution. The grok arm is the bare candidate
+/// `grok [agent, stdio]` (phase 7 contract section 4.3): grok is
+/// a native unified binary, not an npm `node_modules/.bin` shim,
+/// so no ancestor walk — kimi-style bare program.
 pub(crate) async fn resolve_builtin(
     vendor: &str,
     cwd: &Path,
@@ -318,6 +322,11 @@ pub(crate) async fn resolve_builtin(
         "kimi" => Ok(SpawnSpec {
             program: PathBuf::from("kimi"),
             args: vec!["acp".to_owned()],
+            vendor: owned_vendor,
+        }),
+        "grok" => Ok(SpawnSpec {
+            program: PathBuf::from("grok"),
+            args: vec!["agent".to_owned(), "stdio".to_owned()],
             vendor: owned_vendor,
         }),
         _ => Err(AdapterError::Config(format!(
@@ -1305,7 +1314,13 @@ mod tests {
         let kimi = resolve_builtin("kimi_local", &dir, None).await.unwrap();
         assert_eq!(kimi.program, PathBuf::from("kimi"));
         assert_eq!(kimi.args, vec!["acp"]);
-        assert!(resolve_builtin("grok_local", &dir, None).await.is_err());
+        // Grok spawn arm landed on the phase 7 section 4.3 fake
+        // spike pass: bare candidate, no ancestor walk.
+        let grok = resolve_builtin("grok_local", &dir, None).await.unwrap();
+        assert_eq!(grok.program, PathBuf::from("grok"));
+        assert_eq!(grok.args, vec!["agent", "stdio"]);
+        assert_eq!(grok.vendor, "grok_local");
+        assert!(resolve_builtin("cursor", &dir, None).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1414,7 +1429,10 @@ while True:
     if method == "initialize":
         if mode == "hang_init":
             time.sleep(30)
-        result(mid, {"protocolVersion": 1, "agentCapabilities": {}})
+        if mode == "bad_version":
+            result(mid, {"protocolVersion": 2, "agentCapabilities": {}})
+        else:
+            result(mid, {"protocolVersion": 1, "agentCapabilities": {}})
     elif method == "session/load":
         if mode == "loadfail":
             error(mid, -32000, "session not found")
@@ -1450,6 +1468,8 @@ while True:
                    "content": {"type": "text", "text": "no"}})
             result(mid, {"stopReason": "refused",
                          "usage": {"inputTokens": 7, "outputTokens": 8}})
+        elif mode == "nostop":
+            result(mid, {})
         elif mode == "cancel":
             notif({"sessionUpdate": "agent_message_chunk",
                    "content": {"type": "text", "text": "started"}})
@@ -1482,6 +1502,35 @@ while True:
         Harness { dir, spec, capture }
     }
 
+    /// Execute and drain events, retrying only the ETXTBSY spawn
+    /// race a just-written fake script can hit under parallel load
+    /// (vendor.rs `run_via_registry` precedent; a spawn-stage
+    /// failure means the fake never ran, so its capture file is
+    /// untouched and the retry cannot duplicate lines).
+    async fn execute_settled(
+        ctx: &ExecCtx,
+        spec: &SpawnSpec,
+        options: AcpOptions,
+    ) -> (ExecResult, Vec<AdapterEvent>) {
+        for attempt in 0..3 {
+            let (tx, mut rx) = mpsc::channel(256);
+            match execute_with_options(ctx, spec, tx, options).await {
+                Ok(result) => {
+                    let mut events = Vec::new();
+                    while let Ok(event) = rx.try_recv() {
+                        events.push(event);
+                    }
+                    return (result, events);
+                }
+                Err(AdapterError::Spawn(msg)) if attempt < 2 && msg.contains("Text file busy") => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("execute settles: {e:?}"),
+            }
+        }
+        unreachable!("retry loop returns or panics");
+    }
+
     async fn run_case(
         mode: &str,
         config: Value,
@@ -1489,14 +1538,7 @@ while True:
     ) -> (ExecResult, Vec<AdapterEvent>, Vec<Value>) {
         let h = harness(mode).await;
         let ctx = test_ctx(&h.dir, config, "do the thing verbatim");
-        let (tx, mut rx) = mpsc::channel(256);
-        let result = execute_with_options(&ctx, &h.spec, tx, options)
-            .await
-            .expect("execute settles");
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
+        let (result, events) = execute_settled(&ctx, &h.spec, options).await;
         let capture = capture_values(&h.capture);
         let _ = std::fs::remove_dir_all(&h.dir);
         (result, events, capture)
@@ -1697,5 +1739,384 @@ while True:
             capture_methods(&capture).join(",")
         );
         let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    // -- grok ACP spike (phase 7 contract section 4.3) -------------------
+    //
+    // Fake-harness only, run BEFORE any grok wiring existed: the
+    // harness drives the Phase 5 client directly through a custom
+    // command (`split_custom_command` -> `SpawnSpec` ->
+    // `execute_with_options`), exactly as `harness()` above does,
+    // plus a fake binary named `grok` asserting the candidate
+    // `[agent, stdio]` argv. This proves the client handles a
+    // grok-shaped turn; it proves nothing about the real
+    // `grok agent stdio` server (handshake, vocabulary, usage
+    // emission stay coordinator-check territory, contract 4.4).
+    // Consumed wire fields enumerated per contract 4.3 point 10:
+    // initialize `protocolVersion`; session `sessionId`; update
+    // kind + `content.text` + tool title/status +
+    // `used/size/cost/breakdown`; prompt `stopReason` +
+    // `usage.inputTokens/outputTokens`; permission reply
+    // `outcome.outcome`. `_meta.usage` is NOT consumed.
+
+    async fn grok_harness(mode: &str) -> (PathBuf, SpawnSpec, PathBuf) {
+        let dir = temp_dir("grok-spike");
+        let script = write_script(&dir, "fake_acp.py", FAKE_AGENT);
+        let capture = dir.join("capture.jsonl");
+        let custom = format!("{} {} {}", script.display(), capture.display(), mode);
+        let spec = resolve_builtin("grok_local", &dir, Some(&custom))
+            .await
+            .expect("custom spec");
+        (dir, spec, capture)
+    }
+
+    async fn run_grok_case(
+        mode: &str,
+        config: Value,
+        options: AcpOptions,
+    ) -> (ExecResult, Vec<AdapterEvent>, Vec<Value>) {
+        let (dir, spec, capture) = grok_harness(mode).await;
+        let ctx = test_ctx(&dir, config, "do the thing verbatim");
+        let (result, events) = execute_settled(&ctx, &spec, options).await;
+        let lines = capture_values(&capture);
+        let _ = std::fs::remove_dir_all(&dir);
+        (result, events, lines)
+    }
+
+    /// FAKE_AGENT re-pointed at argv[3]/argv[4] and fronted with an
+    /// assertion that argv[1:3] is exactly the candidate spawn.
+    fn grok_named_script() -> String {
+        let body = FAKE_AGENT
+            .replace("capture_path = sys.argv[1]", "capture_path = sys.argv[3]")
+            .replace(
+                "mode = sys.argv[2] if len(sys.argv) > 2 else \"happy\"",
+                "mode = sys.argv[4] if len(sys.argv) > 4 else \"happy\"",
+            );
+        let (first, rest) = body.split_once('\n').expect("fake has shebang");
+        format!(
+            "{first}\nimport sys\nif sys.argv[1:3] != [\"agent\", \"stdio\"]:\n    sys.stderr.write(\"unexpected argv: \" + repr(sys.argv[1:]) + \"\\n\")\n    sys.exit(2)\n{rest}"
+        )
+    }
+
+    #[tokio::test]
+    async fn grok_spike_candidate_spawn_shape_happy_turn() {
+        let dir = temp_dir("grok-shape");
+        let script = write_script(&dir, "grok", &grok_named_script());
+        let capture = dir.join("capture.jsonl");
+        let custom = format!(
+            "{} agent stdio {} happy",
+            script.display(),
+            capture.display()
+        );
+        let spec = resolve_builtin("grok_local", &dir, Some(&custom))
+            .await
+            .expect("custom spec");
+        assert_eq!(spec.vendor, "grok_local");
+        assert_eq!(spec.args[..2], ["agent", "stdio"], "candidate argv");
+        let ctx = test_ctx(&dir, json!({}), "do the thing verbatim");
+        let (result, events) = execute_settled(&ctx, &spec, AcpOptions::default()).await;
+        assert_eq!(result.exit_code, Some(0), "error: {:?}", result.error);
+        assert_eq!(result.error, None);
+
+        let lines = capture_values(&capture);
+        let methods = capture_methods(&lines);
+        assert_eq!(
+            methods[..3],
+            ["initialize", "session/new", "session/prompt"]
+        );
+        for line in &lines {
+            if matches!(
+                line.get("method").and_then(Value::as_str),
+                Some("session/new" | "session/load")
+            ) {
+                assert_eq!(line["params"]["mcpServers"], json!([]));
+            }
+        }
+        assert_eq!(
+            lines[2]["params"]["prompt"],
+            json!([{"type": "text", "text": "do the thing verbatim"}])
+        );
+        assert_eq!(lines[0]["params"]["protocolVersion"], json!(1));
+        assert_eq!(
+            lines[0]["params"]["clientCapabilities"]["fs"]["readTextFile"],
+            json!(false)
+        );
+        assert_eq!(
+            lines[0]["params"]["clientCapabilities"]["terminal"],
+            json!(false)
+        );
+        // Deny-all: cancelled outcome, no error field.
+        let reply = lines
+            .iter()
+            .find(|l| l.get("id").and_then(Value::as_u64) == Some(9001))
+            .expect("permission reply captured");
+        assert_eq!(reply["result"]["outcome"]["outcome"], json!("cancelled"));
+        assert!(reply.get("error").is_none());
+        // Stdout purity: every captured client line is valid JSON.
+        let raw = std::fs::read_to_string(&capture).expect("capture");
+        for raw_line in raw.lines() {
+            assert!(
+                serde_json::from_str::<Value>(raw_line).is_ok(),
+                "client wrote non-JSON line: {raw_line}"
+            );
+        }
+
+        let stdout = log_chunks(&events, "stdout");
+        for chunk in ["Hello ", "world", "done"] {
+            assert!(stdout.iter().any(|c| c == chunk), "stdout: {stdout:?}");
+        }
+        assert!(
+            log_chunks(&events, "thought")
+                .iter()
+                .any(|c| c == "thinking")
+        );
+        let tool_lines: Vec<&String> = stdout
+            .iter()
+            .filter(|c| c.contains("acp.tool_call"))
+            .collect();
+        assert_eq!(tool_lines.len(), 1, "{tool_lines:?}");
+        assert!(tool_lines[0].contains("run tests"));
+
+        let usage = usage_values(&events);
+        assert_eq!(usage.len(), 2, "checkpoint + terminal: {usage:?}");
+        assert_eq!(usage[0]["provider"], json!("grok_local"));
+        assert_eq!(usage[0]["used"], json!(42));
+        assert_eq!(usage[0]["complete"], json!(false));
+        assert_eq!(usage[1]["complete"], json!(true));
+        assert_eq!(usage[1]["used"], json!(42));
+
+        let meta = events.iter().find_map(|e| match e {
+            AdapterEvent::Meta(v) => Some(v.clone()),
+            _ => None,
+        });
+        let meta = meta.expect("meta");
+        assert_eq!(meta["adapterType"], json!("grok_local"));
+        assert_eq!(meta["acpSessionId"], json!("sess-1"));
+        assert!(events.iter().any(|e| matches!(e, AdapterEvent::Dispatched)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grok_spike_skip_permissions_still_denies() {
+        // `dangerouslySkipPermissions` keeps CLI meaning only: the
+        // ACP gate outcome is byte-identical (cancelled, exit 0).
+        let (result, _events, capture) = run_grok_case(
+            "happy",
+            json!({ "dangerouslySkipPermissions": true }),
+            AcpOptions::default(),
+        )
+        .await;
+        assert_eq!(result.exit_code, Some(0), "error: {:?}", result.error);
+        let reply = capture
+            .iter()
+            .find(|l| l.get("id").and_then(Value::as_u64) == Some(9001))
+            .expect("permission reply captured");
+        assert_eq!(reply["result"]["outcome"]["outcome"], json!("cancelled"));
+        assert!(reply.get("error").is_none());
+        // Metachar/empty custom commands are Config errors before
+        // spawn (inherited split rule, grok row).
+        assert!(split_custom_command("").is_err());
+        assert!(split_custom_command("grok agent;stdio").is_err());
+    }
+
+    #[tokio::test]
+    async fn grok_spike_loadfail_retry_refused_usage_and_nostop() {
+        let (result, events, capture) = run_grok_case(
+            "loadfail",
+            json!({ "sessionId": "sess-old" }),
+            AcpOptions::default(),
+        )
+        .await;
+        assert_eq!(result.exit_code, Some(0), "error: {:?}", result.error);
+        assert_eq!(
+            capture_methods(&capture),
+            [
+                "initialize",
+                "session/load",
+                "session/new",
+                "session/prompt"
+            ]
+        );
+        assert_eq!(capture[1]["params"]["sessionId"], json!("sess-old"));
+        let meta = events.iter().find_map(|e| match e {
+            AdapterEvent::Meta(v) => Some(v.clone()),
+            _ => None,
+        });
+        assert_eq!(meta.expect("meta")["acpSessionId"], json!("sess-new"));
+        // No usage anywhere in loadfail mode: never fabricated.
+        assert!(usage_values(&events).is_empty());
+
+        let (result, events, _capture) =
+            run_grok_case("refused", json!({}), AcpOptions::default()).await;
+        assert_eq!(result.exit_code, Some(1));
+        assert_eq!(result.error.as_deref(), Some("refused"));
+        let usage = usage_values(&events);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0]["inputTokens"], json!(7));
+        assert_eq!(usage[0]["outputTokens"], json!(8));
+        assert_eq!(usage[0]["complete"], json!(true));
+        assert_eq!(usage[0]["provider"], json!("grok_local"));
+
+        let (result, events, _capture) =
+            run_grok_case("nostop", json!({}), AcpOptions::default()).await;
+        assert_eq!(result.exit_code, Some(1));
+        assert_eq!(
+            result.error.as_deref(),
+            Some("acp turn ended without stopReason")
+        );
+        assert!(usage_values(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn grok_spike_bad_version_and_handshake_timeout() {
+        let (result, _events, capture) =
+            run_grok_case("bad_version", json!({}), AcpOptions::default()).await;
+        assert_eq!(result.exit_code, Some(1));
+        assert_eq!(
+            result.error.as_deref(),
+            Some("unsupported ACP protocolVersion")
+        );
+        assert_eq!(capture_methods(&capture), ["initialize"]);
+
+        let started = Instant::now();
+        let (result, events, _capture) = run_grok_case(
+            "hang_init",
+            json!({}),
+            AcpOptions {
+                handshake_timeout: Some(Duration::from_millis(300)),
+                cancel_grace: None,
+            },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(result.exit_code, Some(1));
+        assert_eq!(result.error.as_deref(), Some("acp handshake timeout"));
+        assert!(!pid_alive(spawn_pid(&events)), "child pid must be dead");
+    }
+
+    #[tokio::test]
+    async fn grok_spike_env_hygiene() {
+        let dir = temp_dir("grok-env");
+        let dump = dir.join("env.txt");
+        let body = concat!(
+            "#!/usr/bin/env python3\nimport json, os, sys\n",
+            "with open(__DUMP__, \"w\") as f:\n",
+            "    f.write(''.join(k + '=' + v + '\\n' for k, v in sorted(os.environ.items())))\n",
+            "cap = open(sys.argv[2], \"a\", buffering=1)\n",
+            "while True:\n",
+            "    line = sys.stdin.readline()\n",
+            "    if not line:\n        break\n",
+            "    cap.write(line)\n",
+            "    msg = json.loads(line)\n",
+            "    m = msg.get(\"method\")\n",
+            "    if m == \"initialize\":\n        r = {\"protocolVersion\": 1}\n",
+            "    elif m == \"session/new\":\n        r = {\"sessionId\": \"sess-1\"}\n",
+            "    elif m == \"session/prompt\":\n        r = {\"stopReason\": \"end_turn\"}\n",
+            "    else:\n        continue\n",
+            "    sys.stdout.write(json.dumps({\"jsonrpc\": \"2.0\", \"id\": msg.get(\"id\"), \"result\": r}) + \"\\n\")\n",
+            "    sys.stdout.flush()\n",
+        )
+        .replace("__DUMP__", &format!("{:?}", dump.to_string_lossy().into_owned()));
+        let script = write_script(&dir, "fake_env.py", &body);
+        let capture = dir.join("capture.jsonl");
+        let custom = format!(
+            "{} {} {}",
+            script.display(),
+            dump.display(),
+            capture.display()
+        );
+        let spec = resolve_builtin("grok_local", &dir, Some(&custom))
+            .await
+            .expect("custom spec");
+        // SAFETY: unique key; removed before asserts (gemini probe
+        // test pattern).
+        unsafe {
+            std::env::set_var("PL_GROK_SPIKE_SECRET", "grok-spike-secret-value");
+        }
+        let ctx = test_ctx(&dir, json!({}), "do the thing verbatim");
+        let (result, _events) = execute_settled(&ctx, &spec, AcpOptions::default()).await;
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var("PL_GROK_SPIKE_SECRET");
+        }
+        assert_eq!(result.exit_code, Some(0), "error: {:?}", result.error);
+        let dumped = std::fs::read_to_string(&dump).expect("env dump");
+        assert!(!dumped.contains("PL_GROK_SPIKE_SECRET"), "{dumped}");
+        assert!(!dumped.contains("grok-spike-secret-value"), "{dumped}");
+        for key in [
+            "PAPERCLIP_RUN_ID=",
+            "PAPERCLIP_AGENT_ID=",
+            "PAPERCLIP_COMPANY_ID=",
+        ] {
+            assert!(dumped.contains(key), "missing {key}: {dumped}");
+        }
+        for line in dumped.lines() {
+            let key = line.split('=').next().unwrap_or("");
+            // `LC_CTYPE` is added by the python3 interpreter's
+            // locale coercion, not by the engine.
+            assert!(
+                key == "PATH" || key == "LC_CTYPE" || key.starts_with("PAPERCLIP_"),
+                "unexpected env key {key:?}: {dumped}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grok_spike_cancel_kills_group() {
+        let (dir, spec, capture) = grok_harness("cancel").await;
+        let ctx = test_ctx(&dir, json!({}), "long task");
+        let token = ctx.cancellation.clone();
+        let (tx, mut rx) = mpsc::channel(256);
+        let task = tokio::spawn(async move {
+            execute_with_options(
+                &ctx,
+                &spec,
+                tx,
+                AcpOptions {
+                    handshake_timeout: None,
+                    cancel_grace: Some(Duration::from_millis(200)),
+                },
+            )
+            .await
+        });
+        let mut seen_started = false;
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && !seen_started {
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(event)) => {
+                    if matches!(&event, AdapterEvent::Log { chunk, .. } if chunk == "started") {
+                        seen_started = true;
+                    }
+                    events.push(event);
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        assert!(seen_started, "fake agent chunk observed before cancel");
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("execute settles after cancel")
+            .expect("task join")
+            .expect("execute settles");
+        assert_eq!(result.exit_code, Some(1));
+        assert_eq!(result.error.as_deref(), Some("cancelled"));
+        assert!(!result.timed_out);
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(!pid_alive(spawn_pid(&events)), "cancelled child pid dead");
+        let lines = capture_values(&capture);
+        assert!(
+            capture_methods(&lines)
+                .iter()
+                .any(|m| m == "session/cancel"),
+            "session/cancel sent: {}",
+            capture_methods(&lines).join(",")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,30 +3,29 @@
 //!
 //! Integration: wired by INT in `lib.rs` (`pub mod routes_mcp3;`,
 //! `app()` merge, `ROUTE_CATALOG` rows) over migration
-//! `0008_approval_links_comments.sql`. Handlers run raw SQL over
-//! `Store::pool()` against the contract DDL (portable
-//! `ON CONFLICT DO NOTHING` upsert works on SQLite and Postgres)
-//! and reuse the existing `get_issue`/`get_approval` store ops for
-//! row mapping; inline tests assemble the router directly.
+//! `0008_approval_links_comments.sql`. Handlers run only through
+//! store ops (Phase 7 section 6.1 swap); inline tests assemble the
+//! router directly.
 //!
-//! Auth (contract 5.1): every handler fetches the parent row first,
-//! then `actor.require_company(parent.company_id)` — cross-tenant
-//! answers 404, never 403. Link additionally requires the issue and
-//! approval to share a company, else 404 with no row written.
-//! Authorship (`created_by_*` / `author_*`) is always derived from
-//! the server-side `Actor`, never from request fields. Agent actors
-//! may read/link/comment within their own company (contract: "Agent
-//! actors may read/link only within their own company"); unlike the
-//! board-only decide actions, these mutations are not board-gated.
+//! Auth (contract 5.1 + Phase 7 section 6.2): every handler fetches
+//! the parent row first, then
+//! `actor.require_company(parent.company_id)` — cross-tenant
+//! answers 404, never 403. Link/unlink additionally require the
+//! upstream-parity gate (`require_can_manage_approval_links`):
+//! board, or an agent with role `ceo` or permission
+//! `canCreateAgents`; everyone else 403 with no row written. The
+//! issue and approval must share a company, else 404. Approval
+//! comments stay open to same-company agents. Authorship
+//! (`created_by_*` / `author_*`) is always derived from the
+//! server-side `Actor`, never from request fields.
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get};
-use paperclip_domain::{Approval, Issue, new_id, now};
+use paperclip_db::ApprovalCommentRow;
+use paperclip_domain::{AgentRole, Approval, Issue};
 use serde_json::{Value, json};
-use sqlx::Row;
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -54,10 +53,6 @@ pub fn routes() -> axum::Router<AppState> {
 
 // -- helpers ---------------------------------------------------------------
 
-fn db_err(err: sqlx::Error) -> ApiError {
-    ApiError::from(paperclip_db::StoreError::Database(err))
-}
-
 fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, ApiError> {
     serde_json::to_value(value).map_err(|e| ApiError::internal(e.to_string()))
 }
@@ -73,18 +68,6 @@ fn created(value: Value) -> JsonResult {
 /// Path UUIDs: anything unparseable is 404 (no oracle about the shape).
 fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
-}
-
-fn fmt_time(value: OffsetDateTime) -> String {
-    // Canonical form matching the store (UTC, fixed millisecond
-    // width, trailing Z): lexical order equals chronological order.
-    let fmt = time::macros::format_description!(
-        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
-    );
-    value
-        .to_offset(time::UtcOffset::UTC)
-        .format(&fmt)
-        .expect("OffsetDateTime formats canonically")
 }
 
 fn board_user_id(actor: &Actor) -> String {
@@ -156,67 +139,46 @@ async fn load_approval(state: &AppState, actor: &Actor, id: Uuid) -> Result<Appr
     Ok(approval)
 }
 
-fn row_text(row: &sqlx::any::AnyRow, column: &str) -> Result<String, ApiError> {
-    row.try_get::<String, _>(column).map_err(db_err)
-}
-
-fn row_uuid(row: &sqlx::any::AnyRow, column: &str) -> Result<Uuid, ApiError> {
-    let text = row_text(row, column)?;
-    Uuid::parse_str(&text).map_err(|_| ApiError::internal("stored id is not a UUID"))
-}
-
-/// Linked approvals, newest link first (upstream ordering).
-/// Rows whose approval belongs to another company are skipped:
-/// link writes enforce same-company, so a mismatch can only be a
-/// corrupted/hand-seeded row, never a legitimate answer.
-async fn approvals_for_issue(
+/// Upstream-parity link gate (Phase 7 section 6.2): board, or an
+/// agent whose role is `ceo` or whose permissions carry
+/// `canCreateAgents`. Callers run this AFTER `load_issue` (company
+/// already proven; a mismatched agent row is defensively 404) and
+/// BEFORE any body parse or write, so denial writes no row or log.
+async fn require_can_manage_approval_links(
     state: &AppState,
-    issue_id: Uuid,
+    actor: &Actor,
     company_id: Uuid,
-) -> Result<Vec<Approval>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT ia.approval_id AS approval_id FROM issue_approvals ia \
-         WHERE ia.issue_id = ? ORDER BY ia.created_at DESC, ia.approval_id ASC",
-    )
-    .bind(issue_id.to_string())
-    .fetch_all(state.store.pool())
-    .await
-    .map_err(db_err)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let approval_id = row_uuid(row, "approval_id")?;
-        let approval = state.store.get_approval(approval_id).await?;
-        if approval.company_id == company_id {
-            out.push(approval);
+) -> Result<(), ApiError> {
+    match actor {
+        Actor::Board { .. } => Ok(()),
+        Actor::Agent { agent_id, .. } => {
+            let agent = state.store.get_agent(*agent_id).await?;
+            if agent.company_id != company_id {
+                return Err(ApiError::not_found("resource not found"));
+            }
+            if agent.role == AgentRole::Ceo {
+                return Ok(());
+            }
+            let permissions = state.store.get_agent_permissions(*agent_id).await?;
+            if permissions.get("canCreateAgents").and_then(Value::as_bool) == Some(true) {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden("Missing permission to link approvals"))
+            }
         }
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
     }
-    Ok(out)
 }
 
-/// Linked issues, newest link first (upstream ordering).
-/// Cross-company rows are skipped (see `approvals_for_issue`).
-async fn issues_for_approval(
-    state: &AppState,
-    approval_id: Uuid,
-    company_id: Uuid,
-) -> Result<Vec<Issue>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT ia.issue_id AS issue_id FROM issue_approvals ia \
-         WHERE ia.approval_id = ? ORDER BY ia.created_at DESC, ia.issue_id ASC",
-    )
-    .bind(approval_id.to_string())
-    .fetch_all(state.store.pool())
-    .await
-    .map_err(db_err)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let issue_id = row_uuid(row, "issue_id")?;
-        let issue = state.store.get_issue(issue_id).await?;
-        if issue.company_id == company_id {
-            out.push(issue);
-        }
-    }
-    Ok(out)
+fn comment_to_value(comment: &ApprovalCommentRow) -> Value {
+    json!({
+        "id": comment.id,
+        "approvalId": comment.approval_id,
+        "authorAgentId": comment.author_agent_id.map(|id| id.to_string()),
+        "authorUserId": comment.author_user_id,
+        "body": comment.body,
+        "createdAt": comment.created_at,
+    })
 }
 
 fn required_uuid_field(body: &Value, field: &str) -> Result<Uuid, ApiError> {
@@ -238,7 +200,7 @@ async fn list_issue_approvals(
 ) -> JsonResult {
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
     ok(to_json(
-        &approvals_for_issue(&state, issue.id, issue.company_id).await?,
+        &state.store.list_approvals_for_issue(issue.id).await?,
     )?)
 }
 
@@ -249,33 +211,25 @@ async fn link_issue_approval(
     Json(body): Json<Value>,
 ) -> JsonResult {
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    require_can_manage_approval_links(&state, &actor, issue.company_id).await?;
     if body.as_object().is_none() {
         return Err(ApiError::validation("request body must be a JSON object"));
     }
     let approval_id = required_uuid_field(&body, "approvalId")?;
-    // Missing approval answers 404 via the store's NotFound mapping.
-    let approval = state.store.get_approval(approval_id).await?;
-    // Same-company enforcement (contract 5.1): a cross-company pair
-    // is a 404 and writes no row — never a 403 existence oracle.
-    if approval.company_id != issue.company_id {
-        return Err(ApiError::not_found("resource not found"));
-    }
     let (created_by_agent, created_by_user) = authorship(&actor)?;
-    let stamp = fmt_time(now());
-    sqlx::query(
-        "INSERT INTO issue_approvals \
-             (issue_id, approval_id, company_id, created_by_agent_id, created_by_user_id, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issue_id, approval_id) DO NOTHING",
-    )
-    .bind(issue.id.to_string())
-    .bind(approval.id.to_string())
-    .bind(issue.company_id.to_string())
-    .bind(created_by_agent.map(|id| id.to_string()))
-    .bind(created_by_user)
-    .bind(&stamp)
-    .execute(state.store.pool())
-    .await
-    .map_err(db_err)?;
+    // The store enforces the triple same-company rule (missing or
+    // cross-company parents answer 404, no row written); re-linking
+    // an existing pair is an idempotent success.
+    state
+        .store
+        .link_issue_approval(
+            issue.id,
+            approval_id,
+            issue.company_id,
+            created_by_agent,
+            created_by_user,
+        )
+        .await?;
     log_activity_best_effort(
         &state,
         &actor,
@@ -283,11 +237,11 @@ async fn link_issue_approval(
         "issue.approval_linked",
         "issue",
         issue.id,
-        json!({ "approvalId": approval.id }),
+        json!({ "approvalId": approval_id }),
     )
     .await;
     created(to_json(
-        &approvals_for_issue(&state, issue.id, issue.company_id).await?,
+        &state.store.list_approvals_for_issue(issue.id).await?,
     )?)
 }
 
@@ -297,13 +251,12 @@ async fn unlink_issue_approval(
     Path((id, approval_id)): Path<(String, String)>,
 ) -> JsonResult {
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    require_can_manage_approval_links(&state, &actor, issue.company_id).await?;
     let approval_id = path_uuid(&approval_id)?;
-    sqlx::query("DELETE FROM issue_approvals WHERE issue_id = ? AND approval_id = ?")
-        .bind(issue.id.to_string())
-        .bind(approval_id.to_string())
-        .execute(state.store.pool())
-        .await
-        .map_err(db_err)?;
+    state
+        .store
+        .unlink_issue_approval(issue.id, approval_id)
+        .await?;
     log_activity_best_effort(
         &state,
         &actor,
@@ -325,45 +278,8 @@ async fn list_approval_issues(
 ) -> JsonResult {
     let approval = load_approval(&state, &actor, path_uuid(&id)?).await?;
     ok(to_json(
-        &issues_for_approval(&state, approval.id, approval.company_id).await?,
+        &state.store.list_issues_for_approval(approval.id).await?,
     )?)
-}
-
-struct ApprovalCommentOut {
-    id: Uuid,
-    approval_id: Uuid,
-    author_agent_id: Option<String>,
-    author_user_id: Option<String>,
-    body: String,
-    created_at: String,
-}
-
-impl ApprovalCommentOut {
-    fn to_value(&self) -> Value {
-        json!({
-            "id": self.id,
-            "approvalId": self.approval_id,
-            "authorAgentId": self.author_agent_id,
-            "authorUserId": self.author_user_id,
-            "body": self.body,
-            "createdAt": self.created_at,
-        })
-    }
-}
-
-fn comment_from_row(row: &sqlx::any::AnyRow) -> Result<ApprovalCommentOut, ApiError> {
-    Ok(ApprovalCommentOut {
-        id: row_uuid(row, "id")?,
-        approval_id: row_uuid(row, "approval_id")?,
-        author_agent_id: row
-            .try_get::<Option<String>, _>("author_agent_id")
-            .map_err(db_err)?,
-        author_user_id: row
-            .try_get::<Option<String>, _>("author_user_id")
-            .map_err(db_err)?,
-        body: row_text(row, "body")?,
-        created_at: row_text(row, "created_at")?,
-    })
 }
 
 async fn list_approval_comments(
@@ -372,18 +288,8 @@ async fn list_approval_comments(
     Path(id): Path<String>,
 ) -> JsonResult {
     let approval = load_approval(&state, &actor, path_uuid(&id)?).await?;
-    let rows = sqlx::query(
-        "SELECT id, approval_id, author_agent_id, author_user_id, body, created_at \
-         FROM approval_comments WHERE approval_id = ? ORDER BY created_at ASC, id ASC",
-    )
-    .bind(approval.id.to_string())
-    .fetch_all(state.store.pool())
-    .await
-    .map_err(db_err)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        out.push(comment_from_row(row)?.to_value());
-    }
+    let rows = state.store.list_approval_comments(approval.id).await?;
+    let out: Vec<Value> = rows.iter().map(comment_to_value).collect();
     ok(Value::Array(out))
 }
 
@@ -409,28 +315,10 @@ async fn add_approval_comment(
         }
     };
     let (author_agent, author_user) = authorship(&actor)?;
-    let comment = ApprovalCommentOut {
-        id: new_id(),
-        approval_id: approval.id,
-        author_agent_id: author_agent.map(|id| id.to_string()),
-        author_user_id: author_user,
-        body: text,
-        created_at: fmt_time(now()),
-    };
-    sqlx::query(
-        "INSERT INTO approval_comments \
-             (id, approval_id, author_agent_id, author_user_id, body, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .bind(comment.id.to_string())
-    .bind(comment.approval_id.to_string())
-    .bind(comment.author_agent_id.clone())
-    .bind(comment.author_user_id.clone())
-    .bind(&comment.body)
-    .bind(&comment.created_at)
-    .execute(state.store.pool())
-    .await
-    .map_err(db_err)?;
+    let comment = state
+        .store
+        .add_approval_comment(approval.id, author_agent, author_user, &text)
+        .await?;
     log_activity_best_effort(
         &state,
         &actor,
@@ -441,7 +329,7 @@ async fn add_approval_comment(
         json!({ "commentId": comment.id }),
     )
     .await;
-    created(comment.to_value())
+    created(comment_to_value(&comment))
 }
 
 // -- tests -----------------------------------------------------------------
@@ -644,7 +532,8 @@ mod tests {
         let (router, _store, seed) = setup().await;
         let link_uri = format!("/api/issues/{}/approvals", seed.issue_a);
 
-        // Agent of the same company may link (contract 5.1).
+        // Plain same-company engineer agent may NOT link (Phase 7
+        // section 6.2 upstream-parity gate): 403, no row written.
         let (status, body) = send(
             router.clone(),
             agent_request(
@@ -655,11 +544,14 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert_eq!(body.as_array().expect("array").len(), 1);
-        assert_eq!(body[0]["id"], json!(seed.approval_a.to_string()));
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) =
+            send(router.clone(), board_request(Method::GET, &link_uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("array").len(), 0);
 
-        // Re-linking the same pair succeeds without duplicating.
+        // Board links; re-linking the same pair succeeds without
+        // duplicating.
         let (status, body) = send(
             router.clone(),
             board_request(
@@ -718,7 +610,11 @@ mod tests {
         let (router, _store, seed) = setup().await;
         let link_uri = format!("/api/issues/{}/approvals", seed.issue_a);
 
-        for (label, req) in [
+        // Board reaches the same-company rule (404). The plain
+        // engineer agent is stopped earlier by the Phase 7 section
+        // 6.2 gate (403 before any approval lookup) — either way no
+        // row is written.
+        for (label, req, expected) in [
             (
                 "board",
                 board_request(
@@ -726,6 +622,7 @@ mod tests {
                     &link_uri,
                     Some(json!({ "approvalId": seed.approval_b })),
                 ),
+                StatusCode::NOT_FOUND,
             ),
             (
                 "agent-a",
@@ -735,10 +632,11 @@ mod tests {
                     "key-a",
                     Some(json!({ "approvalId": seed.approval_b })),
                 ),
+                StatusCode::FORBIDDEN,
             ),
         ] {
             let (status, body) = send(router.clone(), req).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{label}: {body}");
+            assert_eq!(status, expected, "{label}: {body}");
         }
 
         // Missing approvalId field is validation; unknown approval 404.
@@ -979,5 +877,136 @@ mod tests {
             StatusCode::NOT_FOUND,
             "scoped key reaching B: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn plain_agent_link_and_unlink_are_forbidden_no_rows() {
+        let (router, _store, seed) = setup().await;
+        let link_uri = format!("/api/issues/{}/approvals", seed.issue_a);
+        let unlink_uri = format!("{link_uri}/{}", seed.approval_a);
+
+        // Plain engineer: link 403, nothing written.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &link_uri,
+                "key-a",
+                Some(json!({ "approvalId": seed.approval_a })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) =
+            send(router.clone(), board_request(Method::GET, &link_uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("array").len(), 0);
+
+        // Board links; plain-engineer unlink is 403 and the row
+        // survives; board unlink still answers {ok:true}.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &link_uri,
+                Some(json!({ "approvalId": seed.approval_a })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::DELETE, &unlink_uri, "key-a", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) =
+            send(router.clone(), board_request(Method::GET, &link_uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("array").len(), 1);
+        let (status, body) = send(router, board_request(Method::DELETE, &unlink_uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({ "ok": true }));
+    }
+
+    #[tokio::test]
+    async fn ceo_and_can_create_agents_may_link_and_unlink() {
+        let (router, store, seed) = setup().await;
+        let link_uri = format!("/api/issues/{}/approvals", seed.issue_a);
+        let unlink_uri = format!("{link_uri}/{}", seed.approval_a);
+
+        // CEO-role agent.
+        let ceo = store
+            .create_agent(
+                seed.company_a,
+                "Chief",
+                AgentRole::Ceo,
+                &AdapterType::new("process").expect("adapter type"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("ceo agent");
+        store
+            .insert_agent_key(
+                ceo.id,
+                seed.company_a,
+                "t",
+                &hash_agent_key("key-ceo"),
+                "user-1",
+            )
+            .await
+            .expect("ceo key");
+        // Engineer with permissions.canCreateAgents == true.
+        let creator = store
+            .create_agent(
+                seed.company_a,
+                "Hirer",
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("can-create agent");
+        store
+            .insert_agent_key(
+                creator.id,
+                seed.company_a,
+                "t",
+                &hash_agent_key("key-ca"),
+                "user-1",
+            )
+            .await
+            .expect("can-create key");
+        sqlx::query("UPDATE agents SET permissions = ? WHERE id = ?")
+            .bind(json!({ "canCreateAgents": true }).to_string())
+            .bind(creator.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("seed permissions");
+
+        for key in ["key-ceo", "key-ca"] {
+            let (status, body) = send(
+                router.clone(),
+                agent_request(
+                    Method::POST,
+                    &link_uri,
+                    key,
+                    Some(json!({ "approvalId": seed.approval_a })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{key}: {body}");
+            let (status, body) = send(
+                router.clone(),
+                agent_request(Method::DELETE, &unlink_uri, key, None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{key}: {body}");
+            assert_eq!(body, json!({ "ok": true }));
+        }
     }
 }

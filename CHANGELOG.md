@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.8 — 2026-12-09
+
+- Grok ACP enabled for `grok_local` (`grok agent stdio`, deny-all
+  permissions): fake-harness spike plus a consented real-handshake
+  check at close-out; catalog `supportsAcp` true. Live stream-json
+  capture widened the parser additively (`cacheReadTokens`,
+  `request_id`).
+- MCP tranche 4 (9 tools, 37 total): issue documents (revisions,
+  board locks; migration 0010) and thread interactions create/list
+  core (migration 0011).
+- Lane D store-op swap: 11 pinned `paperclip-db` ops replace the
+  pool-SQL helpers in the approvals/environments handlers;
+  approval-link gate tightened to upstream parity (board/CEO/
+  canCreateAgents).
+- Plugin per-company `config.get` (minimal invocation context,
+  migration 0013, board-gated write route); workspace preferences
+  API slice (migration 0012).
+
 ## 0.1.0 — 2026-12-09
 
 - Initial repository: Rust migration design (workflow diagram, architecture,

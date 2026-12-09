@@ -335,6 +335,57 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "paperclipAddApprovalComment",
         json!({"approvalId": "appr-link", "body": "looks good"}),
     ));
+    // Tranche 4 (Phase 7 contract section 5): documents + interactions.
+    input.push_str(&tool_call(
+        31,
+        "paperclipListDocuments",
+        json!({"issueId": "issue-doc", "includeSystem": true}),
+    ));
+    input.push_str(&tool_call(
+        32,
+        "paperclipGetDocument",
+        json!({"issueId": "issue-doc", "key": "plan"}),
+    ));
+    input.push_str(&tool_call(
+        33,
+        "paperclipListDocumentRevisions",
+        json!({"issueId": "issue-doc", "key": "plan"}),
+    ));
+    input.push_str(&tool_call(
+        34,
+        "paperclipUpsertIssueDocument",
+        json!({"issueId": "issue-doc", "key": "plan", "body": "# Plan", "title": "Plan", "baseRevisionId": "rev-1"}),
+    ));
+    input.push_str(&tool_call(
+        35,
+        "paperclipUpsertIssueDocument",
+        json!({"issueId": "issue-doc", "key": "guide", "format": "markdown", "body": "g"}),
+    ));
+    input.push_str(&tool_call(
+        36,
+        "paperclipRestoreIssueDocumentRevision",
+        json!({"issueId": "issue-doc", "key": "plan", "revisionId": "rev-1"}),
+    ));
+    input.push_str(&tool_call(
+        37,
+        "paperclipSuggestTasks",
+        json!({"issueId": "issue-int", "idempotencyKey": "k1", "payload": {"version": 1, "tasks": [{"clientKey": "t1", "title": "Do it"}]}}),
+    ));
+    input.push_str(&tool_call(
+        38,
+        "paperclipAskUserQuestions",
+        json!({"issueId": "issue-int", "payload": {"version": 1, "questions": [{"id": "q1", "prompt": "?", "selectionMode": "single", "options": [{"id": "o1", "label": "Yes"}]}]}}),
+    ));
+    input.push_str(&tool_call(
+        39,
+        "paperclipRequestConfirmation",
+        json!({"issueId": "issue-int", "resolverPolicy": "human_only", "addresseeUserId": "user-7", "payload": {"version": 1, "prompt": "Ship?"}}),
+    ));
+    input.push_str(&tool_call(
+        40,
+        "paperclipRequestCheckboxConfirmation",
+        json!({"issueId": "issue-int", "continuationPolicy": "none", "payload": {"version": 1, "prompt": "Pick", "options": [{"id": "a", "label": "A"}]}}),
+    ));
 
     let mut child = mcp_command(&home, port)
         .spawn()
@@ -378,7 +429,7 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "initialize must advertise tools capability: {init}"
     );
 
-    // tools/list: exactly the 28 tranche-1+2+3 names (Phase 6 contract s5).
+    // tools/list: exactly the 37 tranche-1+2+3+4 names (Phase 7 contract s5).
     let listed = by_id(&messages, 2);
     let names: BTreeSet<String> = listed["result"]["tools"]
         .as_array()
@@ -415,13 +466,22 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "paperclipGetApprovalIssues",
         "paperclipListApprovalComments",
         "paperclipAddApprovalComment",
+        "paperclipListDocuments",
+        "paperclipGetDocument",
+        "paperclipListDocumentRevisions",
+        "paperclipUpsertIssueDocument",
+        "paperclipRestoreIssueDocumentRevision",
+        "paperclipSuggestTasks",
+        "paperclipAskUserQuestions",
+        "paperclipRequestConfirmation",
+        "paperclipRequestCheckboxConfirmation",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     assert_eq!(
         names, expected,
-        "tools/list must return exactly tranches 1+2+3 (28 tools)"
+        "tools/list must return exactly tranches 1+2+3+4 (37 tools)"
     );
     // Advertised schemas use upstream camelCase parameter names.
     let list_issues_tool = listed["result"]["tools"]
@@ -658,6 +718,97 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
     let add_comment = recorded_req(&requests, "POST", "/api/approvals/appr-link/comments");
     assert_auth_and_run(add_comment);
     assert_eq!(recorded_body(add_comment), json!({"body": "looks good"}));
+
+    // Tranche 4 forwarding: documents (ids 31-36) — PUT verb for
+    // upsert, format defaulted to markdown, restore posts {}.
+    let list_docs = recorded_req(
+        &requests,
+        "GET",
+        "/api/issues/issue-doc/documents?includeSystem=true",
+    );
+    assert_auth_and_run(list_docs);
+    let get_doc = recorded_req(&requests, "GET", "/api/issues/issue-doc/documents/plan");
+    assert_auth_and_run(get_doc);
+    let list_revs = recorded_req(
+        &requests,
+        "GET",
+        "/api/issues/issue-doc/documents/plan/revisions",
+    );
+    assert_auth_and_run(list_revs);
+    let upsert = recorded_req(&requests, "PUT", "/api/issues/issue-doc/documents/plan");
+    assert_auth_and_run(upsert);
+    assert_eq!(
+        recorded_body(upsert),
+        json!({"format": "markdown", "body": "# Plan", "title": "Plan", "baseRevisionId": "rev-1"}),
+        "format defaults to markdown; supplied optionals forwarded"
+    );
+    let upsert_guide = recorded_req(&requests, "PUT", "/api/issues/issue-doc/documents/guide");
+    assert_auth_and_run(upsert_guide);
+    assert_eq!(
+        recorded_body(upsert_guide),
+        json!({"format": "markdown", "body": "g"})
+    );
+    let restore = recorded_req(
+        &requests,
+        "POST",
+        "/api/issues/issue-doc/documents/plan/revisions/rev-1/restore",
+    );
+    assert_auth_and_run(restore);
+    assert_eq!(recorded_body(restore), json!({}));
+
+    // Tranche 4 forwarding: interaction creates (ids 37-40) —
+    // kind injected per tool, payload verbatim, supplied optionals
+    // forwarded, absent optionals omitted.
+    let interaction_req = |kind: &str| {
+        requests
+            .iter()
+            .find(|r| {
+                r.method == "POST"
+                    && r.path == "/api/issues/issue-int/interactions"
+                    && recorded_body(r)["kind"] == json!(kind)
+            })
+            .unwrap_or_else(|| panic!("stub saw interaction kind {kind}; saw {requests:?}"))
+    };
+    let suggest = interaction_req("suggest_tasks");
+    assert_auth_and_run(suggest);
+    assert_eq!(
+        recorded_body(suggest),
+        json!({
+            "kind": "suggest_tasks",
+            "idempotencyKey": "k1",
+            "payload": {"version": 1, "tasks": [{"clientKey": "t1", "title": "Do it"}]},
+        })
+    );
+    let ask = interaction_req("ask_user_questions");
+    assert_auth_and_run(ask);
+    assert_eq!(
+        recorded_body(ask),
+        json!({
+            "kind": "ask_user_questions",
+            "payload": {"version": 1, "questions": [{"id": "q1", "prompt": "?", "selectionMode": "single", "options": [{"id": "o1", "label": "Yes"}]}]},
+        })
+    );
+    let confirmation = interaction_req("request_confirmation");
+    assert_auth_and_run(confirmation);
+    assert_eq!(
+        recorded_body(confirmation),
+        json!({
+            "kind": "request_confirmation",
+            "resolverPolicy": "human_only",
+            "addresseeUserId": "user-7",
+            "payload": {"version": 1, "prompt": "Ship?"},
+        })
+    );
+    let checkbox = interaction_req("request_checkbox_confirmation");
+    assert_auth_and_run(checkbox);
+    assert_eq!(
+        recorded_body(checkbox),
+        json!({
+            "kind": "request_checkbox_confirmation",
+            "continuationPolicy": "none",
+            "payload": {"version": 1, "prompt": "Pick", "options": [{"id": "a", "label": "A"}]},
+        })
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }

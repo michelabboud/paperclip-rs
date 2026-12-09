@@ -34,6 +34,15 @@
 //! `paperclipLinkIssueApproval`, `paperclipUnlinkIssueApproval`,
 //! `paperclipGetApprovalIssues`), and the approval-comment tools
 //! (`paperclipListApprovalComments`, `paperclipAddApprovalComment`).
+//! Tranche 4 (Phase 7 contract section 5) adds exactly 9 more
+//! (37 total): the document tools (`paperclipListDocuments`,
+//! `paperclipGetDocument`, `paperclipListDocumentRevisions`,
+//! `paperclipUpsertIssueDocument`,
+//! `paperclipRestoreIssueDocumentRevision`) and the four
+//! interaction-create tools (`paperclipSuggestTasks`,
+//! `paperclipAskUserQuestions`, `paperclipRequestConfirmation`,
+//! `paperclipRequestCheckboxConfirmation`), which inject `kind`
+//! and forward the common create fields plus `payload` verbatim.
 //! Every tool forwards as the configured actor (the `Client`'s bearer
 //! key and run-id); caller-supplied actor headers are never forwarded
 //! — there is no header parameter on any tool.
@@ -152,6 +161,38 @@ impl PaperclipMcpServer {
             Ok(value) => Ok(success(value)),
             Err(err) => Ok(tool_error(&err, method, &path)),
         }
+    }
+
+    /// Shared tranche-4 interaction create: inject `kind`, forward
+    /// each supplied optional field, and POST the payload verbatim.
+    /// Absent optionals are omitted, so the server applies its
+    /// per-kind defaults (continuation policy, resolver policy).
+    async fn create_interaction(
+        &self,
+        kind: &str,
+        p: CreateInteractionParam,
+    ) -> Result<CallToolResult, McpError> {
+        let path = format!("/api/issues/{}/interactions", esc(&p.issue_id));
+        let mut object = serde_json::Map::new();
+        object.insert("kind".to_owned(), Value::String(kind.to_owned()));
+        object.insert("payload".to_owned(), p.payload);
+        let optionals: [(&str, Option<String>); 9] = [
+            ("idempotencyKey", p.idempotency_key),
+            ("sourceCommentId", p.source_comment_id),
+            ("sourceRunId", p.source_run_id),
+            ("title", p.title),
+            ("summary", p.summary),
+            ("resolverPolicy", p.resolver_policy),
+            ("addresseeAgentId", p.addressee_agent_id),
+            ("addresseeUserId", p.addressee_user_id),
+            ("continuationPolicy", p.continuation_policy),
+        ];
+        for (field, value) in optionals {
+            if let Some(value) = value {
+                object.insert(field.to_owned(), Value::String(value));
+            }
+        }
+        self.forward_post("POST", path, Value::Object(object)).await
     }
 
     /// Generic forwarding for `paperclipApiRequest` (Phase 6 contract
@@ -826,6 +867,157 @@ impl PaperclipMcpServer {
             .await
     }
 
+    // -- Tranche 4 (Phase 7 contract section 5): issue documents and
+    // interaction creates. Ids ride in the path; the upsert body and
+    // interaction payloads forward verbatim (server validates).
+
+    #[tool(name = "paperclipListDocuments", description = "List issue documents")]
+    async fn paperclip_list_documents(
+        &self,
+        params: Parameters<ListDocumentsParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let qs = query_string(&[("includeSystem", p.include_system.map(|v| v.to_string()))]);
+        self.forward_get(
+            "GET",
+            format!("/api/issues/{}/documents{qs}", esc(&p.issue_id)),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "paperclipGetDocument",
+        description = "Get one issue document by key"
+    )]
+    async fn paperclip_get_document(
+        &self,
+        params: Parameters<DocumentKeyParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        self.forward_get(
+            "GET",
+            format!("/api/issues/{}/documents/{}", esc(&p.issue_id), esc(&p.key)),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "paperclipListDocumentRevisions",
+        description = "List revisions for an issue document"
+    )]
+    async fn paperclip_list_document_revisions(
+        &self,
+        params: Parameters<DocumentKeyParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        self.forward_get(
+            "GET",
+            format!(
+                "/api/issues/{}/documents/{}/revisions",
+                esc(&p.issue_id),
+                esc(&p.key)
+            ),
+        )
+        .await
+    }
+
+    /// Upstream defaults `format` to `markdown` in the tool schema,
+    /// so the forwarded body always carries it; title/changeSummary/
+    /// baseRevisionId ride only when supplied (absent == null on the
+    /// server, which fully replaces title per PUT).
+    #[tool(
+        name = "paperclipUpsertIssueDocument",
+        description = "Create or update an issue document"
+    )]
+    async fn paperclip_upsert_issue_document(
+        &self,
+        params: Parameters<UpsertDocumentParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let path = format!("/api/issues/{}/documents/{}", esc(&p.issue_id), esc(&p.key));
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "format".to_owned(),
+            Value::String(p.format.unwrap_or_else(|| "markdown".to_owned())),
+        );
+        object.insert("body".to_owned(), Value::String(p.body));
+        if let Some(title) = p.title {
+            object.insert("title".to_owned(), Value::String(title));
+        }
+        if let Some(change_summary) = p.change_summary {
+            object.insert("changeSummary".to_owned(), Value::String(change_summary));
+        }
+        if let Some(base_revision_id) = p.base_revision_id {
+            object.insert("baseRevisionId".to_owned(), Value::String(base_revision_id));
+        }
+        self.forward_put("PUT", path, Value::Object(object)).await
+    }
+
+    #[tool(
+        name = "paperclipRestoreIssueDocumentRevision",
+        description = "Restore a prior revision of an issue document"
+    )]
+    async fn paperclip_restore_issue_document_revision(
+        &self,
+        params: Parameters<RestoreDocumentRevisionParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let path = format!(
+            "/api/issues/{}/documents/{}/revisions/{}/restore",
+            esc(&p.issue_id),
+            esc(&p.key),
+            esc(&p.revision_id)
+        );
+        self.forward_post("POST", path, json!({})).await
+    }
+
+    #[tool(
+        name = "paperclipSuggestTasks",
+        description = "Create a suggest_tasks interaction on an issue"
+    )]
+    async fn paperclip_suggest_tasks(
+        &self,
+        params: Parameters<CreateInteractionParam>,
+    ) -> Result<CallToolResult, McpError> {
+        self.create_interaction("suggest_tasks", params.0).await
+    }
+
+    #[tool(
+        name = "paperclipAskUserQuestions",
+        description = "Create an ask_user_questions interaction on an issue. Ask independent questions together in one interaction instead of one per card."
+    )]
+    async fn paperclip_ask_user_questions(
+        &self,
+        params: Parameters<CreateInteractionParam>,
+    ) -> Result<CallToolResult, McpError> {
+        self.create_interaction("ask_user_questions", params.0)
+            .await
+    }
+
+    #[tool(
+        name = "paperclipRequestConfirmation",
+        description = "Create a request_confirmation interaction on an issue"
+    )]
+    async fn paperclip_request_confirmation(
+        &self,
+        params: Parameters<CreateInteractionParam>,
+    ) -> Result<CallToolResult, McpError> {
+        self.create_interaction("request_confirmation", params.0)
+            .await
+    }
+
+    #[tool(
+        name = "paperclipRequestCheckboxConfirmation",
+        description = "Create a request_checkbox_confirmation interaction on an issue"
+    )]
+    async fn paperclip_request_checkbox_confirmation(
+        &self,
+        params: Parameters<CreateInteractionParam>,
+    ) -> Result<CallToolResult, McpError> {
+        self.create_interaction("request_checkbox_confirmation", params.0)
+            .await
+    }
+
     /// Generic forwarding with the contract section 5.2 guard: verb
     /// allowlist, traversal/absolute/backslash path rejection, `/api`
     /// normalization, and JSON body parsing — every failure is a tool
@@ -1069,6 +1261,66 @@ struct LinkIssueApprovalParam {
 struct AddApprovalCommentParam {
     approval_id: String,
     body: String,
+}
+
+/// Mirrors upstream `paperclipListDocuments` (`tools.ts`) plus the
+/// contract section 5 `includeSystem` filter.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ListDocumentsParam {
+    issue_id: String,
+    include_system: Option<bool>,
+}
+
+/// Mirrors upstream document-by-key tool schemas (`tools.ts`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct DocumentKeyParam {
+    issue_id: String,
+    key: String,
+}
+
+/// Mirrors upstream `upsertDocumentToolSchema` (`tools.ts`):
+/// `format` defaults to `markdown` at forward time.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct UpsertDocumentParam {
+    issue_id: String,
+    key: String,
+    title: Option<String>,
+    format: Option<String>,
+    body: String,
+    change_summary: Option<String>,
+    base_revision_id: Option<String>,
+}
+
+/// Mirrors upstream restore-revision tool schema (`tools.ts`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct RestoreDocumentRevisionParam {
+    issue_id: String,
+    key: String,
+    revision_id: String,
+}
+
+/// Common shape of the four upstream interaction-create tool
+/// schemas (`tools.ts`), widened per Phase 7 contract section 5
+/// with `resolverPolicy`/`addresseeAgentId`/`addresseeUserId`.
+/// `payload` is forwarded verbatim; the server validates it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct CreateInteractionParam {
+    issue_id: String,
+    idempotency_key: Option<String>,
+    source_comment_id: Option<String>,
+    source_run_id: Option<String>,
+    title: Option<String>,
+    summary: Option<String>,
+    resolver_policy: Option<String>,
+    addressee_agent_id: Option<String>,
+    addressee_user_id: Option<String>,
+    continuation_policy: Option<String>,
+    payload: Value,
 }
 
 /// Mirrors upstream `apiRequestSchema` (`tools.ts`).
