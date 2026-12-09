@@ -1,6 +1,11 @@
 MIT License
 
-Copyright (c) 2026 paperclip-rs contributors
+Copyright (c) 2025 Paperclip AI (original Paperclip project,
+https://github.com/paperclipai/paperclip — this Rust port is derived
+from that codebase and design; all upstream rights and credits are
+preserved under this license)
+
+Copyright (c) 2026 paperclip-rs contributors (Rust migration)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

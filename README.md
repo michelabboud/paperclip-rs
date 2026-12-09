@@ -1,37 +1,132 @@
-# paperclip-rs
+<p align="center">
+  <img src="docs/assets/rust-migration-hero.jpg" alt="Paperclip transforming into Rust gears and an orange crab claw" width="100%">
+</p>
 
-Rust port of [Paperclip](https://github.com/paperclipai/paperclip) — the
-control plane for companies of AI agents: org charts, goals, tasks,
-heartbeats, budgets, approvals, and routines, with the same `/api`
-vocabulary and execution semantics (single-assignee atomic checkout,
-budget hard-stops, company tenancy) implemented as one Rust workspace.
+<h1 align="center">paperclip-rs</h1>
 
-Status: Phase 1 in progress (see [PLAN.md](PLAN.md) and
-[PROGRESS.md](PROGRESS.md)). The domain crate is real and tested; server,
-db, adapters, and CLI land under the plan in
-[docs/plans/2026-12-09-rust-migration.md](docs/plans/2026-12-09-rust-migration.md).
+<p align="center">
+  <strong>The Paperclip control plane for companies of AI agents — migrated to Rust.</strong>
+</p>
 
-## Layout
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <a href="Cargo.toml"><img alt="Rust 1.94+" src="https://img.shields.io/badge/rust-1.94%2B-dea584.svg"></a>
+  <a href="https://github.com/paperclipai/paperclip"><img alt="Based on Paperclip by Paperclip AI" src="https://img.shields.io/badge/based%20on-Paperclip%20AI-lightgrey.svg"></a>
+</p>
 
-- `crates/paperclip-domain` — statuses, entities, invariants
-- `crates/paperclip-db` — sqlx store + migrations (Postgres prod, SQLite dev)
-- `crates/paperclip-adapters` — process/http agent execution
-- `crates/paperclip-server` — axum API server
-- `crates/paperclip-cli` — `paperclipai` / `pc` command-line client
+---
 
-Design: [ARCHITECTURE.md](ARCHITECTURE.md) ·
-Workflow diagrams: [docs/workflow-diagram.md](docs/workflow-diagram.md) ·
-Crate vetting: [docs/reports/2026-12-09-dependency-vetting.md](docs/reports/2026-12-09-dependency-vetting.md)
+## What is this?
 
-## Quickstart (Phase 1, as it lands)
+**paperclip-rs** is a ground-up Rust migration of
+[Paperclip](https://github.com/paperclipai/paperclip) — the open-source
+control plane for running companies made of AI agents: org charts, goals,
+tasks with single-assignee atomic checkout, agent heartbeats, budgets with
+hard stops, approval gates, routines, costs, and activity.
+
+Same external behavior and `/api` vocabulary as upstream (`PAP-12` issue
+identifiers, the same status strings, the same company tenancy rules) —
+rebuilt as one native Rust workspace: no Node runtime for the server, no
+pnpm workspace, one binary plus a CLI, Postgres in production and an
+embedded SQLite file for zero-config local dev.
+
+> **How this migration was made:** directed by
+> [Michel Abboud](https://github.com/michelabboud) and implemented with
+> **Muse Code powered by muse-ember-1.1** (Meta's Muse model family),
+> working from a structured migration plan with independent code and
+> security reviews at each phase. Every phase is built, tested, reviewed,
+> and committed as its own checkpoint. AI-assisted code is disclosed here
+> rather than hidden — the same tests, reviews, and license terms apply
+> regardless of who (or what) typed a given line.
+
+### At a glance
+
+| | Upstream Paperclip | paperclip-rs |
+| --- | --- | --- |
+| Language / runtime | TypeScript, Node 24, Express | Rust, tokio, axum |
+| Server | `server/` (Express) + pnpm workspace | `crates/paperclip-server` (one binary) |
+| Database | Drizzle + Postgres (embedded sidecar locally) | sqlx — Postgres prod, embedded SQLite dev |
+| Agent execution | 15 adapter types, native runner | `process` + `http` adapters Phase 1; vendor CLIs Phase 2 |
+| UI | React SPA served static | Same React SPA, served by the Rust server |
+| CLI | `paperclipai` / `pc` (commander) | `paperclipai` / `pc` (clap) |
+
+## Quickstart
 
 ```sh
-cargo run -p paperclip-cli -- run        # zero-config: embedded SQLite, loopback:3100
-curl localhost:3100/api/liveness
-cargo test --workspace
+cargo run -p paperclip-cli -- onboard -y   # writes ~/.paperclip-rs instance
+cargo run -p paperclip-cli -- run          # server on http://127.0.0.1:3100
+curl localhost:3100/api/health
 ```
 
-Configuration: copy [.env.example](.env.example) to `.env`. Never commit a
-real `.env`; secrets live in the instance dir (`secrets/master.key`).
+Ports are managed with the maintainer's `troll` port manager on this
+machine: server `3100` and UI dev `10000` are permanently
+claimed for this project (`troll env paperclip-rs`). Tests bind port 0.
 
-License: MIT (see [LICENSE](LICENSE)), matching upstream Paperclip.
+Configuration: copy [.env.example](.env.example) to `.env`. Never commit a
+real `.env`; secrets live in the instance dir (`secrets/master.key`, mode
+0600). **No existing database (Postgres, Redis, or other) is ever used
+without the owner's explicit consent** — local dev defaults to an embedded
+SQLite file under `~/.paperclip-rs`.
+
+## Workspace layout
+
+| Crate | Role |
+| --- | --- |
+| `crates/paperclip-domain` | Status vocabularies, entities, and invariants identical to upstream wire format |
+| `crates/paperclip-db` | sqlx store, portable 24-table Phase-1 schema, atomic checkout |
+| `crates/paperclip-adapters` | `process` / `http` agent execution (argv-only, SSRF-guarded) |
+| `crates/paperclip-server` | axum control plane: auth extractor, `/api` routes, heartbeat dispatcher, routines ticker, static UI |
+| `crates/paperclip-cli` | `paperclipai` / `pc` — `run`, `onboard`, `doctor`, `env`, core client verbs |
+
+Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
+[workflow diagrams](docs/workflow-diagram.md) ·
+[modular phases plan](docs/plans/2026-12-09-modular-phases-plan.md) ·
+[crate vetting](docs/reports/2026-12-09-dependency-vetting.md) ·
+[runbook](RUNBOOK.md) · [backlog](BACKLOG.md)
+
+## Status
+
+- **Phase 1 (done):** core parity slice — domain, store, adapters, server,
+  CLI. 130 workspace tests, clippy and `cargo audit` clean, live
+  end-to-end smoke (company → agent → issue → wake → settled run).
+- **Phase 1.5 (in progress):** authenticated mode (browser sessions, board
+  claim, run JWTs), `local_encrypted` secrets, redaction at every egress.
+- **Later:** vendor CLI adapters, WebSocket live events, MCP (`rmcp`),
+  plugin subprocess host, full UI parity. See the phased plan.
+
+## Credits and license
+
+This project is a derivative work of
+**[Paperclip by Paperclip AI](https://github.com/paperclipai/paperclip)**,
+copyright © 2025 Paperclip AI, used under the MIT License. The upstream
+project's design, semantics, and wire vocabulary originated with the
+Paperclip AI team and its contributors — full credit belongs to them.
+Security and correctness findings from upstream's own hardening informed
+this port's controls.
+
+Rust changes copyright © 2026 paperclip-rs contributors. The full license
+text, including both copyright notices, is in [LICENSE](LICENSE).
+
+The hero image at the top was generated for this repository (paperclip
+becoming Rust gears) and is not upstream artwork.
+
+*Paperclip* is a trademark of Paperclip AI; *Rust* and *Ferris* are
+trademarks of the Rust Foundation. This migration is an independent
+community port and is not sponsored by or affiliated with Paperclip AI or
+the Rust Foundation. Names are used only to identify the origin project
+and the target language, nominatively and in good faith.
+
+## Docs for contributors
+
+New here? Read [ARCHITECTURE.md](ARCHITECTURE.md), then
+[PROGRESS.md](PROGRESS.md) and [BACKLOG.md](BACKLOG.md). Build and test:
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo audit
+```
+
+Issues and pull requests welcome on
+[GitHub](https://github.com/michelabboud/paperclip-rs). Please keep upstream
+attribution intact in any derivative work, as this repo does.
