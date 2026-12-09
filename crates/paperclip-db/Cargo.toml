@@ -1,0 +1,17 @@
+[package]
+name = "paperclip-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Paperclip store: sqlx persistence for the Phase-1 schema (embedded SQLite dev, Postgres production)."
+
+[dependencies]
+paperclip-domain = { path = "../paperclip-domain" }
+sqlx = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+time.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

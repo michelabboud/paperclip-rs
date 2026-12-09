@@ -28,6 +28,98 @@ pub enum DomainError {
     InvalidIssueIdentifier(String),
 }
 
+/// RFC 3339 string (de)serialization for `OffsetDateTime` fields.
+///
+/// Bare `time` serde emits arrays; upstream wire JSON uses RFC 3339
+/// strings. Every timestamp field in this crate goes through here.
+pub mod rfc3339 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+
+    pub fn serialize<S>(value: &OffsetDateTime, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.format(&Rfc3339).map_err(serde::ser::Error::custom)?)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<OffsetDateTime, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        OffsetDateTime::parse(&text, &Rfc3339).map_err(serde::de::Error::custom)
+    }
+
+    pub fn serialize_opt<S>(
+        value: &Option<OffsetDateTime>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(inner) => serialize(inner, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize_opt<'de, D>(deserializer: D) -> Result<Option<OffsetDateTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let text = Option::<String>::deserialize(deserializer)?;
+        match text {
+            Some(raw) => OffsetDateTime::parse(&raw, &Rfc3339)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+            None => Ok(None),
+        }
+    }
+}
+
+/// `spentMonthlyCents` wire conversion: storage is integer 10^-7-cent
+/// units; the wire field (upstream `numeric(24,7)` cents) carries cents.
+pub mod spent_wire {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(sub_cents: &i64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_f64(*sub_cents as f64 / 10_000_000.0)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<i64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let cents = f64::deserialize(deserializer)?;
+        Ok((cents * 10_000_000.0).round() as i64)
+    }
+}
+
+/// `#[serde(with = "rfc3339_opt")]` target for `Option<OffsetDateTime>`.
+pub mod rfc3339_opt {
+    use serde::{Deserializer, Serializer};
+    use time::OffsetDateTime;
+
+    pub fn serialize<S>(value: &Option<OffsetDateTime>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        super::rfc3339::serialize_opt(value, serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<OffsetDateTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        super::rfc3339::deserialize_opt(deserializer)
+    }
+}
+
 macro_rules! string_enum {
     (
         $(#[$meta:meta])*
@@ -272,22 +364,41 @@ pub const BUILT_IN_ADAPTER_TYPES: &[&str] = &[
 ];
 
 /// An agent adapter type: a built-in name or a registered extension name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AdapterType(pub String);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AdapterType(String);
+
+impl Serialize for AdapterType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for AdapterType {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl AdapterType {
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let value = value.into();
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
+        // Grammar: lowercase letter, then [a-z0-9_-], max 64 chars. No
+        // trimming, no shell metacharacters — this string selects code.
+        let valid = !value.is_empty()
+            && value.len() <= 64
+            && value.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            && value
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+        if !valid {
             return Err(DomainError::InvalidValue {
                 kind: "AdapterType",
                 value,
-                expected: "a non-empty adapter type name".to_owned(),
+                expected: "adapter type matching [a-z][a-z0-9_-]{0,63}".to_owned(),
             });
         }
-        Ok(Self(trimmed.to_owned()))
+        Ok(Self(value))
     }
 
     pub fn is_known(&self) -> bool {
@@ -318,8 +429,21 @@ pub const DEFAULT_ISSUE_PREFIX: &str = "PAP";
 
 /// Format the human issue identifier from a company prefix and the
 /// per-company issue counter, e.g. `PAP-12`.
-pub fn format_issue_identifier(prefix: &str, number: i64) -> String {
-    format!("{}-{}", prefix.trim(), number)
+pub fn format_issue_identifier(prefix: &str, number: i64) -> Result<String, DomainError> {
+    let valid_prefix = !prefix.is_empty()
+        && prefix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    if !valid_prefix || number < 1 {
+        return Err(DomainError::InvalidIssueIdentifier(format!(
+            "{prefix}-{number}"
+        )));
+    }
+    Ok(format!("{prefix}-{number}"))
 }
 
 /// Parse an issue identifier back into `(prefix, number)`.
@@ -329,6 +453,10 @@ pub fn parse_issue_identifier(value: &str) -> Result<(String, i64), DomainError>
     let invalid = || DomainError::InvalidIssueIdentifier(value.to_owned());
     let (prefix, digits) = value.split_once('-').ok_or_else(invalid)?;
     if prefix.is_empty()
+        || !prefix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
         || !prefix
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -354,6 +482,8 @@ pub const SUB_CENTS_PER_CENT: i64 = 10_000_000;
 /// match upstream `numeric(24, 7)` precision without floats.
 #[must_use]
 pub fn budget_exceeded(limit_cents: i64, spent_sub_cents: i64) -> bool {
+    // saturating_mul: limits above ~9.2e11 cents saturate instead of
+    // overflowing; no real budget approaches that (upstream int4 cents).
     limit_cents > 0 && spent_sub_cents >= limit_cents.saturating_mul(SUB_CENTS_PER_CENT)
 }
 
@@ -373,12 +503,14 @@ pub struct Company {
     /// Monthly budget in whole cents; `0` disables the budget axis.
     pub budget_monthly_cents: i64,
     /// Sub-cent units per cent: upstream money is `numeric(24, 7)`.
-    #[serde(rename = "spentMonthlyCents")]
+    #[serde(rename = "spentMonthlyCents", with = "spent_wire")]
     pub spent_sub_cents: i64,
     /// Whether new-agent hires need board approval first.
     #[serde(default)]
     pub require_board_approval_for_new_agents: bool,
+    #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(with = "rfc3339")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -408,11 +540,13 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_environment_id: Option<Uuid>,
     pub budget_monthly_cents: i64,
-    #[serde(rename = "spentMonthlyCents")]
+    #[serde(rename = "spentMonthlyCents", with = "spent_wire")]
     pub spent_sub_cents: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "rfc3339_opt")]
     pub last_heartbeat_at: Option<OffsetDateTime>,
+    #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(with = "rfc3339")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -435,7 +569,9 @@ pub struct Goal {
     pub parent_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_agent_id: Option<Uuid>,
+    #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(with = "rfc3339")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -453,7 +589,9 @@ pub struct Project {
     pub status: ProjectStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_agent_id: Option<Uuid>,
+    #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(with = "rfc3339")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -492,13 +630,15 @@ pub struct Issue {
     pub identifier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_number: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_opt")]
     pub started_at: Option<OffsetDateTime>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_opt")]
     pub completed_at: Option<OffsetDateTime>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_opt")]
     pub cancelled_at: Option<OffsetDateTime>,
+    #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(with = "rfc3339")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -509,9 +649,17 @@ impl Issue {
     /// same predicate inside its conditional UPDATE; this pure predicate
     /// exists so services and tests share one definition.
     pub fn may_checkout_by(&self, agent_id: Uuid) -> bool {
-        self.assignee_agent_id == Some(agent_id)
+        // Upstream heartbeat checkout admits backlog/todo/blocked (and
+        // in_progress re-entry under lock checks); in_review, done, and
+        // cancelled are never checkable.
+        matches!(
+            self.status,
+            IssueStatus::Backlog
+                | IssueStatus::Todo
+                | IssueStatus::Blocked
+                | IssueStatus::InProgress
+        ) && self.assignee_agent_id == Some(agent_id)
             && self.assignee_user_id.is_none()
-            && !self.status.is_terminal()
             && self.checkout_run_id.is_none()
             && self.execution_run_id.is_none()
     }
@@ -533,9 +681,9 @@ pub struct HeartbeatRun {
     pub issue_id: Option<Uuid>,
     pub invocation_source: String,
     pub status: HeartbeatRunStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_opt")]
     pub started_at: Option<OffsetDateTime>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_opt")]
     pub finished_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -546,7 +694,9 @@ pub struct HeartbeatRun {
     pub usage_json: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_json: Option<serde_json::Value>,
+    #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(with = "rfc3339")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -575,11 +725,13 @@ pub struct Approval {
     pub requested_by_agent_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by_user_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_opt")]
     pub decided_at: Option<OffsetDateTime>,
     #[serde(default = "default_json_object")]
     pub payload: serde_json::Value,
+    #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(with = "rfc3339")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -595,6 +747,11 @@ pub struct CostEvent {
     pub issue_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_run_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
+    /// Idempotency key: replaying the same key returns the first row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     pub status: CostStatus,
     /// Charge in 10^-7-cent units; integer-exact, never float money.
     pub amount_sub_cents: i64,
@@ -602,7 +759,9 @@ pub struct CostEvent {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(with = "rfc3339")]
     pub occurred_at: OffsetDateTime,
+    #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
 }
 

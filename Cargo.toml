@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/paperclip-domain"]
+members = [
+    "crates/paperclip-domain",
+    "crates/paperclip-db",
+    "crates/paperclip-adapters",
+    "crates/paperclip-server",
+    "crates/paperclip-cli",
+]
 
 [workspace.package]
 edition = "2024"
@@ -19,23 +25,22 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 axum = { version = "0.8.9", features = ["json", "query", "tokio"] }
-tower-http = { version = "0.7.1", features = ["trace", "cors", "compression-gzip"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "migrate", "json", "uuid", "time"] }
+tower-http = { version = "0.7.1", features = ["trace", "cors", "compression-gzip", "fs"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "any", "json", "uuid", "time"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 garde = { version = "0.23.0", features = ["derive"] }
 secrecy = "0.10.3"
 argon2 = "0.6.0"
-subtle = "2.6.1"
 tokio-util = { version = "0.7.20", features = ["rt", "time"] }
 dotenvy = "0.15.7"
 cron = "0.17.0"
-utoipa = { version = "6.0.0", features = ["axum_extras", "debug"] }
+utoipa = { version = "6.0.0", features = ["axum_extras", "debug", "uuid", "time"] }
 base64 = "0.23.1"
 sha2 = "0.11.3"
-hmac = "0.13.0"
 rand = "0.10.4"
 getrandom = "0.4.4"
+dirs = "7.0.0"
 async-trait = "0.1.92"
 futures = "0.3.34"
 

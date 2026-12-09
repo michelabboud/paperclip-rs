@@ -1,0 +1,2081 @@
+//! Paperclip store.
+//!
+//! One portable query set over sqlx `AnyPool`: embedded SQLite for
+//! zero-config dev, Postgres for production. All ids are UUID TEXT,
+//! timestamps RFC3339 UTC TEXT, money INTEGER 10^-7-cent units — see
+//! `migrations/0001_phase1.sql` for the schema contract and the deliberate
+//! deviations from upstream Drizzle DDL.
+//!
+//! Atomic checkout is a single conditional UPDATE
+//! (`WHERE checkout_run_id IS NULL AND execution_run_id IS NULL AND …`);
+//! correctness never depends on application-level read-then-write.
+
+// Store methods mirror upstream service signatures (company-scoped params);
+// grouping them into param structs is deferred churn, not correctness.
+#![allow(clippy::too_many_arguments)]
+
+use std::str::FromStr;
+
+use paperclip_domain::{
+    AdapterType, Agent, AgentRole, AgentStatus, Approval, ApprovalStatus, ApprovalType, Company,
+    CompanyStatus, CostEvent, Goal, GoalLevel, GoalStatus, HeartbeatRun, HeartbeatRunStatus, Issue,
+    IssuePriority, IssueStatus, Project, ProjectStatus, format_issue_identifier, new_id, now,
+};
+use serde_json::Value;
+use sqlx::AnyPool;
+use sqlx::{Executor, Row};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+const MIGRATION_0001: &str = include_str!("../migrations/0001_phase1.sql");
+
+/// Store errors. Database details (SQL text, driver messages) are kept in
+/// `Database` for operator logs; API layers map variants to HTTP codes and
+/// never echo raw SQL to clients.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("invalid stored value for {0}: {1}")]
+    InvalidData(String, String),
+    #[error("invalid JSON stored for {0}: {1}")]
+    InvalidJson(String, String),
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+fn fmt_time(value: OffsetDateTime) -> String {
+    // Canonical form: UTC, fixed millisecond width, trailing Z. Lexical
+    // order then equals chronological order on both engines, which the
+    // due-trigger scan and month windows rely on.
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    value
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .expect("OffsetDateTime formats canonically")
+}
+
+fn parse_time(what: &str, value: &str) -> StoreResult<OffsetDateTime> {
+    OffsetDateTime::parse(value, &Rfc3339)
+        .map_err(|_| StoreError::InvalidData(what.to_owned(), value.to_owned()))
+}
+
+fn parse_uuid(what: &str, value: &str) -> StoreResult<Uuid> {
+    Uuid::parse_str(value).map_err(|_| StoreError::InvalidData(what.to_owned(), value.to_owned()))
+}
+
+fn text(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<String> {
+    row.try_get::<String, _>(column)
+        .map_err(|e| StoreError::InvalidData(column.to_owned(), e.to_string()))
+}
+
+fn opt_text(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Option<String>> {
+    row.try_get::<Option<String>, _>(column)
+        .map_err(|e| StoreError::InvalidData(column.to_owned(), e.to_string()))
+}
+
+fn int(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<i64> {
+    row.try_get::<i64, _>(column)
+        .map_err(|e| StoreError::InvalidData(column.to_owned(), e.to_string()))
+}
+
+fn opt_int(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Option<i64>> {
+    row.try_get::<Option<i64>, _>(column)
+        .map_err(|e| StoreError::InvalidData(column.to_owned(), e.to_string()))
+}
+
+fn opt_uuid(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Option<Uuid>> {
+    match opt_text(row, column)? {
+        Some(value) => Ok(Some(parse_uuid(column, &value)?)),
+        None => Ok(None),
+    }
+}
+
+fn opt_time(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Option<OffsetDateTime>> {
+    match opt_text(row, column)? {
+        Some(value) => Ok(Some(parse_time(column, &value)?)),
+        None => Ok(None),
+    }
+}
+
+fn json_text(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Value> {
+    let raw = text(row, column)?;
+    serde_json::from_str(&raw)
+        .map_err(|e| StoreError::InvalidJson(column.to_owned(), e.to_string()))
+}
+
+fn opt_json(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Option<Value>> {
+    match opt_text(row, column)? {
+        Some(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| StoreError::InvalidJson(column.to_owned(), e.to_string())),
+        None => Ok(None),
+    }
+}
+
+fn status<T>(what: &str, value: &str) -> StoreResult<T>
+where
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    T::from_str(value).map_err(|e| StoreError::InvalidData(what.to_owned(), e.to_string()))
+}
+
+/// The Phase-1 store. Clone-cheap (pool handle inside).
+#[derive(Clone)]
+pub struct Store {
+    pool: AnyPool,
+    /// True when the URL named SQLite (embedded dev mode).
+    pub sqlite: bool,
+}
+
+impl Store {
+    /// Connect and apply pending migrations. `url` may be a `sqlite://`
+    /// path (created if missing) or `postgres://…`. Refuses nothing else:
+    /// unknown schemes fail with the driver error, never a silent fallback.
+    fn pool_options(max_connections: u32) -> sqlx::any::AnyPoolOptions {
+        sqlx::any::AnyPoolOptions::new()
+            .max_connections(max_connections)
+            .after_connect(|conn, _opts| {
+                Box::pin(async move {
+                    // SQLite-only pragmas; ignored on Postgres where they
+                    // are syntax errors. FK enforcement must be ON per
+                    // connection or the DDL's REFERENCES are dead code.
+                    let _ = conn.execute("PRAGMA foreign_keys=ON").await;
+                    let _ = conn.execute("PRAGMA busy_timeout=5000").await;
+                    let _ = conn.execute("PRAGMA journal_mode=WAL").await;
+                    Ok(())
+                })
+            })
+    }
+
+    pub async fn connect(url: &str) -> StoreResult<Self> {
+        // sqlx AnyPool needs driver registration once per process.
+        sqlx::any::install_default_drivers();
+        let sqlite = url.starts_with("sqlite:");
+        let pool = Self::pool_options(if sqlite { 4 } else { 16 })
+            .connect(url)
+            .await?;
+        let store = Self { pool, sqlite };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    /// In-memory SQLite store for tests (single connection keeps the
+    /// database alive for the pool's lifetime).
+    pub async fn connect_memory() -> StoreResult<Self> {
+        sqlx::any::install_default_drivers();
+        let pool = Self::pool_options(1).connect("sqlite::memory:").await?;
+        let store = Self { pool, sqlite: true };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    /// Apply the embedded migration set once (idempotent DDL + ledger).
+    pub async fn migrate(&self) -> StoreResult<()> {
+        self.pool
+            .execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)",
+            )
+            .await?;
+        let applied: Option<String> = sqlx::query_scalar(
+            "SELECT version FROM schema_migrations WHERE version = '0001_phase1'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if applied.is_some() {
+            return Ok(());
+        }
+        // Multi-statement DDL: SQLite accepts a batch; Postgres simple
+        // query accepts a batch outside a transaction block, so run the
+        // batch first, then record the ledger row.
+        self.pool.execute(MIGRATION_0001).await?;
+        sqlx::query(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES ('0001_phase1', ?)",
+        )
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub fn pool(&self) -> &AnyPool {
+        &self.pool
+    }
+}
+
+/// Fields for a new issue. The identifier is allocated from the company
+/// counter by the store; callers never choose numbers.
+pub struct NewIssue {
+    pub project_id: Option<Uuid>,
+    pub goal_id: Option<Uuid>,
+    pub parent_id: Option<Uuid>,
+    pub title: String,
+    pub description: Option<String>,
+    pub priority: IssuePriority,
+    pub assignee_agent_id: Option<Uuid>,
+    pub assignee_user_id: Option<String>,
+}
+
+fn company_from(row: &sqlx::any::AnyRow) -> StoreResult<Company> {
+    Ok(Company {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        name: text(row, "name")?,
+        description: opt_text(row, "description")?,
+        status: status("status", &text(row, "status")?)?,
+        issue_prefix: text(row, "issue_prefix")?,
+        issue_counter: int(row, "issue_counter")?,
+        budget_monthly_cents: int(row, "budget_monthly_cents")?,
+        spent_sub_cents: int(row, "spent_sub_cents")?,
+        require_board_approval_for_new_agents: int(row, "require_board_approval_for_new_agents")?
+            != 0,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+fn agent_from(row: &sqlx::any::AnyRow) -> StoreResult<Agent> {
+    Ok(Agent {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        name: text(row, "name")?,
+        role: status("role", &text(row, "role")?)?,
+        title: opt_text(row, "title")?,
+        status: status("status", &text(row, "status")?)?,
+        reports_to: opt_uuid(row, "reports_to")?,
+        capabilities: opt_text(row, "capabilities")?,
+        adapter_type: AdapterType::new(text(row, "adapter_type")?)
+            .map_err(|e| StoreError::InvalidData("adapter_type".into(), e.to_string()))?,
+        adapter_config: json_text(row, "adapter_config")?,
+        runtime_config: json_text(row, "runtime_config")?,
+        default_environment_id: opt_uuid(row, "default_environment_id")?,
+        budget_monthly_cents: int(row, "budget_monthly_cents")?,
+        spent_sub_cents: int(row, "spent_sub_cents")?,
+        last_heartbeat_at: opt_time(row, "last_heartbeat_at")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+fn goal_from(row: &sqlx::any::AnyRow) -> StoreResult<Goal> {
+    Ok(Goal {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        title: text(row, "title")?,
+        description: opt_text(row, "description")?,
+        level: status("level", &text(row, "level")?)?,
+        status: status("status", &text(row, "status")?)?,
+        parent_id: opt_uuid(row, "parent_id")?,
+        owner_agent_id: opt_uuid(row, "owner_agent_id")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+fn project_from(row: &sqlx::any::AnyRow) -> StoreResult<Project> {
+    Ok(Project {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        goal_id: opt_uuid(row, "goal_id")?,
+        name: text(row, "name")?,
+        description: opt_text(row, "description")?,
+        status: status("status", &text(row, "status")?)?,
+        lead_agent_id: opt_uuid(row, "lead_agent_id")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+fn issue_from(row: &sqlx::any::AnyRow) -> StoreResult<Issue> {
+    Ok(Issue {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        project_id: opt_uuid(row, "project_id")?,
+        goal_id: opt_uuid(row, "goal_id")?,
+        parent_id: opt_uuid(row, "parent_id")?,
+        title: text(row, "title")?,
+        description: opt_text(row, "description")?,
+        status: status("status", &text(row, "status")?)?,
+        priority: status("priority", &text(row, "priority")?)?,
+        assignee_agent_id: opt_uuid(row, "assignee_agent_id")?,
+        assignee_user_id: opt_text(row, "assignee_user_id")?,
+        checkout_run_id: opt_uuid(row, "checkout_run_id")?,
+        execution_run_id: opt_uuid(row, "execution_run_id")?,
+        identifier: opt_text(row, "identifier")?,
+        issue_number: opt_int(row, "issue_number")?,
+        started_at: opt_time(row, "started_at")?,
+        completed_at: opt_time(row, "completed_at")?,
+        cancelled_at: opt_time(row, "cancelled_at")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+impl Store {
+    // -- companies -------------------------------------------------------
+
+    pub async fn create_company(&self, name: &str, issue_prefix: &str) -> StoreResult<Company> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO companies (id, name, issue_prefix, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(name)
+        .bind(issue_prefix)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                StoreError::Conflict(format!("issue prefix {issue_prefix} already exists"))
+            }
+            other => StoreError::Database(other),
+        })?;
+        self.get_company(id).await
+    }
+
+    pub async fn get_company(&self, id: Uuid) -> StoreResult<Company> {
+        let row = sqlx::query("SELECT * FROM companies WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("company {id}")))?;
+        company_from(&row)
+    }
+
+    pub async fn list_companies(&self) -> StoreResult<Vec<Company>> {
+        let rows = sqlx::query("SELECT * FROM companies ORDER BY created_at, id")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(company_from).collect()
+    }
+
+    /// Allocate the next per-company issue number. One UPDATE … RETURNING;
+    /// self-correcting against max(issue_number) like upstream.
+    pub async fn allocate_issue_number(&self, company_id: Uuid) -> StoreResult<i64> {
+        let row = sqlx::query(
+            "UPDATE companies SET issue_counter = CASE \
+               WHEN issue_counter >= (SELECT COALESCE(MAX(issue_number), 0) FROM issues WHERE company_id = companies.id) \
+               THEN issue_counter + 1 \
+               ELSE (SELECT COALESCE(MAX(issue_number), 0) + 1 FROM issues WHERE company_id = companies.id) \
+             END, updated_at = ? WHERE id = ? RETURNING issue_counter",
+        )
+        .bind(fmt_time(now()))
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("company {company_id}")))?;
+        int(&row, "issue_counter")
+    }
+
+    /// Add spend to the company rollup counters (exact integer sub-cents).
+    pub async fn add_company_spend(&self, company_id: Uuid, sub_cents: i64) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE companies SET spent_sub_cents = spent_sub_cents + ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(sub_cents)
+        .bind(fmt_time(now()))
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // -- agents ----------------------------------------------------------
+
+    pub async fn create_agent(
+        &self,
+        company_id: Uuid,
+        name: &str,
+        role: AgentRole,
+        adapter_type: &AdapterType,
+        adapter_config: &Value,
+        created_by_user_id: Option<&str>,
+        pending_approval: bool,
+    ) -> StoreResult<Agent> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let status = if pending_approval {
+            AgentStatus::PendingApproval
+        } else {
+            AgentStatus::Idle
+        };
+        sqlx::query(
+            "INSERT INTO agents (id, company_id, name, role, status, adapter_type, adapter_config, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(name)
+        .bind(role.as_str())
+        .bind(status.as_str())
+        .bind(adapter_type.as_str())
+        .bind(adapter_config.to_string())
+        .bind(created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_agent(id).await
+    }
+
+    pub async fn get_agent(&self, id: Uuid) -> StoreResult<Agent> {
+        let row = sqlx::query("SELECT * FROM agents WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))?;
+        agent_from(&row)
+    }
+
+    pub async fn list_agents(&self, company_id: Uuid) -> StoreResult<Vec<Agent>> {
+        let rows = sqlx::query("SELECT * FROM agents WHERE company_id = ? ORDER BY created_at, id")
+            .bind(company_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(agent_from).collect()
+    }
+
+    pub async fn set_agent_status(&self, agent_id: Uuid, status: AgentStatus) -> StoreResult<()> {
+        sqlx::query("UPDATE agents SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(status.as_str())
+            .bind(fmt_time(now()))
+            .bind(agent_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn add_agent_spend(&self, agent_id: Uuid, sub_cents: i64) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE agents SET spent_sub_cents = spent_sub_cents + ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(sub_cents)
+        .bind(fmt_time(now()))
+        .bind(agent_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // -- goals & projects --------------------------------------------------
+
+    pub async fn create_goal(
+        &self,
+        company_id: Uuid,
+        title: &str,
+        level: GoalLevel,
+        parent_id: Option<Uuid>,
+        owner_agent_id: Option<Uuid>,
+    ) -> StoreResult<Goal> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO goals (id, company_id, title, level, parent_id, owner_agent_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(title)
+        .bind(level.as_str())
+        .bind(parent_id.map(|u| u.to_string()))
+        .bind(owner_agent_id.map(|u| u.to_string()))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_goal(id).await
+    }
+
+    pub async fn list_goals(&self, company_id: Uuid) -> StoreResult<Vec<Goal>> {
+        let rows = sqlx::query("SELECT * FROM goals WHERE company_id = ? ORDER BY created_at, id")
+            .bind(company_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(goal_from).collect()
+    }
+
+    pub async fn get_goal(&self, id: Uuid) -> StoreResult<Goal> {
+        let row = sqlx::query("SELECT * FROM goals WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("goal {id}")))?;
+        goal_from(&row)
+    }
+
+    pub async fn create_project(
+        &self,
+        company_id: Uuid,
+        goal_id: Option<Uuid>,
+        name: &str,
+        lead_agent_id: Option<Uuid>,
+    ) -> StoreResult<Project> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO projects (id, company_id, goal_id, name, lead_agent_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(goal_id.map(|u| u.to_string()))
+        .bind(name)
+        .bind(lead_agent_id.map(|u| u.to_string()))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_project(id).await
+    }
+
+    pub async fn get_project(&self, id: Uuid) -> StoreResult<Project> {
+        let row = sqlx::query("SELECT * FROM projects WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("project {id}")))?;
+        project_from(&row)
+    }
+
+    pub async fn list_projects(&self, company_id: Uuid) -> StoreResult<Vec<Project>> {
+        let rows =
+            sqlx::query("SELECT * FROM projects WHERE company_id = ? ORDER BY created_at, id")
+                .bind(company_id.to_string())
+                .fetch_all(&self.pool)
+                .await?;
+        rows.iter().map(project_from).collect()
+    }
+
+    // -- issues ------------------------------------------------------------
+
+    pub async fn create_issue(&self, company_id: Uuid, new: NewIssue) -> StoreResult<Issue> {
+        if new.assignee_agent_id.is_some() && new.assignee_user_id.is_some() {
+            return Err(StoreError::Conflict(
+                "issue can only have one assignee".to_owned(),
+            ));
+        }
+        let company = self.get_company(company_id).await?;
+        // Allocate + insert with one retry: a concurrent allocator can
+        // take the same number first; the identifier unique is the arbiter.
+        for _attempt in 0..3 {
+            let number = self.allocate_issue_number(company_id).await?;
+            let identifier = format_issue_identifier(&company.issue_prefix, number)
+                .map_err(|e| StoreError::InvalidData("issue_prefix".to_owned(), e.to_string()))?;
+            let id = new_id();
+            let stamp = fmt_time(now());
+            match sqlx::query(
+                "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
+                 priority, assignee_agent_id, assignee_user_id, issue_number, identifier, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .bind(new.project_id.map(|u| u.to_string()))
+            .bind(new.goal_id.map(|u| u.to_string()))
+            .bind(new.parent_id.map(|u| u.to_string()))
+            .bind(&new.title)
+            .bind(new.description.clone())
+            .bind(new.priority.as_str())
+            .bind(new.assignee_agent_id.map(|u| u.to_string()))
+            .bind(new.assignee_user_id.clone())
+            .bind(number)
+            .bind(&identifier)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&self.pool)
+            .await
+            {
+                Ok(_) => return self.get_issue(id).await,
+                Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => continue,
+                Err(e) => return Err(StoreError::Database(e)),
+            }
+        }
+        Err(StoreError::Conflict(
+            "issue identifier allocation contention".to_owned(),
+        ))
+    }
+
+    pub async fn get_issue(&self, id: Uuid) -> StoreResult<Issue> {
+        let row = sqlx::query("SELECT * FROM issues WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("issue {id}")))?;
+        issue_from(&row)
+    }
+
+    /// Resolve by UUID or human identifier (`PAP-12`).
+    pub async fn get_issue_by_ref(&self, reference: &str) -> StoreResult<Issue> {
+        if let Ok(uuid) = Uuid::parse_str(reference) {
+            return self.get_issue(uuid).await;
+        }
+        let row = sqlx::query("SELECT * FROM issues WHERE identifier = ?")
+            .bind(reference)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("issue {reference}")))?;
+        issue_from(&row)
+    }
+
+    pub async fn list_issues(
+        &self,
+        company_id: Uuid,
+        status: Option<IssueStatus>,
+        assignee_agent_id: Option<Uuid>,
+    ) -> StoreResult<Vec<Issue>> {
+        let rows = sqlx::query(
+            "SELECT * FROM issues WHERE company_id = ? \
+             AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NULL OR assignee_agent_id = CAST(? AS TEXT)) \
+             ORDER BY created_at, id",
+        )
+        .bind(company_id.to_string())
+        .bind(status.map(|s| s.as_str().to_owned()))
+        .bind(status.map(|s| s.as_str().to_owned()))
+        .bind(assignee_agent_id.map(|u| u.to_string()))
+        .bind(assignee_agent_id.map(|u| u.to_string()))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(issue_from).collect()
+    }
+
+    /// Atomic checkout: one conditional UPDATE claims the issue for `run_id`.
+    /// The run must exist, belong to the same company+agent, and be in a
+    /// live status — a fabricated run id can never lock an issue.
+    /// Returns the checked-out issue, or Conflict when the predicate fails.
+    pub async fn checkout_issue(
+        &self,
+        issue_id: Uuid,
+        agent_id: Uuid,
+        run_id: Uuid,
+    ) -> StoreResult<Issue> {
+        let issue = self.get_issue(issue_id).await?;
+        if !issue.may_checkout_by(agent_id) {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} cannot be checked out by agent {agent_id} now"
+            )));
+        }
+        let run = self.get_run(run_id).await?;
+        if run.company_id != issue.company_id
+            || run.agent_id != agent_id
+            || !matches!(
+                run.status,
+                HeartbeatRunStatus::Queued
+                    | HeartbeatRunStatus::Running
+                    | HeartbeatRunStatus::ScheduledRetry
+            )
+        {
+            return Err(StoreError::Conflict(format!(
+                "run {run_id} is not a live run for agent {agent_id} in company {}",
+                issue.company_id
+            )));
+        }
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, execution_locked_at = ?, \
+             started_at = COALESCE(started_at, ?), updated_at = ? \
+             WHERE id = ? AND assignee_agent_id = ? AND assignee_user_id IS NULL \
+             AND checkout_run_id IS NULL AND execution_run_id IS NULL \
+             AND status IN ('backlog', 'todo', 'blocked', 'in_progress')",
+        )
+        .bind(run_id.to_string())
+        .bind(run_id.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(issue_id.to_string())
+        .bind(agent_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} was claimed concurrently"
+            )));
+        }
+        self.get_issue(issue_id).await
+    }
+
+    pub async fn release_issue(&self, issue_id: Uuid, run_id: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
+             execution_locked_at = NULL, updated_at = ? \
+             WHERE id = ? AND (checkout_run_id = ? OR execution_run_id = ?)",
+        )
+        .bind(fmt_time(now()))
+        .bind(issue_id.to_string())
+        .bind(run_id.to_string())
+        .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_issue_status(
+        &self,
+        issue_id: Uuid,
+        status: IssueStatus,
+        stamp_field: Option<OffsetDateTime>,
+    ) -> StoreResult<Issue> {
+        let stamp = fmt_time(now());
+        let (completed, cancelled) = match status {
+            IssueStatus::Done => (stamp_field.map(fmt_time), None),
+            IssueStatus::Cancelled => (None, stamp_field.map(fmt_time)),
+            _ => (None, None),
+        };
+        sqlx::query(
+            "UPDATE issues SET status = ?, completed_at = ?, cancelled_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status.as_str())
+        .bind(completed)
+        .bind(cancelled)
+        .bind(&stamp)
+        .bind(issue_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_issue(issue_id).await
+    }
+
+    // -- comments ----------------------------------------------------------
+
+    pub async fn create_comment(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        author_agent_id: Option<Uuid>,
+        author_user_id: Option<&str>,
+        created_by_run_id: Option<Uuid>,
+        body: &str,
+        client_request_id: Option<&str>,
+    ) -> StoreResult<uuid::Uuid> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
+             created_by_run_id, client_request_id, body, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(author_agent_id.map(|u| u.to_string()))
+        .bind(author_user_id)
+        .bind(created_by_run_id.map(|u| u.to_string()))
+        .bind(client_request_id)
+        .bind(body)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
+                "duplicate client_request_id for this issue/author".to_owned(),
+            ),
+            other => StoreError::Database(other),
+        })?;
+        Ok(id)
+    }
+
+    pub async fn list_comments(&self, issue_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, created_at \
+             FROM issue_comments WHERE issue_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
+        )
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "companyId": text(row, "company_id")?,
+                "issueId": text(row, "issue_id")?,
+                "authorAgentId": opt_text(row, "author_agent_id")?,
+                "authorUserId": opt_text(row, "author_user_id")?,
+                "body": text(row, "body")?,
+                "createdAt": text(row, "created_at")?,
+            }));
+        }
+        Ok(out)
+    }
+
+    // -- approvals ---------------------------------------------------------
+
+    pub async fn create_approval(
+        &self,
+        company_id: Uuid,
+        approval_type: ApprovalType,
+        requested_by_agent_id: Option<Uuid>,
+        requested_by_user_id: Option<&str>,
+        payload: &Value,
+    ) -> StoreResult<Approval> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO approvals (id, company_id, type, requested_by_agent_id, requested_by_user_id, payload, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(approval_type.as_str())
+        .bind(requested_by_agent_id.map(|u| u.to_string()))
+        .bind(requested_by_user_id)
+        .bind(payload.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_approval(id).await
+    }
+
+    pub async fn get_approval(&self, id: Uuid) -> StoreResult<Approval> {
+        let row = sqlx::query("SELECT * FROM approvals WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("approval {id}")))?;
+        Ok(Approval {
+            id: parse_uuid("id", &text(&row, "id")?)?,
+            company_id: parse_uuid("company_id", &text(&row, "company_id")?)?,
+            approval_type: status("type", &text(&row, "type")?)?,
+            status: status("status", &text(&row, "status")?)?,
+            requested_by_agent_id: opt_uuid(&row, "requested_by_agent_id")?,
+            decided_by_user_id: opt_text(&row, "decided_by_user_id")?,
+            decided_at: opt_time(&row, "decided_at")?,
+            payload: json_text(&row, "payload")?,
+            created_at: parse_time("created_at", &text(&row, "created_at")?)?,
+            updated_at: parse_time("updated_at", &text(&row, "updated_at")?)?,
+        })
+    }
+
+    pub async fn list_approvals(
+        &self,
+        company_id: Uuid,
+        status_filter: Option<ApprovalStatus>,
+    ) -> StoreResult<Vec<Approval>> {
+        let rows = sqlx::query(
+            "SELECT * FROM approvals WHERE company_id = ? AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) ORDER BY created_at, id",
+        )
+        .bind(company_id.to_string())
+        .bind(status_filter.map(|s| s.as_str().to_owned()))
+        .bind(status_filter.map(|s| s.as_str().to_owned()))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(Approval {
+                id: parse_uuid("id", &text(row, "id")?)?,
+                company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+                approval_type: status("type", &text(row, "type")?)?,
+                status: status("status", &text(row, "status")?)?,
+                requested_by_agent_id: opt_uuid(row, "requested_by_agent_id")?,
+                decided_by_user_id: opt_text(row, "decided_by_user_id")?,
+                decided_at: opt_time(row, "decided_at")?,
+                payload: json_text(row, "payload")?,
+                created_at: parse_time("created_at", &text(row, "created_at")?)?,
+                updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// CAS decide: only pending/revision_requested may transition.
+    pub async fn decide_approval(
+        &self,
+        id: Uuid,
+        decision: ApprovalStatus,
+        decided_by_user_id: &str,
+        note: Option<&str>,
+    ) -> StoreResult<Approval> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE approvals SET status = ?, decided_by_user_id = ?, decided_at = ?, \
+             decision_note = ?, updated_at = ? \
+             WHERE id = ? AND status IN ('pending', 'revision_requested')",
+        )
+        .bind(decision.as_str())
+        .bind(decided_by_user_id)
+        .bind(&stamp)
+        .bind(note)
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            // Distinguish missing (404) from already-decided (409).
+            match self.get_approval(id).await {
+                Ok(_) => {
+                    return Err(StoreError::Conflict(format!(
+                        "approval {id} is not decidable in its current status"
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.get_approval(id).await
+    }
+
+    // -- wakeups, runs, events --------------------------------------------
+
+    /// Enqueue a wakeup and its queued run atomically enough for Phase 1
+    /// (two inserts, run second; a crash between leaves a queued wakeup
+    /// the dispatcher reconciles — documented, not hidden). Idempotency
+    /// key replay returns the existing wakeup's run.
+    pub async fn enqueue_wakeup(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        issue_id: Option<Uuid>,
+        source: &str,
+        trigger_detail: Option<&str>,
+        payload: &Value,
+        idempotency_key: Option<&str>,
+        requested_by_actor_type: Option<&str>,
+        requested_by_actor_id: Option<&str>,
+    ) -> StoreResult<HeartbeatRun> {
+        if let Some(key) = idempotency_key {
+            let existing = sqlx::query(
+                "SELECT run_id FROM agent_wakeup_requests WHERE company_id = ? AND idempotency_key = ? AND status IN ('queued', 'claimed') ORDER BY requested_at DESC LIMIT 1",
+            )
+            .bind(company_id.to_string())
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(row) = existing
+                && let Some(run_id) = opt_uuid(&row, "run_id")?
+            {
+                return self.get_run(run_id).await;
+            }
+        }
+        if let Some(iid) = issue_id {
+            let issue = self.get_issue(iid).await?;
+            if issue.company_id != company_id || issue.assignee_agent_id != Some(agent_id) {
+                return Err(StoreError::Conflict(format!(
+                    "issue {iid} is not assigned to agent {agent_id} in this company"
+                )));
+            }
+        }
+        let wakeup_id = new_id();
+        let run_id = new_id();
+        let stamp = fmt_time(now());
+        let scope_kind = if issue_id.is_some() {
+            "issue"
+        } else {
+            "company"
+        };
+        sqlx::query(
+            "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, trigger_detail, payload, status, \
+             requested_by_actor_type, requested_by_actor_id, idempotency_key, run_id, requested_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(wakeup_id.to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(source)
+        .bind(trigger_detail)
+        .bind(payload.to_string())
+        .bind(requested_by_actor_type)
+        .bind(requested_by_actor_id)
+        .bind(idempotency_key)
+        .bind(run_id.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
+                "concurrent enqueue with same idempotency key; retry to replay".to_owned(),
+            ),
+            other => StoreError::Database(other),
+        })?;
+        sqlx::query(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, invocation_source, \
+             trigger_detail, status, wakeup_request_id, context_snapshot, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
+        )
+        .bind(run_id.to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(scope_kind)
+        .bind(issue_id.map(|u| u.to_string()))
+        .bind(source)
+        .bind(trigger_detail)
+        .bind(wakeup_id.to_string())
+        .bind(payload.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_run(run_id).await
+    }
+
+    pub async fn get_run(&self, id: Uuid) -> StoreResult<HeartbeatRun> {
+        let row = sqlx::query("SELECT * FROM heartbeat_runs WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {id}")))?;
+        run_from(&row)
+    }
+
+    pub async fn list_runs(&self, company_id: Uuid, limit: i64) -> StoreResult<Vec<HeartbeatRun>> {
+        let rows = sqlx::query(
+            "SELECT * FROM heartbeat_runs WHERE company_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(company_id.to_string())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(run_from).collect()
+    }
+
+    /// Claim the oldest queued run for an agent (CAS queued→running).
+    /// Losing a CAS race tries the next candidate instead of giving up.
+    pub async fn claim_next_run(&self, agent_id: Uuid) -> StoreResult<Option<HeartbeatRun>> {
+        for _ in 0..5 {
+            let candidate = sqlx::query(
+                "SELECT id FROM heartbeat_runs WHERE agent_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1",
+            )
+            .bind(agent_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some(row) = candidate else {
+                return Ok(None);
+            };
+            let run_id = parse_uuid("id", &text(&row, "id")?)?;
+            let stamp = fmt_time(now());
+            let claimed = sqlx::query(
+                "UPDATE heartbeat_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+            )
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(run_id.to_string())
+            .execute(&self.pool)
+            .await?;
+            if claimed.rows_affected() == 1 {
+                sqlx::query(
+                    "UPDATE agent_wakeup_requests SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE run_id = ? AND status = 'queued'",
+                )
+                .bind(&stamp)
+                .bind(&stamp)
+                .bind(run_id.to_string())
+                .execute(&self.pool)
+                .await?;
+                return Ok(Some(self.get_run(run_id).await?));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn settle_run(
+        &self,
+        run_id: Uuid,
+        status: HeartbeatRunStatus,
+        exit_code: Option<i32>,
+        signal: Option<&str>,
+        error: Option<&str>,
+        usage: Option<&Value>,
+        result: Option<&Value>,
+        stdout_excerpt: Option<&str>,
+        stderr_excerpt: Option<&str>,
+        session_after: Option<&str>,
+    ) -> StoreResult<HeartbeatRun> {
+        let stamp = fmt_time(now());
+        let settled = sqlx::query(
+            "UPDATE heartbeat_runs SET status = ?, exit_code = COALESCE(?, exit_code), signal = COALESCE(?, signal), error = COALESCE(?, error), \
+             usage_json = COALESCE(?, usage_json), result_json = COALESCE(?, result_json), \
+             stdout_excerpt = COALESCE(?, stdout_excerpt), stderr_excerpt = COALESCE(?, stderr_excerpt), \
+             session_id_after = COALESCE(?, session_id_after), finished_at = ?, updated_at = ? \
+             WHERE id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
+        )
+        .bind(status.as_str())
+        .bind(exit_code)
+        .bind(signal)
+        .bind(error)
+        .bind(usage.map(|v| v.to_string()))
+        .bind(result.map(|v| v.to_string()))
+        .bind(stdout_excerpt)
+        .bind(stderr_excerpt)
+        .bind(session_after)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if settled.rows_affected() == 0 {
+            // Already terminal (or missing): never resurrect a settled run.
+            return match self.get_run(run_id).await {
+                Ok(_) => Err(StoreError::Conflict(format!(
+                    "run {run_id} is already settled"
+                ))),
+                Err(e) => Err(e),
+            };
+        }
+        // Terminal settle releases the issue locks this run held.
+        sqlx::query(
+            "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, execution_locked_at = NULL, updated_at = ? \
+             WHERE checkout_run_id = ? OR execution_run_id = ?",
+        )
+        .bind(&stamp)
+        .bind(run_id.to_string())
+        .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        // Wakeup bookkeeping follows the run terminal state.
+        let wake_status = match status {
+            HeartbeatRunStatus::Succeeded => "completed",
+            HeartbeatRunStatus::Cancelled => "cancelled",
+            _ => "failed",
+        };
+        sqlx::query(
+            "UPDATE agent_wakeup_requests SET status = ?, finished_at = ?, error = COALESCE(?, error), updated_at = ? WHERE run_id = ?",
+        )
+        .bind(wake_status)
+        .bind(&stamp)
+        .bind(error)
+        .bind(&stamp)
+        .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_run(run_id).await
+    }
+
+    /// Append a run event; seq is per-run monotonic via MAX(seq)+1 inside
+    /// the caller's serialized settle path (Phase-1 runs settle serially).
+    pub async fn append_run_event(
+        &self,
+        run_id: Uuid,
+        event_type: &str,
+        stream: Option<&str>,
+        level: Option<&str>,
+        message: Option<&str>,
+        payload: Option<&Value>,
+    ) -> StoreResult<i64> {
+        let run = self.get_run(run_id).await?;
+        let seq_row = sqlx::query(
+            "UPDATE heartbeat_runs SET next_event_seq = next_event_seq + 1, updated_at = ? WHERE id = ? RETURNING next_event_seq",
+        )
+        .bind(fmt_time(now()))
+        .bind(run_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {run_id}")))?;
+        let seq = int(&seq_row, "next_event_seq")? - 1;
+        sqlx::query(
+            "INSERT INTO heartbeat_run_events (id, company_id, run_id, agent_id, seq, event_type, stream, level, message, payload, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(run.company_id.to_string())
+        .bind(run_id.to_string())
+        .bind(run.agent_id.to_string())
+        .bind(seq)
+        .bind(event_type)
+        .bind(stream)
+        .bind(level)
+        .bind(message)
+        .bind(payload.map(|v| v.to_string()))
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(seq)
+    }
+
+    pub async fn list_run_events(&self, run_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT seq, event_type, stream, level, message, payload, created_at FROM heartbeat_run_events WHERE run_id = ? ORDER BY seq",
+        )
+        .bind(run_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "seq": int(row, "seq")?,
+                "eventType": text(row, "event_type")?,
+                "stream": opt_text(row, "stream")?,
+                "level": opt_text(row, "level")?,
+                "message": opt_text(row, "message")?,
+                "payload": opt_json(row, "payload")?,
+                "createdAt": text(row, "created_at")?,
+            }));
+        }
+        Ok(out)
+    }
+
+    // -- costs & budgets -----------------------------------------------------
+
+    /// Insert a cost event idempotently; replay of the same
+    /// (company, idempotency_key) returns the existing row's id.
+    pub async fn record_cost(&self, event: &CostEvent) -> StoreResult<Uuid> {
+        if let Some(key) = &event.idempotency_key {
+            let existing = sqlx::query(
+                "SELECT id FROM cost_events WHERE company_id = ? AND idempotency_key = ?",
+            )
+            .bind(event.company_id.to_string())
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(row) = existing {
+                return parse_uuid("id", &text(&row, "id")?);
+            }
+        }
+        sqlx::query(
+            "INSERT INTO cost_events (id, company_id, agent_id, issue_id, project_id, heartbeat_run_id, \
+             idempotency_key, provider, cost_status, model, amount_sub_cents, occurred_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(event.id.to_string())
+        .bind(event.company_id.to_string())
+        .bind(event.agent_id.map(|u| u.to_string()))
+        .bind(event.issue_id.map(|u| u.to_string()))
+        .bind(event.project_id.map(|u| u.to_string()))
+        .bind(event.heartbeat_run_id.map(|u| u.to_string()))
+        .bind(&event.idempotency_key)
+        .bind(event.provider.as_deref().unwrap_or("unknown"))
+        .bind(event.status.as_str())
+        .bind(event.model.as_deref().unwrap_or("unknown"))
+        .bind(event.amount_sub_cents)
+        .bind(fmt_time(event.occurred_at))
+        .bind(fmt_time(event.created_at))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                StoreError::Conflict("concurrent cost insert with same idempotency key".to_owned())
+            }
+            other => StoreError::Database(other),
+        })?;
+        Ok(event.id)
+    }
+
+    pub async fn cost_summary(&self, company_id: Uuid) -> StoreResult<Value> {
+        let total_row = sqlx::query(
+            "SELECT COALESCE(SUM(amount_sub_cents), 0) AS total FROM cost_events WHERE company_id = ?",
+        )
+        .bind(company_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        let total = int(&total_row, "total")?;
+        let by_agent = sqlx::query(
+            "SELECT agent_id, COALESCE(SUM(amount_sub_cents), 0) AS total FROM cost_events \
+             WHERE company_id = ? GROUP BY agent_id ORDER BY total DESC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut agents = Vec::new();
+        for row in &by_agent {
+            agents.push(serde_json::json!({
+                "agentId": opt_text(row, "agent_id")?,
+                "amountSubCents": int(row, "total")?,
+            }));
+        }
+        Ok(serde_json::json!({
+            "companyId": company_id.to_string(),
+            "totalAmountSubCents": total,
+            "byAgent": agents,
+        }))
+    }
+
+    pub async fn spent_this_month(&self, company_id: Uuid) -> StoreResult<i64> {
+        let stamp = now();
+        let month_start = format!(
+            "{:04}-{:02}-01T00:00:00Z",
+            stamp.year(),
+            stamp.month() as u8
+        );
+        let row = sqlx::query(
+            "SELECT COALESCE(SUM(amount_sub_cents), 0) AS total FROM cost_events WHERE company_id = ? AND occurred_at >= ?",
+        )
+        .bind(company_id.to_string())
+        .bind(month_start)
+        .fetch_one(&self.pool)
+        .await?;
+        int(&row, "total")
+    }
+
+    // -- activity & keys -----------------------------------------------------
+
+    pub async fn log_activity(
+        &self,
+        company_id: Uuid,
+        actor_type: &str,
+        actor_id: &str,
+        action: &str,
+        entity_type: &str,
+        entity_id: &str,
+        agent_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+        details: &Value,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO activity_log (id, company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, details, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(actor_type)
+        .bind(actor_id)
+        .bind(action)
+        .bind(entity_type)
+        .bind(entity_id)
+        .bind(agent_id.map(|u| u.to_string()))
+        .bind(run_id.map(|u| u.to_string()))
+        .bind(details.to_string())
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_activity(&self, company_id: Uuid, limit: i64) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, created_at \
+             FROM activity_log WHERE company_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(company_id.to_string())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "actorType": text(row, "actor_type")?,
+                "actorId": text(row, "actor_id")?,
+                "action": text(row, "action")?,
+                "entityType": text(row, "entity_type")?,
+                "entityId": text(row, "entity_id")?,
+                "agentId": opt_text(row, "agent_id")?,
+                "createdAt": text(row, "created_at")?,
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn insert_agent_key(
+        &self,
+        agent_id: Uuid,
+        company_id: Uuid,
+        name: &str,
+        key_hash: &str,
+        responsible_user_id: &str,
+    ) -> StoreResult<Uuid> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO agent_api_keys (id, agent_id, company_id, name, key_hash, responsible_user_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(agent_id.to_string())
+        .bind(company_id.to_string())
+        .bind(name)
+        .bind(key_hash)
+        .bind(responsible_user_id)
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// (agent_id, company_id, responsible_user_id) for a live key hash.
+    pub async fn agent_by_key_hash(
+        &self,
+        key_hash: &str,
+    ) -> StoreResult<Option<(Uuid, Uuid, String)>> {
+        let row = sqlx::query(
+            "SELECT agent_id, company_id, responsible_user_id FROM agent_api_keys \
+             WHERE key_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(key_hash)
+        .bind(fmt_time(now()))
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some((
+                parse_uuid("agent_id", &text(&row, "agent_id")?)?,
+                parse_uuid("company_id", &text(&row, "company_id")?)?,
+                text(&row, "responsible_user_id")?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn revoke_agent_key(&self, key_id: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE agent_api_keys SET revoked_at = ? WHERE id = ?")
+            .bind(fmt_time(now()))
+            .bind(key_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // -- routines ------------------------------------------------------------
+
+    pub async fn create_routine(
+        &self,
+        company_id: Uuid,
+        title: &str,
+        project_id: Option<Uuid>,
+        goal_id: Option<Uuid>,
+        assignee_agent_id: Option<Uuid>,
+        priority: IssuePriority,
+    ) -> StoreResult<Value> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO routines (id, company_id, title, project_id, goal_id, assignee_agent_id, priority, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(title)
+        .bind(project_id.map(|u| u.to_string()))
+        .bind(goal_id.map(|u| u.to_string()))
+        .bind(assignee_agent_id.map(|u| u.to_string()))
+        .bind(priority.as_str())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_routine(id).await
+    }
+
+    pub async fn get_routine(&self, id: Uuid) -> StoreResult<Value> {
+        let row = sqlx::query("SELECT * FROM routines WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("routine {id}")))?;
+        Ok(serde_json::json!({
+            "id": text(&row, "id")?,
+            "companyId": text(&row, "company_id")?,
+            "title": text(&row, "title")?,
+            "status": text(&row, "status")?,
+            "priority": text(&row, "priority")?,
+            "projectId": opt_text(&row, "project_id")?,
+            "goalId": opt_text(&row, "goal_id")?,
+            "assigneeAgentId": opt_text(&row, "assignee_agent_id")?,
+            "lastTriggeredAt": opt_text(&row, "last_triggered_at")?,
+            "createdAt": text(&row, "created_at")?,
+            "updatedAt": text(&row, "updated_at")?,
+        }))
+    }
+
+    pub async fn list_routines(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows =
+            sqlx::query("SELECT id FROM routines WHERE company_id = ? ORDER BY created_at, id")
+                .bind(company_id.to_string())
+                .fetch_all(&self.pool)
+                .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(
+                self.get_routine(parse_uuid("id", &text(row, "id")?)?)
+                    .await?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub async fn set_routine_status(&self, id: Uuid, status: &str) -> StoreResult<Value> {
+        sqlx::query("UPDATE routines SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(status)
+            .bind(fmt_time(now()))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        self.get_routine(id).await
+    }
+
+    pub async fn create_routine_trigger(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        kind: &str,
+        cron_expression: Option<&str>,
+        timezone: Option<&str>,
+        next_run_at: Option<OffsetDateTime>,
+        public_id: Option<&str>,
+    ) -> StoreResult<Uuid> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO routine_triggers (id, company_id, routine_id, kind, cron_expression, timezone, next_run_at, public_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(kind)
+        .bind(cron_expression)
+        .bind(timezone)
+        .bind(next_run_at.map(fmt_time))
+        .bind(public_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                StoreError::Conflict("public_id already exists".to_owned())
+            }
+            other => StoreError::Database(other),
+        })?;
+        Ok(id)
+    }
+
+    /// Enabled schedule triggers whose next fire time has arrived.
+    pub async fn due_schedule_triggers(&self, now_text: &str) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM routine_triggers WHERE enabled = 1 AND archived = 0 AND kind = 'schedule' \
+             AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at, id",
+        )
+        .bind(now_text)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "companyId": text(row, "company_id")?,
+                "routineId": text(row, "routine_id")?,
+                "kind": text(row, "kind")?,
+                "cronExpression": opt_text(row, "cron_expression")?,
+                "timezone": opt_text(row, "timezone")?,
+                "nextRunAt": opt_text(row, "next_run_at")?,
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn mark_trigger_fired(
+        &self,
+        trigger_id: Uuid,
+        next_run_at: Option<OffsetDateTime>,
+        result: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE routine_triggers SET last_fired_at = ?, next_run_at = ?, last_result = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(fmt_time(now()))
+        .bind(next_run_at.map(fmt_time))
+        .bind(result)
+        .bind(fmt_time(now()))
+        .bind(trigger_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn trigger_by_public_id(&self, public_id: &str) -> StoreResult<Value> {
+        let row = sqlx::query("SELECT * FROM routine_triggers WHERE public_id = ?")
+            .bind(public_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("routine trigger public_id {public_id}"))
+            })?;
+        Ok(serde_json::json!({
+            "id": text(&row, "id")?,
+            "companyId": text(&row, "company_id")?,
+            "routineId": text(&row, "routine_id")?,
+            "kind": text(&row, "kind")?,
+            "enabled": int(&row, "enabled")? != 0,
+            "signingMode": opt_text(&row, "signing_mode")?,
+            "lastWebhookDelivery": opt_text(&row, "last_webhook_delivery")?,
+        }))
+    }
+
+    pub async fn insert_routine_run(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        trigger_id: Option<Uuid>,
+        source: &str,
+        linked_issue_id: Option<Uuid>,
+        status: &str,
+    ) -> StoreResult<Uuid> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO routine_runs (id, company_id, routine_id, trigger_id, source, status, triggered_at, linked_issue_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(trigger_id.map(|u| u.to_string()))
+        .bind(source)
+        .bind(status)
+        .bind(&stamp)
+        .bind(linked_issue_id.map(|u| u.to_string()))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE routines SET last_triggered_at = ?, last_enqueued_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(routine_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn list_routine_runs(&self, routine_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id, source, status, triggered_at, linked_issue_id, failure_reason FROM routine_runs \
+             WHERE routine_id = ? ORDER BY created_at DESC, id DESC",
+        )
+        .bind(routine_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "source": text(row, "source")?,
+                "status": text(row, "status")?,
+                "triggeredAt": text(row, "triggered_at")?,
+                "linkedIssueId": opt_text(row, "linked_issue_id")?,
+                "failureReason": opt_text(row, "failure_reason")?,
+            }));
+        }
+        Ok(out)
+    }
+
+    // -- budget policies & incidents -----------------------------------------
+
+    pub async fn upsert_budget_policy(
+        &self,
+        company_id: Uuid,
+        scope_type: &str,
+        scope_id: &str,
+        window_kind: &str,
+        amount_cents: i64,
+        warn_percent: i64,
+        hard_stop_enabled: bool,
+    ) -> StoreResult<Value> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO budget_policies (id, company_id, scope_type, scope_id, window_kind, amount_cents, warn_percent, hard_stop_enabled, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, scope_type, scope_id, metric, window_kind) DO UPDATE SET \
+               amount_cents = excluded.amount_cents, warn_percent = excluded.warn_percent, \
+               hard_stop_enabled = excluded.hard_stop_enabled, updated_at = excluded.updated_at",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(scope_type)
+        .bind(scope_id)
+        .bind(window_kind)
+        .bind(amount_cents)
+        .bind(warn_percent)
+        .bind(hard_stop_enabled as i64)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(
+            "SELECT * FROM budget_policies WHERE company_id = ? AND scope_type = ? AND scope_id = ? AND metric = 'billed_cents' AND window_kind = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(scope_type)
+        .bind(scope_id)
+        .bind(window_kind)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(serde_json::json!({
+            "id": text(&row, "id")?,
+            "companyId": text(&row, "company_id")?,
+            "scopeType": text(&row, "scope_type")?,
+            "scopeId": text(&row, "scope_id")?,
+            "windowKind": text(&row, "window_kind")?,
+            "amountCents": int(&row, "amount_cents")?,
+            "warnPercent": int(&row, "warn_percent")?,
+            "hardStopEnabled": int(&row, "hard_stop_enabled")? != 0,
+        }))
+    }
+
+    pub async fn list_budget_policies(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM budget_policies WHERE company_id = ? ORDER BY created_at, id",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "scopeType": text(row, "scope_type")?,
+                "scopeId": text(row, "scope_id")?,
+                "windowKind": text(row, "window_kind")?,
+                "amountCents": int(row, "amount_cents")?,
+                "hardStopEnabled": int(row, "hard_stop_enabled")? != 0,
+                "isActive": int(row, "is_active")? != 0,
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Open an incident once per (policy, window, threshold): concurrent or
+    /// repeated hard-stop evaluations return the existing open incident.
+    pub async fn open_budget_incident(
+        &self,
+        company_id: Uuid,
+        policy_id: Uuid,
+        scope_type: &str,
+        scope_id: &str,
+        window_kind: &str,
+        window_start: OffsetDateTime,
+        window_end: OffsetDateTime,
+        threshold_type: &str,
+        amount_limit_cents: i64,
+        amount_observed_sub_cents: i64,
+        approval_id: Option<Uuid>,
+    ) -> StoreResult<Uuid> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO budget_incidents (id, company_id, policy_id, scope_type, scope_id, metric, window_kind, \
+             window_start, window_end, threshold_type, amount_limit, amount_observed_sub_cents, approval_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'billed_cents', ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (policy_id, window_start, threshold_type) WHERE status = 'open' DO NOTHING",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(policy_id.to_string())
+        .bind(scope_type)
+        .bind(scope_id)
+        .bind(window_kind)
+        .bind(fmt_time(window_start))
+        .bind(fmt_time(window_end))
+        .bind(threshold_type)
+        .bind(amount_limit_cents)
+        .bind(amount_observed_sub_cents)
+        .bind(approval_id.map(|u| u.to_string()))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id FROM budget_incidents WHERE policy_id = ? AND window_start = ? AND threshold_type = ? AND status = 'open'",
+        )
+        .bind(policy_id.to_string())
+        .bind(fmt_time(window_start))
+        .bind(threshold_type)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("budget incident just opened".to_owned()))?;
+        parse_uuid("id", &text(&row, "id")?)
+    }
+}
+
+/// Fields an agent update may change. `None` leaves the column untouched.
+#[derive(Default)]
+pub struct AgentUpdate {
+    pub name: Option<String>,
+    pub title: Option<Option<String>>,
+    pub role: Option<AgentRole>,
+    pub status: Option<AgentStatus>,
+    pub reports_to: Option<Option<Uuid>>,
+    pub capabilities: Option<Option<String>>,
+    pub adapter_config: Option<Value>,
+    pub runtime_config: Option<Value>,
+    pub budget_monthly_cents: Option<i64>,
+}
+
+/// Fields an issue update may change.
+#[derive(Default)]
+pub struct IssueUpdate {
+    pub title: Option<String>,
+    pub description: Option<Option<String>>,
+    pub priority: Option<IssuePriority>,
+    pub assignee_agent_id: Option<Option<Uuid>>,
+    pub assignee_user_id: Option<Option<String>>,
+}
+
+impl Store {
+    pub async fn update_company(
+        &self,
+        id: Uuid,
+        name: Option<&str>,
+        description: Option<Option<&str>>,
+        status: Option<CompanyStatus>,
+        budget_monthly_cents: Option<i64>,
+        require_board_approval_for_new_agents: Option<bool>,
+    ) -> StoreResult<Company> {
+        let cur = self.get_company(id).await?;
+        sqlx::query(
+            "UPDATE companies SET name = ?, description = ?, status = ?, budget_monthly_cents = ?,              require_board_approval_for_new_agents = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(name.unwrap_or(&cur.name))
+        .bind(description.unwrap_or(cur.description.as_deref()))
+        .bind(status.unwrap_or(cur.status).as_str())
+        .bind(budget_monthly_cents.unwrap_or(cur.budget_monthly_cents))
+        .bind(
+            require_board_approval_for_new_agents
+                .unwrap_or(cur.require_board_approval_for_new_agents) as i64,
+        )
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_company(id).await
+    }
+
+    pub async fn set_company_budget(&self, id: Uuid, monthly_cents: i64) -> StoreResult<Company> {
+        self.update_company(id, None, None, None, Some(monthly_cents), None)
+            .await
+    }
+
+    /// Archive is the Phase-1 company delete: children keep FK integrity
+    /// (upstream hard-delete cascades are a Phase-2 portability feature).
+    pub async fn archive_company(&self, id: Uuid) -> StoreResult<Company> {
+        self.update_company(id, None, None, Some(CompanyStatus::Archived), None, None)
+            .await
+    }
+
+    pub async fn update_agent(&self, id: Uuid, upd: AgentUpdate) -> StoreResult<Agent> {
+        let cur = self.get_agent(id).await?;
+        sqlx::query(
+            "UPDATE agents SET name = ?, title = ?, role = ?, status = ?, reports_to = ?,              capabilities = ?, adapter_config = ?, runtime_config = ?, budget_monthly_cents = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(upd.name.unwrap_or(cur.name.clone()))
+        .bind(upd.title.unwrap_or(cur.title.clone()))
+        .bind(upd.role.unwrap_or(cur.role).as_str())
+        .bind(upd.status.unwrap_or(cur.status).as_str())
+        .bind(upd.reports_to.unwrap_or(cur.reports_to).map(|u| u.to_string()))
+        .bind(upd.capabilities.unwrap_or(cur.capabilities.clone()))
+        .bind(upd.adapter_config.unwrap_or(cur.adapter_config.clone()).to_string())
+        .bind(upd.runtime_config.unwrap_or(cur.runtime_config.clone()).to_string())
+        .bind(upd.budget_monthly_cents.unwrap_or(cur.budget_monthly_cents))
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_agent(id).await
+    }
+
+    /// Terminate is the Phase-1 agent delete (FK-safe soft delete).
+    pub async fn terminate_agent(&self, id: Uuid) -> StoreResult<Agent> {
+        self.update_agent(
+            id,
+            AgentUpdate {
+                status: Some(AgentStatus::Terminated),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn list_agent_keys(&self, agent_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id, name, responsible_user_id, expires_at, last_used_at, revoked_at, created_at              FROM agent_api_keys WHERE agent_id = ? ORDER BY created_at, id",
+        )
+        .bind(agent_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "name": text(row, "name")?,
+                "responsibleUserId": text(row, "responsible_user_id")?,
+                "expiresAt": opt_text(row, "expires_at")?,
+                "lastUsedAt": opt_text(row, "last_used_at")?,
+                "revokedAt": opt_text(row, "revoked_at")?,
+                "createdAt": text(row, "created_at")?,
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Distinct agents with at least one queued run (dispatcher input).
+    pub async fn agents_with_queued_runs(&self) -> StoreResult<Vec<Uuid>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT agent_id FROM heartbeat_runs WHERE status = 'queued' ORDER BY agent_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(parse_uuid("agent_id", &text(row, "agent_id")?)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn update_goal(
+        &self,
+        id: Uuid,
+        title: Option<&str>,
+        description: Option<Option<&str>>,
+        status: Option<GoalStatus>,
+        level: Option<GoalLevel>,
+    ) -> StoreResult<Goal> {
+        let cur = self.get_goal(id).await?;
+        sqlx::query(
+            "UPDATE goals SET title = ?, description = ?, status = ?, level = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(title.unwrap_or(&cur.title))
+        .bind(description.unwrap_or(cur.description.as_deref()))
+        .bind(status.unwrap_or(cur.status).as_str())
+        .bind(level.unwrap_or(cur.level).as_str())
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_goal(id).await
+    }
+
+    /// Soft delete: goals cancel rather than vanish under project FKs.
+    pub async fn delete_goal(&self, id: Uuid) -> StoreResult<Goal> {
+        self.update_goal(id, None, None, Some(GoalStatus::Cancelled), None)
+            .await
+    }
+
+    pub async fn update_project(
+        &self,
+        id: Uuid,
+        name: Option<&str>,
+        description: Option<Option<&str>>,
+        status: Option<ProjectStatus>,
+        goal_id: Option<Option<Uuid>>,
+        lead_agent_id: Option<Option<Uuid>>,
+    ) -> StoreResult<Project> {
+        let cur = self.get_project(id).await?;
+        sqlx::query(
+            "UPDATE projects SET name = ?, description = ?, status = ?, goal_id = ?, lead_agent_id = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(name.unwrap_or(&cur.name))
+        .bind(description.unwrap_or(cur.description.as_deref()))
+        .bind(status.unwrap_or(cur.status).as_str())
+        .bind(goal_id.unwrap_or(cur.goal_id).map(|u| u.to_string()))
+        .bind(lead_agent_id.unwrap_or(cur.lead_agent_id).map(|u| u.to_string()))
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_project(id).await
+    }
+
+    /// Soft delete via archived_at (upstream archives; hard delete later).
+    pub async fn delete_project(&self, id: Uuid) -> StoreResult<Project> {
+        sqlx::query("UPDATE projects SET archived_at = ?, updated_at = ? WHERE id = ?")
+            .bind(fmt_time(now()))
+            .bind(fmt_time(now()))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        self.get_project(id).await
+    }
+
+    pub async fn update_issue(&self, id: Uuid, upd: IssueUpdate) -> StoreResult<Issue> {
+        let cur = self.get_issue(id).await?;
+        let assignee_agent = upd.assignee_agent_id.unwrap_or(cur.assignee_agent_id);
+        let assignee_user = upd
+            .assignee_user_id
+            .unwrap_or_else(|| cur.assignee_user_id.clone());
+        if assignee_agent.is_some() && assignee_user.is_some() {
+            return Err(StoreError::Conflict(
+                "issue can only have one assignee".to_owned(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE issues SET title = ?, description = ?, priority = ?, assignee_agent_id = ?,              assignee_user_id = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(upd.title.unwrap_or(cur.title.clone()))
+        .bind(upd.description.unwrap_or(cur.description.clone()))
+        .bind(upd.priority.unwrap_or(cur.priority).as_str())
+        .bind(assignee_agent.map(|u| u.to_string()))
+        .bind(assignee_user)
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_issue(id).await
+    }
+
+    pub async fn delete_issue(&self, id: Uuid) -> StoreResult<()> {
+        let res = sqlx::query("DELETE FROM issues WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("issue {id}")));
+        }
+        Ok(())
+    }
+
+    pub async fn soft_delete_comment(
+        &self,
+        id: Uuid,
+        deleted_by_agent_id: Option<Uuid>,
+        deleted_by_user_id: Option<&str>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE issue_comments SET deleted_at = ?, deleted_by_type = ?, deleted_by_agent_id = ?,              deleted_by_user_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(fmt_time(now()))
+        .bind(if deleted_by_agent_id.is_some() { "agent" } else { "user" })
+        .bind(deleted_by_agent_id.map(|u| u.to_string()))
+        .bind(deleted_by_user_id)
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Board cancel: terminal settle with a cancellation error (CAS inside
+    /// settle_run refuses already-terminal runs as Conflict).
+    pub async fn cancel_run(&self, run_id: Uuid) -> StoreResult<HeartbeatRun> {
+        self.settle_run(
+            run_id,
+            HeartbeatRunStatus::Cancelled,
+            None,
+            None,
+            Some("cancelled by board"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+}
+
+fn run_from(row: &sqlx::any::AnyRow) -> StoreResult<HeartbeatRun> {
+    Ok(HeartbeatRun {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        agent_id: parse_uuid("agent_id", &text(row, "agent_id")?)?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        invocation_source: text(row, "invocation_source")?,
+        status: status("status", &text(row, "status")?)?,
+        started_at: opt_time(row, "started_at")?,
+        finished_at: opt_time(row, "finished_at")?,
+        error: opt_text(row, "error")?,
+        exit_code: opt_int(row, "exit_code")?.map(|v| v as i32),
+        usage_json: opt_json(row, "usage_json")?,
+        result_json: opt_json(row, "result_json")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
