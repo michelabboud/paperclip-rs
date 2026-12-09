@@ -399,6 +399,100 @@ async fn list_agents(
     ok(Value::Array(values))
 }
 
+/// Credential-key substrings for the write-time predicate below.
+/// Server-local copy of `CREDENTIAL_KEY_PARTS` in
+/// `crates/paperclip-domain/src/redaction.rs` (the domain crate is
+/// frozen this phase, contract section 2 — drift note: if the
+/// domain list changes, revisit this copy and the allowlist).
+const ADAPTER_CONFIG_CREDENTIAL_KEY_PARTS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "authorization",
+    "credential",
+    "private_key",
+    "access_key",
+    "client_secret",
+    "cookie",
+    "master_key",
+    "encryption_key",
+    "session",
+    "pwd",
+    "passphrase",
+];
+
+/// Exact (lowercased) adapter-config keys vendors legitimately
+/// consume as credentials, enumerated from the adapter bodies
+/// before the reject was enabled (contract section 9,
+/// allowlist-gated): `apiKey` (cursor_cloud, hermes_gateway),
+/// `token` (hermes_gateway alias, openclaw_gateway fallback),
+/// `authToken` / `deviceToken` / `password` / `sessionKey` /
+/// `devicePrivateKeyPem` (openclaw_gateway config parse), and the
+/// credential-shaped header names openclaw resolves from the
+/// `headers` map. Any other credential-shaped key is rejected at
+/// write; use company secrets for inline credentials instead.
+const ADAPTER_CONFIG_CREDENTIAL_ALLOWLIST: &[&str] = &[
+    "apikey",
+    "token",
+    "authtoken",
+    "devicetoken",
+    "password",
+    "sessionkey",
+    "deviceprivatekeypem",
+    "x-openclaw-token",
+    "x-openclaw-auth",
+    "authorization",
+];
+
+/// First credential-shaped key carrying material in `value`
+/// (recursive; walker exemptions mirror `redact_value`: null and
+/// number values carry no secret material, and a blank string is
+/// not material either). The key name only is reported — never
+/// the value.
+fn credential_adapter_config_key(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map {
+                let lower = key.to_lowercase();
+                let material = !matches!(val, Value::Null | Value::Number(_))
+                    && !matches!(val, Value::String(text) if text.trim().is_empty());
+                if material
+                    && !ADAPTER_CONFIG_CREDENTIAL_ALLOWLIST.contains(&lower.as_str())
+                    && ADAPTER_CONFIG_CREDENTIAL_KEY_PARTS
+                        .iter()
+                        .any(|part| lower.contains(part))
+                {
+                    return Some(key.clone());
+                }
+                if let Some(found) = credential_adapter_config_key(val) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(credential_adapter_config_key),
+        _ => None,
+    }
+}
+
+/// S7 secret-shaped `adapter_config` (contract section 9): reject
+/// credential-keyed values at the agent write sites instead of
+/// persisting inline secrets on the agent row. Read paths are
+/// unchanged (agents already blanked on read; board plaintext
+/// read remains for allowed fields).
+fn reject_credential_adapter_config(value: &Value) -> Result<(), ApiError> {
+    match credential_adapter_config_key(value) {
+        Some(key) => Err(ApiError::validation(format!(
+            "adapterConfig contains credential-shaped field {key:?}; use company secrets instead of inline credentials"
+        ))),
+        None => Ok(()),
+    }
+}
+
 async fn create_agent(
     State(state): State<AppState>,
     actor: Actor,
@@ -420,6 +514,7 @@ async fn create_agent(
         None | Some(Value::Null) => json!({}),
         Some(value) => value.clone(),
     };
+    reject_credential_adapter_config(&adapter_config)?;
     let title = present_str(&body, "title")?;
     let reports_to = present_uuid(&body, "reportsTo")?;
     let capabilities = present_str(&body, "capabilities")?;
@@ -541,6 +636,9 @@ async fn patch_agent(
         return Err(ApiError::validation(
             "status pending_approval cannot be set via PATCH; use the hire approval flow",
         ));
+    }
+    if let Some(adapter_config) = body.get("adapterConfig") {
+        reject_credential_adapter_config(adapter_config)?;
     }
     let upd = AgentUpdate {
         name: opt_str(&body, "name")?,

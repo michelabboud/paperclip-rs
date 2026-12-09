@@ -386,6 +386,44 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "paperclipRequestCheckboxConfirmation",
         json!({"issueId": "issue-int", "continuationPolicy": "none", "payload": {"version": 1, "prompt": "Pick", "options": [{"id": "a", "label": "A"}]}}),
     ));
+    // Tranche 5 (Phase 8 contract section 3): skills, heartbeat-context,
+    // workspace-runtime reads, loud-error control + connection tools.
+    input.push_str(&tool_call(41, "paperclipListSkills", json!({})));
+    input.push_str(&tool_call(
+        42,
+        "paperclipGetHeartbeatContext",
+        json!({"issueId": "issue-hb"}),
+    ));
+    input.push_str(&tool_call(
+        43,
+        "paperclipGetHeartbeatContext",
+        json!({"issueId": "issue-hb", "wakeCommentId": "comment-1"}),
+    ));
+    input.push_str(&tool_call(
+        44,
+        "paperclipGetIssueWorkspaceRuntime",
+        json!({"issueId": "issue-hb"}),
+    ));
+    input.push_str(&tool_call(
+        45,
+        "paperclipControlIssueWorkspaceServices",
+        json!({"issueId": "issue-hb", "action": "start"}),
+    ));
+    input.push_str(&tool_call(
+        46,
+        "connections_search",
+        json!({"query": "notion"}),
+    ));
+    input.push_str(&tool_call(
+        47,
+        "connection_request",
+        json!({"service": "notion", "toolNames": ["search"]}),
+    ));
+    input.push_str(&tool_call(
+        48,
+        "paperclipWaitForIssueWorkspaceService",
+        json!({"issueId": "issue-hb", "timeoutSeconds": 1}),
+    ));
 
     let mut child = mcp_command(&home, port)
         .spawn()
@@ -429,7 +467,7 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "initialize must advertise tools capability: {init}"
     );
 
-    // tools/list: exactly the 37 tranche-1+2+3+4 names (Phase 7 contract s5).
+    // tools/list: exactly the 44 tranche-1+2+3+4+5 names (Phase 8 contract s3).
     let listed = by_id(&messages, 2);
     let names: BTreeSet<String> = listed["result"]["tools"]
         .as_array()
@@ -475,13 +513,20 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "paperclipAskUserQuestions",
         "paperclipRequestConfirmation",
         "paperclipRequestCheckboxConfirmation",
+        "connections_search",
+        "connection_request",
+        "paperclipListSkills",
+        "paperclipGetHeartbeatContext",
+        "paperclipGetIssueWorkspaceRuntime",
+        "paperclipControlIssueWorkspaceServices",
+        "paperclipWaitForIssueWorkspaceService",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     assert_eq!(
         names, expected,
-        "tools/list must return exactly tranches 1+2+3+4 (37 tools)"
+        "tools/list must return exactly tranches 1+2+3+4+5 (44 tools)"
     );
     // Advertised schemas use upstream camelCase parameter names.
     let list_issues_tool = listed["result"]["tools"]
@@ -808,6 +853,93 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
             "continuationPolicy": "none",
             "payload": {"version": 1, "prompt": "Pick", "options": [{"id": "a", "label": "A"}]},
         })
+    );
+
+    // Tranche 5 forwarding (ids 41-48): skills + heartbeat-context
+    // reads forward; workspace-runtime extracts context/workspace/
+    // runtimeServices; wait polls honestly to its timeout shape;
+    // control + connection tools are loud errors with NO stub call.
+    let skills_req = recorded_req(&requests, "GET", "/api/companies/company-env/skills");
+    assert_auth_and_run(skills_req);
+
+    let hb_req = recorded_req(&requests, "GET", "/api/issues/issue-hb/heartbeat-context");
+    assert_auth_and_run(hb_req);
+    let hb_wake_req = recorded_req(
+        &requests,
+        "GET",
+        "/api/issues/issue-hb/heartbeat-context?wakeCommentId=comment-1",
+    );
+    assert_auth_and_run(hb_wake_req);
+
+    // Generic stub body has no currentExecutionWorkspace: workspace
+    // null, runtimeServices [] (upstream extraction shape, id 44).
+    let runtime = by_id(&messages, 44);
+    assert_ne!(
+        runtime["result"]["isError"],
+        Value::Bool(true),
+        "workspace runtime read must succeed: {runtime}"
+    );
+    let runtime_value: Value =
+        serde_json::from_str(&content_text(&runtime["result"])).expect("runtime text is JSON");
+    assert_eq!(runtime_value["workspace"], Value::Null, "{runtime_value}");
+    assert_eq!(
+        runtime_value["runtimeServices"],
+        json!([]),
+        "{runtime_value}"
+    );
+    assert_eq!(runtime_value["context"]["ok"], Value::Bool(true));
+
+    // Control (id 45) + connection intents (ids 46-47): loud tool
+    // errors, and the stub recorded no request for them.
+    for (id, needle) in [
+        (
+            45,
+            "paperclipControlIssueWorkspaceServices is not available",
+        ),
+        (
+            46,
+            "available only inside an active Paperclip heartbeat run",
+        ),
+        (
+            47,
+            "available only inside an active Paperclip heartbeat run",
+        ),
+    ] {
+        let result = by_id(&messages, id);
+        assert_eq!(
+            result["result"]["isError"],
+            Value::Bool(true),
+            "id {id} must be a loud tool error: {result}"
+        );
+        let text = content_text(&result["result"]);
+        assert!(
+            text.contains(needle),
+            "id {id} error carries {needle:?}: {text}"
+        );
+    }
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.path.contains("runtime-services") || r.path.contains("connections")),
+        "control/connection tools must make no stub call: {requests:?}"
+    );
+
+    // Wait (id 48): 1s timeout against a workspace-less stub returns
+    // the honest timedOut shape as a success result.
+    let wait = by_id(&messages, 48);
+    assert_ne!(
+        wait["result"]["isError"],
+        Value::Bool(true),
+        "wait timeout must be an honest success shape: {wait}"
+    );
+    let wait_value: Value =
+        serde_json::from_str(&content_text(&wait["result"])).expect("wait text is JSON");
+    assert_eq!(wait_value["timedOut"], Value::Bool(true), "{wait_value}");
+    assert_eq!(wait_value["latestWorkspace"], Value::Null, "{wait_value}");
+    assert_eq!(
+        wait_value["latestRuntimeServices"],
+        json!([]),
+        "{wait_value}"
     );
 
     let _ = std::fs::remove_dir_all(&home);

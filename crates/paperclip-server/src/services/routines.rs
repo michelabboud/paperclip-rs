@@ -4,8 +4,9 @@
 //! Phase 1 scope, deliberately:
 //! - Schedule evaluation is UTC-only. A trigger's stored `timezone` is
 //!   carried through but not applied yet (no tz database dependency).
-//! - The public webhook fire endpoint is out of scope (Phase 1.5 HMAC,
-//!   review B5); webhook triggers can be created here but not fired.
+//! - The public webhook fire endpoint lives in `routes_routines`
+//!   (Phase 8 contract section 9: timestamped HMAC + replay window);
+//!   firing itself goes through `fire_routine` below.
 //! - A routine with no assignee agent records a `failed` run and fires
 //!   nothing; there is no user-assignee fallback.
 

@@ -95,6 +95,12 @@ pub struct Config {
     pub secrets_master_key: Option<String>,
     /// Strict secret mode: defaults true in authenticated mode.
     pub secrets_strict_mode: bool,
+    /// Cloud-managed signal (Phase 8 contract section 7 item 8):
+    /// `PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN` or
+    /// `PAPERCLIP_MANAGED_CONFIG` present (non-blank). Drives the
+    /// platform-provisioned environment floor only; the values
+    /// themselves are never read here.
+    pub cloud_managed: bool,
 }
 
 impl Config {
@@ -277,6 +283,8 @@ impl Config {
             instance_id,
             secrets_master_key,
             secrets_strict_mode,
+            cloud_managed: get("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN").is_some()
+                || get("PAPERCLIP_MANAGED_CONFIG").is_some(),
         })
     }
 

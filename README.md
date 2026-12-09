@@ -138,6 +138,16 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   heartbeat-context, skills catalog, interaction resolve/wake,
   plugin `http.fetch` and spawn-per-company binding, remaining
   UI groups, paperclip_runner.
+- **Phase 8 (done):** MCP tranche 5 (44 tools total:
+  heartbeat-context, skills, workspace-runtime reads),
+  interaction resolve/wake with sourceRunId tightening,
+  document DELETE + locked-redirect, plugin `http.fetch`
+  strict SSRF seam + spawn-per-company binding + lifecycle
+  inbox, environments hardening, grok HOME env fix, routine
+  webhook HMAC fire, egress read redaction. Still deferred:
+  plugin per-company production spawn trigger, document
+  annotations/reference-sync, remaining UI groups,
+  paperclip_runner.
 - **Later:** full UI parity and the deferred slices above.
 
 ## Credits and license

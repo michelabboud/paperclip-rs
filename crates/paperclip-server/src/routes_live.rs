@@ -739,9 +739,9 @@ fn run_status_payload(run: &HeartbeatRun) -> Value {
 }
 
 /// `activity.logged` payload from a `list_activity` row (section
-/// 11.3). `details` is excluded and `runId` is `null`: the existing
-/// list projection carries neither, and clients refetch REST as
-/// upstream does for unprivileged viewers.
+/// 11.3). `details` is excluded; `runId` passes through from the
+/// store projection (Phase 8 contract section 9, S7 WS runId) and
+/// is `null` only when the activity row carries no run.
 fn activity_payload(row: &Value) -> Value {
     json!({
         "id": row["id"],
@@ -751,7 +751,7 @@ fn activity_payload(row: &Value) -> Value {
         "entityType": row["entityType"],
         "entityId": row["entityId"],
         "agentId": row["agentId"],
-        "runId": Value::Null,
+        "runId": row["runId"],
         "createdAt": row["createdAt"],
     })
 }
@@ -851,11 +851,22 @@ mod tests {
     }
 
     #[test]
-    fn activity_payload_excludes_details_and_nulls_run_id() {
+    fn activity_payload_excludes_details_and_passes_run_id() {
+        // Row without a run: runId stays null, details stay out.
         let row = activity_row("a", "2026-12-09T00:00:01Z");
         let payload = activity_payload(&row);
         assert_eq!(payload["action"], "issue.comment_added");
         assert_eq!(payload["runId"], Value::Null);
+        assert!(payload.get("details").is_none());
+
+        // Row with a run (S7 WS runId): the payload carries it
+        // verbatim instead of the old hardcoded null.
+        let run_id = Uuid::new_v4().to_string();
+        let mut row = activity_row("b", "2026-12-09T00:00:02Z");
+        row["runId"] = Value::String(run_id.clone());
+        row["details"] = json!({ "secret": "do-not-leak" });
+        let payload = activity_payload(&row);
+        assert_eq!(payload["runId"], run_id);
         assert!(payload.get("details").is_none());
     }
 
@@ -909,6 +920,7 @@ mod tests {
             agent_id,
             company_id: cid,
             responsible_user_id: "user-1".to_owned(),
+            run_id: None,
         };
 
         // Agent bearer key: retained only as its SHA-256 hash.

@@ -638,3 +638,82 @@ async fn aliases_and_pending_patch_and_budget_hook() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "archived");
 }
+
+#[tokio::test]
+async fn adapter_config_credential_shaped_values_rejected_at_write() {
+    // S7 secret-shaped adapter_config (contract section 9): create
+    // and PATCH reject credential-keyed values; vendor-enumerated
+    // allowlisted fields and walker exemptions still save.
+    let (router, store) = router().await;
+    let company = store.create_company("Co", "CFG").await.expect("company");
+    let create = |router: axum::Router, company_id: Uuid, body: Value| async move {
+        send(
+            router,
+            board_request(
+                Method::POST,
+                &format!("/api/companies/{company_id}/agents"),
+                Some(body),
+            ),
+        )
+        .await
+    };
+
+    // Top-level credential key -> 422, value never echoed/persisted.
+    let (status, body) = create(
+        router.clone(),
+        company.id,
+        serde_json::json!({ "name": "Bad1", "adapterConfig": { "dbPassword": "hunter2" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        !body.to_string().contains("hunter2"),
+        "error must not echo the value: {body}"
+    );
+
+    // Nested credential key (env carry) -> 422.
+    let (status, body) = create(
+        router.clone(),
+        company.id,
+        serde_json::json!({ "name": "Bad2", "adapterConfig": { "env": { "API_KEY": "s3cret" } } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Vendor-allowlisted field (cursor_cloud apiKey) saves.
+    let (status, created) = create(
+        router.clone(),
+        company.id,
+        serde_json::json!({ "name": "Cloud", "adapterConfig": { "apiKey": "vendor-key" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let agent_id = created["id"].as_str().expect("agent id").to_owned();
+
+    // Non-credential config + walker exemptions (number/null/blank
+    // under credential-shaped keys) save via PATCH.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/agents/{agent_id}"),
+            Some(serde_json::json!({
+                "adapterConfig": { "model": "m1", "token_count": 42, "secret": null, "password": "" }
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // PATCH credential key -> 422.
+    let (status, body) = send(
+        router,
+        board_request(
+            Method::PATCH,
+            &format!("/api/agents/{agent_id}"),
+            Some(serde_json::json!({ "adapterConfig": { "clientSecret": "nope" } })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}

@@ -193,7 +193,11 @@ fn device_identity_from_pem(pem: &str) -> Result<DeviceIdentity, AdapterError> {
 /// Parsed `openclaw_gateway` config. `url` is `None` when absent or
 /// blank (missing URL is an execute/probe-time `Config` error,
 /// allowed at construction, mirroring the other vendor lanes).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` is manual and redacting (Phase 8 contract section 9,
+/// S7 OpenClaw Debug): the PEM signing key, auth/device tokens, and
+/// password must never reach logs via `{:?}`.
+#[derive(Clone, PartialEq)]
 struct OpenClawConfig {
     url: Option<String>,
     device_private_key_pem: Option<String>,
@@ -214,6 +218,57 @@ struct OpenClawConfig {
     device_family: Option<String>,
     agent_id: Option<String>,
     payload_template: Option<Map<String, Value>>,
+}
+
+/// `Some("***REDACTED***")` when a credential value is present,
+/// `None` otherwise — presence stays visible, material never does.
+fn redacted_present(value: &Option<String>) -> Option<&'static str> {
+    value.as_ref().map(|_| "***REDACTED***")
+}
+
+impl std::fmt::Debug for OpenClawConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Header values under credential-shaped names (auth token /
+        // authorization headers this lane resolves) are redacted;
+        // header names and benign values stay visible.
+        let headers: BTreeMap<&str, &str> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let lower = name.to_ascii_lowercase();
+                let shown = if lower.contains("token") || lower.contains("auth") {
+                    "***REDACTED***"
+                } else {
+                    value.as_str()
+                };
+                (name.as_str(), shown)
+            })
+            .collect();
+        f.debug_struct("OpenClawConfig")
+            .field("url", &self.url)
+            .field(
+                "device_private_key_pem",
+                &redacted_present(&self.device_private_key_pem),
+            )
+            .field("disable_device_auth", &self.disable_device_auth)
+            .field("session_key", &self.session_key)
+            .field("timeout_sec", &self.timeout_sec)
+            .field("wait_timeout_ms", &self.wait_timeout_ms)
+            .field("allow_private", &self.allow_private)
+            .field("headers", &headers)
+            .field("auth_token", &redacted_present(&self.auth_token))
+            .field("password", &redacted_present(&self.password))
+            .field("device_token", &redacted_present(&self.device_token))
+            .field("client_id", &self.client_id)
+            .field("client_mode", &self.client_mode)
+            .field("client_version", &self.client_version)
+            .field("role", &self.role)
+            .field("scopes", &self.scopes)
+            .field("device_family", &self.device_family)
+            .field("agent_id", &self.agent_id)
+            .field("payload_template", &self.payload_template)
+            .finish()
+    }
 }
 
 impl OpenClawConfig {
@@ -1990,6 +2045,37 @@ mod tests {
     }
 
     // -- unit: config -------------------------------------------------------
+
+    #[test]
+    fn config_debug_redacts_credential_material() {
+        // S7 OpenClaw Debug: the derived Debug this replaces printed
+        // the PEM, tokens, and password verbatim.
+        let pem = test_pem(7);
+        let cfg = OpenClawConfig::parse(&json!({
+            "url": "ws://127.0.0.1:18789",
+            "devicePrivateKeyPem": pem,
+            "authToken": "auth-token-marker-1",
+            "password": "password-marker-2",
+            "deviceToken": "device-token-marker-3",
+            "headers": { "X-Openclaw-Token": "header-token-marker-4", "X-Plain": "visible" },
+        }))
+        .unwrap();
+        let shown = format!("{cfg:?}");
+        for marker in [
+            "auth-token-marker-1",
+            "password-marker-2",
+            "device-token-marker-3",
+            "header-token-marker-4",
+        ] {
+            assert!(!shown.contains(marker), "Debug leaked {marker}: {shown}");
+        }
+        // The PEM body (base64 lines) must not appear either.
+        for line in pem.lines().filter(|line| !line.starts_with("-----")) {
+            assert!(!shown.contains(line), "Debug leaked PEM body: {shown}");
+        }
+        assert!(shown.contains("***REDACTED***"), "{shown}");
+        assert!(shown.contains("visible"), "{shown}");
+    }
 
     #[test]
     fn config_auth_exactly_one_path() {

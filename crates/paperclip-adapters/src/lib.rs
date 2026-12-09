@@ -991,9 +991,14 @@ impl HttpConfig {
 }
 
 /// Whether an IP must never be contacted without `allowPrivate`:
-/// private, loopback, link-local, unspecified, multicast, broadcast, or
-/// documentation addresses on either family.
+/// any non-public address on either family — private, loopback,
+/// link-local, unspecified, multicast, broadcast, documentation,
+/// shared/CGNAT (100.64.0.0/10), benchmarking (198.18.0.0/15),
+/// IETF protocol assignments (192.0.0.0/24), and the reserved
+/// 240.0.0.0/4 block (Phase 8 review: the strict fetcher pin is
+/// reject-any-non-public, which the std helpers alone do not cover).
 fn ipv4_is_blocked(v4: Ipv4Addr) -> bool {
+    let bits = u32::from(v4);
     v4.is_private()
         || v4.is_loopback()
         || v4.is_link_local()
@@ -1001,19 +1006,32 @@ fn ipv4_is_blocked(v4: Ipv4Addr) -> bool {
         || v4.is_multicast()
         || v4.is_broadcast()
         || v4.is_documentation()
+        // 100.64.0.0/10 shared address space (RFC 6598, CGNAT/tailnet).
+        || bits & 0xffc0_0000 == 0x6440_0000
+        // 198.18.0.0/15 benchmarking (RFC 2544).
+        || bits & 0xfffe_0000 == 0xc612_0000
+        // 192.0.0.0/24 IETF protocol assignments (RFC 6890).
+        || bits & 0xffff_ff00 == 0xc000_0000
+        // 240.0.0.0/4 reserved (broadcast 255.255.255.255 already above).
+        || bits & 0xf000_0000 == 0xf000_0000
 }
 
-fn ip_is_blocked(ip: IpAddr) -> bool {
+pub fn ip_is_blocked(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => ipv4_is_blocked(v4),
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unicast_link_local()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unique_local()
                 // 2001:db8::/32 documentation range (no stable std helper).
-                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                // 2001:2::/48 benchmarking (RFC 5180).
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+                // fec0::/10 site-local (deprecated, RFC 3879).
+                || seg[0] & 0xffc0 == 0xfec0
                 // IPv4-mapped IPv6 (::ffff:a.b.c.d) reaches the embedded
                 // IPv4 target, so it inherits the IPv4 verdict.
                 || v6.to_ipv4_mapped().is_some_and(ipv4_is_blocked)
@@ -1043,7 +1061,7 @@ fn is_cloud_metadata(ip: IpAddr) -> bool {
 /// to the vetted IP (closing the check-to-connect DNS-rebinding window)
 /// while the URL host is kept for SNI / Host. IP literals need no
 /// pinning and return `None`.
-async fn guard_url(
+pub async fn guard_url(
     url: &reqwest::Url,
     allow_private: bool,
 ) -> Result<Option<(String, std::net::SocketAddr)>, AdapterError> {
@@ -1485,6 +1503,39 @@ mod tests {
             AdapterError::SsrfBlocked(_)
         ));
         assert!(guard_url(&private, true).await.is_ok());
+    }
+
+    #[test]
+    fn ip_is_blocked_covers_shared_benchmarking_and_reserved_ranges() {
+        // Phase 8 review MEDIUM: CGNAT/shared, benchmarking, and
+        // reserved ranges passed the std-helper-only check, breaking
+        // the reject-any-non-public pin (tailnet/internal services).
+        for blocked in [
+            "100.64.0.1",
+            "100.127.255.254",
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.0.1",
+            "240.0.0.1",
+            "255.255.255.254",
+            "::ffff:100.64.0.1",
+            "2001:2::1",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(ip_is_blocked(ip), "{blocked} must be blocked");
+        }
+        // Adjacent public addresses stay allowed (no over-blocking):
+        // just outside 100.64/10, 198.18/15, and below 240/4.
+        for allowed in [
+            "100.63.255.255",
+            "100.128.0.1",
+            "198.17.0.1",
+            "223.255.255.255",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!ip_is_blocked(ip), "{allowed} must be allowed");
+        }
     }
 
     #[test]

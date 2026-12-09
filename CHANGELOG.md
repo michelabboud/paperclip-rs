@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.9 — 2026-12-09
+
+- MCP tranche 5 (7 tools, 44 total): heartbeat-context tier-1
+  read-model, company skills list (migration 0014),
+  execution-workspace read (0015), workspace service wait;
+  control + connection-intent tools loud-error outside their
+  server lanes.
+- Interaction resolve/wake: sourceRunId tightening (run-token
+  bound actor run), resolver evaluator, accept/reject/respond/
+  withdraw/dismiss/skip/cancel with terminal-once CAS and
+  post-commit policy-gated wake (migration 0016).
+- Document DELETE + agent locked-redirect; plugin http.fetch
+  strict SSRF seam (reject-any-non-public incl. CGNAT/reserved,
+  pin-first, 1MiB cap), spawn-per-company worker binding,
+  lifecycle inbox (0018), atomic plugin-config upsert;
+  environments hardening (restricted-view redaction,
+  instance-admin writes, blast-radius DELETE, 0017);
+  grok HOME heartbeat env fix.
+- Residuals: public routine webhook HMAC fire (bounded),
+  egress read-side redaction, credential-shaped adapter_config
+  rejection at write, WS activity runId, redacting OpenClaw
+  config Debug.
+
 ## 0.1.8 — 2026-12-09
 
 - Grok ACP enabled for `grok_local` (`grok agent stdio`, deny-all

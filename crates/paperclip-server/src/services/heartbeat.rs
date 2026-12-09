@@ -331,6 +331,29 @@ fn config_env(config: &Value) -> BTreeMap<String, String> {
     out
 }
 
+/// Insert the server `HOME` into a grok child's environment when the
+/// agent config did not set a non-empty one (phase 8 contract
+/// section 8). Grok locates `~/.grok/auth.json` through `HOME`, and
+/// every spawn path clears the environment and applies only
+/// `ctx.env`, so the server `HOME` would otherwise never reach it.
+/// A config `HOME` always wins; nothing is invented when the server
+/// `HOME` is unset or empty, so the run still fails closed.
+fn ensure_home_env(
+    env: &mut BTreeMap<String, String>,
+    adapter_type_ok: bool,
+    server_home: Option<String>,
+) {
+    if !adapter_type_ok {
+        return;
+    }
+    if env.get("HOME").is_some_and(|home| !home.is_empty()) {
+        return;
+    }
+    if let Some(home) = server_home.filter(|home| !home.is_empty()) {
+        env.insert("HOME".to_owned(), home);
+    }
+}
+
 /// Maximum execute timeout for `adapter_config.timeoutSec` (one hour).
 const MAX_TIMEOUT_SECS: f64 = 3600.0;
 
@@ -624,6 +647,11 @@ pub async fn run_once(
         config_cwd(&agent.adapter_config),
     );
     ctx.env = config_env(&agent.adapter_config);
+    ensure_home_env(
+        &mut ctx.env,
+        agent.adapter_type.as_str() == "grok_local",
+        std::env::var("HOME").ok(),
+    );
     if let Some(token) = &minted_token {
         // Inserted after config env so agent config cannot spoof them.
         ctx.env
@@ -747,13 +775,19 @@ pub async fn run_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
     use paperclip_db::NewIssue;
     use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
 
     async fn seeded(config: Value) -> (Store, Uuid, Uuid) {
+        seeded_typed("process", config).await
+    }
+
+    async fn seeded_typed(adapter_type_name: &str, config: Value) -> (Store, Uuid, Uuid) {
         let store = Store::connect_memory().await.unwrap();
         let company = store.create_company("Acme", "ACM").await.unwrap();
-        let adapter_type = AdapterType::new("process").unwrap();
+        let adapter_type = AdapterType::new(adapter_type_name).unwrap();
         let agent = store
             .create_agent(
                 company.id,
@@ -928,6 +962,44 @@ mod tests {
     }
 
     #[test]
+    fn ensure_home_env_inserts_server_home_for_grok_when_absent() {
+        let mut env = config_env(&json!({
+            "env": { "LD_PRELOAD": "/tmp/evil.so", "KEEP": "1" }
+        }));
+        ensure_home_env(&mut env, true, Some("/home/server".to_owned()));
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/home/server"));
+        assert_eq!(env.get("KEEP").map(String::as_str), Some("1"));
+        // Loader-injection stripping in config_env stays untouched.
+        assert!(!env.contains_key("LD_PRELOAD"));
+    }
+
+    #[test]
+    fn ensure_home_env_keeps_config_home_and_other_adapters_untouched() {
+        // Config HOME wins over the server HOME.
+        let mut env = BTreeMap::from([("HOME".to_owned(), "/from/config".to_owned())]);
+        ensure_home_env(&mut env, true, Some("/from/server".to_owned()));
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/from/config"));
+
+        // Non-grok adapters never gain a HOME.
+        let mut env = BTreeMap::new();
+        ensure_home_env(&mut env, false, Some("/from/server".to_owned()));
+        assert!(!env.contains_key("HOME"));
+
+        // No invention when the server HOME is unset or empty.
+        let mut env = BTreeMap::new();
+        ensure_home_env(&mut env, true, None);
+        assert!(!env.contains_key("HOME"));
+        let mut env = BTreeMap::new();
+        ensure_home_env(&mut env, true, Some(String::new()));
+        assert!(!env.contains_key("HOME"));
+
+        // An empty config HOME counts as absent and is repaired.
+        let mut env = BTreeMap::from([("HOME".to_owned(), String::new())]);
+        ensure_home_env(&mut env, true, Some("/from/server".to_owned()));
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/from/server"));
+    }
+
+    #[test]
     fn resolve_injectable_token_requires_persist_and_verify() {
         // Store failure inducing is not feasible against the in-memory
         // store, so the env decision is unit-tested as a pure helper:
@@ -1073,5 +1145,252 @@ mod tests {
             .await
             .unwrap();
         assert!(outcome.is_none());
+    }
+
+    /// Serializes the fake-grok tests that mutate the process `HOME`
+    /// (the call site reads the real server env var).
+    #[cfg(unix)]
+    static HOME_ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+    #[cfg(unix)]
+    struct HomeEnvGuard {
+        previous: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl HomeEnvGuard {
+        fn set(home: Option<&str>) -> Self {
+            let lock = HOME_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = std::env::var("HOME").ok();
+            // SAFETY: HOME_ENV_LOCK serializes every test in this
+            // module that sets or restores HOME, and the previous
+            // value is restored on drop.
+            unsafe {
+                match home {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HomeEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialization as `set`; restores the
+            // value observed on entry while still holding the lock.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn grok_test_base(label: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "paperclip-hb-{label}-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[cfg(unix)]
+    fn grok_home_with_auth(base: &Path, name: &str) -> PathBuf {
+        let home = base.join(name);
+        let grok_dir = home.join(".grok");
+        std::fs::create_dir_all(&grok_dir).unwrap();
+        std::fs::write(grok_dir.join("auth.json"), "{}\n").unwrap();
+        home
+    }
+
+    /// Fake grok executable (never the real binary): records the
+    /// child `HOME` and whether `$HOME/.grok/auth.json` exists to
+    /// the capture file, emits one grok-shaped result line, exits 0.
+    #[cfg(unix)]
+    fn write_fake_grok(dir: &Path, capture: &Path) -> PathBuf {
+        use std::io::Write;
+        let script_path = dir.join("fake-grok");
+        let script = concat!(
+            "#!/bin/sh\n",
+            "printf 'HOME=%s\\n' \"${HOME:-UNSET}\" > \"__CAPTURE__\"\n",
+            "if [ -n \"$HOME\" ] && [ -f \"$HOME/.grok/auth.json\" ]; then\n",
+            "printf 'AUTH_OK\\n' >> \"__CAPTURE__\"\n",
+            "else\n",
+            "printf 'AUTH_MISSING\\n' >> \"__CAPTURE__\"\n",
+            "fi\n",
+            "printf '%s\\n' '{\"type\":\"result\",\"sessionId\":\"fake-grok-session\"}'\n",
+            "exit 0\n",
+        )
+        .replace("__CAPTURE__", &capture.display().to_string());
+        {
+            let mut file = std::fs::File::create(&script_path).unwrap();
+            file.write_all(script.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        std::fs::set_permissions(
+            &script_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        script_path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_heartbeat_run_sees_server_home_and_auth_file() {
+        let base = grok_test_base("grok-home");
+        let home = grok_home_with_auth(&base, "home");
+        let capture = base.join("capture.txt");
+        let fake = write_fake_grok(&base, &capture);
+        let _guard = HomeEnvGuard::set(Some(home.to_str().unwrap()));
+
+        // No env.HOME in config: the server HOME must reach grok.
+        let config = json!({
+            "command": fake.to_string_lossy(),
+            "cwd": base.to_string_lossy(),
+        });
+        let (store, company_id, agent_id) = seeded_typed("grok_local", config).await;
+        wake(
+            &store,
+            company_id,
+            agent_id,
+            None,
+            "test",
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let outcome = run_once(&store, &Registry::new(), agent_id, None)
+            .await
+            .unwrap()
+            .expect("one queued run");
+        assert_eq!(
+            outcome.run.status,
+            HeartbeatRunStatus::Succeeded,
+            "{outcome:?}"
+        );
+
+        let captured = std::fs::read_to_string(&capture).unwrap();
+        assert!(
+            captured.contains(&format!("HOME={}\n", home.display())),
+            "child saw no server HOME: {captured:?}"
+        );
+        assert!(
+            captured.contains("AUTH_OK"),
+            "auth file not visible under server HOME: {captured:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_heartbeat_run_config_home_wins_over_server_home() {
+        let base = grok_test_base("grok-home-config");
+        let server_home = grok_home_with_auth(&base, "server-home");
+        let config_home = grok_home_with_auth(&base, "config-home");
+        let capture = base.join("capture.txt");
+        let fake = write_fake_grok(&base, &capture);
+        let _guard = HomeEnvGuard::set(Some(server_home.to_str().unwrap()));
+
+        let config = json!({
+            "command": fake.to_string_lossy(),
+            "cwd": base.to_string_lossy(),
+            "env": { "HOME": config_home.to_string_lossy() },
+        });
+        let (store, company_id, agent_id) = seeded_typed("grok_local", config).await;
+        wake(
+            &store,
+            company_id,
+            agent_id,
+            None,
+            "test",
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let outcome = run_once(&store, &Registry::new(), agent_id, None)
+            .await
+            .unwrap()
+            .expect("one queued run");
+        assert_eq!(
+            outcome.run.status,
+            HeartbeatRunStatus::Succeeded,
+            "{outcome:?}"
+        );
+
+        let captured = std::fs::read_to_string(&capture).unwrap();
+        assert!(
+            captured.contains(&format!("HOME={}\n", config_home.display())),
+            "config HOME must win over server HOME: {captured:?}"
+        );
+        assert!(captured.contains("AUTH_OK"), "auth check: {captured:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_heartbeat_run_without_server_home_invents_no_home() {
+        let base = grok_test_base("grok-home-absent");
+        let capture = base.join("capture.txt");
+        let fake = write_fake_grok(&base, &capture);
+        let _guard = HomeEnvGuard::set(None);
+
+        let config = json!({
+            "command": fake.to_string_lossy(),
+            "cwd": base.to_string_lossy(),
+        });
+        let (store, company_id, agent_id) = seeded_typed("grok_local", config).await;
+        wake(
+            &store,
+            company_id,
+            agent_id,
+            None,
+            "test",
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let outcome = run_once(&store, &Registry::new(), agent_id, None)
+            .await
+            .unwrap()
+            .expect("one queued run");
+        assert_eq!(
+            outcome.run.status,
+            HeartbeatRunStatus::Succeeded,
+            "{outcome:?}"
+        );
+
+        // Fail-closed: no HOME is invented when the server has none.
+        let captured = std::fs::read_to_string(&capture).unwrap();
+        assert!(
+            captured.contains("HOME=UNSET"),
+            "no HOME must be invented: {captured:?}"
+        );
+        assert!(
+            captured.contains("AUTH_MISSING"),
+            "auth must stay missing: {captured:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

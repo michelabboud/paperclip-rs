@@ -11,11 +11,17 @@
 //! the `events.emit`/`events.subscribe` capabilities; Phase 6
 //! contract section 6.1 — only plugin-emitted events flow: no
 //! core-domain publication, lifecycle inbox, or persistence).
-//! `http.fetch` stays method-not-implemented behind its
-//! `http.outbound` gate (section 6.2, owner decision pending).
-//! Every other worker-to-host method is method-not-implemented.
-//! The plugin id is bound from the worker session, never from
-//! params.
+//! `http.fetch` dispatches through a strict-seam fetcher
+//! (Phase 8 contract section 6.1): capability `http.outbound`
+//! first, then a missing seam stays method-not-implemented
+//! (`-32004`), never a fabricated success. Worker-initiated
+//! calls are company-bound by spawn incarnation (section 6.2):
+//! a bound incarnation's context company is the spawn binding,
+//! so the `state.*`/`events.*`/`config.get`/`entities.*`
+//! scope checks are live, not self-asserted. Every other
+//! worker-to-host method outside the lifecycle read/ack pair
+//! is method-not-implemented. The plugin id is bound from the
+//! worker session, never from params.
 //!
 //! Phase 7 S4 (contract section 7): `config.get` resolves
 //! per-company config from the call context only — never from
@@ -31,7 +37,9 @@
 //! JSON-RPC 2.0 form (upstream `protocol.ts`).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,15 +73,13 @@ pub const HTTP_OUTBOUND_CAPABILITY: &str = "http.outbound";
 /// contract section 7.1). `plugin_id` is bound from the worker
 /// session by the caller, never taken from params.
 /// `company_id` is host-sourced only: worker-initiated calls
-/// (the `plugin_worker` reader demux, the one production
-/// dispatch path) carry `None` — a long-running singleton
-/// worker has no trustworthy company — while host-API callers
-/// may supply the server actor's company scope. Context
-/// threading therefore binds only host-API calls; it does not
-/// claim worker-initiated calls are company-bound (that needs
-/// spawn-per-company workers, out of scope). `delivery` is the
-/// calling incarnation's stdin-writer sender for
-/// `events.subscribe`.
+/// carry their spawn incarnation's bound company (Phase 8
+/// section 6.2 — `Some` for a company-bound incarnation,
+/// `None` for the instance incarnation) from the
+/// `plugin_worker` reader demux, the one production dispatch
+/// path, while host-API callers may supply the server actor's
+/// company scope. `delivery` is the calling incarnation's
+/// stdin-writer sender for `events.subscribe`.
 #[derive(Debug, Clone)]
 pub struct WorkerHostCallContext {
     pub plugin_id: String,
@@ -89,6 +95,135 @@ impl WorkerHostCallContext {
             delivery: None,
         }
     }
+}
+
+/// One outbound fetch requested by a worker via `http.fetch`
+/// (Phase 8 contract section 6.1): `params {url, init?}` with
+/// `init {method?, headers?, body?}`.
+#[derive(Debug, Clone)]
+pub struct HttpFetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+/// Result of one seam fetch, shaped `{status, statusText,
+/// headers, body}` on the wire.
+#[derive(Debug, Clone)]
+pub struct HttpFetchResult {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// The `http.fetch` seam (Phase 8 section 6.1). `None` on the
+/// host means the method stays loud `-32004` behind its
+/// capability gate; production wiring injects
+/// [`StrictHttpFetcher`]. Boxed futures keep the trait
+/// object-safe without a new dependency.
+pub trait HttpFetcher: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        req: HttpFetchRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpFetchResult, String>> + Send + 'a>>;
+}
+
+/// Production fetcher: owner-strictest SSRF posture (Phase 8
+/// section 6.1). http/https only; any non-public resolved
+/// address refused (adapters `guard_url` semantics with
+/// `allow_private=false` — stricter than upstream filter-to-
+/// safe, divergence recorded here); first vetted address
+/// pinned via reqwest `resolve` (no DNS TOCTOU); redirects
+/// never followed and proxy env ignored; 30s total timeout;
+/// 1 MiB streamed body cap (exceeding is a loud error, never
+/// truncation); cloud-metadata addresses refused
+/// unconditionally by the guard; URL userinfo rejected
+/// outright (stricter than upstream, recorded divergence);
+/// `allow_private` is hard-false with no plugin opt-in.
+/// Explicit non-claim: worker egress otherwise is
+/// unsandboxed — this gate is not network isolation.
+#[derive(Debug, Default)]
+pub struct StrictHttpFetcher;
+
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const FETCH_BODY_CAP: usize = 1024 * 1024;
+
+impl HttpFetcher for StrictHttpFetcher {
+    fn fetch<'a>(
+        &'a self,
+        req: HttpFetchRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpFetchResult, String>> + Send + 'a>> {
+        Box::pin(async move { strict_fetch(req).await })
+    }
+}
+
+async fn strict_fetch(req: HttpFetchRequest) -> Result<HttpFetchResult, String> {
+    let url = reqwest::Url::parse(&req.url).map_err(|e| format!("invalid url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "unsupported url scheme {:?}; expected http or https",
+            url.scheme()
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("http.fetch rejects URLs with userinfo".to_owned());
+    }
+    let pinned = paperclip_adapters::guard_url(&url, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut client_builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(FETCH_TIMEOUT);
+    if let Some((host, vetted_addr)) = pinned {
+        client_builder = client_builder.resolve(&host, vetted_addr);
+    }
+    let client = client_builder
+        .build()
+        .map_err(|e| format!("failed to build http client: {e}"))?;
+    let method = reqwest::Method::from_bytes(req.method.as_bytes())
+        .map_err(|e| format!("invalid method {:?}: {e}", req.method))?;
+    let mut request = client.request(method, url);
+    for (name, value) in &req.headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    if let Some(body) = &req.body {
+        request = request.body(body.clone());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("http.fetch request failed: {e}"))?;
+    let status = response.status();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect();
+    let mut body_bytes: Vec<u8> = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(|e| format!("reading response body failed: {e}"))?;
+        if body_bytes.len() + chunk.len() > FETCH_BODY_CAP {
+            return Err(format!(
+                "http.fetch response body exceeds the {FETCH_BODY_CAP}-byte cap"
+            ));
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
+    Ok(HttpFetchResult {
+        status: status.as_u16(),
+        status_text: status.canonical_reason().unwrap_or_default().to_owned(),
+        headers,
+        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+    })
 }
 
 /// Bounds for the events bus (Phase 6 contract section 6.1).
@@ -158,6 +293,7 @@ pub struct PluginHost {
     config: Value,
     manifests: Mutex<HashMap<String, PluginManifest>>,
     store: Option<paperclip_db::Store>,
+    fetcher: Option<Arc<dyn HttpFetcher>>,
     subscriptions: Mutex<HashMap<String, Vec<Subscription>>>,
 }
 
@@ -167,10 +303,23 @@ impl PluginHost {
     }
 
     pub fn with_store(config: Value, store: Option<paperclip_db::Store>) -> Self {
+        Self::with_fetcher(config, store, None)
+    }
+
+    /// Host with an explicit `http.fetch` seam (Phase 8 section
+    /// 6.1). `None` keeps `http.fetch` loud `-32004` behind the
+    /// capability gate; production wiring passes
+    /// [`StrictHttpFetcher`].
+    pub fn with_fetcher(
+        config: Value,
+        store: Option<paperclip_db::Store>,
+        fetcher: Option<Arc<dyn HttpFetcher>>,
+    ) -> Self {
         Self {
             config,
             manifests: Mutex::new(HashMap::new()),
             store,
+            fetcher,
             subscriptions: Mutex::new(HashMap::new()),
         }
     }
@@ -179,6 +328,25 @@ impl PluginHost {
     /// and returned by `config.get`.
     pub fn config_value(&self) -> Value {
         self.config.clone()
+    }
+
+    /// Config for one spawn incarnation's `initialize` (Phase 8
+    /// section 6.2): the `None` (instance) incarnation keeps the
+    /// seeded global config; a company-bound incarnation gets
+    /// its per-company row, or the `{}` bootstrap when no row
+    /// exists (never another company's row, never the seeded
+    /// global).
+    pub async fn config_value_for(&self, plugin_id: &str, company_id: Option<uuid::Uuid>) -> Value {
+        let Some(company_id) = company_id else {
+            return self.config.clone();
+        };
+        let Some(store) = self.store.as_ref() else {
+            return json!({});
+        };
+        match store.get_plugin_config(plugin_id, company_id).await {
+            Ok(Some(value)) => value,
+            _ => json!({}),
+        }
     }
 
     /// Record a discovered manifest so capability checks for its
@@ -266,14 +434,22 @@ impl PluginHost {
                 ok_envelope(Value::Null)
             }
             "state.get" | "state.set" | "state.delete" => {
-                self.handle_state(plugin_id, method, &params).await
+                self.handle_state(plugin_id, company_id, method, &params)
+                    .await
             }
             "entities.upsert" | "entities.list" => {
                 self.handle_entities(plugin_id, company_id, method, &params)
                     .await
             }
             "events.emit" => self.handle_events_emit(plugin_id, company_id, &params),
-            "events.subscribe" => self.handle_events_subscribe(plugin_id, &params, delivery),
+            "events.subscribe" => {
+                self.handle_events_subscribe(plugin_id, company_id, &params, delivery)
+            }
+            "http.fetch" => self.handle_http_fetch(plugin_id, &params).await,
+            "events.listLifecycle" | "events.acknowledgeLifecycle" => {
+                self.handle_lifecycle(plugin_id, company_id, method, &params)
+                    .await
+            }
             other => err_envelope(
                 METHOD_NOT_IMPLEMENTED,
                 format!("worker-to-host method {other} is not implemented in this slice"),
@@ -281,14 +457,16 @@ impl PluginHost {
         }
     }
 
-    /// `config.get` (ungated, Phase 7 S4): keys off the call
-    /// context ONLY, never params. Context company `Some` reads
-    /// that company's row, falling back to the global seeded
-    /// config when no row exists; a params `companyId` that
-    /// disagrees with the context is `UNKNOWN_ERROR`. Context
-    /// `None` (every worker-initiated call) reads the global
-    /// seeded config exactly as before — a params `companyId`
-    /// never falls through to a per-company row.
+    /// `config.get` (ungated, Phase 7 S4 / Phase 8 section 6.2):
+    /// keys off the call context ONLY, never params. Context
+    /// company `Some` (a company-bound incarnation) reads that
+    /// company's row, with the `{}` bootstrap when no row
+    /// exists — the global seeded fallback applies only to the
+    /// `None` incarnation; a params `companyId` that disagrees
+    /// with the context is `UNKNOWN_ERROR`. Context `None`
+    /// reads the global seeded config exactly as before — a
+    /// params `companyId` never falls through to a per-company
+    /// row.
     async fn handle_config_get(
         &self,
         plugin_id: &str,
@@ -305,11 +483,154 @@ impl PluginHost {
             );
         }
         let Some(store) = self.store.as_ref() else {
-            return ok_envelope(self.config.clone());
+            return ok_envelope(json!({}));
         };
         match store.get_plugin_config(plugin_id, company_id).await {
             Ok(Some(value)) => ok_envelope(value),
-            Ok(None) => ok_envelope(self.config.clone()),
+            Ok(None) => ok_envelope(json!({})),
+            Err(err) => err_envelope(UNKNOWN_ERROR, err.to_string()),
+        }
+    }
+
+    /// `http.fetch` (Phase 8 section 6.1): capability gate
+    /// FIRST (`http.outbound`), then the seam. No fetcher
+    /// injected means loud `METHOD_NOT_IMPLEMENTED` — never a
+    /// fabricated response. Wire shape: params `{url, init?}`,
+    /// result `{status, statusText, headers, body}`.
+    async fn handle_http_fetch(&self, plugin_id: &str, params: &Value) -> Value {
+        if !self.capability_allowed(plugin_id, HTTP_OUTBOUND_CAPABILITY) {
+            return err_envelope(
+                CAPABILITY_DENIED,
+                format!("http.fetch requires capability {HTTP_OUTBOUND_CAPABILITY}"),
+            );
+        }
+        let Some(fetcher) = self.fetcher.as_ref() else {
+            return err_envelope(
+                METHOD_NOT_IMPLEMENTED,
+                "http.fetch is not implemented in this slice (no http fetcher configured)",
+            );
+        };
+        let url = match params.get("url").and_then(Value::as_str) {
+            Some(text) if !text.is_empty() => text.to_owned(),
+            _ => {
+                return err_envelope(UNKNOWN_ERROR, "http.fetch requires a non-empty url string");
+            }
+        };
+        let init = params.get("init").filter(|v| !v.is_null());
+        let method = match init.and_then(|v| v.get("method")) {
+            None | Some(Value::Null) => "GET".to_owned(),
+            Some(Value::String(text)) if !text.is_empty() => text.to_owned(),
+            Some(_) => {
+                return err_envelope(
+                    UNKNOWN_ERROR,
+                    "http.fetch init.method must be a non-empty string",
+                );
+            }
+        };
+        let headers = match init.and_then(|v| v.get("headers")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Object(map)) => map
+                .iter()
+                .map(|(name, value)| {
+                    let text = value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string());
+                    (name.clone(), text)
+                })
+                .collect(),
+            Some(_) => {
+                return err_envelope(UNKNOWN_ERROR, "http.fetch init.headers must be an object");
+            }
+        };
+        let body = match init.and_then(|v| v.get("body")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(other) => Some(other.to_string()),
+        };
+        match fetcher
+            .fetch(HttpFetchRequest {
+                url,
+                method,
+                headers,
+                body,
+            })
+            .await
+        {
+            Ok(result) => ok_envelope(json!({
+                "status": result.status,
+                "statusText": result.status_text,
+                "headers": result.headers
+                    .iter()
+                    .map(|(name, value)| json!({ "name": name, "value": value }))
+                    .collect::<Vec<Value>>(),
+                "body": result.body,
+            })),
+            Err(message) => err_envelope(UNKNOWN_ERROR, message),
+        }
+    }
+
+    /// `events.listLifecycle` / `events.acknowledgeLifecycle`
+    /// (Phase 8 section 6.5): capability `events.subscribe`
+    /// first, then the bound-company context — the `None`
+    /// incarnation has no lifecycle scope and is refused. The
+    /// inbox producer (core-domain publication) is deferred,
+    /// so an empty inbox honestly returns `[]`; acknowledging
+    /// an unknown id is a loud `UNKNOWN_ERROR`, never a fake
+    /// ack.
+    async fn handle_lifecycle(
+        &self,
+        plugin_id: &str,
+        ctx_company_id: Option<uuid::Uuid>,
+        method: &str,
+        params: &Value,
+    ) -> Value {
+        if !self.capability_allowed(plugin_id, EVENTS_SUBSCRIBE_CAPABILITY) {
+            return err_envelope(
+                CAPABILITY_DENIED,
+                format!("{method} requires capability {EVENTS_SUBSCRIBE_CAPABILITY}"),
+            );
+        }
+        let Some(company_id) = ctx_company_id else {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                format!("{method} requires a company-bound incarnation"),
+            );
+        };
+        let Some(store) = self.store.as_ref() else {
+            return err_envelope(
+                METHOD_NOT_IMPLEMENTED,
+                format!("{method} is not implemented in this slice (no plugin store configured)"),
+            );
+        };
+        if method == "events.listLifecycle" {
+            return match store.list_plugin_lifecycle(plugin_id, company_id).await {
+                Ok(rows) => ok_envelope(Value::Array(rows)),
+                Err(err) => err_envelope(UNKNOWN_ERROR, err.to_string()),
+            };
+        }
+        let inbox_id = match params
+            .get("inboxId")
+            .and_then(Value::as_str)
+            .and_then(|text| text.parse::<uuid::Uuid>().ok())
+        {
+            Some(id) => id,
+            None => {
+                return err_envelope(
+                    UNKNOWN_ERROR,
+                    "events.acknowledgeLifecycle requires a valid inboxId",
+                );
+            }
+        };
+        match store
+            .acknowledge_plugin_lifecycle(plugin_id, company_id, inbox_id)
+            .await
+        {
+            Ok(true) => ok_envelope(json!({ "acknowledged": true })),
+            Ok(false) => err_envelope(
+                UNKNOWN_ERROR,
+                format!("unknown lifecycle inbox id {inbox_id} for this plugin and company"),
+            ),
             Err(err) => err_envelope(UNKNOWN_ERROR, err.to_string()),
         }
     }
@@ -355,7 +676,13 @@ impl PluginHost {
             .contains_key(plugin_id)
     }
 
-    async fn handle_state(&self, plugin_id: &str, method: &str, params: &Value) -> Value {
+    async fn handle_state(
+        &self,
+        plugin_id: &str,
+        ctx_company_id: Option<uuid::Uuid>,
+        method: &str,
+        params: &Value,
+    ) -> Value {
         let capability = required_capability(method).unwrap_or_default();
         let allowed = self
             .manifests
@@ -386,6 +713,22 @@ impl PluginHost {
             Ok(value) => value,
             Err(message) => return err_envelope(UNKNOWN_ERROR, message),
         };
+        // Spawn-per-company binding (Phase 8 section 6.2): a
+        // bound incarnation may only touch its own company
+        // scope. The `None` incarnation keeps the prior
+        // self-asserted scope behavior.
+        if let Some(bound) = ctx_company_id {
+            let bound_text = bound.to_string();
+            if scope_kind != "company" || scope_id.as_deref() != Some(bound_text.as_str()) {
+                return err_envelope(
+                    UNKNOWN_ERROR,
+                    format!(
+                        "{method} from a company-bound incarnation requires \
+                         scopeKind=company with its own scopeId"
+                    ),
+                );
+            }
+        }
         let namespace = match namespace_param(params) {
             Ok(value) => value,
             Err(message) => return err_envelope(UNKNOWN_ERROR, message),
@@ -520,7 +863,10 @@ impl PluginHost {
             };
             // Ungated method: with a context company, a params
             // companyId that disagrees is refused (Phase 7 S4
-            // handler rule). Absent params stay self-asserted.
+            // handler rule). Absent params on a company-bound
+            // incarnation are stamped with the bound company
+            // (Phase 8 section 6.2), never left company-less
+            // for the instance incarnation to read.
             if let Some(expected) = ctx_company_id
                 && company_id.is_some_and(|actual| actual != expected)
             {
@@ -529,6 +875,7 @@ impl PluginHost {
                     "params companyId does not match the call context company",
                 );
             }
+            let company_id = company_id.or(ctx_company_id);
             return match store
                 .upsert_plugin_entity(
                     plugin_id,
@@ -581,9 +928,15 @@ impl PluginHost {
             .and_then(Value::as_i64)
             .unwrap_or(0)
             .max(0);
+        // Company enforcement (Phase 8 section 6.4): the
+        // context company is the filter — a bound incarnation
+        // passes `Some(bound)` and reads only its own company's
+        // rows; the `None` incarnation passes `None` and reads
+        // instance rows only, never another company's rows.
         match store
             .list_plugin_entities(
                 plugin_id,
+                ctx_company_id,
                 scope_kind.as_deref(),
                 scope_id.as_deref(),
                 entity_type.as_deref(),
@@ -638,6 +991,7 @@ impl PluginHost {
     fn handle_events_subscribe(
         &self,
         plugin_id: &str,
+        ctx_company_id: Option<uuid::Uuid>,
         params: &Value,
         delivery: Option<tokio::sync::mpsc::Sender<String>>,
     ) -> Value {
@@ -660,10 +1014,37 @@ impl PluginHost {
                 );
             }
         };
-        let filter = match event_filter_param(params) {
+        let mut filter = match event_filter_param(params) {
             Ok(value) => value,
             Err(message) => return err_envelope(UNKNOWN_ERROR, message),
         };
+        // Spawn-per-company binding (Phase 8 section 6.2): a
+        // bound incarnation's delivery filter must name its own
+        // company — a disagreeing filter is denied and an
+        // absent one is filled with the bound company, so a
+        // wildcard (all-companies) subscription is never
+        // granted to a bound incarnation.
+        if let Some(bound) = ctx_company_id {
+            let bound_text = bound.to_string();
+            match &filter {
+                Some(existing)
+                    if existing.company_id.is_some()
+                        && existing.company_id.as_deref() != Some(bound_text.as_str()) =>
+                {
+                    return err_envelope(
+                        UNKNOWN_ERROR,
+                        "events.subscribe filter companyId does not match \
+                         the incarnation company",
+                    );
+                }
+                _ => {
+                    let filled = filter.get_or_insert_with(EventFilter::default);
+                    if filled.company_id.is_none() {
+                        filled.company_id = Some(bound_text);
+                    }
+                }
+            }
+        }
         let mut subscriptions = self
             .subscriptions
             .lock()
@@ -724,6 +1105,12 @@ impl PluginHost {
                 );
             }
         };
+        // Fill-if-absent / deny-if-disagrees (Phase 8 section
+        // 6.2): the mismatch check above already denied a
+        // disagreeing params companyId for a bound incarnation;
+        // an absent one is stamped with the bound company. The
+        // `None` incarnation keeps requiring an explicit valid
+        // params companyId.
         let company_id = match params.get("companyId").and_then(Value::as_str) {
             Some(text) => match text.parse::<uuid::Uuid>() {
                 Ok(id) => id.to_string(),
@@ -734,12 +1121,15 @@ impl PluginHost {
                     );
                 }
             },
-            None => {
-                return err_envelope(
-                    UNKNOWN_ERROR,
-                    "events.emit requires companyId to be a valid id",
-                );
-            }
+            None => match ctx_company_id {
+                Some(bound) => bound.to_string(),
+                None => {
+                    return err_envelope(
+                        UNKNOWN_ERROR,
+                        "events.emit requires companyId to be a valid id",
+                    );
+                }
+            },
         };
         let payload = params.get("payload").cloned().unwrap_or(Value::Null);
         let serialized = match serde_json::to_string(&payload) {
@@ -981,7 +1371,9 @@ fn required_capability(method: &str) -> Option<&'static str> {
         "state.get" => Some(STATE_READ_CAPABILITY),
         "state.set" | "state.delete" => Some(STATE_WRITE_CAPABILITY),
         "events.emit" => Some(EVENTS_EMIT_CAPABILITY),
-        "events.subscribe" => Some(EVENTS_SUBSCRIBE_CAPABILITY),
+        "events.subscribe" | "events.listLifecycle" | "events.acknowledgeLifecycle" => {
+            Some(EVENTS_SUBSCRIBE_CAPABILITY)
+        }
         "http.fetch" => Some(HTTP_OUTBOUND_CAPABILITY),
         _ => Some(""),
     }
@@ -1258,6 +1650,15 @@ mod tests {
         ));
         assert!(!host.allows(&manifest(&[EVENTS_EMIT_CAPABILITY]), "http.fetch"));
         assert!(host.allows(&manifest(&[HTTP_OUTBOUND_CAPABILITY]), "http.fetch"));
+        assert!(!host.allows(&manifest(&[]), "events.listLifecycle"));
+        assert!(host.allows(
+            &manifest(&[EVENTS_SUBSCRIBE_CAPABILITY]),
+            "events.listLifecycle"
+        ));
+        assert!(host.allows(
+            &manifest(&[EVENTS_SUBSCRIBE_CAPABILITY]),
+            "events.acknowledgeLifecycle"
+        ));
     }
 
     const TEST_COMPANY: &str = "11111111-1111-4111-8111-111111111111";
@@ -1576,13 +1977,12 @@ mod tests {
                 "http.outbound",
             ],
         ));
-        for method in [
-            "http.fetch",
-            "db.query",
-            "secrets.resolve",
-            "events.listLifecycle",
-            "events.acknowledgeLifecycle",
-        ] {
+        // `http.fetch` stays `-32004` here only because this
+        // host has no fetcher seam injected (Phase 8 section
+        // 6.1; seam tests below cover the injected case). The
+        // lifecycle pair left this set when section 6.5 landed
+        // its bounded read/ack slice.
+        for method in ["http.fetch", "db.query", "secrets.resolve"] {
             let reply = host.handle_request("acme.test", method, json!({})).await;
             assert_eq!(
                 error_code(&reply),
@@ -1703,7 +2103,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_fetch_stays_method_not_implemented_with_capability() {
+    async fn http_fetch_without_seam_is_method_not_implemented_with_capability() {
         let host = PluginHost::new(json!({}));
         host.register(event_manifest("acme.test", &[HTTP_OUTBOUND_CAPABILITY]));
         let company = uuid::Uuid::parse_str(TEST_COMPANY).expect("company id");
@@ -1715,5 +2115,419 @@ mod tests {
             )
             .await;
         assert_eq!(error_code(&reply), METHOD_NOT_IMPLEMENTED, "{reply}");
+    }
+
+    #[tokio::test]
+    async fn http_fetch_capability_gate_runs_before_seam_check() {
+        let host = PluginHost::new(json!({}));
+        host.register(event_manifest("acme.test", &[]));
+        let reply = host
+            .handle_request(
+                "acme.test",
+                "http.fetch",
+                json!({ "url": "http://127.0.0.1/never-called" }),
+            )
+            .await;
+        assert_eq!(error_code(&reply), CAPABILITY_DENIED, "{reply}");
+    }
+
+    /// Test-only fetcher double: real loopback HTTP, no SSRF
+    /// guard (tests bind `127.0.0.1:0` only).
+    struct LoopbackStubFetcher;
+
+    impl HttpFetcher for LoopbackStubFetcher {
+        fn fetch<'a>(
+            &'a self,
+            req: HttpFetchRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<HttpFetchResult, String>> + Send + 'a>> {
+            Box::pin(async move {
+                let client = reqwest::Client::new();
+                let method = reqwest::Method::from_bytes(req.method.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                let mut request = client.request(method, &req.url);
+                for (name, value) in &req.headers {
+                    request = request.header(name.as_str(), value.as_str());
+                }
+                if let Some(body) = &req.body {
+                    request = request.body(body.clone());
+                }
+                let response = request.send().await.map_err(|e| e.to_string())?;
+                let status = response.status();
+                let headers = response
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_owned(),
+                            value.to_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect();
+                let body = response.text().await.map_err(|e| e.to_string())?;
+                Ok(HttpFetchResult {
+                    status: status.as_u16(),
+                    status_text: status.canonical_reason().unwrap_or_default().to_owned(),
+                    headers,
+                    body,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn http_fetch_with_loopback_stub_fetcher_returns_wire_shape() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback stub");
+        let port = listener.local_addr().expect("stub addr").port();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nx-stub: yes\r\n\
+                          content-length: 5\r\nconnection: close\r\n\r\nhello",
+                    )
+                    .await;
+            }
+        });
+        let host = PluginHost::with_fetcher(json!({}), None, Some(Arc::new(LoopbackStubFetcher)));
+        host.register(event_manifest("acme.test", &[HTTP_OUTBOUND_CAPABILITY]));
+        let reply = host
+            .handle_request(
+                "acme.test",
+                "http.fetch",
+                json!({
+                    "url": format!("http://127.0.0.1:{port}/stub"),
+                    "init": { "method": "POST", "headers": { "x-t": "1" }, "body": "hi" }
+                }),
+            )
+            .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["status"], 200);
+        assert_eq!(reply["result"]["statusText"], "OK");
+        assert_eq!(reply["result"]["body"], "hello");
+        let headers = reply["result"]["headers"]
+            .as_array()
+            .expect("headers array");
+        assert!(
+            headers
+                .iter()
+                .any(|h| h["name"] == "x-stub" && h["value"] == "yes"),
+            "headers: {headers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn production_fetcher_refuses_loopback_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let err = StrictHttpFetcher
+            .fetch(HttpFetchRequest {
+                url: format!("http://127.0.0.1:{port}/"),
+                method: "GET".to_owned(),
+                headers: Vec::new(),
+                body: None,
+            })
+            .await
+            .expect_err("production fetcher must refuse loopback");
+        assert!(err.contains("ssrf blocked"), "err: {err}");
+    }
+
+    #[tokio::test]
+    async fn production_guard_vets_ip_literals() {
+        let blocked_mapped = reqwest::Url::parse("https://[::ffff:127.0.0.1]/").unwrap();
+        assert!(
+            paperclip_adapters::guard_url(&blocked_mapped, false)
+                .await
+                .is_err()
+        );
+        let public_mapped = reqwest::Url::parse("https://[::ffff:8.8.8.8]/").unwrap();
+        assert!(
+            paperclip_adapters::guard_url(&public_mapped, false)
+                .await
+                .is_ok()
+        );
+        let metadata = reqwest::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(
+            paperclip_adapters::guard_url(&metadata, false)
+                .await
+                .is_err()
+        );
+        assert!(paperclip_adapters::ip_is_blocked(
+            "::ffff:127.0.0.1".parse().unwrap()
+        ));
+        assert!(!paperclip_adapters::ip_is_blocked(
+            "::ffff:8.8.8.8".parse().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn production_fetcher_rejects_userinfo_and_non_http_schemes() {
+        let make = |url: &str| HttpFetchRequest {
+            url: url.to_owned(),
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+        };
+        let scheme_err = StrictHttpFetcher
+            .fetch(make("ftp://8.8.8.8/file"))
+            .await
+            .expect_err("non-http scheme refused");
+        assert!(scheme_err.contains("scheme"), "{scheme_err}");
+        let userinfo_err = StrictHttpFetcher
+            .fetch(make("http://user:pass@8.8.8.8/"))
+            .await
+            .expect_err("userinfo refused");
+        assert!(userinfo_err.contains("userinfo"), "{userinfo_err}");
+    }
+
+    #[tokio::test]
+    async fn bound_incarnation_state_scope_is_enforced() {
+        let (host, store) = host_with_store(&[STATE_READ_CAPABILITY, STATE_WRITE_CAPABILITY]).await;
+        let a = store.create_company("StateA", "STA").await.expect("a").id;
+        let b = store.create_company("StateB", "STB").await.expect("b").id;
+        let ctx_a = || WorkerHostCallContext::new("acme.test", Some(a));
+        let set_own = host
+            .handle_request_with_ctx(
+                ctx_a(),
+                "state.set",
+                json!({ "scopeKind": "company", "scopeId": a.to_string(), "stateKey": "k", "value": 1 }),
+            )
+            .await;
+        assert_eq!(set_own["ok"], true, "{set_own}");
+        let set_other = host
+            .handle_request_with_ctx(
+                ctx_a(),
+                "state.set",
+                json!({ "scopeKind": "company", "scopeId": b.to_string(), "stateKey": "k", "value": 2 }),
+            )
+            .await;
+        assert_eq!(error_code(&set_other), UNKNOWN_ERROR, "{set_other}");
+        let set_instance = host
+            .handle_request_with_ctx(
+                ctx_a(),
+                "state.set",
+                json!({ "scopeKind": "instance", "stateKey": "k", "value": 3 }),
+            )
+            .await;
+        assert_eq!(error_code(&set_instance), UNKNOWN_ERROR, "{set_instance}");
+        let get_other = host
+            .handle_request_with_ctx(
+                ctx_a(),
+                "state.get",
+                json!({ "scopeKind": "company", "scopeId": b.to_string(), "stateKey": "k" }),
+            )
+            .await;
+        assert_eq!(error_code(&get_other), UNKNOWN_ERROR, "{get_other}");
+        let get_own = host
+            .handle_request_with_ctx(
+                ctx_a(),
+                "state.get",
+                json!({ "scopeKind": "company", "scopeId": a.to_string(), "stateKey": "k" }),
+            )
+            .await;
+        assert_eq!(get_own["result"], json!(1), "{get_own}");
+    }
+
+    #[tokio::test]
+    async fn bound_incarnation_events_fill_and_deny() {
+        let (host, store) =
+            host_with_store(&[EVENTS_EMIT_CAPABILITY, EVENTS_SUBSCRIBE_CAPABILITY]).await;
+        let a = store.create_company("EvA", "EVA").await.expect("a").id;
+        let b = store.create_company("EvB", "EVB").await.expect("b").id;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
+        let mut sub_ctx = WorkerHostCallContext::new("acme.test", Some(a));
+        sub_ctx.delivery = Some(tx);
+        let sub = host
+            .handle_request_with_ctx(
+                sub_ctx,
+                "events.subscribe",
+                json!({ "eventPattern": "plugin.acme.test.*" }),
+            )
+            .await;
+        assert_eq!(sub["ok"], true, "{sub}");
+        let (tx_bad, _rx_bad) = tokio::sync::mpsc::channel::<String>(8);
+        let mut bad_ctx = WorkerHostCallContext::new("acme.test", Some(a));
+        bad_ctx.delivery = Some(tx_bad);
+        let bad_sub = host
+            .handle_request_with_ctx(
+                bad_ctx,
+                "events.subscribe",
+                json!({ "eventPattern": "plugin.acme.test.*", "filter": { "companyId": b.to_string() } }),
+            )
+            .await;
+        assert_eq!(error_code(&bad_sub), UNKNOWN_ERROR, "{bad_sub}");
+        // Absent params companyId is stamped with the bound
+        // company and delivered through the filled filter.
+        let emit = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(a)),
+                "events.emit",
+                json!({ "name": "hello" }),
+            )
+            .await;
+        assert_eq!(emit["ok"], true, "{emit}");
+        let line: Value = serde_json::from_str(&rx.try_recv().expect("delivery")).expect("json");
+        assert_eq!(
+            line["params"]["event"]["companyId"],
+            json!(a.to_string()),
+            "{line}"
+        );
+        let spoof = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(a)),
+                "events.emit",
+                json!({ "name": "x", "companyId": b.to_string() }),
+            )
+            .await;
+        assert_eq!(error_code(&spoof), UNKNOWN_ERROR, "{spoof}");
+    }
+
+    #[tokio::test]
+    async fn bound_incarnation_entities_and_lifecycle_are_scoped() {
+        let (host, store) = host_with_store(&[EVENTS_SUBSCRIBE_CAPABILITY]).await;
+        let a = store.create_company("EntA", "ENA").await.expect("a").id;
+        let b = store.create_company("EntB", "ENB").await.expect("b").id;
+        let ctx_a = || WorkerHostCallContext::new("acme.test", Some(a));
+        let upsert = host
+            .handle_request_with_ctx(
+                ctx_a(),
+                "entities.upsert",
+                json!({ "entityType": "thing", "scopeKind": "company", "scopeId": a.to_string(), "externalId": "e1", "data": {} }),
+            )
+            .await;
+        assert_eq!(upsert["ok"], true, "{upsert}");
+        let a_rows = store
+            .list_plugin_entities("acme.test", Some(a), None, None, None, None, 100, 0)
+            .await
+            .expect("a rows");
+        assert_eq!(a_rows.len(), 1);
+        let instance_rows = store
+            .list_plugin_entities("acme.test", None, None, None, None, None, 100, 0)
+            .await
+            .expect("instance rows");
+        assert!(instance_rows.is_empty());
+        let list_a = host
+            .handle_request_with_ctx(ctx_a(), "entities.list", json!({}))
+            .await;
+        assert_eq!(
+            list_a["result"].as_array().expect("array").len(),
+            1,
+            "{list_a}"
+        );
+        let list_instance = host
+            .handle_request("acme.test", "entities.list", json!({}))
+            .await;
+        assert_eq!(
+            list_instance["result"].as_array().expect("array").len(),
+            0,
+            "{list_instance}"
+        );
+        let id_a = store
+            .insert_plugin_lifecycle("acme.test", a, "upgraded", &json!({ "v": 1 }))
+            .await
+            .expect("seed a");
+        let id_b = store
+            .insert_plugin_lifecycle("acme.test", b, "upgraded", &json!({ "v": 2 }))
+            .await
+            .expect("seed b");
+        let list = host
+            .handle_request_with_ctx(ctx_a(), "events.listLifecycle", json!({}))
+            .await;
+        assert_eq!(list["result"].as_array().expect("array").len(), 1, "{list}");
+        assert_eq!(list["result"][0]["id"], json!(id_a.to_string()));
+        let ack_b = host
+            .handle_request_with_ctx(
+                ctx_a(),
+                "events.acknowledgeLifecycle",
+                json!({ "inboxId": id_b.to_string() }),
+            )
+            .await;
+        assert_eq!(error_code(&ack_b), UNKNOWN_ERROR, "{ack_b}");
+        let ack_a = host
+            .handle_request_with_ctx(
+                ctx_a(),
+                "events.acknowledgeLifecycle",
+                json!({ "inboxId": id_a.to_string() }),
+            )
+            .await;
+        assert_eq!(ack_a["ok"], true, "{ack_a}");
+        assert_eq!(ack_a["result"]["acknowledged"], true);
+        let unbound = host
+            .handle_request("acme.test", "events.listLifecycle", json!({}))
+            .await;
+        assert_eq!(error_code(&unbound), UNKNOWN_ERROR, "{unbound}");
+    }
+
+    #[tokio::test]
+    async fn bound_config_get_without_row_uses_empty_bootstrap() {
+        let store = paperclip_db::Store::connect_memory()
+            .await
+            .expect("memory store");
+        let host = PluginHost::with_store(json!({ "theme": "global" }), Some(store.clone()));
+        let company = store
+            .create_company("BootCo", "BOT")
+            .await
+            .expect("company")
+            .id;
+        let bound = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "config.get",
+                json!({}),
+            )
+            .await;
+        assert_eq!(bound["result"], json!({}), "{bound}");
+        let unbound = host
+            .handle_request("acme.test", "config.get", json!({}))
+            .await;
+        assert_eq!(unbound["result"], json!({ "theme": "global" }), "{unbound}");
+    }
+
+    /// Phase 8 section 6.3: concurrent first-writes to the same
+    /// (plugin, company) config key both succeed (atomic
+    /// upsert), leaving exactly one row. Lives here because
+    /// the db test harness has no async task spawner.
+    #[tokio::test]
+    async fn plugin_config_concurrent_first_writes_both_succeed() {
+        let store = paperclip_db::Store::connect_memory()
+            .await
+            .expect("memory store");
+        let company = store
+            .create_company("CfgRace", "CFR")
+            .await
+            .expect("company")
+            .id;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for version in [1, 2] {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                store
+                    .set_plugin_config("acme.a", company, &json!({ "v": version }))
+                    .await
+                    .expect("concurrent first write")
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("writer task");
+        }
+        let row = store
+            .get_plugin_config("acme.a", company)
+            .await
+            .expect("get config")
+            .expect("one row");
+        assert!(
+            row == json!({ "v": 1 }) || row == json!({ "v": 2 }),
+            "row: {row}"
+        );
     }
 }

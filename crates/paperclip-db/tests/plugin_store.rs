@@ -4,7 +4,7 @@
 use std::future::Future;
 
 use paperclip_db::Store;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 fn run<F: Future>(f: F) -> F::Output {
@@ -201,11 +201,39 @@ fn entity_upsert_updates_in_place_and_company_null_coexists() {
             .expect("upsert other plugin");
         assert_ne!(other_plugin.id, first.id);
 
+        // Phase 8 section 6.4: `None` company reads instance
+        // rows only; the company copy is visible only under
+        // its own company filter.
         let all = store
-            .list_plugin_entities("acme.a", None, None, Some("thing"), Some("e1"), 100, 0)
+            .list_plugin_entities(
+                "acme.a",
+                None,
+                None,
+                None,
+                Some("thing"),
+                Some("e1"),
+                100,
+                0,
+            )
             .await
             .expect("list");
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, first.id);
+        let company_rows = store
+            .list_plugin_entities(
+                "acme.a",
+                Some(company.id),
+                None,
+                None,
+                Some("thing"),
+                Some("e1"),
+                100,
+                0,
+            )
+            .await
+            .expect("list company");
+        assert_eq!(company_rows.len(), 1);
+        assert_eq!(company_rows[0].id, with_company.id);
     });
 }
 
@@ -230,17 +258,17 @@ fn entity_list_filters_and_pages() {
                 .expect("upsert");
         }
         let page = store
-            .list_plugin_entities("acme.a", None, None, None, None, 2, 0)
+            .list_plugin_entities("acme.a", None, None, None, None, None, 2, 0)
             .await
             .expect("page 1");
         assert_eq!(page.len(), 2);
         let rest = store
-            .list_plugin_entities("acme.a", None, None, None, None, 2, 2)
+            .list_plugin_entities("acme.a", None, None, None, None, None, 2, 2)
             .await
             .expect("page 2");
         assert_eq!(rest.len(), 1);
         let filtered = store
-            .list_plugin_entities("acme.a", Some("company"), None, None, None, 100, 0)
+            .list_plugin_entities("acme.a", None, Some("company"), None, None, None, 100, 0)
             .await
             .expect("filtered");
         assert!(filtered.is_empty());
@@ -265,5 +293,67 @@ fn entity_upsert_with_bogus_company_is_an_error() {
             )
             .await;
         assert!(result.is_err(), "bogus company must not fake success");
+    });
+}
+
+#[test]
+fn plugin_lifecycle_inbox_list_ack_and_unknown() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company = store.create_company("LcCo", "LC").await.expect("company");
+        let other = store.create_company("LcOther", "LO").await.expect("other");
+        let empty = store
+            .list_plugin_lifecycle("acme.a", company.id)
+            .await
+            .expect("empty list");
+        assert!(empty.is_empty());
+        let id = store
+            .insert_plugin_lifecycle("acme.a", company.id, "plugin_upgraded", &json!({ "v": 2 }))
+            .await
+            .expect("insert");
+        let other_id = store
+            .insert_plugin_lifecycle("acme.a", other.id, "plugin_upgraded", &json!({ "v": 3 }))
+            .await
+            .expect("insert other company");
+        let rows = store
+            .list_plugin_lifecycle("acme.a", company.id)
+            .await
+            .expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!(id.to_string()));
+        assert_eq!(rows[0]["kind"], json!("plugin_upgraded"));
+        assert_eq!(rows[0]["payload"], json!({ "v": 2 }));
+        assert_eq!(rows[0]["ackedAt"], Value::Null);
+        // Cross-company ack is unknown, never a fake ack.
+        assert!(
+            !store
+                .acknowledge_plugin_lifecycle("acme.a", company.id, other_id)
+                .await
+                .expect("cross ack")
+        );
+        assert!(
+            store
+                .acknowledge_plugin_lifecycle("acme.a", company.id, id)
+                .await
+                .expect("ack")
+        );
+        // Idempotent re-ack of a known row stays true.
+        assert!(
+            store
+                .acknowledge_plugin_lifecycle("acme.a", company.id, id)
+                .await
+                .expect("re-ack")
+        );
+        assert!(
+            !store
+                .acknowledge_plugin_lifecycle("acme.a", company.id, Uuid::new_v4())
+                .await
+                .expect("unknown ack")
+        );
+        let rows = store
+            .list_plugin_lifecycle("acme.a", company.id)
+            .await
+            .expect("list after ack");
+        assert!(rows[0]["ackedAt"].is_string(), "ackedAt stamped: {rows:?}");
     });
 }

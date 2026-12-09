@@ -1,36 +1,47 @@
-//! Environment registry routes (Phase 6 S4, contract section 7.2):
-//! board-only CRUD over the instance-scoped `environments` table
-//! (migration 0009, contract section 7.1). Five routes: list and
-//! create under a company path, get/patch/delete by environment id.
+//! Environment registry routes (Phase 6 S4 core; Phase 8 S5
+//! hardening, contract section 7): instance-scoped `environments`
+//! table (migrations 0009 + 0017), company path segment as gate
+//! only (rows carry no `company_id`).
 //!
-//! The company path segment is a gate, not ownership: environments
-//! carry no `company_id`. List/create validate `{cid}` and run
-//! `require_company` for audit parity with upstream's company-
-//! prefixed shape (recorded divergence, contract 7.2).
+//! S5 items, in contract order:
+//! 1. Restricted-view redaction: full verbatim config/envVars/
+//!    metadata only for `LocalImplicit` or instance-admin board;
+//!    everyone else reads `config:{}`, `envVars:{}`, `metadata:
+//!    null` (+ `pluginDriver` derived from config; the sandbox
+//!    probe metadata key is stripped for every reader).
+//! 2. Writes (POST/PATCH/DELETE) require instance admin
+//!    (`LocalImplicit` or `instance_admin`, else 403); reads keep
+//!    the item-3 org-access gate.
+//! 3. Reads require full access, non-empty memberships, or a
+//!    company-scoped key, else 403.
+//! 4. Enums + strict bodies: `driver` required on create and in
+//!    {local, ssh, sandbox, plugin}; `status` in {active,
+//!    archived} (default active); unknown top-level keys -> 422.
+//! 5. Rename via PATCH `name` (duplicate excluding self -> 409).
+//! 6. Blast-radius DELETE: `local` driver and instance-default
+//!    rows block with 409 `{error, deleteBlockedReasons}`;
+//!    `GET /api/environments/{id}/blast-radius` reports the same
+//!    reasons. Lease reasons deferred (no leases table).
+//! 7. Single-local backstop lives in migration 0017 (partial
+//!    unique index) + store mapping.
+//! 8. Platform floor on cloud-managed instances (config signal
+//!    `cloud_managed`): secret-like config keys stripped on
+//!    platform rows for all readers; client-stamped platform
+//!    markers -> 422 on cloud; the sandbox-probe metadata key ->
+//!    422 always; patching a platform row -> 403 unless the
+//!    patch only clears platform markers.
+//! 9. Null-clearing PATCH: `description: null` clears to NULL,
+//!    `metadata: null` clears to stored `{}` (read presentation
+//!    still shows null for restricted readers).
+//! 10. Managed-sandbox-only (`instance_settings.experimental.
+//!     enableManagedSandboxOnly`): list hides `local`, get -> 404.
 //!
-//! Auth: `require_board` on every route (agents 403, anonymous
-//! 401), then `require_company(cid)` on the two company-prefixed
-//! routes, so a company-scoped board key or non-member session
-//! answers 404 for other companies — never a cross-tenant oracle.
-//! A non-UUID `{cid}` answers 400 (contract 7.4); a non-UUID `{id}`
-//! answers 404 like every other path id in this crate.
-//!
-//! Data layer: handlers run only through the pinned Lane D store
-//! ops (Phase 7 section 6.1 swap) over migration
-//! `0009_environments.sql`: single-`local` rule, duplicate-name
-//! 409, `updated_at` bump on update, delete-absent = false/404.
-//! Wired by INT in `lib.rs`.
-//!
-//! Pinned-signature limits surfaced honestly instead of faked:
-//! create has no `status` input (always `active`; any other value
-//! is a validation error), patch has no `name` input (rename is a
-//! validation error, not a silent no-op), and patch treats absent
-//! or null fields as "leave unchanged" for every field.
-//!
-//! Out of scope (contract 7.3, never stubbed): capabilities,
-//! probe/probe-config, secret-refs and envVars secret-binding sync
-//! (values are stored verbatim as JSON text), leases,
-//! delete-blast-radius, custom-image and setup-session routes.
+//! The stored row is never mutated by presentation. A non-UUID
+//! `{cid}` answers 400; a non-UUID `{id}` answers 404 (crate
+//! convention). Deferred (contract section 10): leases,
+//! capabilities/probe routes, secret-binding sync, upstream
+//! removed-row DELETE shape. Wired by INT in `lib.rs` (plus the
+//! blast-radius catalog row, INT-owned).
 
 use std::collections::HashMap;
 
@@ -44,14 +55,49 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 
 const MAX_NAME_CHARS: usize = 256;
 const MAX_TOKEN_CHARS: usize = 128;
 const MAX_DESCRIPTION_CHARS: usize = 4096;
 const LOCAL_DRIVER: &str = "local";
-const DEFAULT_STATUS: &str = "active";
+const ALLOWED_DRIVERS: [&str; 4] = ["local", "ssh", "sandbox", "plugin"];
+const ALLOWED_STATUSES: [&str; 2] = ["active", "archived"];
+const BODY_KEYS: [&str; 7] = [
+    "name",
+    "description",
+    "driver",
+    "status",
+    "config",
+    "envVars",
+    "metadata",
+];
+/// Written only by an explicit environment probe (upstream
+/// `SANDBOX_PLATFORM_PROBE_METADATA_KEY`); clients may never set it.
+const SANDBOX_PROBE_METADATA_KEY: &str = "paperclipSandboxPlatformProbes";
+/// Platform-provisioned markers (upstream
+/// `PLATFORM_PROVISIONED_MARKER_KEYS`); reserved on cloud.
+const PLATFORM_MARKER_KEYS: [&str; 3] = [
+    "managedByPaperclip",
+    "managedPluginEnvironment",
+    "managedKubernetesSandbox",
+];
+/// Secret-like config key substrings stripped recursively on
+/// platform rows (upstream `SECRET_LIKE_CONFIG_KEY_PATTERN`:
+/// `/(api[-_]?key|token|secret|password|credential)/i`).
+const SECRET_LIKE_KEY_PARTS: [&str; 7] = [
+    "api-key",
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    "credential",
+];
+const REASON_MANAGED_LOCAL: &str = "managed_local";
+const REASON_INSTANCE_DEFAULT: &str = "instance_default";
+
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route(
@@ -64,23 +110,179 @@ pub fn routes() -> axum::Router<AppState> {
                 .patch(patch_environment)
                 .delete(delete_environment),
         )
+        .route(
+            "/api/environments/{id}/blast-radius",
+            get(get_environment_blast_radius),
+        )
 }
 
-// -- row shape ---------------------------------------------------------------
+// -- actor gates ---------------------------------------------------------------
 
-fn environment_to_json(env: &EnvironmentRow) -> Value {
-    json!({
-        "id": env.id.to_string(),
-        "name": env.name,
-        "description": env.description,
-        "driver": env.driver,
-        "status": env.status,
-        "config": env.config,
-        "envVars": env.env_vars,
-        "metadata": env.metadata,
-        "createdAt": env.created_at,
-        "updatedAt": env.updated_at,
-    })
+/// Full (verbatim) reader: local-implicit board or instance admin
+/// (contract item 1).
+fn is_full_reader(actor: &Actor) -> bool {
+    matches!(
+        actor,
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        } | Actor::Board {
+            instance_admin: true,
+            ..
+        }
+    )
+}
+
+/// Item 2 write gate: board first (agent 403 / anonymous 401 keep
+/// their codes), then instance-admin (403).
+fn require_instance_admin(actor: &Actor) -> Result<(), ApiError> {
+    actor.require_board()?;
+    if is_full_reader(actor) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("instance admin access required"))
+    }
+}
+
+/// Item 3 read gate (board already required by the caller):
+/// full, or memberships non-empty, or a company-scoped key.
+fn require_read_access(actor: &Actor) -> Result<(), ApiError> {
+    let allowed = match actor {
+        Actor::Board {
+            memberships,
+            company_scope,
+            ..
+        } => is_full_reader(actor) || !memberships.is_empty() || company_scope.is_some(),
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("board organization access required"))
+    }
+}
+
+/// Board gate first (agent 403 / anonymous 401), then the company
+/// gate (cross-company 404). Board-first keeps the agent answer
+/// independent of any company or row existence.
+fn require_board_company(actor: &Actor, company_id: Uuid) -> Result<(), ApiError> {
+    actor.require_board()?;
+    actor.require_company(company_id)
+}
+
+// -- presentation (items 1 + 8) ------------------------------------------------
+
+fn is_platform_provisioned(metadata: &Value) -> bool {
+    let Some(object) = metadata.as_object() else {
+        return false;
+    };
+    object.get("managedByPaperclip") == Some(&Value::Bool(true))
+        || object.get("managedKubernetesSandbox") == Some(&Value::Bool(true))
+        || object
+            .get("managedPluginEnvironment")
+            .is_some_and(Value::is_string)
+}
+
+fn is_tenant_editable_managed_sandbox(env: &EnvironmentRow) -> bool {
+    env.driver == "sandbox"
+        && env.metadata.get("managedByPaperclip") == Some(&Value::Bool(true))
+        && env.metadata.get("managedKubernetesSandbox") != Some(&Value::Bool(true))
+}
+
+fn strip_sandbox_probe(metadata: &Value) -> Value {
+    match metadata {
+        Value::Object(object) => {
+            let mut object = object.clone();
+            object.remove(SANDBOX_PROBE_METADATA_KEY);
+            Value::Object(object)
+        }
+        other => other.clone(),
+    }
+}
+
+fn is_secret_like_config_key(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    SECRET_LIKE_KEY_PARTS
+        .iter()
+        .any(|part| lower.contains(part))
+}
+
+fn strip_secret_like_config_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .filter(|(key, _)| !is_secret_like_config_key(key))
+                .map(|(key, child)| (key.clone(), strip_secret_like_config_keys(child)))
+                .collect(),
+        ),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(strip_secret_like_config_keys).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Item 1 + 8 presentation. Never mutates the stored row.
+/// Full readers get verbatim fields (minus probe key, minus
+/// secret-like config keys on cloud platform rows); restricted
+/// readers get blanked config/envVars and null metadata.
+/// `pluginDriver` is derived from the stored config for plugin
+/// environments and survives redaction.
+fn present_for_read(actor: &Actor, env: &EnvironmentRow, cloud_managed: bool) -> Value {
+    let full = is_full_reader(actor);
+    let platform = cloud_managed && is_platform_provisioned(&env.metadata);
+    let mut config = env.config.clone();
+    let mut env_vars = env.env_vars.clone();
+    if platform {
+        config = strip_secret_like_config_keys(&config);
+        // Tenant env vars round-trip only for full readers on the
+        // generalized managed sandbox row (upstream floor).
+        if !(full && is_tenant_editable_managed_sandbox(env)) {
+            env_vars = json!({});
+        }
+    }
+    let metadata = strip_sandbox_probe(&env.metadata);
+    let mut out = if full {
+        json!({
+            "id": env.id.to_string(),
+            "name": env.name,
+            "description": env.description,
+            "driver": env.driver,
+            "status": env.status,
+            "config": config,
+            "envVars": env_vars,
+            "metadata": metadata,
+            "createdAt": env.created_at,
+            "updatedAt": env.updated_at,
+        })
+    } else {
+        json!({
+            "id": env.id.to_string(),
+            "name": env.name,
+            "description": env.description,
+            "driver": env.driver,
+            "status": env.status,
+            "config": {},
+            "envVars": {},
+            "metadata": Value::Null,
+            "createdAt": env.created_at,
+            "updatedAt": env.updated_at,
+        })
+    };
+    if env.driver == "plugin"
+        && let (Some(plugin_key), Some(driver_key)) = (
+            env.config.get("pluginKey").and_then(Value::as_str),
+            env.config.get("driverKey").and_then(Value::as_str),
+        )
+        && let Some(object) = out.as_object_mut()
+    {
+        object.insert(
+            "pluginDriver".to_owned(),
+            json!({ "pluginKey": plugin_key, "driverKey": driver_key }),
+        );
+    }
+    out
 }
 
 // -- request helpers ---------------------------------------------------------
@@ -104,20 +306,25 @@ fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("environment not found"))
 }
 
-/// Board gate first (agent 403 / anonymous 401), then the company
-/// gate (cross-company 404). Board-first keeps the agent answer
-/// independent of any company or row existence.
-fn require_board_company(actor: &Actor, company_id: Uuid) -> Result<(), ApiError> {
-    actor.require_board()?;
-    actor.require_company(company_id)
-}
-
 fn object(body: &Value) -> Result<(), ApiError> {
     if body.is_object() {
         Ok(())
     } else {
         Err(ApiError::validation("request body must be a JSON object"))
     }
+}
+
+/// Item 4 strictness: unknown top-level keys -> 422 (previously
+/// silently ignored).
+fn reject_unknown_keys(body: &Value) -> Result<(), ApiError> {
+    if let Some(object) = body.as_object() {
+        for key in object.keys() {
+            if !BODY_KEYS.contains(&key.as_str()) {
+                return Err(ApiError::validation(format!("unknown field: {key}")));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn required_name(body: &Value) -> Result<String, ApiError> {
@@ -153,8 +360,30 @@ fn opt_token(body: &Value, field: &str) -> Result<Option<String>, ApiError> {
     }
 }
 
-/// Optional description: absent or null is `None`; any string
-/// (including empty) up to the length cap is accepted verbatim.
+fn validate_driver(driver: &str) -> Result<(), ApiError> {
+    if ALLOWED_DRIVERS.contains(&driver) {
+        Ok(())
+    } else {
+        Err(ApiError::validation(format!(
+            "field driver must be one of: {}",
+            ALLOWED_DRIVERS.join(", ")
+        )))
+    }
+}
+
+fn validate_status(status: &str) -> Result<(), ApiError> {
+    if ALLOWED_STATUSES.contains(&status) {
+        Ok(())
+    } else {
+        Err(ApiError::validation(format!(
+            "field status must be one of: {}",
+            ALLOWED_STATUSES.join(", ")
+        )))
+    }
+}
+
+/// Create description: absent or null is `None` (stored NULL);
+/// any string (including empty) up to the cap verbatim.
 fn opt_description(body: &Value) -> Result<Option<String>, ApiError> {
     match body.get("description") {
         None | Some(Value::Null) => Ok(None),
@@ -165,6 +394,24 @@ fn opt_description(body: &Value) -> Result<Option<String>, ApiError> {
                 )));
             }
             Ok(Some(text.clone()))
+        }
+        Some(_) => Err(ApiError::validation("field description must be a string")),
+    }
+}
+
+/// Patch description (item 9): absent keeps (`None`), explicit
+/// null clears (`Some(None)`), a string sets (`Some(Some(..))`).
+fn patch_description(body: &Value) -> Result<Option<Option<String>>, ApiError> {
+    match body.get("description") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(text)) => {
+            if text.chars().count() > MAX_DESCRIPTION_CHARS {
+                return Err(ApiError::validation(format!(
+                    "field description must be at most {MAX_DESCRIPTION_CHARS} characters"
+                )));
+            }
+            Ok(Some(Some(text.clone())))
         }
         Some(_) => Err(ApiError::validation("field description must be a string")),
     }
@@ -182,6 +429,110 @@ fn opt_json_object(body: &Value, field: &str) -> Result<Option<Value>, ApiError>
     }
 }
 
+/// Patch metadata (item 9): absent keeps, explicit null clears,
+/// an object sets (probe/marker rules apply to the object).
+fn patch_metadata(body: &Value, cloud_managed: bool) -> Result<Option<Option<Value>>, ApiError> {
+    match body.get("metadata") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value @ Value::Object(_)) => {
+            reject_probe_key(value)?;
+            reject_client_markers(value, cloud_managed)?;
+            Ok(Some(Some(value.clone())))
+        }
+        Some(_) => Err(ApiError::validation("field metadata must be a JSON object")),
+    }
+}
+
+/// The sandbox-probe key is probe-written only: any client
+/// metadata object carrying it -> 422, on every instance.
+fn reject_probe_key(metadata: &Value) -> Result<(), ApiError> {
+    if metadata
+        .as_object()
+        .is_some_and(|object| object.contains_key(SANDBOX_PROBE_METADATA_KEY))
+    {
+        return Err(ApiError::validation(
+            "Sandbox platform qualification is recorded only by an explicit environment probe.",
+        ));
+    }
+    Ok(())
+}
+
+/// Item 8 client-marker rule: on cloud, a metadata object setting
+/// any platform marker to a truthy value -> 422 (null/false clear
+/// markers stay allowed).
+fn reject_client_markers(metadata: &Value, cloud_managed: bool) -> Result<(), ApiError> {
+    if !cloud_managed {
+        return Ok(());
+    }
+    if let Some(object) = metadata.as_object() {
+        for key in PLATFORM_MARKER_KEYS {
+            if let Some(value) = object.get(key)
+                && !value.is_null()
+                && *value != Value::Bool(false)
+            {
+                return Err(ApiError::validation(format!(
+                    "metadata.{key} is reserved to the platform on cloud-managed instances"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Marker-clear-only patch (item 8 exception): exactly one
+/// top-level `metadata` key whose object only nulls/falses
+/// platform markers.
+fn is_marker_clear_only_patch(body: &Value) -> bool {
+    let Some(object) = body.as_object() else {
+        return false;
+    };
+    if object.len() != 1 {
+        return false;
+    }
+    let Some(metadata) = object.get("metadata").and_then(Value::as_object) else {
+        return false;
+    };
+    !metadata.is_empty()
+        && metadata.iter().all(|(key, value)| {
+            PLATFORM_MARKER_KEYS.contains(&key.as_str())
+                && (value.is_null() || *value == Value::Bool(false))
+        })
+}
+
+fn managed_sandbox_only(settings: &Value) -> bool {
+    settings
+        .get("experimental")
+        .and_then(|experimental| experimental.get("enableManagedSandboxOnly"))
+        == Some(&Value::Bool(true))
+}
+
+/// Item 6 blocked reasons for one row (lease reasons deferred,
+/// contract section 7.6c — never synthesized).
+async fn delete_blocked_reasons(
+    state: &AppState,
+    env: &EnvironmentRow,
+) -> Result<Vec<String>, ApiError> {
+    let mut reasons = Vec::new();
+    if env.driver == LOCAL_DRIVER {
+        reasons.push(REASON_MANAGED_LOCAL.to_owned());
+    }
+    let settings = state.store.get_instance_settings().await?;
+    if settings["defaultEnvironmentId"].as_str() == Some(env.id.to_string().as_str()) {
+        reasons.push(REASON_INSTANCE_DEFAULT.to_owned());
+    }
+    Ok(reasons)
+}
+
+fn delete_blocked_message(reasons: &[String]) -> String {
+    if reasons.iter().any(|reason| reason == REASON_MANAGED_LOCAL) {
+        "Cannot delete the managed local environment.".to_owned()
+    } else {
+        "Cannot delete the current instance default environment. Set a new default environment before deleting this one."
+            .to_owned()
+    }
+}
+
 // -- handlers ----------------------------------------------------------------
 
 async fn list_environments(
@@ -195,6 +546,7 @@ async fn list_environments(
         Err(_) => return Ok(bad_company_id()),
     };
     require_board_company(&actor, company_id)?;
+    require_read_access(&actor)?;
     let status = query
         .get("status")
         .map(String::as_str)
@@ -204,7 +556,13 @@ async fn list_environments(
         .map(String::as_str)
         .filter(|v| !v.is_empty());
     let rows = state.store.list_environments(status, driver).await?;
-    let items: Vec<Value> = rows.iter().map(environment_to_json).collect();
+    // Item 10: managed-sandbox-only hides the local row on list.
+    let sandbox_only = managed_sandbox_only(&state.store.get_instance_settings().await?);
+    let items: Vec<Value> = rows
+        .iter()
+        .filter(|row| !(sandbox_only && row.driver == LOCAL_DRIVER))
+        .map(|row| present_for_read(&actor, row, state.config.cloud_managed))
+        .collect();
     json_response(StatusCode::OK, Value::Array(items))
 }
 
@@ -219,37 +577,43 @@ async fn create_environment(
         Err(_) => return Ok(bad_company_id()),
     };
     require_board_company(&actor, company_id)?;
+    require_instance_admin(&actor)?;
     object(&body)?;
+    reject_unknown_keys(&body)?;
     let name = required_name(&body)?;
     let description = opt_description(&body)?;
-    let driver = opt_token(&body, "driver")?.unwrap_or_else(|| LOCAL_DRIVER.to_owned());
-    // The pinned create op has no status input: always `active`.
-    match opt_token(&body, "status")? {
-        None => {}
-        Some(status) if status == DEFAULT_STATUS => {}
-        Some(_) => {
-            return Err(ApiError::validation(
-                "field status is always 'active' on create; use PATCH to change it",
-            ));
-        }
+    // Item 4: driver is REQUIRED on create and enum-checked.
+    let driver = opt_token(&body, "driver")?
+        .ok_or_else(|| ApiError::validation("field driver is required"))?;
+    validate_driver(&driver)?;
+    let status = opt_token(&body, "status")?;
+    if let Some(status) = &status {
+        validate_status(status)?;
     }
     let config = opt_json_object(&body, "config")?.unwrap_or_else(|| json!({}));
     let env_vars = opt_json_object(&body, "envVars")?.unwrap_or_else(|| json!({}));
     let metadata = opt_json_object(&body, "metadata")?.unwrap_or_else(|| json!({}));
+    // Item 8: probe key always 422; platform markers 422 on cloud.
+    reject_probe_key(&metadata)?;
+    reject_client_markers(&metadata, state.config.cloud_managed)?;
     // Duplicate-name and second-`local` conflicts come from the
-    // store (409 with the pinned messages).
+    // store (409 with the pinned messages; 0017 index backstops).
     let created = state
         .store
         .create_environment(
             &name,
             description.as_deref(),
             &driver,
+            status.as_deref(),
             &config,
             &env_vars,
             &metadata,
         )
         .await?;
-    json_response(StatusCode::CREATED, environment_to_json(&created))
+    json_response(
+        StatusCode::CREATED,
+        present_for_read(&actor, &created, state.config.cloud_managed),
+    )
 }
 
 async fn get_environment(
@@ -259,12 +623,22 @@ async fn get_environment(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     actor.require_board()?;
+    require_read_access(&actor)?;
     let env = state
         .store
         .get_environment(id)
         .await?
         .ok_or_else(|| ApiError::not_found("environment not found"))?;
-    json_response(StatusCode::OK, environment_to_json(&env))
+    // Item 10: managed-sandbox-only answers 404 for the local row.
+    if env.driver == LOCAL_DRIVER
+        && managed_sandbox_only(&state.store.get_instance_settings().await?)
+    {
+        return Err(ApiError::not_found("environment not found"));
+    }
+    json_response(
+        StatusCode::OK,
+        present_for_read(&actor, &env, state.config.cloud_managed),
+    )
 }
 
 async fn patch_environment(
@@ -274,42 +648,63 @@ async fn patch_environment(
     Json(body): Json<Value>,
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
-    actor.require_board()?;
+    require_instance_admin(&actor)?;
     object(&body)?;
-    // The pinned update op has no name input: rename is rejected,
-    // not silently dropped (see module docs).
-    if !matches!(body.get("name"), None | Some(Value::Null)) {
-        return Err(ApiError::validation(
-            "field name cannot be changed in this slice",
+    reject_unknown_keys(&body)?;
+    // Load first: absent rows keep this route's 404, and the
+    // item-8 platform guard binds to the stored row's markers.
+    let existing = state
+        .store
+        .get_environment(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("environment not found"))?;
+    if state.config.cloud_managed
+        && is_platform_provisioned(&existing.metadata)
+        && !is_marker_clear_only_patch(&body)
+    {
+        return Err(ApiError::forbidden(
+            "Platform-provisioned environments are platform-managed on cloud-managed instances",
         ));
     }
-    let description = opt_description(&body)?;
+    // Item 5 rename: absent/null name keeps; a string renames
+    // under the same rules as create.
+    let name = match body.get("name") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(required_name(&body)?),
+    };
+    let description = patch_description(&body)?;
     let driver = opt_token(&body, "driver")?;
+    if let Some(driver) = &driver {
+        validate_driver(driver)?;
+    }
     let status = opt_token(&body, "status")?;
+    if let Some(status) = &status {
+        validate_status(status)?;
+    }
     let config = opt_json_object(&body, "config")?;
     let env_vars = opt_json_object(&body, "envVars")?;
-    let metadata = opt_json_object(&body, "metadata")?;
-    // Absent/null patch fields are None here; the store's COALESCE
-    // keeps the stored value, so every field is "leave unchanged"
-    // unless provided. Second-`local` conflicts come from the store;
-    // absent rows keep this route's 404 message byte-identical.
+    let metadata = patch_metadata(&body, state.config.cloud_managed)?;
     let env = state
         .store
         .update_environment(
             id,
-            description.as_deref(),
+            name.as_deref(),
+            description.as_ref().map(|value| value.as_deref()),
             driver.as_deref(),
             status.as_deref(),
             config.as_ref(),
             env_vars.as_ref(),
-            metadata.as_ref(),
+            metadata.as_ref().map(|value| value.as_ref()),
         )
         .await
         .map_err(|err| match err {
             StoreError::NotFound(_) => ApiError::not_found("environment not found"),
             other => ApiError::from(other),
         })?;
-    json_response(StatusCode::OK, environment_to_json(&env))
+    json_response(
+        StatusCode::OK,
+        present_for_read(&actor, &env, state.config.cloud_managed),
+    )
 }
 
 async fn delete_environment(
@@ -318,9 +713,52 @@ async fn delete_environment(
     Path(id): Path<String>,
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
-    actor.require_board()?;
+    require_instance_admin(&actor)?;
+    let env = state
+        .store
+        .get_environment(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("environment not found"))?;
+    // Item 6a/6b: blast-radius guard. The 409 body is
+    // handler-local (`ApiError` emits `{error}` only).
+    let reasons = delete_blocked_reasons(&state, &env).await?;
+    if !reasons.is_empty() {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": delete_blocked_message(&reasons),
+                "deleteBlockedReasons": reasons,
+            })),
+        )
+            .into_response());
+    }
     if !state.store.delete_environment(id).await? {
         return Err(ApiError::not_found("environment not found"));
     }
     json_response(StatusCode::OK, json!({ "ok": true }))
+}
+
+/// Item 6 read side: same reasons DELETE enforces. Instance-admin
+/// gated (upstream `assertCanAccessInstanceEnvironments` parity).
+async fn get_environment_blast_radius(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    let id = path_uuid(&id)?;
+    require_instance_admin(&actor)?;
+    let env = state
+        .store
+        .get_environment(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("environment not found"))?;
+    let reasons = delete_blocked_reasons(&state, &env).await?;
+    json_response(
+        StatusCode::OK,
+        json!({
+            "environmentId": env.id.to_string(),
+            "canDelete": reasons.is_empty(),
+            "deleteBlockedReasons": reasons,
+        }),
+    )
 }

@@ -311,6 +311,7 @@ fn environment_crud_round_trip_filters_and_absent_semantics() {
                 "local-box",
                 None,
                 "local",
+                None,
                 &json!({}),
                 &json!({}),
                 &json!({}),
@@ -324,6 +325,7 @@ fn environment_crud_round_trip_filters_and_absent_semantics() {
                 "docker-box",
                 Some("containers"),
                 "docker",
+                None,
                 &json!({"image": "alpine"}),
                 &json!({"K": "V"}),
                 &json!({}),
@@ -395,6 +397,7 @@ fn environment_conflicts_coalesce_update_and_bad_json() {
                 "local-box",
                 None,
                 "local",
+                None,
                 &json!({}),
                 &json!({}),
                 &json!({}),
@@ -406,6 +409,7 @@ fn environment_conflicts_coalesce_update_and_bad_json() {
                 "docker-box",
                 Some("keep me"),
                 "docker",
+                None,
                 &json!({}),
                 &json!({}),
                 &json!({}),
@@ -419,6 +423,7 @@ fn environment_conflicts_coalesce_update_and_bad_json() {
                 "docker-box",
                 None,
                 "ssh",
+                None,
                 &json!({}),
                 &json!({}),
                 &json!({}),
@@ -436,6 +441,7 @@ fn environment_conflicts_coalesce_update_and_bad_json() {
                 "other-local",
                 None,
                 "local",
+                None,
                 &json!({}),
                 &json!({}),
                 &json!({}),
@@ -449,7 +455,7 @@ fn environment_conflicts_coalesce_update_and_bad_json() {
 
         // Patch docker -> local while a local row exists -> Conflict, row unchanged.
         let err = store
-            .update_environment(docker.id, None, Some("local"), None, None, None, None)
+            .update_environment(docker.id, None, None, Some("local"), None, None, None, None)
             .await
             .expect_err("patch to local must fail");
         assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
@@ -468,7 +474,16 @@ fn environment_conflicts_coalesce_update_and_bad_json() {
             .await
             .expect("seed old stamp");
         let patched = store
-            .update_environment(local.id, Some("renamed desc"), None, None, None, None, None)
+            .update_environment(
+                local.id,
+                None,
+                Some(Some("renamed desc")),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("own-local patch");
         assert_eq!(patched.description, Some("renamed desc".to_owned()));
@@ -477,7 +492,16 @@ fn environment_conflicts_coalesce_update_and_bad_json() {
 
         // Unspecified description survives a status-only patch.
         let patched = store
-            .update_environment(docker.id, None, None, Some("paused"), None, None, None)
+            .update_environment(
+                docker.id,
+                None,
+                None,
+                None,
+                Some("paused"),
+                None,
+                None,
+                None,
+            )
             .await
             .expect("status patch");
         assert_eq!(patched.description, Some("keep me".to_owned()));
@@ -485,7 +509,7 @@ fn environment_conflicts_coalesce_update_and_bad_json() {
 
         // Absent update -> NotFound.
         let err = store
-            .update_environment(Uuid::new_v4(), None, None, None, None, None, None)
+            .update_environment(Uuid::new_v4(), None, None, None, None, None, None, None)
             .await
             .expect_err("absent update must fail");
         assert!(matches!(err, StoreError::NotFound(_)), "{err:?}");

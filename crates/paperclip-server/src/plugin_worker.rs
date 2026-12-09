@@ -111,6 +111,33 @@ impl WorkerState {
     }
 }
 
+/// Spawn incarnation key (Phase 8 contract section 6.2):
+/// workers are keyed by `(plugin_id, Option<company_id>)` —
+/// one `None` instance incarnation plus one incarnation per
+/// bound company. Owner-set divergence from upstream (which
+/// spawns once per plugin); never claim parity for it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorkerKey {
+    pub plugin_id: String,
+    pub company_id: Option<uuid::Uuid>,
+}
+
+impl WorkerKey {
+    pub fn instance(plugin_id: impl Into<String>) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            company_id: None,
+        }
+    }
+
+    pub fn company(plugin_id: impl Into<String>, company_id: uuid::Uuid) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            company_id: Some(company_id),
+        }
+    }
+}
+
 /// One scoped API call forwarded to a worker's `handleApiRequest`.
 #[derive(Debug, Clone)]
 pub struct PluginApiRequest {
@@ -119,12 +146,14 @@ pub struct PluginApiRequest {
     pub query: Vec<(String, String)>,
     pub body: Value,
     pub headers: Vec<(String, String)>,
-    /// Host-sourced company scope (Phase 7 S4): the server
-    /// actor's company scope on the proxy path, forwarded to the
-    /// worker as params `companyId`. This does NOT bind later
-    /// worker-to-host calls from that worker (they arrive via
-    /// the reader with no company) — it is context groundwork
-    /// only. `None` omits the field, preserving the prior wire.
+    /// Host-sourced company scope: the server actor's company
+    /// scope on the proxy path. It selects the bound
+    /// incarnation that receives the call (Phase 8 section
+    /// 6.2) and is forwarded to the worker as params
+    /// `companyId`; the incarnation's own worker-to-host calls
+    /// are bound by its spawn company, independent of this
+    /// field. `None` routes to the instance incarnation and
+    /// omits the params field, preserving the prior wire.
     pub company_id: Option<uuid::Uuid>,
 }
 
@@ -285,6 +314,7 @@ impl Session {
 
 struct WorkerRecord {
     state: WorkerState,
+    company_id: Option<uuid::Uuid>,
     manifest: PluginManifest,
     root: PathBuf,
     worker_path: PathBuf,
@@ -337,7 +367,7 @@ async fn child_dirs(dir: &Path) -> Result<Vec<PathBuf>, PluginError> {
 struct Supervisor {
     host: Arc<PluginHost>,
     dir: Option<PathBuf>,
-    workers: Arc<AsyncMutex<HashMap<String, WorkerRecord>>>,
+    workers: Arc<AsyncMutex<HashMap<WorkerKey, WorkerRecord>>>,
     cfg: SupervisorConfig,
 }
 
@@ -410,20 +440,16 @@ impl Supervisor {
         Ok(found)
     }
 
-    async fn set_state(&self, plugin_id: &str, state: WorkerState) {
+    async fn set_state(&self, key: &WorkerKey, state: WorkerState) {
         let mut workers = self.workers.lock().await;
-        if let Some(record) = workers.get_mut(plugin_id) {
+        if let Some(record) = workers.get_mut(key) {
             record.state = state;
         }
     }
 
-    async fn record_crash(&self, plugin_id: &str) {
-        self.record_crash_for(plugin_id, None).await;
-    }
-
-    async fn record_crash_for(&self, plugin_id: &str, session: Option<&Arc<Session>>) {
+    async fn record_crash_for(&self, key: &WorkerKey, session: Option<&Arc<Session>>) {
         let mut workers = self.workers.lock().await;
-        if let Some(record) = workers.get_mut(plugin_id) {
+        if let Some(record) = workers.get_mut(key) {
             record.crashes.push(Instant::now());
             record.consecutive = record.consecutive.saturating_add(1);
             let is_current = match session {
@@ -441,9 +467,9 @@ impl Supervisor {
     }
 
     /// Crashes inside the restart window, pruning older entries.
-    async fn crashes_in_window(&self, plugin_id: &str) -> (usize, u32) {
+    async fn crashes_in_window(&self, key: &WorkerKey) -> (usize, u32) {
         let mut workers = self.workers.lock().await;
-        match workers.get_mut(plugin_id) {
+        match workers.get_mut(key) {
             Some(record) => {
                 let cutoff = Instant::now() - self.cfg.restart_window;
                 record.crashes.retain(|at| *at >= cutoff);
@@ -455,9 +481,10 @@ impl Supervisor {
 
     async fn start_internal(
         &self,
-        plugin_id: &str,
+        key: &WorkerKey,
         reset_crashes: bool,
     ) -> Result<(), PluginError> {
+        let plugin_id = key.plugin_id.as_str();
         let discovered = self
             .discover_full()
             .await?
@@ -466,18 +493,18 @@ impl Supervisor {
             .ok_or_else(|| PluginError::NotFound(plugin_id.to_owned()))?;
         {
             let mut workers = self.workers.lock().await;
-            let record = workers
-                .entry(plugin_id.to_owned())
-                .or_insert_with(|| WorkerRecord {
-                    state: WorkerState::Stopped,
-                    manifest: discovered.manifest.clone(),
-                    root: discovered.root.clone(),
-                    worker_path: discovered.worker_path.clone(),
-                    supported_methods: Vec::new(),
-                    session: None,
-                    crashes: Vec::new(),
-                    consecutive: 0,
-                });
+            let record = workers.entry(key.clone()).or_insert_with(|| WorkerRecord {
+                state: WorkerState::Stopped,
+                company_id: key.company_id,
+                manifest: discovered.manifest.clone(),
+                root: discovered.root.clone(),
+                worker_path: discovered.worker_path.clone(),
+                supported_methods: Vec::new(),
+                session: None,
+                crashes: Vec::new(),
+                consecutive: 0,
+            });
+            record.company_id = key.company_id;
             record.manifest = discovered.manifest.clone();
             record.root = discovered.root.clone();
             record.worker_path = discovered.worker_path.clone();
@@ -488,11 +515,11 @@ impl Supervisor {
             record.state = WorkerState::Starting;
             record.session = None;
         }
-        match self.spawn_and_handshake(plugin_id, &discovered).await {
+        match self.spawn_and_handshake(key, &discovered).await {
             Ok(()) => Ok(()),
             Err(err) => {
-                self.record_crash(plugin_id).await;
-                self.set_state(plugin_id, WorkerState::Crashed).await;
+                self.record_crash_for(key, None).await;
+                self.set_state(key, WorkerState::Crashed).await;
                 Err(err)
             }
         }
@@ -500,9 +527,10 @@ impl Supervisor {
 
     async fn spawn_and_handshake(
         &self,
-        plugin_id: &str,
+        key: &WorkerKey,
         discovered: &Discovered,
     ) -> Result<(), PluginError> {
+        let plugin_id = key.plugin_id.as_str();
         let manifest = &discovered.manifest;
         let mut command = Command::new(&discovered.worker_path);
         command
@@ -579,21 +607,30 @@ impl Supervisor {
             let shared = shared.clone();
             let host = self.host.clone();
             let plugin_id_owned = plugin_id.to_owned();
+            let bound_company_id = key.company_id;
             tokio::spawn(async move {
-                read_worker_stdout(stdout, shared, host, plugin_id_owned, tx).await;
+                read_worker_stdout(stdout, shared, host, plugin_id_owned, bound_company_id, tx)
+                    .await;
             });
         }
 
         {
             let mut workers = self.workers.lock().await;
-            if let Some(record) = workers.get_mut(plugin_id) {
+            if let Some(record) = workers.get_mut(key) {
                 record.session = Some(session.clone());
             }
         }
 
+        // Spawn-per-company initialize (Phase 8 section 6.2):
+        // `companyId` names the bound company (null for the
+        // instance incarnation) and `config` is that company's
+        // row or the `{}` bootstrap via the host reader.
+        let init_config = self.host.config_value_for(plugin_id, key.company_id).await;
+        let init_company_id = key.company_id.map(|id| json!(id.to_string()));
         let init_params = json!({
             "manifest": serde_json::to_value(manifest).map_err(|e| PluginError::Io(e.to_string()))?,
-            "config": self.host.config_value(),
+            "companyId": init_company_id,
+            "config": init_config,
             "instanceInfo": {
                 "instanceId": uuid::Uuid::new_v4().to_string(),
                 "hostVersion": env!("CARGO_PKG_VERSION"),
@@ -650,20 +687,20 @@ impl Supervisor {
 
         {
             let mut workers = self.workers.lock().await;
-            if let Some(record) = workers.get_mut(plugin_id) {
+            if let Some(record) = workers.get_mut(key) {
                 record.state = WorkerState::Running;
                 record.supported_methods = supported;
                 record.consecutive = 0;
             }
         }
-        self.spawn_watcher(plugin_id.to_owned(), session.clone());
+        self.spawn_watcher(key.clone(), session.clone());
         Ok(())
     }
 
-    fn spawn_watcher(&self, plugin_id: String, session: Arc<Session>) {
+    fn spawn_watcher(&self, key: WorkerKey, session: Arc<Session>) {
         let supervisor = self.clone();
         tokio::spawn(async move {
-            supervisor.watch_session(&plugin_id, &session).await;
+            supervisor.watch_session(&key, &session).await;
         });
     }
 
@@ -671,7 +708,10 @@ impl Supervisor {
     /// (not an intentional stop, not a failed initialize kill),
     /// restart with capped exponential backoff, at most
     /// `max_restarts` crashes per window, then stay `Crashed`.
-    async fn watch_session(&self, plugin_id: &str, session: &Arc<Session>) {
+    /// Budgets are per incarnation: one company's crash loop
+    /// never stops a sibling incarnation (Phase 8 section 6.2).
+    async fn watch_session(&self, key: &WorkerKey, session: &Arc<Session>) {
+        let plugin_id = key.plugin_id.as_str();
         let shared = session.shared.clone();
         loop {
             if shared.exited.lock().expect("exit lock poisoned").is_some() {
@@ -685,7 +725,7 @@ impl Supervisor {
         // Only the current incarnation's watcher may act.
         let is_current = {
             let workers = self.workers.lock().await;
-            workers.get(plugin_id).map(|record| {
+            workers.get(key).map(|record| {
                 record
                     .session
                     .as_ref()
@@ -696,7 +736,7 @@ impl Supervisor {
         if !is_current.unwrap_or(false) {
             return;
         }
-        self.record_crash_for(plugin_id, Some(session)).await;
+        self.record_crash_for(key, Some(session)).await;
         loop {
             if shared.intentional_stop.load(Ordering::SeqCst) {
                 return;
@@ -705,27 +745,28 @@ impl Supervisor {
             // supersedes this watcher; only states this loop itself
             // drives (Running after the crash, BackingOff, Crashed
             // from a failed restart attempt) may continue.
-            match self.state(plugin_id).await {
+            match self.state_for(key).await {
                 Some(WorkerState::Running | WorkerState::BackingOff | WorkerState::Crashed) => {}
                 _ => return,
             }
-            let (crashes, consecutive) = self.crashes_in_window(plugin_id).await;
+            let (crashes, consecutive) = self.crashes_in_window(key).await;
             if crashes > self.cfg.max_restarts {
                 tracing::error!(
                     plugin = %plugin_id,
+                    company = ?key.company_id,
                     crashes,
                     "plugin crash-restart budget exhausted; staying crashed"
                 );
-                self.set_state(plugin_id, WorkerState::Crashed).await;
+                self.set_state(key, WorkerState::Crashed).await;
                 return;
             }
-            self.set_state(plugin_id, WorkerState::BackingOff).await;
+            self.set_state(key, WorkerState::BackingOff).await;
             let delay = backoff_delay(self.cfg.backoff_base, self.cfg.backoff_cap, consecutive);
             tokio::time::sleep(delay).await;
-            if self.state(plugin_id).await != Some(WorkerState::BackingOff) {
+            if self.state_for(key).await != Some(WorkerState::BackingOff) {
                 return;
             }
-            match self.start_internal(plugin_id, false).await {
+            match self.start_internal(key, false).await {
                 Ok(()) => return,
                 // start_internal already recorded this crash and
                 // set Crashed; the loop re-checks the budget.
@@ -734,8 +775,8 @@ impl Supervisor {
         }
     }
 
-    async fn state(&self, plugin_id: &str) -> Option<WorkerState> {
-        self.workers.lock().await.get(plugin_id).map(|r| r.state)
+    async fn state_for(&self, key: &WorkerKey) -> Option<WorkerState> {
+        self.workers.lock().await.get(key).map(|r| r.state)
     }
 
     /// Canonical UI dir for a plugin (Phase 5 section 6C): the
@@ -786,20 +827,24 @@ impl Supervisor {
         let _ = session.shared.wait_exited(Duration::from_secs(2)).await;
     }
 
-    async fn stop(&self, plugin_id: &str) -> Result<(), PluginError> {
-        let (session, manifest_id) = {
+    async fn stop(&self, key: &WorkerKey) -> Result<(), PluginError> {
+        let plugin_id = key.plugin_id.as_str();
+        let session = {
             let workers = self.workers.lock().await;
             let record = workers
-                .get(plugin_id)
+                .get(key)
                 .ok_or_else(|| PluginError::NotFound(plugin_id.to_owned()))?;
-            (record.session.clone(), record.manifest.id.clone())
+            record.session.clone()
         };
-        let _ = manifest_id;
-        // Stopping drops the incarnation's event subscriptions;
-        // a later start re-registers from scratch.
-        self.host.clear_subscriptions(plugin_id);
+        // Stopping drops only this incarnation's event
+        // subscriptions (sender-scoped); sibling incarnations
+        // keep theirs. A later start re-registers from scratch.
+        if let Some(existing) = session.as_ref() {
+            self.host
+                .clear_subscriptions_for_sender(plugin_id, &existing.tx);
+        }
         let Some(session) = session else {
-            self.set_state(plugin_id, WorkerState::Stopped).await;
+            self.set_state(key, WorkerState::Stopped).await;
             return Ok(());
         };
         session
@@ -830,25 +875,76 @@ impl Supervisor {
         }
         session.shared.fail_pending("worker stopped");
         let mut workers = self.workers.lock().await;
-        if let Some(record) = workers.get_mut(plugin_id) {
+        if let Some(record) = workers.get_mut(key) {
             record.session = None;
             record.state = WorkerState::Stopped;
         }
         Ok(())
     }
 
-    async fn restart(&self, plugin_id: &str) -> Result<(), PluginError> {
+    async fn restart(&self, key: &WorkerKey) -> Result<(), PluginError> {
         let has_session = {
             let workers = self.workers.lock().await;
-            match workers.get(plugin_id) {
+            match workers.get(key) {
                 Some(record) => record.session.is_some(),
                 None => false,
             }
         };
         if has_session {
-            self.stop(plugin_id).await?;
+            self.stop(key).await?;
         }
-        self.start_internal(plugin_id, true).await
+        self.start_internal(key, true).await
+    }
+
+    /// Deliver a `configChanged` RPC to one incarnation after
+    /// its per-company config row was persisted (Phase 8
+    /// section 6.2). A worker that answers
+    /// `METHOD_NOT_IMPLEMENTED` does not know the notification,
+    /// so that incarnation is restarted (upstream parity) to
+    /// re-read config at `initialize`; other failures are
+    /// logged — the config row is already durable.
+    async fn deliver_config_changed(
+        &self,
+        key: &WorkerKey,
+        config: &Value,
+    ) -> Result<(), PluginError> {
+        let session = {
+            let workers = self.workers.lock().await;
+            workers.get(key).and_then(|record| record.session.clone())
+        };
+        let Some(session) = session else {
+            return Ok(());
+        };
+        let params = json!({
+            "companyId": key.company_id.map(|id| id.to_string()),
+            "config": config,
+        });
+        match session
+            .call("configChanged", params, self.cfg.call_timeout)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(PluginError::Rpc {
+                code: super::plugin_host::METHOD_NOT_IMPLEMENTED,
+                ..
+            }) => {
+                tracing::warn!(
+                    plugin = %key.plugin_id,
+                    company = ?key.company_id,
+                    "worker does not implement configChanged; restarting incarnation"
+                );
+                self.restart(key).await
+            }
+            Err(err) => {
+                tracing::warn!(
+                    plugin = %key.plugin_id,
+                    company = ?key.company_id,
+                    error = %err,
+                    "configChanged delivery failed; config row is persisted"
+                );
+                Ok(())
+            }
+        }
     }
 
     async fn call_api(
@@ -856,15 +952,26 @@ impl Supervisor {
         plugin_id: &str,
         req: PluginApiRequest,
     ) -> Result<PluginApiResponse, PluginError> {
-        let (session, api_routes, supported) = {
+        // Incarnation routing (Phase 8 section 6.2): the
+        // request's host-sourced company selects the bound
+        // incarnation; a call naming a company with no running
+        // incarnation fails here and is never routed to a
+        // sibling incarnation (`None` selects the instance
+        // incarnation only).
+        let key = WorkerKey {
+            plugin_id: plugin_id.to_owned(),
+            company_id: req.company_id,
+        };
+        let (session, api_routes, supported, state) = {
             let workers = self.workers.lock().await;
             let record = workers
-                .get(plugin_id)
+                .get(&key)
                 .ok_or_else(|| PluginError::NotFound(plugin_id.to_owned()))?;
             (
                 record.session.clone(),
                 record.manifest.api_routes,
                 record.supported_methods.clone(),
+                record.state,
             )
         };
         if !api_routes {
@@ -873,7 +980,7 @@ impl Supervisor {
         let Some(session) = session else {
             return Err(PluginError::NotRunning(plugin_id.to_owned()));
         };
-        if self.state(plugin_id).await != Some(WorkerState::Running) {
+        if state != WorkerState::Running {
             return Err(PluginError::NotRunning(plugin_id.to_owned()));
         }
         if !supported.iter().any(|m| m == "handleApiRequest") {
@@ -924,7 +1031,7 @@ impl Supervisor {
 pub struct PluginManager {
     pub host: Arc<PluginHost>,
     pub dir: Option<PathBuf>,
-    workers: Arc<AsyncMutex<HashMap<String, WorkerRecord>>>,
+    workers: Arc<AsyncMutex<HashMap<WorkerKey, WorkerRecord>>>,
     cfg: SupervisorConfig,
 }
 
@@ -937,10 +1044,17 @@ impl PluginManager {
     /// section 6). Without a store, state/entity worker calls stay
     /// method-not-implemented behind the capability gate.
     pub fn new_with_store(dir: Option<PathBuf>, store: Option<paperclip_db::Store>) -> Self {
+        // Production wiring injects the strict `http.fetch`
+        // fetcher (Phase 8 section 6.1); hosts built any other
+        // way keep the loud no-seam `-32004`.
         Self::with_config(
             dir,
             SupervisorConfig::default(),
-            Arc::new(PluginHost::with_store(json!({}), store)),
+            Arc::new(PluginHost::with_fetcher(
+                json!({}),
+                store,
+                Some(Arc::new(super::plugin_host::StrictHttpFetcher)),
+            )),
         )
     }
 
@@ -978,23 +1092,54 @@ impl PluginManager {
     }
 
     pub async fn start(&self, plugin_id: &str) -> Result<(), PluginError> {
+        self.start_key(&WorkerKey::instance(plugin_id)).await
+    }
+
+    /// Start the company-bound incarnation of a plugin (Phase 8
+    /// section 6.2). Its worker-to-host calls carry the bound
+    /// company; sibling incarnations are unaffected.
+    pub async fn start_for_company(
+        &self,
+        plugin_id: &str,
+        company_id: uuid::Uuid,
+    ) -> Result<(), PluginError> {
+        self.start_key(&WorkerKey::company(plugin_id, company_id))
+            .await
+    }
+
+    async fn start_key(&self, key: &WorkerKey) -> Result<(), PluginError> {
         let supervisor = self.supervisor();
         if matches!(
-            supervisor.state(plugin_id).await,
+            supervisor.state_for(key).await,
             Some(WorkerState::Starting | WorkerState::Running | WorkerState::BackingOff)
         ) {
             return Ok(());
         }
-        supervisor.start_internal(plugin_id, true).await
+        supervisor.start_internal(key, true).await
     }
 
     pub async fn stop(&self, plugin_id: &str) -> Result<(), PluginError> {
-        self.supervisor().stop(plugin_id).await
+        self.supervisor()
+            .stop(&WorkerKey::instance(plugin_id))
+            .await
+    }
+
+    /// Stop only the company-bound incarnation (Phase 8
+    /// section 6.2); siblings keep running.
+    pub async fn stop_for_company(
+        &self,
+        plugin_id: &str,
+        company_id: uuid::Uuid,
+    ) -> Result<(), PluginError> {
+        self.supervisor()
+            .stop(&WorkerKey::company(plugin_id, company_id))
+            .await
     }
 
     pub async fn restart(&self, plugin_id: &str) -> Result<(), PluginError> {
+        let key = WorkerKey::instance(plugin_id);
         let supervisor = self.supervisor();
-        if supervisor.state(plugin_id).await.is_none()
+        if supervisor.state_for(&key).await.is_none()
             && !supervisor
                 .discover_full()
                 .await?
@@ -1003,11 +1148,41 @@ impl PluginManager {
         {
             return Err(PluginError::NotFound(plugin_id.to_owned()));
         }
-        supervisor.restart(plugin_id).await
+        supervisor.restart(&key).await
     }
 
     pub async fn state(&self, plugin_id: &str) -> Option<WorkerState> {
-        self.supervisor().state(plugin_id).await
+        self.supervisor()
+            .state_for(&WorkerKey::instance(plugin_id))
+            .await
+    }
+
+    /// State of one company's bound incarnation (Phase 8
+    /// section 6.2).
+    pub async fn state_for_company(
+        &self,
+        plugin_id: &str,
+        company_id: uuid::Uuid,
+    ) -> Option<WorkerState> {
+        self.supervisor()
+            .state_for(&WorkerKey::company(plugin_id, company_id))
+            .await
+    }
+
+    /// Notify the company-bound incarnation that its config row
+    /// changed (Phase 8 section 6.2); restarts that incarnation
+    /// when it answers `METHOD_NOT_IMPLEMENTED` for
+    /// `configChanged`. No running incarnation is a no-op (the
+    /// row is read fresh at the next spawn).
+    pub async fn notify_config_changed(
+        &self,
+        plugin_id: &str,
+        company_id: uuid::Uuid,
+        config: &Value,
+    ) -> Result<(), PluginError> {
+        self.supervisor()
+            .deliver_config_changed(&WorkerKey::company(plugin_id, company_id), config)
+            .await
     }
 
     pub async fn ui_dir(&self, plugin_id: &str) -> Result<Option<PathBuf>, PluginError> {
@@ -1228,6 +1403,7 @@ async fn read_worker_stdout(
     shared: Arc<Shared>,
     host: Arc<PluginHost>,
     plugin_id: String,
+    bound_company_id: Option<uuid::Uuid>,
     tx: mpsc::Sender<String>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
@@ -1252,14 +1428,17 @@ async fn read_worker_stdout(
                 let params = parsed.get("params").cloned().unwrap_or(Value::Null);
                 // Pass this incarnation's writer sender so
                 // events.subscribe can register onEvent delivery.
-                // Plugin id is session-bound (captured at spawn);
-                // company stays None — worker-initiated calls have
-                // no trustworthy company source (Phase 7 S4).
+                // Plugin id and company are session-bound
+                // (captured at spawn, Phase 8 section 6.2): a
+                // company-bound incarnation's calls carry its
+                // bound company, never a params assertion. The
+                // host-to-worker `PluginApiRequest.company_id`
+                // is a separate routing input, not this binding.
                 let envelope = host
                     .handle_request_with_ctx(
                         super::plugin_host::WorkerHostCallContext {
                             plugin_id: plugin_id.clone(),
-                            company_id: None,
+                            company_id: bound_company_id,
                             delivery: Some(tx.clone()),
                         },
                         &method,
@@ -1349,6 +1528,9 @@ if MODE == "ignore-term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 seen_config = None
 seen_log = None
+seen_init_company_id = None
+seen_init_config = None
+seen_config_changed = None
 pending_init = None
 
 def send(obj):
@@ -1378,17 +1560,22 @@ for line in sys.stdin:
             continue
         if method == "initialize":
             pending_init = mid
+            seen_init_company_id = msg.get("params", {{}}).get("companyId")
+            seen_init_config = msg.get("params", {{}}).get("config")
             send({{"jsonrpc": "2.0", "id": 9001, "method": "config.get", "params": {{}}}})
         elif method == "health":
-            send({{"jsonrpc": "2.0", "id": mid, "result": {{"ok": True, "seenConfig": seen_config, "seenLog": seen_log}}}})
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"ok": True, "seenConfig": seen_config, "seenLog": seen_log, "seenInitCompanyId": seen_init_company_id, "seenInitConfig": seen_init_config, "seenConfigChanged": seen_config_changed}}}})
             maybe_crash()
         elif method == "shutdown":
             if MODE in ("ignore-term",):
                 continue
             send({{"jsonrpc": "2.0", "id": mid, "result": {{"ok": True}}}})
             os._exit(0)
+        elif method == "configChanged":
+            seen_config_changed = msg.get("params")
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"ok": True}}}})
         elif method == "handleApiRequest":
-            send({{"jsonrpc": "2.0", "id": mid, "result": {{"status": 200, "headers": {{"x-fake": "1"}}, "body": {{"echo": msg.get("params"), "seenConfig": seen_config, "seenLog": seen_log}}}}}})
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"status": 200, "headers": {{"x-fake": "1"}}, "body": {{"echo": msg.get("params"), "seenConfig": seen_config, "seenLog": seen_log, "initCompanyId": seen_init_company_id, "initConfig": seen_init_config, "configChanged": seen_config_changed}}}}}})
         else:
             send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32004, "message": "no such method"}}}})
     else:
@@ -1717,6 +1904,136 @@ for line in sys.stdin:
         let err = mgr.start("acme.good").await.expect_err("hang start");
         assert!(matches!(err, PluginError::Initialize(_)), "{err:?}");
         assert_eq!(mgr.state("acme.good").await, Some(WorkerState::Crashed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn api_request(company_id: Option<uuid::Uuid>) -> PluginApiRequest {
+        PluginApiRequest {
+            method: "GET".to_owned(),
+            path: "echo/path".to_owned(),
+            query: Vec::new(),
+            body: json!({}),
+            headers: Vec::new(),
+            company_id,
+        }
+    }
+
+    /// Phase 8 section 6.2: incarnations for the instance and
+    /// two companies coexist; `call_api` reaches only the
+    /// incarnation its company names; stopping one leaves the
+    /// siblings Running.
+    #[tokio::test]
+    async fn spawn_per_company_incarnations_are_isolated() {
+        let dir = temp_plugins_dir("per-company");
+        write_plugin(&dir, "good", manifest("acme.good", true), "normal");
+        let mgr = manager(&dir, test_cfg());
+        let company_a = uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let company_b = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        mgr.start("acme.good").await.expect("start instance");
+        mgr.start_for_company("acme.good", company_a)
+            .await
+            .expect("start A");
+        mgr.start_for_company("acme.good", company_b)
+            .await
+            .expect("start B");
+        assert_eq!(mgr.state("acme.good").await, Some(WorkerState::Running));
+        assert_eq!(
+            mgr.state_for_company("acme.good", company_a).await,
+            Some(WorkerState::Running)
+        );
+        assert_eq!(
+            mgr.state_for_company("acme.good", company_b).await,
+            Some(WorkerState::Running)
+        );
+
+        let resp_a = mgr
+            .call_api("acme.good", api_request(Some(company_a)))
+            .await
+            .expect("call A");
+        assert_eq!(resp_a.body["initCompanyId"], json!(company_a.to_string()));
+        // No store in this harness: bound incarnations get the
+        // `{}` bootstrap config, the instance keeps the seeded
+        // global config.
+        assert_eq!(resp_a.body["initConfig"], json!({}));
+        let resp_b = mgr
+            .call_api("acme.good", api_request(Some(company_b)))
+            .await
+            .expect("call B");
+        assert_eq!(resp_b.body["initCompanyId"], json!(company_b.to_string()));
+        let resp_none = mgr
+            .call_api("acme.good", api_request(None))
+            .await
+            .expect("call instance");
+        assert_eq!(resp_none.body["initCompanyId"], Value::Null);
+        assert_eq!(resp_none.body["initConfig"], json!({ "seeded": true }));
+
+        // A company with no incarnation is never routed to a
+        // sibling.
+        let unbound = uuid::Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+        let err = mgr
+            .call_api("acme.good", api_request(Some(unbound)))
+            .await
+            .expect_err("unbound company must not reach a sibling");
+        assert!(
+            matches!(err, PluginError::NotFound(_)),
+            "unexpected routing error: {err:?}"
+        );
+
+        mgr.stop_for_company("acme.good", company_a)
+            .await
+            .expect("stop A");
+        assert_eq!(
+            mgr.state_for_company("acme.good", company_a).await,
+            Some(WorkerState::Stopped)
+        );
+        assert_eq!(
+            mgr.state_for_company("acme.good", company_b).await,
+            Some(WorkerState::Running)
+        );
+        assert_eq!(mgr.state("acme.good").await, Some(WorkerState::Running));
+        let resp_b2 = mgr
+            .call_api("acme.good", api_request(Some(company_b)))
+            .await
+            .expect("B still serves after A stopped");
+        assert_eq!(resp_b2.body["initCompanyId"], json!(company_b.to_string()));
+
+        mgr.stop_for_company("acme.good", company_b)
+            .await
+            .expect("stop B");
+        mgr.stop("acme.good").await.expect("stop instance");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 8 section 6.2: a persisted per-company config
+    /// change is delivered to the bound incarnation as
+    /// `configChanged`.
+    #[tokio::test]
+    async fn config_changed_reaches_bound_incarnation() {
+        let dir = temp_plugins_dir("config-changed");
+        write_plugin(&dir, "good", manifest("acme.good", true), "normal");
+        let mgr = manager(&dir, test_cfg());
+        let company_a = uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        mgr.start_for_company("acme.good", company_a)
+            .await
+            .expect("start A");
+        mgr.notify_config_changed("acme.good", company_a, &json!({ "theme": "company" }))
+            .await
+            .expect("notify");
+        let resp = mgr
+            .call_api("acme.good", api_request(Some(company_a)))
+            .await
+            .expect("call A");
+        assert_eq!(
+            resp.body["configChanged"]["config"],
+            json!({ "theme": "company" })
+        );
+        assert_eq!(
+            resp.body["configChanged"]["companyId"],
+            json!(company_a.to_string())
+        );
+        mgr.stop_for_company("acme.good", company_a)
+            .await
+            .expect("stop A");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

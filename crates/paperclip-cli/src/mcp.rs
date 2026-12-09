@@ -43,6 +43,15 @@
 //! `paperclipAskUserQuestions`, `paperclipRequestConfirmation`,
 //! `paperclipRequestCheckboxConfirmation`), which inject `kind`
 //! and forward the common create fields plus `payload` verbatim.
+//! Tranche 5 (Phase 8 contract section 3) adds exactly 7 more
+//! (44 total, matching upstream): `connections_search` and
+//! `connection_request` (loud error only — the runtime-tools host
+//! slice is deferred), `paperclipListSkills`,
+//! `paperclipGetHeartbeatContext`,
+//! `paperclipGetIssueWorkspaceRuntime` and
+//! `paperclipWaitForIssueWorkspaceService` (read-only forwards /
+//! poll), and `paperclipControlIssueWorkspaceServices` (loud error
+//! only — no runtime command execution this phase).
 //! Every tool forwards as the configured actor (the `Client`'s bearer
 //! key and run-id); caller-supplied actor headers are never forwarded
 //! — there is no header parameter on any tool.
@@ -195,6 +204,36 @@ impl PaperclipMcpServer {
         self.forward_post("POST", path, Value::Object(object)).await
     }
 
+    /// Read the issue heartbeat-context and extract its current
+    /// execution workspace + runtime services (upstream
+    /// `getIssueWorkspaceRuntime`, `tools.ts`): workspace is the
+    /// `currentExecutionWorkspace` object or null; services are its
+    /// `runtimeServices` object entries or [].
+    async fn fetch_issue_workspace_runtime(
+        &self,
+        issue_id: &str,
+    ) -> Result<(Value, Value, Vec<Value>), ClientError> {
+        let path = format!("/api/issues/{}/heartbeat-context", esc(issue_id));
+        let context = self.client.get(&path).await?;
+        let workspace = context
+            .get("currentExecutionWorkspace")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let services = workspace
+            .get("runtimeServices")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item.is_object())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((context, workspace, services))
+    }
+
     /// Generic forwarding for `paperclipApiRequest` (Phase 6 contract
     /// section 5.2): `method_label` is the validated verb echoed in
     /// errors; the request itself always goes through the configured
@@ -304,6 +343,57 @@ fn tool_error(err: &ClientError, method: &str, path: &str) -> CallToolResult {
 
 fn company_required(message: String) -> CallToolResult {
     message_error(message)
+}
+
+/// Upstream outside-heartbeat message for the connection-intent
+/// tools (`tools.ts` `callRuntimeConnectionTool`). Phase 8 contract
+/// 3.5: this phase returns the same loud error even when the
+/// runtime-tools env endpoint/token are present (no runtime host
+/// slice) — deferred-behind-env, never fake success.
+const CONNECTION_INTENT_UNAVAILABLE: &str =
+    "Connection intent tools are available only inside an active Paperclip heartbeat run";
+
+/// Minimal GUID shape check (8-4-4-4-12 hex) for the
+/// connection-request id fields — the CLI carries no uuid
+/// dependency, and the loud-error tool never forwards the value.
+fn is_guid_shape(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Upstream `selectRuntimeService` (`tools.ts`): by id, else by
+/// name, else the first running/starting service, else the first.
+fn select_runtime_service<'a>(
+    services: &'a [Value],
+    runtime_service_id: Option<&str>,
+    service_name: Option<&str>,
+) -> Option<&'a Value> {
+    if let Some(id) = runtime_service_id.filter(|id| !id.is_empty()) {
+        return services
+            .iter()
+            .find(|service| service.get("id").and_then(Value::as_str) == Some(id));
+    }
+    if let Some(name) = service_name.filter(|name| !name.is_empty()) {
+        return services
+            .iter()
+            .find(|service| service.get("serviceName").and_then(Value::as_str) == Some(name));
+    }
+    services
+        .iter()
+        .find(|service| {
+            matches!(
+                service.get("status").and_then(Value::as_str),
+                Some("running" | "starting")
+            )
+        })
+        .or_else(|| services.first())
 }
 
 /// Tool error for a pre-request guard failure (no HTTP call was made).
@@ -1046,6 +1136,244 @@ impl PaperclipMcpServer {
         };
         self.forward_request(method, path, body).await
     }
+
+    // -- Tranche 5 (Phase 8 contract section 3): skills,
+    // heartbeat-context, workspace-runtime reads, and the two
+    // loud-error-only families (workspace control, connection
+    // intents). No request is made for the loud-error tools.
+
+    #[tool(
+        name = "connections_search",
+        description = "Search connections across tool, channel/email, and AI purposes with a service name or natural-language description (up to 4000 characters). Storing a company or personal credential in Paperclip Secrets is a separate operation: use search_api for secret metadata and secure human-entry guidance, not external provider discovery. Choose the relevant method and inspect its management capabilities. For user-requested configuration, discover and call the existing REST operation with search_api/call_api; reuse saved drafts and hand off only required human authentication or consent. Use connection_request for missing access or required user input. Also discovers verified external aggregator apps. Use first when asked to connect a service or usable access is uncertain; respect the returned instruction, recorded declines, and exact providerQuestion. Do not use for arbitrary MCP URLs. Search is read-only."
+    )]
+    async fn connections_search(
+        &self,
+        params: Parameters<ConnectionsSearchParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        if p.query.chars().count() > 4000 {
+            return Ok(message_error(
+                "query must be at most 4000 characters".to_owned(),
+            ));
+        }
+        Ok(message_error(CONNECTION_INTENT_UNAVAILABLE.to_owned()))
+    }
+
+    #[tool(
+        name = "connection_request",
+        description = "Request the service identifier returned by connections_search. For an existing connection with missing agent access, pass connectionId and the exact required toolNames to create an embedded Grant access card; only the human can approve it. Follow the search instruction; aggregator routes require the saved provider-selection interaction ID. Only this tool creates the real setup card. If user action is needed, finish independent work, then yield without retrying or asking for credentials in comments."
+    )]
+    async fn connection_request(
+        &self,
+        params: Parameters<ConnectionRequestParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let service_len = p.service.trim().chars().count();
+        if service_len == 0 || service_len > 120 {
+            return Ok(message_error(
+                "service must be 1..120 characters after trimming".to_owned(),
+            ));
+        }
+        for (field, value) in [
+            ("connectionId", &p.connection_id),
+            ("selectionInteractionId", &p.selection_interaction_id),
+        ] {
+            if let Some(raw) = value
+                && !is_guid_shape(raw.trim())
+            {
+                return Ok(message_error(format!("{field} must be a UUID")));
+            }
+        }
+        if let Some(target) = &p.target_service {
+            let trimmed = target.trim();
+            let valid = (1..=80).contains(&trimmed.len())
+                && trimmed.bytes().enumerate().all(|(index, byte)| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || (byte == b'-' && index > 0)
+                });
+            if !valid {
+                return Ok(message_error(
+                    "targetService must match ^[a-z0-9][a-z0-9-]{0,79}$".to_owned(),
+                ));
+            }
+        }
+        if let Some(tool_names) = &p.tool_names {
+            if tool_names.is_empty() || tool_names.len() > 20 {
+                return Ok(message_error(
+                    "toolNames must contain 1..20 entries".to_owned(),
+                ));
+            }
+            let mut seen: Vec<&str> = Vec::with_capacity(tool_names.len());
+            for name in tool_names {
+                let trimmed = name.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 160 {
+                    return Ok(message_error(
+                        "toolNames entries must be 1..160 characters after trimming".to_owned(),
+                    ));
+                }
+                if seen.contains(&trimmed) {
+                    return Ok(message_error("toolNames must be unique".to_owned()));
+                }
+                seen.push(trimmed);
+            }
+        }
+        Ok(message_error(CONNECTION_INTENT_UNAVAILABLE.to_owned()))
+    }
+
+    #[tool(
+        name = "paperclipListSkills",
+        description = "List the company skill library (all installed skills, independent of which agents have them enabled)"
+    )]
+    async fn paperclip_list_skills(
+        &self,
+        params: Parameters<CompanyParam>,
+    ) -> Result<CallToolResult, McpError> {
+        match self.resolve_company(params.0.company_id) {
+            Ok(cid) => {
+                self.forward_get("GET", format!("/api/companies/{}/skills", esc(&cid)))
+                    .await
+            }
+            Err(message) => Ok(company_required(message)),
+        }
+    }
+
+    #[tool(
+        name = "paperclipGetHeartbeatContext",
+        description = "Get compact heartbeat context for an issue"
+    )]
+    async fn paperclip_get_heartbeat_context(
+        &self,
+        params: Parameters<HeartbeatContextParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let qs = query_string(&[("wakeCommentId", p.wake_comment_id)]);
+        self.forward_get(
+            "GET",
+            format!("/api/issues/{}/heartbeat-context{qs}", esc(&p.issue_id)),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "paperclipGetIssueWorkspaceRuntime",
+        description = "Get the current execution workspace and runtime services for an issue, including service URLs"
+    )]
+    async fn paperclip_get_issue_workspace_runtime(
+        &self,
+        params: Parameters<IssueIdParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let issue_id = params.0.issue_id;
+        let path = format!("/api/issues/{}/heartbeat-context", esc(&issue_id));
+        match self.fetch_issue_workspace_runtime(&issue_id).await {
+            Ok((context, workspace, services)) => Ok(success(json!({
+                "context": context,
+                "workspace": workspace,
+                "runtimeServices": services,
+            }))),
+            Err(err) => Ok(tool_error(&err, "GET", &path)),
+        }
+    }
+
+    /// Loud-error only this phase (contract 3.4): start/stop/restart
+    /// spawns real commands upstream; no runtime-command runner
+    /// contract exists yet, so no request is made and no fake
+    /// success is returned.
+    #[tool(
+        name = "paperclipControlIssueWorkspaceServices",
+        description = "Start, stop, or restart the current issue execution workspace runtime services"
+    )]
+    async fn paperclip_control_issue_workspace_services(
+        &self,
+        params: Parameters<ControlWorkspaceServicesParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        if p.issue_id.trim().is_empty() {
+            return Ok(message_error("issueId is required".to_owned()));
+        }
+        if p.service_index.is_some_and(|index| index < 0) {
+            return Ok(message_error(
+                "serviceIndex must be a non-negative integer".to_owned(),
+            ));
+        }
+        if !matches!(p.action.as_str(), "start" | "stop" | "restart") {
+            return Ok(message_error(format!(
+                "action must be one of start, stop, restart; got {:?}",
+                p.action
+            )));
+        }
+        Ok(message_error(
+            "paperclipControlIssueWorkspaceServices is not available: workspace runtime control execution is deferred (no command runner)"
+                .to_owned(),
+        ))
+    }
+
+    /// Read-only 1s poll of the heartbeat-context runtime services
+    /// (upstream shape): ready service -> `{workspace, service}`;
+    /// deadline -> `{timedOut: true, latestWorkspace,
+    /// latestRuntimeServices}` (honest timeout, never fake ready).
+    #[tool(
+        name = "paperclipWaitForIssueWorkspaceService",
+        description = "Wait until an issue execution workspace runtime service is running and has a URL when one is exposed"
+    )]
+    async fn paperclip_wait_for_issue_workspace_service(
+        &self,
+        params: Parameters<WaitWorkspaceServiceParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let timeout_seconds = p.timeout_seconds.unwrap_or(60);
+        if !(1..=300).contains(&timeout_seconds) {
+            return Ok(message_error(format!(
+                "timeoutSeconds must be between 1 and 300; got {timeout_seconds}"
+            )));
+        }
+        let path = format!("/api/issues/{}/heartbeat-context", esc(&p.issue_id));
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds as u64);
+        // Ready predicate over one poll's services (upstream
+        // `selectRuntimeService` + running/not-unhealthy).
+        let ready_service = |services: &[Value]| {
+            select_runtime_service(
+                services,
+                p.runtime_service_id.as_deref(),
+                p.service_name.as_deref(),
+            )
+            .filter(|service| {
+                service.get("status").and_then(Value::as_str) == Some("running")
+                    && service.get("healthStatus").and_then(Value::as_str) != Some("unhealthy")
+            })
+            .cloned()
+        };
+        let (mut latest_workspace, mut latest_services) =
+            match self.fetch_issue_workspace_runtime(&p.issue_id).await {
+                Ok((_context, workspace, services)) => (workspace, services),
+                Err(err) => return Ok(tool_error(&err, "GET", &path)),
+            };
+        loop {
+            if let Some(service) = ready_service(&latest_services) {
+                return Ok(success(json!({
+                    "workspace": latest_workspace,
+                    "service": service,
+                })));
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            match self.fetch_issue_workspace_runtime(&p.issue_id).await {
+                Ok((_context, workspace, services)) => {
+                    latest_workspace = workspace;
+                    latest_services = services;
+                }
+                Err(err) => return Ok(tool_error(&err, "GET", &path)),
+            }
+        }
+        Ok(success(json!({
+            "timedOut": true,
+            "latestWorkspace": latest_workspace,
+            "latestRuntimeServices": latest_services,
+        })))
+    }
 }
 
 /// Upstream `parseOptionalJson` (`tools.ts`): absent or blank input is
@@ -1330,6 +1658,65 @@ struct ApiRequestParam {
     method: String,
     path: String,
     json_body: Option<String>,
+}
+
+/// Mirrors upstream `connectionsSearchInputSchema` (shared
+/// validators): `query` defaults to `''`; bounds enforced in the
+/// tool (no request is made this phase). `retryProviderChoice` is
+/// schema parity only — the loud-error tool never reads it.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[allow(dead_code)]
+#[serde(rename_all = "camelCase", default)]
+struct ConnectionsSearchParam {
+    query: String,
+    retry_provider_choice: Option<bool>,
+}
+
+/// Mirrors upstream `connectionRequestInputSchema` (shared
+/// validators): `service` 1..120 trimmed; `toolNames` 1..20 unique
+/// trimmed 1..160 when present; bounds enforced in the tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionRequestParam {
+    service: String,
+    connection_id: Option<String>,
+    tool_names: Option<Vec<String>>,
+    selection_interaction_id: Option<String>,
+    target_service: Option<String>,
+}
+
+/// Mirrors upstream `paperclipGetHeartbeatContext` (`tools.ts`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct HeartbeatContextParam {
+    issue_id: String,
+    wake_comment_id: Option<String>,
+}
+
+/// Mirrors upstream `issueWorkspaceRuntimeControlSchema`
+/// (`tools.ts`): `action` enum validated in the tool before the
+/// loud deferred error. The target fields are schema parity only —
+/// the loud-error tool never forwards them.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[allow(dead_code)]
+#[serde(rename_all = "camelCase")]
+struct ControlWorkspaceServicesParam {
+    issue_id: String,
+    action: String,
+    workspace_command_id: Option<String>,
+    runtime_service_id: Option<String>,
+    service_index: Option<i64>,
+}
+
+/// Mirrors upstream `waitForIssueWorkspaceServiceSchema`
+/// (`tools.ts`): `timeoutSeconds` defaults to 60 in the tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct WaitWorkspaceServiceParam {
+    issue_id: String,
+    runtime_service_id: Option<String>,
+    service_name: Option<String>,
+    timeout_seconds: Option<i64>,
 }
 
 /// Run the stdio MCP server until stdin closes. All diagnostics go to

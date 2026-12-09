@@ -103,6 +103,11 @@ pub enum Actor {
         agent_id: Uuid,
         company_id: Uuid,
         responsible_user_id: String,
+        /// `Some` ONLY via the verified run-token path (Phase 8
+        /// contract 4.1): the authenticated heartbeat run id.
+        /// API-key agents carry `None` and therefore cannot resolve
+        /// issue-thread interactions.
+        run_id: Option<Uuid>,
     },
     None,
 }
@@ -207,7 +212,7 @@ where
             .await
             .map_err(ApiError::from)?
         {
-            return agent_actor(&app, parts, agent_id, company_id, responsible_user_id).await;
+            return agent_actor(&app, parts, agent_id, company_id, responsible_user_id, None).await;
         }
 
         if let Some((user_id, company_id, scopes)) = app
@@ -329,6 +334,7 @@ async fn agent_actor(
     agent_id: Uuid,
     company_id: Uuid,
     responsible_user_id: String,
+    run_id: Option<Uuid>,
 ) -> Result<Actor, ApiError> {
     let agent = app
         .store
@@ -362,6 +368,7 @@ async fn agent_actor(
         agent_id,
         company_id,
         responsible_user_id,
+        run_id,
     })
 }
 
@@ -458,6 +465,7 @@ async fn run_token_actor(
         row_agent,
         row_company,
         claims.responsible_user_id.clone(),
+        Some(run_id),
     )
     .await
 }

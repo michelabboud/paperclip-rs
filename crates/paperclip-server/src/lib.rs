@@ -17,6 +17,7 @@ pub mod routes_issues;
 pub mod routes_live;
 pub mod routes_mcp3;
 pub mod routes_mcp4;
+pub mod routes_mcp5;
 pub mod routes_plugins;
 pub mod routes_routines;
 pub mod routes_secrets;
@@ -101,6 +102,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_environments::routes())
         .merge(routes_mcp3::routes())
         .merge(routes_mcp4::routes())
+        .merge(routes_mcp5::routes())
         .merge(routes_workspace_preferences::routes())
         .merge(routes_plugins::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
@@ -553,8 +555,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/issues/{id}/comments/{commentId}",
-        &["delete"],
-        "Delete an issue comment",
+        &["get", "delete"],
+        "Get or delete an issue comment",
     ),
     (
         "/api/companies/{cid}/costs/summary",
@@ -603,6 +605,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Create a routine trigger",
     ),
     ("/api/routines/{id}/runs", &["get"], "List a routine's runs"),
+    (
+        "/api/routine-triggers/public/{publicId}/fire",
+        &["post"],
+        "Fire a routine from a public webhook trigger (HMAC-authenticated)",
+    ),
     ("/api/auth/sign-up", &["post"], "Create an account"),
     ("/api/auth/sign-in", &["post"], "Sign in"),
     ("/api/auth/sign-out", &["post"], "Sign out"),
@@ -659,6 +666,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get, update, or delete an environment",
     ),
     (
+        "/api/environments/{id}/blast-radius",
+        &["get"],
+        "Get an environment's blast radius for deletion",
+    ),
+    (
         "/api/issues/{id}/approvals",
         &["get", "post"],
         "List or link approvals for an issue",
@@ -685,8 +697,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/issues/{id}/documents/{key}",
-        &["get", "put"],
-        "Get or upsert an issue document",
+        &["get", "put", "delete"],
+        "Get, upsert, or delete an issue document",
     ),
     (
         "/api/issues/{id}/documents/{key}/revisions",
@@ -719,6 +731,56 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List or create issue thread interactions",
     ),
     (
+        "/api/issues/{id}/interactions/{interactionId}/accept",
+        &["post"],
+        "Accept a confirmation interaction",
+    ),
+    (
+        "/api/issues/{id}/interactions/{interactionId}/reject",
+        &["post"],
+        "Reject a confirmation interaction",
+    ),
+    (
+        "/api/issues/{id}/interactions/{interactionId}/respond",
+        &["post"],
+        "Respond to an ask-user-questions interaction",
+    ),
+    (
+        "/api/issues/{id}/interactions/{interactionId}/withdraw",
+        &["post"],
+        "Withdraw an issue thread interaction",
+    ),
+    (
+        "/api/issues/{id}/interactions/{interactionId}/dismiss",
+        &["post"],
+        "Dismiss an issue thread interaction (board)",
+    ),
+    (
+        "/api/issues/{id}/interactions/{interactionId}/skip",
+        &["post"],
+        "Skip an ask-user-questions interaction (board)",
+    ),
+    (
+        "/api/issues/{id}/interactions/{interactionId}/cancel",
+        &["post"],
+        "Cancel an ask-user-questions interaction (board)",
+    ),
+    (
+        "/api/issues/{id}/heartbeat-context",
+        &["get"],
+        "Get compact heartbeat context for an issue",
+    ),
+    (
+        "/api/companies/{cid}/skills",
+        &["get"],
+        "List the company skill library",
+    ),
+    (
+        "/api/execution-workspaces/{id}",
+        &["get"],
+        "Get an execution workspace with runtime services",
+    ),
+    (
         "/api/workspace-preferences/me",
         &["get"],
         "Current user's workspace preferences",
@@ -749,6 +811,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/plugins/{id}/restart",
         &["post"],
         "Restart a plugin worker",
+    ),
+    (
+        "/api/plugins/{id}/api",
+        &["get", "post"],
+        "Call a plugin scoped API route (root)",
     ),
     (
         "/api/plugins/{id}/api/{*path}",
@@ -802,6 +869,7 @@ async fn auth_me(actor: Actor) -> Result<Json<Value>, ApiError> {
             agent_id,
             company_id,
             responsible_user_id,
+            ..
         } => Ok(Json(json!({
             "type": "agent",
             "agentId": agent_id.to_string(),

@@ -157,6 +157,23 @@ async fn set_plugin_config(
         .set_plugin_config(&id, company_id, &config)
         .await
         .map_err(ApiError::internal)?;
+    // Phase 8 section 6.2: after the row is persisted, notify
+    // the company-bound incarnation (`configChanged`, with a
+    // restart of that incarnation when the worker answers
+    // `METHOD_NOT_IMPLEMENTED`). Delivery failure never undoes
+    // the persisted write or fails this response; it is logged.
+    if let Err(err) = state
+        .plugins
+        .notify_config_changed(&id, company_id, &config)
+        .await
+    {
+        tracing::warn!(
+            plugin = %id,
+            company = %company_id,
+            error = %err,
+            "configChanged delivery failed after config persist"
+        );
+    }
     Ok(Json(json!({
         "pluginId": id,
         "companyId": company_id.to_string(),

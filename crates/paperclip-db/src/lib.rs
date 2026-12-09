@@ -77,6 +77,26 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0013_plugin_configs",
         include_str!("../migrations/0013_plugin_configs.sql"),
     ),
+    (
+        "0014_company_skills",
+        include_str!("../migrations/0014_company_skills.sql"),
+    ),
+    (
+        "0015_execution_workspaces",
+        include_str!("../migrations/0015_execution_workspaces.sql"),
+    ),
+    (
+        "0016_issue_question_deliveries",
+        include_str!("../migrations/0016_issue_question_deliveries.sql"),
+    ),
+    (
+        "0017_environments_hardening",
+        include_str!("../migrations/0017_environments_hardening.sql"),
+    ),
+    (
+        "0018_plugin_lifecycle_inbox",
+        include_str!("../migrations/0018_plugin_lifecycle_inbox.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -334,6 +354,25 @@ impl Store {
 
 /// Map a constraint violation on insert to Conflict; anything else stays
 /// a Database error for operator logs.
+/// Map an environments unique violation to the pinned Conflict
+/// message: the partial local index (migration 0017) names
+/// itself in the driver message on both engines, everything
+/// else unique is the name column.
+fn environment_unique_conflict(e: sqlx::Error) -> StoreError {
+    match e {
+        sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+            if d.message().contains("local") {
+                StoreError::Conflict(
+                    "A local environment already exists for this instance.".to_owned(),
+                )
+            } else {
+                StoreError::Conflict("an environment with this name already exists".to_owned())
+            }
+        }
+        other => StoreError::Database(other),
+    }
+}
+
 fn constraint_conflict(e: sqlx::Error, message: String) -> StoreError {
     match e {
         sqlx::Error::Database(ref d)
@@ -1002,17 +1041,237 @@ impl Store {
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
+            // Read-half redaction (Phase 8 contract section 9, S7):
+            // comments are stored verbatim (`create_comment` does
+            // not redact), so the credential walker applies here.
+            // Plain bodies pass through unchanged.
+            out.push(paperclip_domain::redaction::redact_value(
+                &serde_json::json!({
+                    "id": text(row, "id")?,
+                    "companyId": text(row, "company_id")?,
+                    "issueId": text(row, "issue_id")?,
+                    "authorAgentId": opt_text(row, "author_agent_id")?,
+                    "authorUserId": opt_text(row, "author_user_id")?,
+                    "body": text(row, "body")?,
+                    "createdAt": text(row, "created_at")?,
+                }),
+            ));
+        }
+        Ok(out)
+    }
+
+    // -- heartbeat-context sub-reads (Phase 8 contract section 3.6,
+    //    S1-E1; read-only, company-bound in SQL where a company is
+    //    known) -------------------------------------------------------
+
+    /// One live comment by id, or `None` (absent or deleted). The
+    /// caller applies the issue-match guard (contract section 3.2).
+    /// Defense in depth (Phase 8 review LOW): the SQL also requires
+    /// the comment's company to equal its issue's company, so a
+    /// corrupt cross-company comment row never surfaces at all.
+    pub async fn get_issue_comment(&self, comment_id: Uuid) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, created_at \
+             FROM issue_comments WHERE id = ? AND deleted_at IS NULL \
+             AND EXISTS (SELECT 1 FROM issues \
+                         WHERE issues.id = issue_comments.issue_id \
+                         AND issues.company_id = issue_comments.company_id)",
+        )
+        .bind(comment_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(paperclip_domain::redaction::redact_value(
+                &serde_json::json!({
+                    "id": text(&row, "id")?,
+                    "companyId": text(&row, "company_id")?,
+                    "issueId": text(&row, "issue_id")?,
+                    "authorAgentId": opt_text(&row, "author_agent_id")?,
+                    "authorUserId": opt_text(&row, "author_user_id")?,
+                    "body": text(&row, "body")?,
+                    "createdAt": text(&row, "created_at")?,
+                }),
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    /// `{totalComments, latestCommentId, latestCommentAt}` over live
+    /// comments (`deleted_at IS NULL`); latest is newest
+    /// `(created_at, id)`. Empty issue: 0 / null / null.
+    pub async fn get_comment_cursor(&self, issue_id: Uuid) -> StoreResult<Value> {
+        let issue = issue_id.to_string();
+        let total_row = sqlx::query(
+            "SELECT COUNT(*) AS total FROM issue_comments \
+             WHERE issue_id = ? AND deleted_at IS NULL",
+        )
+        .bind(&issue)
+        .fetch_one(&self.pool)
+        .await?;
+        let latest = sqlx::query(
+            "SELECT id, created_at FROM issue_comments \
+             WHERE issue_id = ? AND deleted_at IS NULL \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(&issue)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(serde_json::json!({
+            "totalComments": int(&total_row, "total")?,
+            "latestCommentId": match &latest {
+                Some(row) => Value::String(text(row, "id")?),
+                None => Value::Null,
+            },
+            "latestCommentAt": match &latest {
+                Some(row) => Value::String(text(row, "created_at")?),
+                None => Value::Null,
+            },
+        }))
+    }
+
+    /// Ancestor chain root-first (`{id, identifier, title, status,
+    /// priority}` per node), excluding the issue itself. The CTE
+    /// walks `parent_id` (depth-bounded at 50) and stops at a
+    /// company change, so a cross-company parent is suppressed —
+    /// never leaked (contract section 3.2 authz gates).
+    pub async fn list_issue_ancestors(&self, issue_id: Uuid) -> StoreResult<Vec<Value>> {
+        let issue = issue_id.to_string();
+        let rows = sqlx::query(
+            "WITH RECURSIVE anc AS ( \
+                 SELECT i.id, i.company_id, i.parent_id, i.identifier, i.title, \
+                        i.status, i.priority, 0 AS depth \
+                 FROM issues i WHERE i.id = ? \
+                 UNION ALL \
+                 SELECT p.id, p.company_id, p.parent_id, p.identifier, p.title, \
+                        p.status, p.priority, anc.depth + 1 \
+                 FROM anc JOIN issues p ON p.id = anc.parent_id \
+                 WHERE p.company_id = anc.company_id AND anc.depth < 50 \
+             ) \
+             SELECT id, identifier, title, status, priority FROM anc \
+             WHERE depth > 0 AND id != ? ORDER BY depth DESC, id ASC",
+        )
+        .bind(&issue)
+        .bind(&issue)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
             out.push(serde_json::json!({
                 "id": text(row, "id")?,
-                "companyId": text(row, "company_id")?,
-                "issueId": text(row, "issue_id")?,
-                "authorAgentId": opt_text(row, "author_agent_id")?,
-                "authorUserId": opt_text(row, "author_user_id")?,
-                "body": text(row, "body")?,
-                "createdAt": text(row, "created_at")?,
+                "identifier": opt_text(row, "identifier")?,
+                "title": text(row, "title")?,
+                "status": text(row, "status")?,
+                "priority": text(row, "priority")?,
             }));
         }
         Ok(out)
+    }
+
+    /// `{blockedBy, blocks}` relation summaries. `blocks` edges
+    /// only: blockedBy names issues whose `blocks` edge points at
+    /// this issue; blocks names issues this issue's edges point
+    /// at. Relation company and related-issue company must both
+    /// equal this issue's company in SQL — cross-company nodes are
+    /// suppressed (no existence leak). A missing issue reads as
+    /// two empty lists; the caller loads the issue first (404).
+    pub async fn get_issue_relation_summaries(&self, issue_id: Uuid) -> StoreResult<Value> {
+        let issue = issue_id.to_string();
+        let summarize = |row: &sqlx::any::AnyRow| -> StoreResult<Value> {
+            Ok(serde_json::json!({
+                "id": text(row, "id")?,
+                "identifier": opt_text(row, "identifier")?,
+                "title": text(row, "title")?,
+                "status": text(row, "status")?,
+                "priority": text(row, "priority")?,
+                "assigneeAgentId": opt_text(row, "assignee_agent_id")?,
+                "assigneeUserId": opt_text(row, "assignee_user_id")?,
+            }))
+        };
+        let blocked_rows = sqlx::query(
+            "SELECT i.id, i.identifier, i.title, i.status, i.priority, \
+                    i.assignee_agent_id, i.assignee_user_id \
+             FROM issue_relations r JOIN issues i ON i.id = r.issue_id \
+             WHERE r.type = 'blocks' AND r.related_issue_id = ? \
+               AND r.company_id = (SELECT company_id FROM issues WHERE id = ?) \
+               AND i.company_id = r.company_id \
+             ORDER BY i.title ASC, i.id ASC",
+        )
+        .bind(&issue)
+        .bind(&issue)
+        .fetch_all(&self.pool)
+        .await?;
+        let blocking_rows = sqlx::query(
+            "SELECT i.id, i.identifier, i.title, i.status, i.priority, \
+                    i.assignee_agent_id, i.assignee_user_id \
+             FROM issue_relations r JOIN issues i ON i.id = r.related_issue_id \
+             WHERE r.type = 'blocks' AND r.issue_id = ? \
+               AND r.company_id = (SELECT company_id FROM issues WHERE id = ?) \
+               AND i.company_id = r.company_id \
+             ORDER BY i.title ASC, i.id ASC",
+        )
+        .bind(&issue)
+        .bind(&issue)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut blocked_by = Vec::with_capacity(blocked_rows.len());
+        for row in &blocked_rows {
+            blocked_by.push(summarize(row)?);
+        }
+        let mut blocks = Vec::with_capacity(blocking_rows.len());
+        for row in &blocking_rows {
+            blocks.push(summarize(row)?);
+        }
+        Ok(serde_json::json!({ "blockedBy": blocked_by, "blocks": blocks }))
+    }
+
+    /// Latest document for `(issue, key)`:
+    /// `{key, title, body, latestRevisionId, latestRevisionNumber,
+    /// updatedAt}` or `None`. Body is `documents.latest_body`.
+    pub async fn get_issue_document_by_key(
+        &self,
+        issue_id: Uuid,
+        key: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT idoc.key AS doc_key, d.title, d.latest_body, \
+                    d.latest_revision_id, d.latest_revision_number, d.updated_at \
+             FROM issue_documents idoc \
+             JOIN documents d ON d.id = idoc.document_id \
+             WHERE idoc.issue_id = ? AND idoc.key = ?",
+        )
+        .bind(issue_id.to_string())
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(serde_json::json!({
+                "key": text(&row, "doc_key")?,
+                "title": opt_text(&row, "title")?,
+                "body": text(&row, "latest_body")?,
+                "latestRevisionId": opt_text(&row, "latest_revision_id")?,
+                "latestRevisionNumber": int(&row, "latest_revision_number")?,
+                "updatedAt": text(&row, "updated_at")?,
+            }))),
+            None => Ok(None),
+        }
+    }
+
+    /// Earliest goal in the company (`created_at ASC, id ASC`), or
+    /// `None`. Pinned Rust definition (contract section 3.6): the
+    /// upstream `getDefaultCompanyGoal` body was not opened, so
+    /// this op's body is the definition; signature is normative.
+    pub async fn get_default_company_goal(&self, company_id: Uuid) -> StoreResult<Option<Goal>> {
+        let row = sqlx::query(
+            "SELECT * FROM goals WHERE company_id = ? \
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(goal_from(&row)?)),
+            None => Ok(None),
+        }
     }
 
     // -- approvals ---------------------------------------------------------
@@ -1829,15 +2088,21 @@ impl Store {
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            out.push(serde_json::json!({
-                "seq": int(row, "seq")?,
-                "eventType": text(row, "event_type")?,
-                "stream": opt_text(row, "stream")?,
-                "level": opt_text(row, "level")?,
-                "message": opt_text(row, "message")?,
-                "payload": opt_json(row, "payload")?,
-                "createdAt": text(row, "created_at")?,
-            }));
+            // Read-half redaction (Phase 8 contract section 9, S7):
+            // write-side already redacts (`append_run_event`); the
+            // walker reapplies here so rows seeded or written by
+            // other paths still never echo credential material.
+            out.push(paperclip_domain::redaction::redact_value(
+                &serde_json::json!({
+                    "seq": int(row, "seq")?,
+                    "eventType": text(row, "event_type")?,
+                    "stream": opt_text(row, "stream")?,
+                    "level": opt_text(row, "level")?,
+                    "message": opt_text(row, "message")?,
+                    "payload": opt_json(row, "payload")?,
+                    "createdAt": text(row, "created_at")?,
+                }),
+            ));
         }
         Ok(out)
     }
@@ -1986,21 +2251,28 @@ impl Store {
     }
 
     fn activity_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
-        Ok(serde_json::json!({
-            "id": text(row, "id")?,
-            "actorType": text(row, "actor_type")?,
-            "actorId": text(row, "actor_id")?,
-            "action": text(row, "action")?,
-            "entityType": text(row, "entity_type")?,
-            "entityId": text(row, "entity_id")?,
-            "agentId": opt_text(row, "agent_id")?,
-            "createdAt": text(row, "created_at")?,
-        }))
+        // `runId` joins the projection (Phase 8 contract section 9,
+        // S7 WS runId): the live payload reads it from here.
+        // `details` stays unprojected as before. The walker applies
+        // on read (S7) even though `log_activity` redacts on write.
+        Ok(paperclip_domain::redaction::redact_value(
+            &serde_json::json!({
+                "id": text(row, "id")?,
+                "actorType": text(row, "actor_type")?,
+                "actorId": text(row, "actor_id")?,
+                "action": text(row, "action")?,
+                "entityType": text(row, "entity_type")?,
+                "entityId": text(row, "entity_id")?,
+                "agentId": opt_text(row, "agent_id")?,
+                "runId": opt_text(row, "run_id")?,
+                "createdAt": text(row, "created_at")?,
+            }),
+        ))
     }
 
     pub async fn list_activity(&self, company_id: Uuid, limit: i64) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, created_at \
+            "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, created_at \
              FROM activity_log WHERE company_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
         )
         .bind(company_id.to_string())
@@ -2023,7 +2295,7 @@ impl Store {
         let rows = match after {
             Some((created_at, id)) => {
                 sqlx::query(
-                    "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, created_at \
+                    "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, created_at \
                      FROM activity_log WHERE company_id = ? AND (created_at, id) > (?, ?) \
                      ORDER BY created_at ASC, id ASC LIMIT ?",
                 )
@@ -2036,7 +2308,7 @@ impl Store {
             }
             None => {
                 sqlx::query(
-                    "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, created_at \
+                    "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, created_at \
                      FROM activity_log WHERE company_id = ? ORDER BY created_at ASC, id ASC LIMIT ?",
                 )
                 .bind(company_id.to_string())
@@ -2312,9 +2584,43 @@ impl Store {
             "routineId": text(&row, "routine_id")?,
             "kind": text(&row, "kind")?,
             "enabled": int(&row, "enabled")? != 0,
+            "archived": int(&row, "archived")? != 0,
             "signingMode": opt_text(&row, "signing_mode")?,
+            // Webhook fire authentication inputs (Phase 8 contract
+            // section 9): the secret reference and replay window the
+            // public fire route verifies against. Server-side only.
+            "secretId": opt_text(&row, "secret_id")?,
+            "replayWindowSec": opt_int(&row, "replay_window_sec")?,
             "lastWebhookDelivery": opt_text(&row, "last_webhook_delivery")?,
         }))
+    }
+
+    /// Attach (or clear, with `None`) the HMAC secret reference and
+    /// replay window a webhook trigger verifies fire requests
+    /// against (Phase 8 contract section 9). Unknown trigger →
+    /// `NotFound`.
+    pub async fn set_routine_trigger_webhook_secret(
+        &self,
+        trigger_id: Uuid,
+        secret_id: Option<Uuid>,
+        replay_window_sec: Option<i64>,
+    ) -> StoreResult<()> {
+        let result = sqlx::query(
+            "UPDATE routine_triggers SET secret_id = ?, replay_window_sec = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(secret_id.map(|id| id.to_string()))
+        .bind(replay_window_sec)
+        .bind(fmt_time(now()))
+        .bind(trigger_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!(
+                "routine trigger {trigger_id}"
+            )));
+        }
+        Ok(())
     }
 
     pub async fn insert_routine_run(
@@ -3382,6 +3688,384 @@ impl Store {
         }
     }
 
+    // -- company skills (Phase 8 contract section 3.6, migration
+    //    0014) -------------------------------------------------------
+
+    pub async fn list_company_skills(
+        &self,
+        company_id: Uuid,
+        q: Option<&str>,
+    ) -> StoreResult<Vec<Value>> {
+        let pattern = q.map(|raw| {
+            let escaped = raw
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{}%", escaped.to_lowercase())
+        });
+        let rows = sqlx::query(
+            "SELECT * FROM company_skills WHERE company_id = ? \
+             AND (? IS NULL OR LOWER(name) LIKE ? ESCAPE '\\' \
+                  OR LOWER(key) LIKE ? ESCAPE '\\' \
+                  OR LOWER(slug) LIKE ? ESCAPE '\\' \
+                  OR LOWER(COALESCE(description, '')) LIKE ? ESCAPE '\\') \
+             ORDER BY name ASC, key ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(pattern.clone())
+        .bind(pattern.clone())
+        .bind(pattern.clone())
+        .bind(pattern.clone())
+        .bind(pattern)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(company_skill_from).collect()
+    }
+
+    /// Seeding op only (contract section 3.3: no public POST route
+    /// this phase). `slug` mirrors `key`; categories start empty.
+    /// Duplicate `(company, key)` -> Conflict; bogus/absent
+    /// company -> NotFound via `get_company`.
+    pub async fn insert_company_skill(
+        &self,
+        company_id: Uuid,
+        key: &str,
+        name: &str,
+        markdown: &str,
+    ) -> StoreResult<Uuid> {
+        self.get_company(company_id).await?;
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO company_skills \
+                 (id, company_id, key, slug, name, description, markdown, \
+                  categories_json, sharing_scope, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, NULL, ?, '[]', 'company', ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(key)
+        .bind(key)
+        .bind(name)
+        .bind(markdown)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
+                "a skill with this key already exists in this company".to_owned(),
+            ),
+            other => StoreError::Database(other),
+        })?;
+        Ok(id)
+    }
+
+    /// One skill scoped to its company; absent or cross-company
+    /// is `NotFound` (pinned return is `Value`, not `Option`).
+    pub async fn get_company_skill(&self, company_id: Uuid, skill_id: Uuid) -> StoreResult<Value> {
+        let row = sqlx::query("SELECT * FROM company_skills WHERE company_id = ? AND id = ?")
+            .bind(company_id.to_string())
+            .bind(skill_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("company skill {skill_id}")))?;
+        company_skill_from(&row)
+    }
+
+    // -- execution workspaces (Phase 8 contract section 3.6,
+    //    migration 0015; read tier only) ---------------------------
+
+    pub async fn get_execution_workspace(
+        &self,
+        id: Uuid,
+        include_runtime_services: bool,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query("SELECT * FROM execution_workspaces WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => {
+                let services = if include_runtime_services {
+                    Some(self.workspace_runtime_services(&row, id).await?)
+                } else {
+                    None
+                };
+                Ok(Some(execution_workspace_value(&row, services)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// All workspaces in a company, oldest first, without
+    /// runtime services (store completeness; no list route this
+    /// phase, contract section 3.4).
+    pub async fn list_execution_workspaces(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM execution_workspaces WHERE company_id = ? \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| execution_workspace_value(row, None))
+            .collect()
+    }
+
+    /// The workspace linked from `issues.execution_workspace_id`
+    /// (migration 0015), runtime services included; `None` when
+    /// the issue is absent, unlinked, the workspace is gone, or
+    /// the workspace belongs to another company (Phase 8 review
+    /// LOW: a mislinked cross-company workspace id must not leak).
+    pub async fn get_execution_workspace_for_issue(
+        &self,
+        issue_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT w.* FROM execution_workspaces w \
+             JOIN issues i ON i.execution_workspace_id = w.id \
+             AND w.company_id = i.company_id WHERE i.id = ?",
+        )
+        .bind(issue_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => {
+                let workspace_id = parse_uuid("id", &text(&row, "id")?)?;
+                let services = self.workspace_runtime_services(&row, workspace_id).await?;
+                Ok(Some(execution_workspace_value(&row, Some(services))?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn workspace_runtime_services(
+        &self,
+        workspace_row: &sqlx::any::AnyRow,
+        workspace_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let company_id = text(workspace_row, "company_id")?;
+        let rows = sqlx::query(
+            "SELECT * FROM workspace_runtime_services \
+             WHERE execution_workspace_id = ? AND company_id = ? \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(workspace_id.to_string())
+        .bind(company_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(workspace_runtime_service_value).collect()
+    }
+
+    // -- issue interactions (Phase 8 contract section 4.4, S2) ----
+
+    /// Scoped interaction fetch (company + issue + id). The SRV
+    /// resolver evaluator consumes the raw columns (policies,
+    /// addressees, `sourceRunId`, payload, result) from this
+    /// projection; presentation redaction is the handler's call.
+    pub async fn get_interaction(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT * FROM issue_thread_interactions \
+             WHERE company_id = ? AND issue_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(interaction_value(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Terminal-once claim: `UPDATE ... WHERE status = 'pending'`;
+    /// `None` means already resolved (or absent under this
+    /// scope) — the caller maps that to 409 after its own scoped
+    /// fetch. Returns the claimed row.
+    pub async fn claim_interaction_resolution(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+        new_status: &str,
+        result_json: &str,
+        resolved_by_agent_id: Option<Uuid>,
+        resolved_by_run_id: Option<Uuid>,
+        resolved_by_user_id: Option<String>,
+        stamp: &str,
+    ) -> StoreResult<Option<Value>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::claim_interaction_resolution_tx(
+            &mut conn,
+            company_id,
+            issue_id,
+            interaction_id,
+            new_status,
+            result_json,
+            resolved_by_agent_id,
+            resolved_by_run_id,
+            resolved_by_user_id,
+            stamp,
+        )
+        .await
+    }
+
+    /// Executor variant of `claim_interaction_resolution`: runs
+    /// on the caller's transaction connection so the respond
+    /// handler composes claim + delivery insert atomically
+    /// (contract section 4.4 executor pin).
+    pub async fn claim_interaction_resolution_tx(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+        new_status: &str,
+        result_json: &str,
+        resolved_by_agent_id: Option<Uuid>,
+        resolved_by_run_id: Option<Uuid>,
+        resolved_by_user_id: Option<String>,
+        stamp: &str,
+    ) -> StoreResult<Option<Value>> {
+        let updated = sqlx::query(
+            "UPDATE issue_thread_interactions SET \
+                 status = ?, result = ?, resolved_by_agent_id = ?, \
+                 resolved_by_run_id = ?, resolved_by_user_id = ?, \
+                 resolved_at = ?, updated_at = ? \
+             WHERE company_id = ? AND issue_id = ? AND id = ? AND status = 'pending'",
+        )
+        .bind(new_status)
+        .bind(result_json)
+        .bind(resolved_by_agent_id.map(|id| id.to_string()))
+        .bind(resolved_by_run_id.map(|id| id.to_string()))
+        .bind(resolved_by_user_id)
+        .bind(stamp)
+        .bind(stamp)
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT * FROM issue_thread_interactions \
+             WHERE company_id = ? AND issue_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(interaction_value(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// One respond-delivery row (migration 0016). Persistence
+    /// only — the delivery consumer is deferred (contract
+    /// section 10); this op never claims a live delivery.
+    pub async fn insert_question_delivery(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+        answered_by_agent_id: Option<Uuid>,
+        answered_by_user_id: Option<String>,
+        result_json: &str,
+    ) -> StoreResult<Uuid> {
+        let mut conn = self.pool.acquire().await?;
+        Self::insert_question_delivery_tx(
+            &mut conn,
+            company_id,
+            issue_id,
+            interaction_id,
+            answered_by_agent_id,
+            answered_by_user_id,
+            result_json,
+        )
+        .await
+    }
+
+    /// Executor variant of `insert_question_delivery` for the
+    /// atomic claim+delivery respond transaction (section 4.4).
+    pub async fn insert_question_delivery_tx(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+        answered_by_agent_id: Option<Uuid>,
+        answered_by_user_id: Option<String>,
+        result_json: &str,
+    ) -> StoreResult<Uuid> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO issue_question_deliveries \
+                 (id, company_id, issue_id, interaction_id, \
+                  answered_by_agent_id, answered_by_user_id, result_json, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .bind(answered_by_agent_id.map(|v| v.to_string()))
+        .bind(answered_by_user_id)
+        .bind(result_json)
+        .bind(fmt_time(now()))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "referenced company, issue, interaction or agent does not exist in this scope"
+                    .to_owned(),
+            )
+        })?;
+        Ok(id)
+    }
+
+    /// Board dismiss: stamps `dismissed_at`/`dismissed_by_user_id`
+    /// only (no status claim, no wake — section 4.2). `None` when
+    /// already dismissed or absent under this scope (second
+    /// concurrent dismiss -> 409 at the handler).
+    pub async fn dismiss_interaction(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+        dismissed_by_user_id: String,
+        stamp: &str,
+    ) -> StoreResult<Option<Value>> {
+        let updated = sqlx::query(
+            "UPDATE issue_thread_interactions SET \
+                 dismissed_at = ?, dismissed_by_user_id = ?, updated_at = ? \
+             WHERE company_id = ? AND issue_id = ? AND id = ? AND dismissed_at IS NULL",
+        )
+        .bind(stamp)
+        .bind(&dismissed_by_user_id)
+        .bind(stamp)
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_interaction(company_id, issue_id, interaction_id)
+            .await
+    }
+
     // -- environments (Phase 7 contract section 6.1, migration 0009) ------
     //
     // Instance-scoped registry ops mirroring the pinned semantics the
@@ -3395,10 +4079,13 @@ impl Store {
         name: &str,
         description: Option<&str>,
         driver: &str,
+        status: Option<&str>,
         config: &Value,
         env_vars: &Value,
         metadata: &Value,
     ) -> StoreResult<EnvironmentRow> {
+        // `status` None => `active` (Phase 8 contract section 7
+        // pinned signature); enum validation is the handler's.
         let config_text = serde_json::to_string(config)
             .map_err(|e| StoreError::InvalidData("config".to_owned(), e.to_string()))?;
         let env_vars_text = serde_json::to_string(env_vars)
@@ -3432,12 +4119,13 @@ impl Store {
         let inserted = sqlx::query(
             "INSERT INTO environments \
                  (id, name, description, driver, status, config_json, env_vars_json, metadata_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(name)
         .bind(description)
         .bind(driver)
+        .bind(status.unwrap_or("active"))
         .bind(&config_text)
         .bind(&env_vars_text)
         .bind(&metadata_text)
@@ -3445,15 +4133,13 @@ impl Store {
         .bind(&stamp)
         .execute(&mut *tx)
         .await;
-        match &inserted {
-            Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-                return Err(StoreError::Conflict(
-                    "an environment with this name already exists".to_owned(),
-                ));
-            }
-            _ => {}
+        // Race backstops (migration 0017): the name UNIQUE and
+        // the partial `environments_local_driver_idx` both
+        // surface as unique violations; map by driver message
+        // so a lost local race is not mislabeled as a name clash.
+        if let Err(err) = inserted {
+            return Err(environment_unique_conflict(err));
         }
-        inserted?;
         tx.commit().await?;
         self.get_environment(id)
             .await?
@@ -3490,19 +4176,26 @@ impl Store {
         rows.iter().map(environment_from).collect()
     }
 
-    /// COALESCE keep-unchanged update: a `None` field keeps the
-    /// stored value. Patching an absent row is `NotFound`; moving
-    /// the row to `driver='local'` while another local row exists
-    /// is `Conflict` (the row itself never counts).
+    /// Keep-unchanged update with null-clearing (Phase 8 contract
+    /// section 7 pinned signature; encoding recorded here):
+    /// outer `None` keeps the stored value for every field;
+    /// `description: Some(None)` clears to NULL; `metadata:
+    /// Some(None)` clears to stored `'{}'` (presentation shows
+    /// null; stored `{}` vs upstream null is the recorded
+    /// divergence). `name: Some(..)` renames (duplicate excluding
+    /// self -> `Conflict`). Patching an absent row is `NotFound`;
+    /// moving the row to `driver='local'` while another local row
+    /// exists is `Conflict` (the row itself never counts).
     pub async fn update_environment(
         &self,
         id: Uuid,
-        description: Option<&str>,
+        name: Option<&str>,
+        description: Option<Option<&str>>,
         driver: Option<&str>,
         status: Option<&str>,
         config: Option<&Value>,
         env_vars: Option<&Value>,
-        metadata: Option<&Value>,
+        metadata: Option<Option<&Value>>,
     ) -> StoreResult<EnvironmentRow> {
         let config_text = match config {
             Some(value) => Some(
@@ -3518,13 +4211,8 @@ impl Store {
             ),
             None => None,
         };
-        let metadata_text = match metadata {
-            Some(value) => Some(
-                serde_json::to_string(value)
-                    .map_err(|e| StoreError::InvalidData("metadata".to_owned(), e.to_string()))?,
-            ),
-            None => None,
-        };
+        // `metadata` encoding needs the stored row (null-clear
+        // writes `{}`), so it resolves after `current` loads.
         let stamp = fmt_time(now());
         let mut tx = self.pool.begin().await?;
         let existing = sqlx::query("SELECT * FROM environments WHERE id = ?")
@@ -3533,7 +4221,36 @@ impl Store {
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("environment {id}")))?;
         let current = environment_from(&existing)?;
+        let next_name = name
+            .map(str::to_owned)
+            .unwrap_or_else(|| current.name.clone());
+        let next_description = match description {
+            None => current.description.clone(),
+            Some(None) => None,
+            Some(Some(text)) => Some(text.to_owned()),
+        };
+        let next_metadata = match metadata {
+            None => current.metadata.clone(),
+            Some(None) => serde_json::json!({}),
+            Some(Some(value)) => value.clone(),
+        };
+        let next_metadata_text = serde_json::to_string(&next_metadata)
+            .map_err(|e| StoreError::InvalidData("metadata".to_owned(), e.to_string()))?;
         let next_driver = driver.unwrap_or(&current.driver);
+        if next_name != current.name {
+            let name_taken = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM environments WHERE name = ? AND id != ? LIMIT 1",
+            )
+            .bind(&next_name)
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if name_taken.is_some() {
+                return Err(StoreError::Conflict(
+                    "an environment with this name already exists".to_owned(),
+                ));
+            }
+        }
         if next_driver == "local" {
             let other_local = sqlx::query_scalar::<_, i64>(
                 "SELECT 1 FROM environments WHERE driver = 'local' AND id != ? LIMIT 1",
@@ -3547,27 +4264,30 @@ impl Store {
                 ));
             }
         }
-        sqlx::query(
+        // Computed full-row write (null-clear semantics above);
+        // unique backstops map through the same helper as create.
+        let updated_rows = sqlx::query(
             "UPDATE environments SET \
-                 description = COALESCE(?, description), \
-                 driver = COALESCE(?, driver), \
-                 status = COALESCE(?, status), \
+                 name = ?, description = ?, driver = ?, status = ?, \
                  config_json = COALESCE(?, config_json), \
                  env_vars_json = COALESCE(?, env_vars_json), \
-                 metadata_json = COALESCE(?, metadata_json), \
-                 updated_at = ? \
+                 metadata_json = ?, updated_at = ? \
              WHERE id = ?",
         )
-        .bind(description)
-        .bind(driver)
-        .bind(status)
+        .bind(&next_name)
+        .bind(next_description.as_deref())
+        .bind(next_driver)
+        .bind(status.unwrap_or(&current.status))
         .bind(config_text.as_deref())
         .bind(env_vars_text.as_deref())
-        .bind(metadata_text.as_deref())
+        .bind(&next_metadata_text)
         .bind(&stamp)
         .bind(id.to_string())
         .execute(&mut *tx)
-        .await?;
+        .await;
+        if let Err(err) = updated_rows {
+            return Err(environment_unique_conflict(err));
+        }
         let row = sqlx::query("SELECT * FROM environments WHERE id = ?")
             .bind(id.to_string())
             .fetch_one(&mut *tx)
@@ -3583,6 +4303,81 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    // -- instance settings (Phase 8 contract section 7, migration
+    //    0017 singleton) -------------------------------------------
+
+    /// The singleton settings row as
+    /// `{defaultEnvironmentId, general, experimental}` (JSON
+    /// columns parsed). A missing singleton row (migration 0017
+    /// seeds it; a hand-deleted row is the only way absent) is
+    /// re-seeded on read, never invented per call beyond that.
+    pub async fn get_instance_settings(&self) -> StoreResult<Value> {
+        let row = sqlx::query(
+            "SELECT default_environment_id, general_json, experimental_json \
+             FROM instance_settings WHERE singleton_key = 'default'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = match row {
+            Some(row) => row,
+            None => {
+                let stamp = fmt_time(now());
+                sqlx::query(
+                    "INSERT INTO instance_settings \
+                         (id, singleton_key, default_environment_id, general_json, experimental_json, created_at, updated_at) \
+                     VALUES (1, 'default', NULL, '{}', '{}', ?, ?) \
+                     ON CONFLICT (singleton_key) DO NOTHING",
+                )
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&self.pool)
+                .await?;
+                sqlx::query(
+                    "SELECT default_environment_id, general_json, experimental_json \
+                     FROM instance_settings WHERE singleton_key = 'default'",
+                )
+                .fetch_one(&self.pool)
+                .await?
+            }
+        };
+        Ok(serde_json::json!({
+            "defaultEnvironmentId": opt_text(&row, "default_environment_id")?,
+            "general": json_text(&row, "general_json")?,
+            "experimental": json_text(&row, "experimental_json")?,
+        }))
+    }
+
+    /// Upsert the singleton default environment (`None` clears).
+    /// A `Some` id that names no environment row is `NotFound`;
+    /// the handler gate is instance-admin (contract item 2, at
+    /// the route layer — no route exposes this op this phase
+    /// beyond the blast-radius read of the stored default).
+    pub async fn set_instance_default_environment(
+        &self,
+        environment_id: Option<Uuid>,
+    ) -> StoreResult<()> {
+        if let Some(id) = environment_id
+            && self.get_environment(id).await?.is_none()
+        {
+            return Err(StoreError::NotFound(format!("environment {id}")));
+        }
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO instance_settings \
+                 (id, singleton_key, default_environment_id, general_json, experimental_json, created_at, updated_at) \
+             VALUES (1, 'default', ?, '{}', '{}', ?, ?) \
+             ON CONFLICT (singleton_key) DO UPDATE SET \
+                 default_environment_id = excluded.default_environment_id, \
+                 updated_at = excluded.updated_at",
+        )
+        .bind(environment_id.map(|id| id.to_string()))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     // -- plugin configs (Phase 7 contract section 7.2, migration 0013) ---
@@ -3616,40 +4411,26 @@ impl Store {
         let encoded = serde_json::to_string(config)
             .map_err(|e| StoreError::InvalidData("config".to_owned(), e.to_string()))?;
         let company_text = company_id.to_string();
-        let mut tx = self.pool.begin().await?;
-        let existing = sqlx::query_scalar::<_, i64>(
-            "SELECT 1 FROM plugin_configs WHERE plugin_id = ? AND company_id = ?",
+        // Single atomic upsert (Phase 8 contract section 6.3):
+        // the prior SELECT-then-INSERT raced on concurrent
+        // first-writes (both saw no row, both inserted, loser
+        // surfaced a unique-violation error). `created_at` is
+        // insert-only; conflict updates config + `updated_at`.
+        sqlx::query(
+            "INSERT INTO plugin_configs \
+                 (plugin_id, company_id, config_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (plugin_id, company_id) DO UPDATE SET \
+                 config_json = excluded.config_json, \
+                 updated_at = excluded.updated_at",
         )
         .bind(plugin_id)
         .bind(&company_text)
-        .fetch_optional(&mut *tx)
+        .bind(&encoded)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
         .await?;
-        if existing.is_some() {
-            sqlx::query(
-                "UPDATE plugin_configs SET config_json = ?, updated_at = ? \
-                 WHERE plugin_id = ? AND company_id = ?",
-            )
-            .bind(&encoded)
-            .bind(&stamp)
-            .bind(plugin_id)
-            .bind(&company_text)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query(
-                "INSERT INTO plugin_configs \
-                     (plugin_id, company_id, config_json, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(plugin_id)
-            .bind(&company_text)
-            .bind(&encoded)
-            .bind(&stamp)
-            .bind(&stamp)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -3942,6 +4723,7 @@ impl Store {
     pub async fn list_plugin_entities(
         &self,
         plugin_id: &str,
+        company_id: Option<Uuid>,
         scope_kind: Option<&str>,
         scope_id: Option<&str>,
         entity_type: Option<&str>,
@@ -3949,9 +4731,15 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> StoreResult<Vec<PluginEntityRow>> {
+        // Company filter (Phase 8 contract section 6.4):
+        // `Some` reads only that company's rows; `None` reads
+        // instance rows only (company_id IS NULL), never
+        // another company's rows.
+        let company_text = company_id.map(|id| id.to_string());
         let rows = sqlx::query(
             "SELECT * FROM plugin_entities \
              WHERE plugin_id = ? \
+               AND ((? IS NULL AND company_id IS NULL) OR company_id = ?) \
                AND (? IS NULL OR scope_kind = ?) \
                AND (? IS NULL OR scope_id = ?) \
                AND (? IS NULL OR entity_type = ?) \
@@ -3960,6 +4748,8 @@ impl Store {
              LIMIT ? OFFSET ?",
         )
         .bind(plugin_id)
+        .bind(company_text.as_deref())
+        .bind(company_text.as_deref())
         .bind(scope_kind)
         .bind(scope_kind)
         .bind(scope_id)
@@ -3973,6 +4763,102 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(plugin_entity_from).collect()
+    }
+
+    /// Seed one lifecycle inbox row (Phase 8 contract section
+    /// 6.5). The core-domain producer is deferred; this op is
+    /// the tests/seeding surface only, never a worker-callable
+    /// method.
+    pub async fn insert_plugin_lifecycle(
+        &self,
+        plugin_id: &str,
+        company_id: Uuid,
+        kind: &str,
+        payload: &Value,
+    ) -> StoreResult<Uuid> {
+        let id = Uuid::new_v4();
+        let encoded = serde_json::to_string(payload)
+            .map_err(|e| StoreError::InvalidData("payload".to_owned(), e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO plugin_lifecycle_inbox \
+                 (id, plugin_id, company_id, kind, payload_json, acked_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, NULL, ?)",
+        )
+        .bind(id.to_string())
+        .bind(plugin_id)
+        .bind(company_id.to_string())
+        .bind(kind)
+        .bind(&encoded)
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Lifecycle inbox rows for one plugin + company, oldest
+    /// first (Phase 8 contract section 6.5). Empty inbox
+    /// honestly returns an empty vec.
+    pub async fn list_plugin_lifecycle(
+        &self,
+        plugin_id: &str,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM plugin_lifecycle_inbox \
+             WHERE plugin_id = ? AND company_id = ? \
+             ORDER BY created_at, id",
+        )
+        .bind(plugin_id)
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(serde_json::json!({
+                    "id": text(row, "id")?,
+                    "pluginId": text(row, "plugin_id")?,
+                    "companyId": text(row, "company_id")?,
+                    "kind": text(row, "kind")?,
+                    "payload": json_text(row, "payload_json")?,
+                    "ackedAt": opt_text(row, "acked_at")?,
+                    "createdAt": text(row, "created_at")?,
+                }))
+            })
+            .collect()
+    }
+
+    /// Stamp one inbox row acknowledged. `false` means no row
+    /// for this plugin + company + id exists (unknown); an
+    /// already-acked known row reports `true` (idempotent ack).
+    pub async fn acknowledge_plugin_lifecycle(
+        &self,
+        plugin_id: &str,
+        company_id: Uuid,
+        inbox_id: Uuid,
+    ) -> StoreResult<bool> {
+        let updated = sqlx::query(
+            "UPDATE plugin_lifecycle_inbox SET acked_at = ? \
+             WHERE id = ? AND plugin_id = ? AND company_id = ? AND acked_at IS NULL",
+        )
+        .bind(fmt_time(now()))
+        .bind(inbox_id.to_string())
+        .bind(plugin_id)
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let existing = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM plugin_lifecycle_inbox \
+             WHERE id = ? AND plugin_id = ? AND company_id = ?",
+        )
+        .bind(inbox_id.to_string())
+        .bind(plugin_id)
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(existing.is_some())
     }
 }
 
@@ -4032,6 +4918,137 @@ fn approval_comment_from(row: &sqlx::any::AnyRow) -> StoreResult<ApprovalComment
         body: text(row, "body")?,
         created_at: text(row, "created_at")?,
     })
+}
+
+fn company_skill_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "key": text(row, "key")?,
+        "slug": text(row, "slug")?,
+        "name": text(row, "name")?,
+        "description": opt_text(row, "description")?,
+        "markdown": text(row, "markdown")?,
+        "categories": json_text(row, "categories_json")?,
+        "sharingScope": text(row, "sharing_scope")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+/// Compact execution-workspace projection (Phase 8 contract
+/// section 3.4 read tier, mirroring upstream
+/// `compactIssueExecutionWorkspace` minus `deliveryState`/`config`,
+/// which have no columns in the minimal mirror). `runtimeServices`
+/// is present only when the caller included services.
+fn execution_workspace_value(
+    row: &sqlx::any::AnyRow,
+    runtime_services: Option<Vec<Value>>,
+) -> StoreResult<Value> {
+    let mut value = serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "projectId": opt_text(row, "project_id")?,
+        "projectWorkspaceId": opt_text(row, "project_workspace_id")?,
+        "sourceIssueId": opt_text(row, "source_issue_id")?,
+        "mode": text(row, "mode")?,
+        "strategyType": text(row, "strategy_type")?,
+        "name": text(row, "name")?,
+        "status": text(row, "status")?,
+        "cwd": opt_text(row, "cwd")?,
+        "repoUrl": opt_text(row, "repo_url")?,
+        "baseRef": opt_text(row, "base_ref")?,
+        "branchName": opt_text(row, "branch_name")?,
+        "providerType": text(row, "provider_type")?,
+        "providerRef": opt_text(row, "provider_ref")?,
+        "derivedFromExecutionWorkspaceId": opt_text(row, "derived_from_execution_workspace_id")?,
+        "lastUsedAt": opt_text(row, "last_used_at")?,
+        "openedAt": opt_text(row, "opened_at")?,
+        "closedAt": opt_text(row, "closed_at")?,
+        "cleanupEligibleAt": opt_text(row, "cleanup_eligible_at")?,
+        "cleanupReason": opt_text(row, "cleanup_reason")?,
+        "metadata": opt_json(row, "metadata_json")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    });
+    if let Some(services) = runtime_services
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("runtimeServices".to_owned(), Value::Array(services));
+    }
+    Ok(value)
+}
+
+/// Compact runtime-service projection (mirrors upstream
+/// `compactIssueRuntimeService`). Server-private fields
+/// (`stop_policy`, `exposure_handle`, `backend_url`) are stored
+/// but never projected.
+fn workspace_runtime_service_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "projectId": opt_text(row, "project_id")?,
+        "projectWorkspaceId": opt_text(row, "project_workspace_id")?,
+        "executionWorkspaceId": opt_text(row, "execution_workspace_id")?,
+        "issueId": opt_text(row, "issue_id")?,
+        "scopeType": text(row, "scope_type")?,
+        "scopeId": opt_text(row, "scope_id")?,
+        "serviceName": text(row, "service_name")?,
+        "status": text(row, "status")?,
+        "lifecycle": text(row, "lifecycle")?,
+        "reuseKey": opt_text(row, "reuse_key")?,
+        "command": opt_text(row, "command")?,
+        "cwd": opt_text(row, "cwd")?,
+        "port": opt_int(row, "port")?,
+        "url": opt_text(row, "url")?,
+        "provider": text(row, "provider")?,
+        "providerRef": opt_text(row, "provider_ref")?,
+        "ownerAgentId": opt_text(row, "owner_agent_id")?,
+        "startedByRunId": opt_text(row, "started_by_run_id")?,
+        "lastUsedAt": opt_text(row, "last_used_at")?,
+        "startedAt": opt_text(row, "started_at")?,
+        "stoppedAt": opt_text(row, "stopped_at")?,
+        "healthStatus": text(row, "health_status")?,
+        "exposure": opt_json(row, "exposure_json")?,
+        "configIndex": opt_int(row, "config_index")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn interaction_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "issueId": text(row, "issue_id")?,
+        "kind": text(row, "kind")?,
+        "status": text(row, "status")?,
+        "continuationPolicy": text(row, "continuation_policy")?,
+        "requestedResolverPolicy": text(row, "requested_resolver_policy")?,
+        "effectiveResolverPolicy": text(row, "effective_resolver_policy")?,
+        "resolverPolicyProvenance": text(row, "resolver_policy_provenance")?,
+        "effectiveResolverPolicySource": text(row, "effective_resolver_policy_source")?,
+        "idempotencyKey": opt_text(row, "idempotency_key")?,
+        "originCommentIds": json_text(row, "origin_comment_ids")?,
+        "sourceCommentId": opt_text(row, "source_comment_id")?,
+        "sourceRunId": opt_text(row, "source_run_id")?,
+        "title": opt_text(row, "title")?,
+        "summary": opt_text(row, "summary")?,
+        "createdByAgentId": opt_text(row, "created_by_agent_id")?,
+        "addresseeAgentId": opt_text(row, "addressee_agent_id")?,
+        "addresseeUserId": opt_text(row, "addressee_user_id")?,
+        "createdByUserId": opt_text(row, "created_by_user_id")?,
+        "resolvedByAgentId": opt_text(row, "resolved_by_agent_id")?,
+        "resolvedByRunId": opt_text(row, "resolved_by_run_id")?,
+        "resolvedByUserId": opt_text(row, "resolved_by_user_id")?,
+        "payload": json_text(row, "payload")?,
+        "result": opt_json(row, "result")?,
+        "resolvedAt": opt_text(row, "resolved_at")?,
+        "dismissedAt": opt_text(row, "dismissed_at")?,
+        "dismissedByUserId": opt_text(row, "dismissed_by_user_id")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
 }
 
 /// One environment registry row (Phase 7 contract section 6.1).

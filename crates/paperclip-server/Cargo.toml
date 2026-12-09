@@ -42,6 +42,7 @@ tokio-util.workspace = true
 sqlx.workspace = true
 tower = { version = "0.5", features = ["util"] }
 futures.workspace = true
+reqwest.workspace = true
 nix = { version = "=0.32.0", features = ["signal", "process"] }
 
 [dev-dependencies]

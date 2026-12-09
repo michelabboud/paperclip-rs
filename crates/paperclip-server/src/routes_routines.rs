@@ -6,9 +6,14 @@
 //!   instead of silently ignoring the field.
 //! - Schedule triggers store their `timezone` but next-fire math is
 //!   UTC (see `services::routines`).
-//! - The public webhook fire endpoint is excluded (Phase 1.5 HMAC,
-//!   review B5). Webhook triggers can be created and listed here only
-//!   in the sense that creation returns their `publicId`.
+//! - The public webhook fire endpoint (Phase 8 contract section 9)
+//!   verifies a timestamped HMAC-SHA256 over the raw body against
+//!   the trigger's company secret, with a replay window; unknown
+//!   `publicId` answers 404, any authentication failure answers
+//!   401 and never fires. Upstream signingModes beyond this
+//!   timestamped-HMAC default (none / bearer / app-webhook) and
+//!   delivery receipts stay deferred — triggers without a secret
+//!   fail closed.
 //! - Mutations beyond reads require board or the routine's assigned
 //!   agent (self); cross-company access answers 404.
 
@@ -16,19 +21,24 @@ use std::str::FromStr;
 
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use hmac::{Hmac, KeyInit, Mac};
 use paperclip_domain::IssuePriority;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::services::routines::{RoutineError, fire_routine, next_fire_after};
+use crate::services::secrets::global_provider;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -40,6 +50,13 @@ pub fn routes() -> Router<AppState> {
         .route("/api/routines/{id}/run", post(run_routine))
         .route("/api/routines/{id}/triggers", post(create_trigger))
         .route("/api/routines/{id}/runs", get(list_runs))
+        // Public webhook fire (no Actor): HMAC-authenticated by the
+        // handler itself (contract section 9). Unknown publicId
+        // answers 404; every authentication failure answers 401.
+        .route(
+            "/api/routine-triggers/public/{publicId}/fire",
+            post(fire_webhook_trigger),
+        )
 }
 
 fn map_routine_error(err: RoutineError) -> ApiError {
@@ -253,6 +270,13 @@ struct CreateTriggerBody {
     cron_expression: Option<String>,
     #[serde(default)]
     timezone: Option<String>,
+    /// Webhook only: company secret the HMAC fire route verifies
+    /// against. Absent → the trigger fails closed (401) at fire.
+    #[serde(default)]
+    secret_id: Option<String>,
+    /// Webhook only: replay window in seconds (default 300 at fire).
+    #[serde(default)]
+    replay_window_sec: Option<i64>,
 }
 
 async fn create_trigger(
@@ -310,6 +334,27 @@ async fn create_trigger(
             ))
         }
         "webhook" => {
+            // Optional HMAC secret (contract section 9): when
+            // supplied it must exist in this company. Absent keeps
+            // the Phase-1 creation shape; such triggers fail closed
+            // at fire time (401, never an unauthenticated fire).
+            let secret_uuid = parse_optional_uuid(&body.secret_id, "secretId")?;
+            if let Some(secret_id) = secret_uuid {
+                match state.store.get_secret(secret_id).await? {
+                    Some(secret) if secret.company_id == company_id => {}
+                    Some(_) => {
+                        return Err(ApiError::validation("secretId belongs to another company"));
+                    }
+                    None => {
+                        return Err(ApiError::validation("secretId not found"));
+                    }
+                }
+            }
+            if let Some(window) = body.replay_window_sec
+                && window < 0
+            {
+                return Err(ApiError::validation("replayWindowSec must not be negative"));
+            }
             let public_id = format!("rt_{}", Uuid::new_v4().simple());
             let trigger_id = state
                 .store
@@ -323,14 +368,28 @@ async fn create_trigger(
                     Some(&public_id),
                 )
                 .await?;
-            Ok((
-                StatusCode::CREATED,
-                Json(json!({
-                    "id": trigger_id.to_string(),
-                    "kind": "webhook",
-                    "publicId": public_id,
-                })),
-            ))
+            if secret_uuid.is_some() || body.replay_window_sec.is_some() {
+                state
+                    .store
+                    .set_routine_trigger_webhook_secret(
+                        trigger_id,
+                        secret_uuid,
+                        body.replay_window_sec,
+                    )
+                    .await?;
+            }
+            let mut response = json!({
+                "id": trigger_id.to_string(),
+                "kind": "webhook",
+                "publicId": public_id,
+            });
+            if let Some(secret_id) = secret_uuid {
+                response["secretId"] = json!(secret_id.to_string());
+            }
+            if let Some(window) = body.replay_window_sec {
+                response["replayWindowSec"] = json!(window);
+            }
+            Ok((StatusCode::CREATED, Json(response)))
         }
         other => Err(ApiError::validation(format!(
             "unknown trigger kind {other:?}; expected schedule or webhook"
@@ -347,4 +406,467 @@ async fn list_runs(
     load_routine(&state, &actor, id).await?;
     let runs = state.store.list_routine_runs(id).await?;
     Ok(Json(json!(runs)))
+}
+
+// -- public webhook fire (Phase 8 contract section 9, S7) -------------------
+
+/// Default replay window when the trigger row carries none
+/// (upstream `replayWindowSec ?? 300`).
+const DEFAULT_WEBHOOK_REPLAY_WINDOW_SEC: i64 = 300;
+
+/// Parse an `x-paperclip-timestamp` header to epoch milliseconds.
+/// Mirrors upstream `normalizeWebhookTimestampMs`: a finite number
+/// above 1e12 is already milliseconds, anything smaller is seconds.
+fn webhook_timestamp_ms(raw: &str) -> Option<i64> {
+    let parsed: f64 = raw.trim().parse().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    Some(if parsed > 1e12 {
+        parsed as i64
+    } else {
+        (parsed * 1000.0) as i64
+    })
+}
+
+/// Expected signature: lowercase hex HMAC-SHA256 of
+/// `{timestampHeader}.{rawBody}` under the secret (upstream
+/// timestamped-HMAC default signing mode).
+fn expected_webhook_signature(secret: &str, timestamp_header: &str, raw_body: &[u8]) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(timestamp_header.as_bytes());
+    mac.update(b".");
+    mac.update(raw_body);
+    let digest = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Constant-time signature + replay-window verification. Any
+/// malformed input is simply `false` — the caller answers one
+/// uniform 401 so stages stay indistinguishable.
+fn verify_webhook_signature(
+    secret: &str,
+    timestamp_header: &str,
+    raw_body: &[u8],
+    provided: &str,
+    now_ms: i64,
+    window_sec: i64,
+) -> bool {
+    let Some(ts_ms) = webhook_timestamp_ms(timestamp_header) else {
+        return false;
+    };
+    if (now_ms - ts_ms).abs() > window_sec.saturating_mul(1000) {
+        return false;
+    }
+    let trimmed = provided.trim();
+    let normalized = match trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sha256="))
+    {
+        true => &trimmed[7..],
+        false => trimmed,
+    };
+    let expected = expected_webhook_signature(secret, timestamp_header, raw_body);
+    let provided_lower = normalized.to_ascii_lowercase();
+    provided_lower.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
+fn invalid_webhook_signature() -> ApiError {
+    ApiError::unauthorized("invalid webhook signature")
+}
+
+/// Public fire endpoint: unauthenticated by actor, authenticated
+/// by HMAC. This spends budget, so every failure before a verified
+/// signature fails closed and fires nothing.
+async fn fire_webhook_trigger(
+    State(state): State<AppState>,
+    Path(public_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let trigger = state
+        .store
+        .trigger_by_public_id(&public_id)
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::NotFound(_) => {
+                ApiError::not_found("routine trigger not found")
+            }
+            other => ApiError::from(other),
+        })?;
+    if trigger.get("kind").and_then(Value::as_str) != Some("webhook")
+        || trigger.get("archived").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(ApiError::not_found("routine trigger not found"));
+    }
+    if trigger.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Err(ApiError::conflict("routine trigger is not active"));
+    }
+    let company_id = trigger
+        .get("companyId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(|| ApiError::internal("routine trigger row missing companyId"))?;
+
+    // Secret resolution failures are the same uniform 401: no
+    // oracle for which stage refused, and never a fire.
+    let secret_id = trigger
+        .get("secretId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(invalid_webhook_signature)?;
+    let secret = state
+        .store
+        .get_secret(secret_id)
+        .await?
+        .filter(|row| row.company_id == company_id)
+        .ok_or_else(invalid_webhook_signature)?;
+    let plaintext = global_provider(&state.config)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .decrypt(&company_id.to_string(), &secret.ciphertext)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+
+    let signature_header = headers
+        .get("x-paperclip-signature")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(invalid_webhook_signature)?;
+    let timestamp_header = headers
+        .get("x-paperclip-timestamp")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(invalid_webhook_signature)?;
+    let window_sec = trigger
+        .get("replayWindowSec")
+        .and_then(Value::as_i64)
+        .unwrap_or(DEFAULT_WEBHOOK_REPLAY_WINDOW_SEC);
+    let now_ms = (paperclip_domain::now().unix_timestamp_nanos() / 1_000_000) as i64;
+    if !verify_webhook_signature(
+        &plaintext,
+        timestamp_header,
+        &body,
+        signature_header,
+        now_ms,
+        window_sec,
+    ) {
+        return Err(invalid_webhook_signature());
+    }
+
+    // Authenticated: the payload must be a JSON object (upstream
+    // parity), checked only after verification passes.
+    let payload: Value = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::validation("webhook payload must be a JSON object"))?;
+    if !payload.is_object() {
+        return Err(ApiError::validation(
+            "webhook payload must be a JSON object",
+        ));
+    }
+
+    let routine_id = trigger
+        .get("routineId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(|| ApiError::internal("routine trigger row missing routineId"))?;
+    let trigger_id = trigger
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(|| ApiError::internal("routine trigger row missing id"))?;
+    let routine = state.store.get_routine(routine_id).await?;
+    let (issue_id, run_id) = fire_routine(&state.store, &routine, Some(trigger_id), "webhook")
+        .await
+        .map_err(map_routine_error)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "issueId": issue_id.to_string(),
+            "routineRunId": run_id.to_string(),
+        })),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, SocketAddr};
+
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use paperclip_db::Store;
+    use paperclip_domain::{AdapterType, AgentRole};
+    use tower::ServiceExt as _;
+
+    const WEBHOOK_SECRET: &str = "whsec-test-value";
+
+    fn peer() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 49152)
+    }
+
+    async fn send(router: axum::Router, req: Request<Body>) -> (StatusCode, Value) {
+        let response = router.oneshot(req).await.expect("oneshot");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    fn peered(mut req: Request<Body>) -> Request<Body> {
+        req.extensions_mut().insert(ConnectInfo(peer()));
+        req
+    }
+
+    fn fire_request(public_id: &str, raw_body: &str, headers: &[(&str, String)]) -> Request<Body> {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/routine-triggers/public/{public_id}/fire"))
+            .header("host", "localhost")
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            req = req.header(*name, value.clone());
+        }
+        req.body(Body::from(raw_body.to_owned())).expect("request")
+    }
+
+    #[test]
+    fn verify_webhook_signature_window_prefix_and_tamper() {
+        let now_ms = 1_800_000_000_000;
+        let ts = (now_ms / 1000).to_string();
+        let sig = expected_webhook_signature(WEBHOOK_SECRET, &ts, br#"{"a":1}"#);
+        assert!(verify_webhook_signature(
+            WEBHOOK_SECRET,
+            &ts,
+            br#"{"a":1}"#,
+            &sig,
+            now_ms,
+            300
+        ));
+        // sha256= prefix and uppercase hex are accepted spellings.
+        assert!(verify_webhook_signature(
+            WEBHOOK_SECRET,
+            &ts,
+            br#"{"a":1}"#,
+            &format!("sha256={}", sig.to_uppercase()),
+            now_ms,
+            300
+        ));
+        // Tampered body, stale timestamp, garbage timestamp: refuse.
+        assert!(!verify_webhook_signature(
+            WEBHOOK_SECRET,
+            &ts,
+            br#"{"a":2}"#,
+            &sig,
+            now_ms,
+            300
+        ));
+        let stale = (now_ms / 1000 - 3600).to_string();
+        let stale_sig = expected_webhook_signature(WEBHOOK_SECRET, &stale, br#"{"a":1}"#);
+        assert!(!verify_webhook_signature(
+            WEBHOOK_SECRET,
+            &stale,
+            br#"{"a":1}"#,
+            &stale_sig,
+            now_ms,
+            300
+        ));
+        assert!(!verify_webhook_signature(
+            WEBHOOK_SECRET,
+            "not-a-number",
+            br#"{"a":1}"#,
+            &sig,
+            now_ms,
+            300
+        ));
+    }
+
+    #[tokio::test]
+    async fn webhook_fire_hmac_gate_and_fire() {
+        // S7 webhook (contract section 9): unknown publicId 404;
+        // missing/bad/stale authentication 401 with no run recorded;
+        // a valid timestamped HMAC fires exactly one run.
+        let store = Store::connect_memory().await.expect("memory store");
+        let company = store.create_company("Acme", "WHK").await.expect("company");
+        let agent = store
+            .create_agent(
+                company.id,
+                "Echo",
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .expect("agent");
+        let config = crate::config::Config::from_getter(|_| None).expect("local config");
+        let ciphertext = global_provider(&config)
+            .expect("provider")
+            .encrypt(&company.id.to_string(), WEBHOOK_SECRET)
+            .expect("encrypt");
+        let secret_id = store
+            .create_secret(company.id, "wh", "company", &ciphertext, Some("user-1"))
+            .await
+            .expect("secret");
+        let routine = store
+            .create_routine(
+                company.id,
+                "Daily",
+                None,
+                None,
+                Some(agent.id),
+                IssuePriority::Medium,
+            )
+            .await
+            .expect("routine");
+        let routine_id = routine["id"].as_str().expect("routine id").to_owned();
+        let state = AppState::new(store.clone(), config);
+        let router = routes().with_state(state);
+
+        // Webhook trigger with secret attached at creation.
+        let (status, created) = send(
+            router.clone(),
+            peered(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/routines/{routine_id}/triggers"))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "webhook",
+                            "secretId": secret_id.to_string(),
+                            "replayWindowSec": 300,
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let public_id = created["publicId"].as_str().expect("publicId").to_owned();
+        assert_eq!(created["secretId"], json!(secret_id.to_string()));
+
+        let raw = r#"{"hello":"world"}"#;
+        let ts = paperclip_domain::now().unix_timestamp().to_string();
+        let good_sig = expected_webhook_signature(WEBHOOK_SECRET, &ts, raw.as_bytes());
+
+        // Unknown publicId -> 404 even with well-formed headers.
+        let (status, _) = send(
+            router.clone(),
+            fire_request(
+                "rt_does-not-exist",
+                raw,
+                &[
+                    ("x-paperclip-signature", good_sig.clone()),
+                    ("x-paperclip-timestamp", ts.clone()),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // No signature headers -> 401, nothing fired.
+        let (status, _) = send(router.clone(), fire_request(&public_id, raw, &[])).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Bad signature -> 401.
+        let (status, _) = send(
+            router.clone(),
+            fire_request(
+                &public_id,
+                raw,
+                &[
+                    ("x-paperclip-signature", "00".repeat(32)),
+                    ("x-paperclip-timestamp", ts.clone()),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Stale timestamp with an otherwise valid signature -> 401.
+        let stale_ts = (paperclip_domain::now().unix_timestamp() - 3600).to_string();
+        let stale_sig = expected_webhook_signature(WEBHOOK_SECRET, &stale_ts, raw.as_bytes());
+        let (status, _) = send(
+            router.clone(),
+            fire_request(
+                &public_id,
+                raw,
+                &[
+                    ("x-paperclip-signature", stale_sig),
+                    ("x-paperclip-timestamp", stale_ts),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let runs = store
+            .list_routine_runs(Uuid::parse_str(&routine_id).unwrap())
+            .await
+            .expect("runs");
+        assert!(
+            runs.is_empty(),
+            "refused fires must not record runs: {runs:?}"
+        );
+
+        // Valid fire -> 202, one run sourced from the webhook.
+        let (status, body) = send(
+            router.clone(),
+            fire_request(
+                &public_id,
+                raw,
+                &[
+                    ("x-paperclip-signature", good_sig),
+                    ("x-paperclip-timestamp", ts),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert!(body["issueId"].as_str().is_some());
+        let runs = store
+            .list_routine_runs(Uuid::parse_str(&routine_id).unwrap())
+            .await
+            .expect("runs");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0]["source"], "webhook");
+
+        // Secret-less trigger (Phase-1 creation shape) fails closed.
+        let (status, created) = send(
+            router.clone(),
+            peered(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/routines/{routine_id}/triggers"))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "kind": "webhook" }).to_string()))
+                    .expect("request"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let bare_public = created["publicId"].as_str().expect("publicId").to_owned();
+        let now_ts = paperclip_domain::now().unix_timestamp().to_string();
+        let (status, _) = send(
+            router,
+            fire_request(
+                &bare_public,
+                raw,
+                &[
+                    ("x-paperclip-signature", "ab".repeat(32)),
+                    ("x-paperclip-timestamp", now_ts),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
 }

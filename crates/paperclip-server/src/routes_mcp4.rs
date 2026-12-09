@@ -1,6 +1,8 @@
 //! Phase 7 S2 MCP tranche-4 core routes (contract section 5):
 //! issue documents (full read/write core + board locks IN-LITE)
-//! and issue-thread interactions (create + list only).
+//! and issue-thread interactions (create + list), plus Phase 8
+//! S2 resolve/wake endpoints and S3 document follow-ups
+//! (DELETE + agent locked-redirect; contract sections 4/5).
 //!
 //! Integration: wired by INT in `lib.rs` (`pub mod routes_mcp4;`,
 //! `app()` merge, `ROUTE_CATALOG` rows) over migrations
@@ -21,9 +23,13 @@
 //! issue assignee or the issue has no agent assignee (403 otherwise).
 //! Document bodies are stored VERBATIM by decision (contract 5.2);
 //! the caps are the abuse bound, and bodies never enter activity
-//! details. `sourceTrust` is column-only, always NULL. No resolve
-//! endpoints, no DELETE document route, no wake: deferred items stay
-//! unregistered (contract sections 5.2/10), never stubbed.
+//! details. `sourceTrust` is column-only, always NULL. Phase 8:
+//! resolve endpoints run the server evaluator, a terminal-once
+//! claim op, and a post-commit wake enqueue (sections 4.1–4.3);
+//! deferred verbs/kinds (verdicts, suggest-tasks effects, governed
+//! branches) stay loud 422s, never stubbed. Document DELETE is
+//! board-only; an agent PUT on a locked document without
+//! `baseRevisionId` redirects to the next free key (section 5).
 
 use std::collections::HashMap;
 
@@ -48,7 +54,9 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/issues/{id}/documents", get(list_documents))
         .route(
             "/api/issues/{id}/documents/{key}",
-            get(get_document).put(upsert_document),
+            get(get_document)
+                .put(upsert_document)
+                .delete(delete_document),
         )
         .route(
             "/api/issues/{id}/documents/{key}/revisions",
@@ -70,6 +78,34 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/issues/{id}/interactions",
             get(list_interactions).post(create_interaction),
+        )
+        .route(
+            "/api/issues/{id}/interactions/{interactionId}/accept",
+            post(accept_interaction),
+        )
+        .route(
+            "/api/issues/{id}/interactions/{interactionId}/reject",
+            post(reject_interaction),
+        )
+        .route(
+            "/api/issues/{id}/interactions/{interactionId}/respond",
+            post(respond_interaction),
+        )
+        .route(
+            "/api/issues/{id}/interactions/{interactionId}/withdraw",
+            post(withdraw_interaction),
+        )
+        .route(
+            "/api/issues/{id}/interactions/{interactionId}/dismiss",
+            post(dismiss_interaction),
+        )
+        .route(
+            "/api/issues/{id}/interactions/{interactionId}/skip",
+            post(skip_interaction),
+        )
+        .route(
+            "/api/issues/{id}/interactions/{interactionId}/cancel",
+            post(cancel_interaction),
         )
 }
 
@@ -529,11 +565,13 @@ where
 /// revisionId flip to `expired` with a `stale_target` result. Runs
 /// on the caller's transaction connection; target parsing is
 /// read-tolerant (unparseable payloads are skipped, never fatal).
+/// `current_revision_id == None` is the Phase 8 document-DELETE
+/// case (section 5.1): every parsed target revision is stale.
 async fn flip_stale_targets(
     conn: &mut sqlx::AnyConnection,
     issue: &Issue,
     key: &str,
-    current_revision_id: Uuid,
+    current_revision_id: Option<Uuid>,
     actor: &Actor,
     stamp: &str,
 ) -> Result<(), ApiError> {
@@ -586,7 +624,7 @@ async fn flip_stale_targets(
             },
             None => continue,
         };
-        if target_revision == current_revision_id {
+        if Some(target_revision) == current_revision_id {
             continue;
         }
         let interaction_id = row_uuid(row, "id")?;
@@ -748,6 +786,86 @@ fn parse_upsert(body: &Value) -> Result<UpsertInput, ApiError> {
     })
 }
 
+/// Insert a brand-new document (documents row + revision 1 +
+/// issue_documents link) under `key`, then flip stale targets for
+/// that key. Shared by the create arm and the Phase 8 agent
+/// locked-redirect arm (contract 5.2). A concurrent same-key
+/// create surfaces as 409 from the issue_documents unique index.
+#[allow(clippy::too_many_arguments)]
+async fn create_document_row(
+    tx: &mut sqlx::AnyConnection,
+    issue: &Issue,
+    key: &str,
+    input: &UpsertInput,
+    actor: &Actor,
+    actor_agent: Option<Uuid>,
+    actor_user: &Option<String>,
+    stamp: &str,
+) -> Result<(Uuid, Uuid), ApiError> {
+    let document_id = new_id();
+    let revision_id = new_id();
+    sqlx::query(
+        "INSERT INTO documents (id, company_id, title, format, latest_body, \
+         latest_revision_id, latest_revision_number, created_by_agent_id, \
+         created_by_user_id, updated_by_agent_id, updated_by_user_id, \
+         locked_at, locked_by_agent_id, locked_by_user_id, source_trust, \
+         created_at, updated_at) \
+         VALUES (?, ?, ?, 'markdown', ?, ?, 1, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)",
+    )
+    .bind(document_id.to_string())
+    .bind(issue.company_id.to_string())
+    .bind(input.title.clone())
+    .bind(input.body.clone())
+    .bind(revision_id.to_string())
+    .bind(actor_agent.map(|v| v.to_string()))
+    .bind(actor_user.clone())
+    .bind(actor_agent.map(|v| v.to_string()))
+    .bind(actor_user.clone())
+    .bind(stamp)
+    .bind(stamp)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    insert_revision_row(
+        tx,
+        RevisionInsert {
+            id: revision_id,
+            company_id: issue.company_id,
+            document_id,
+            revision_number: 1,
+            title: input.title.clone(),
+            format: "markdown".to_owned(),
+            body: input.body.clone(),
+            change_summary: input.change_summary.clone(),
+            actor_agent,
+            actor_user: actor_user.clone(),
+            stamp,
+        },
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO issue_documents (id, company_id, issue_id, document_id, key, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(new_id().to_string())
+    .bind(issue.company_id.to_string())
+    .bind(issue.id.to_string())
+    .bind(document_id.to_string())
+    .bind(key.to_owned())
+    .bind(stamp)
+    .bind(stamp)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| match err {
+        sqlx::Error::Database(db) if db.is_unique_violation() => ApiError::conflict(
+            "document was created concurrently; re-GET and retry with baseRevisionId",
+        ),
+        other => db_err(other),
+    })?;
+    flip_stale_targets(tx, issue, key, Some(revision_id), actor, stamp).await?;
+    Ok((document_id, revision_id))
+}
+
 async fn upsert_document(
     State(state): State<AppState>,
     actor: Actor,
@@ -767,147 +885,157 @@ async fn upsert_document(
     let stamp = fmt_time(now());
     let mut tx = state.store.pool().begin().await.map_err(db_err)?;
     let existing = fetch_document(&mut *tx, issue.company_id, issue.id, &key).await?;
-    let (document_id, revision_number, is_create) = match &existing {
+    // Tuple: (document_id, revision_number, is_create,
+    // effective_key, redirected_from_locked_key).
+    let (document_id, revision_number, is_create, effective_key, redirected_from) = match &existing
+    {
         None => {
             if input.base_revision_id.is_some() {
                 return Err(ApiError::conflict(
                     "baseRevisionId supplied for a document that does not exist",
                 ));
             }
-            let document_id = new_id();
-            let revision_id = new_id();
-            sqlx::query(
-                "INSERT INTO documents (id, company_id, title, format, latest_body, \
-                 latest_revision_id, latest_revision_number, created_by_agent_id, \
-                 created_by_user_id, updated_by_agent_id, updated_by_user_id, \
-                 locked_at, locked_by_agent_id, locked_by_user_id, source_trust, \
-                 created_at, updated_at) \
-                 VALUES (?, ?, ?, 'markdown', ?, ?, 1, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)",
-            )
-            .bind(document_id.to_string())
-            .bind(issue.company_id.to_string())
-            .bind(input.title.clone())
-            .bind(input.body.clone())
-            .bind(revision_id.to_string())
-            .bind(actor_agent.map(|v| v.to_string()))
-            .bind(actor_user.clone())
-            .bind(actor_agent.map(|v| v.to_string()))
-            .bind(actor_user.clone())
-            .bind(&stamp)
-            .bind(&stamp)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            insert_revision_row(
+            let (document_id, _revision_id) = create_document_row(
                 &mut tx,
-                RevisionInsert {
-                    id: revision_id,
-                    company_id: issue.company_id,
-                    document_id,
-                    revision_number: 1,
-                    title: input.title.clone(),
-                    format: "markdown".to_owned(),
-                    body: input.body.clone(),
-                    change_summary: input.change_summary.clone(),
-                    actor_agent,
-                    actor_user: actor_user.clone(),
-                    stamp: &stamp,
-                },
+                &issue,
+                &key,
+                &input,
+                &actor,
+                actor_agent,
+                &actor_user,
+                &stamp,
             )
             .await?;
-            sqlx::query(
-                "INSERT INTO issue_documents (id, company_id, issue_id, document_id, key, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(new_id().to_string())
-            .bind(issue.company_id.to_string())
-            .bind(issue.id.to_string())
-            .bind(document_id.to_string())
-            .bind(key.clone())
-            .bind(&stamp)
-            .bind(&stamp)
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| match err {
-                sqlx::Error::Database(db) if db.is_unique_violation() => ApiError::conflict(
-                    "document was created concurrently; re-GET and retry with baseRevisionId",
-                ),
-                other => db_err(other),
-            })?;
-            flip_stale_targets(&mut tx, &issue, &key, revision_id, &actor, &stamp).await?;
-            (document_id, 1_i64, true)
+            (document_id, 1_i64, true, key.clone(), None)
         }
         Some(document) => {
             if document.locked_at.is_some() {
-                return Err(ApiError::conflict("document is locked"));
-            }
-            let base = match input.base_revision_id {
-                Some(base) => base,
-                None => {
+                // Phase 8 contract 5.2: an agent PUT on a locked
+                // document WITHOUT baseRevisionId redirects to
+                // the next free key (key-2, key-3, key-4; bounded
+                // retries 3, then 409). Board locked, and agent
+                // locked WITH baseRevisionId, stay 409.
+                let agent_redirect =
+                    matches!(actor, Actor::Agent { .. }) && input.base_revision_id.is_none();
+                if !agent_redirect {
+                    return Err(ApiError::conflict("document is locked"));
+                }
+                let mut created_redirect = None;
+                for suffix in 2..=4_i64 {
+                    let candidate = match normalize_key(&format!("{key}-{suffix}")) {
+                        Ok(candidate) => candidate,
+                        Err(_) => continue,
+                    };
+                    if fetch_document(&mut *tx, issue.company_id, issue.id, &candidate)
+                        .await?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    match create_document_row(
+                        &mut tx,
+                        &issue,
+                        &candidate,
+                        &input,
+                        &actor,
+                        actor_agent,
+                        &actor_user,
+                        &stamp,
+                    )
+                    .await
+                    {
+                        Ok((document_id, _revision_id)) => {
+                            created_redirect = Some((document_id, candidate));
+                            break;
+                        }
+                        Err(err) if err.status() == StatusCode::CONFLICT => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                let Some((document_id, candidate)) = created_redirect else {
                     return Err(ApiError::conflict(
-                        "baseRevisionId is required to update this document",
+                        "document is locked and no free redirect key is available",
+                    ));
+                };
+                (document_id, 1_i64, true, candidate, Some(key.clone()))
+            } else {
+                let base = match input.base_revision_id {
+                    Some(base) => base,
+                    None => {
+                        return Err(ApiError::conflict(
+                            "baseRevisionId is required to update this document",
+                        ));
+                    }
+                };
+                if Some(base) != document.latest_revision_id {
+                    return Err(ApiError::conflict(
+                        "document was updated by someone else; re-GET before writing",
                     ));
                 }
-            };
-            if Some(base) != document.latest_revision_id {
-                return Err(ApiError::conflict(
-                    "document was updated by someone else; re-GET before writing",
-                ));
-            }
-            let revision_id = new_id();
-            let revision_number = document.latest_revision_number + 1;
-            insert_revision_row(
-                &mut tx,
-                RevisionInsert {
-                    id: revision_id,
-                    company_id: issue.company_id,
-                    document_id: document.id,
-                    revision_number,
-                    title: input.title.clone(),
-                    format: "markdown".to_owned(),
-                    body: input.body.clone(),
-                    change_summary: input.change_summary.clone(),
-                    actor_agent,
-                    actor_user: actor_user.clone(),
-                    stamp: &stamp,
-                },
-            )
-            .await?;
-            let updated = sqlx::query(
-                "UPDATE documents SET title = ?, format = 'markdown', latest_body = ?, \
+                let revision_id = new_id();
+                let revision_number = document.latest_revision_number + 1;
+                insert_revision_row(
+                    &mut tx,
+                    RevisionInsert {
+                        id: revision_id,
+                        company_id: issue.company_id,
+                        document_id: document.id,
+                        revision_number,
+                        title: input.title.clone(),
+                        format: "markdown".to_owned(),
+                        body: input.body.clone(),
+                        change_summary: input.change_summary.clone(),
+                        actor_agent,
+                        actor_user: actor_user.clone(),
+                        stamp: &stamp,
+                    },
+                )
+                .await?;
+                let updated = sqlx::query(
+                    "UPDATE documents SET title = ?, format = 'markdown', latest_body = ?, \
                  latest_revision_id = ?, latest_revision_number = ?, \
                  updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
                  WHERE id = ? AND company_id = ? AND latest_revision_id = ?",
-            )
-            .bind(input.title.clone())
-            .bind(input.body.clone())
-            .bind(revision_id.to_string())
-            .bind(revision_number)
-            .bind(actor_agent.map(|v| v.to_string()))
-            .bind(actor_user.clone())
-            .bind(&stamp)
-            .bind(document.id.to_string())
-            .bind(issue.company_id.to_string())
-            .bind(base.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            // CAS guard above: a concurrent writer that moved latest
-            // first makes this update match zero rows. Answer 409
-            // and let the tx drop roll back the inserted revision
-            // (an orphan revision would wedge every later write).
-            if updated.rows_affected() != 1 {
-                return Err(ApiError::conflict(
-                    "document was updated by someone else; re-GET before writing",
-                ));
+                )
+                .bind(input.title.clone())
+                .bind(input.body.clone())
+                .bind(revision_id.to_string())
+                .bind(revision_number)
+                .bind(actor_agent.map(|v| v.to_string()))
+                .bind(actor_user.clone())
+                .bind(&stamp)
+                .bind(document.id.to_string())
+                .bind(issue.company_id.to_string())
+                .bind(base.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                // CAS guard above: a concurrent writer that moved latest
+                // first makes this update match zero rows. Answer 409
+                // and let the tx drop roll back the inserted revision
+                // (an orphan revision would wedge every later write).
+                if updated.rows_affected() != 1 {
+                    return Err(ApiError::conflict(
+                        "document was updated by someone else; re-GET before writing",
+                    ));
+                }
+                flip_stale_targets(&mut tx, &issue, &key, Some(revision_id), &actor, &stamp)
+                    .await?;
+                (document.id, revision_number, false, key.clone(), None)
             }
-            flip_stale_targets(&mut tx, &issue, &key, revision_id, &actor, &stamp).await?;
-            (document.id, revision_number, false)
         }
     };
     tx.commit().await.map_err(db_err)?;
-    let document = fetch_document_required(&state, &issue, &key).await?;
+    let document = fetch_document_required(&state, &issue, &effective_key).await?;
     debug_assert_eq!(document.id, document_id);
+    let mut activity_details = json!({
+        "key": effective_key,
+        "documentId": document_id,
+        "revisionNumber": revision_number,
+    });
+    if let Some(from) = &redirected_from {
+        activity_details["redirectedFromLockedDocument"] = json!(from);
+    }
     log_activity_best_effort(
         &state,
         &actor,
@@ -919,13 +1047,17 @@ async fn upsert_document(
         },
         "issue",
         issue.id,
-        json!({ "key": key, "documentId": document_id, "revisionNumber": revision_number }),
+        activity_details,
     )
     .await;
+    let mut response_value = document.to_value();
+    if let Some(from) = &redirected_from {
+        response_value["redirectedFromLockedDocument"] = json!(from);
+    }
     if is_create {
-        created(document.to_value())
+        created(response_value)
     } else {
-        ok(document.to_value())
+        ok(response_value)
     }
 }
 
@@ -943,8 +1075,8 @@ struct RevisionInsert<'a> {
     stamp: &'a str,
 }
 
-/// Revision rows are immutable; `created_by_run_id` is always NULL
-/// in CORE (Rust `Actor` carries no run id — contract 5.1).
+/// Revision rows are immutable; `created_by_run_id` stays NULL in
+/// CORE (contract 5.1; Phase 8 did not pin revision run stamping).
 async fn insert_revision_row(
     conn: &mut sqlx::AnyConnection,
     insert: RevisionInsert<'_>,
@@ -1076,7 +1208,7 @@ async fn restore_document_revision(
             "document was updated concurrently; re-GET and retry",
         ));
     }
-    flip_stale_targets(&mut tx, &issue, &key, new_revision_id, &actor, &stamp).await?;
+    flip_stale_targets(&mut tx, &issue, &key, Some(new_revision_id), &actor, &stamp).await?;
     tx.commit().await.map_err(db_err)?;
     let restored = fetch_document_required(&state, &issue, &key).await?;
     log_activity_best_effort(
@@ -1100,8 +1232,8 @@ async fn restore_document_revision(
 
 /// Board-only lock IN-LITE (contract 5.2): lock sets
 /// `locked_at`/by-actor, unlock clears; an idempotent no-change
-/// returns the document 200. Agent locked-redirect and document
-/// DELETE stay out (no route).
+/// returns the document 200. (Phase 8 adds the agent
+/// locked-redirect in `upsert_document` and `delete_document`.)
 async fn lock_document(
     State(state): State<AppState>,
     actor: Actor,
@@ -1163,6 +1295,61 @@ async fn set_document_lock(
     }
     let updated = fetch_document_required(&state, &issue, &key).await?;
     ok(updated.to_value())
+}
+
+/// DELETE document (Phase 8 contract 5.1): board-only gate BEFORE
+/// the load (agent 403 / anonymous 401); missing key 404; locked
+/// 409. One tx deletes revisions + link + document row and flips
+/// stale confirmation targets with a null current revision.
+/// Cross-company answers 404 via the load. No wake.
+async fn delete_document(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, key)): Path<(String, String)>,
+) -> JsonResult {
+    actor.require_board()?;
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let key = normalize_key(&key)?;
+    let stamp = fmt_time(now());
+    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    let document = fetch_document(&mut *tx, issue.company_id, issue.id, &key)
+        .await?
+        .ok_or_else(|| ApiError::not_found("document not found"))?;
+    if document.locked_at.is_some() {
+        return Err(ApiError::conflict("document is locked"));
+    }
+    sqlx::query("DELETE FROM document_revisions WHERE document_id = ? AND company_id = ?")
+        .bind(document.id.to_string())
+        .bind(issue.company_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    sqlx::query("DELETE FROM issue_documents WHERE company_id = ? AND issue_id = ? AND key = ?")
+        .bind(issue.company_id.to_string())
+        .bind(issue.id.to_string())
+        .bind(key.clone())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    sqlx::query("DELETE FROM documents WHERE id = ? AND company_id = ?")
+        .bind(document.id.to_string())
+        .bind(issue.company_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    flip_stale_targets(&mut tx, &issue, &key, None, &actor, &stamp).await?;
+    tx.commit().await.map_err(db_err)?;
+    log_activity_best_effort(
+        &state,
+        &actor,
+        issue.company_id,
+        "issue.document_deleted",
+        "issue",
+        issue.id,
+        json!({ "key": key, "documentId": document.id }),
+    )
+    .await;
+    ok(json!({ "ok": true }))
 }
 
 // -- interactions --------------------------------------------------------------
@@ -2057,8 +2244,11 @@ async fn list_interactions(
 }
 
 /// Create (contract 5.2 CORE): load -> parse/validate (422) ->
-/// addressee/source checks (422) -> agent write gate (403) ->
+/// agent write gate (403) -> addressee/source checks (422) ->
 /// tx { idempotency pre-check -> terminal guard (409) -> insert }.
+/// The write gate runs before the existence-oracle checks
+/// (Phase 8 review LOW): a non-assignee agent must not learn
+/// whether a named run/comment belongs to this company/agent.
 /// Idempotency is checked BEFORE the terminal guard so a replay of
 /// a pre-close create still returns its row. No wake, no sibling
 /// supersede, no governed side-effects in CORE.
@@ -2072,8 +2262,9 @@ async fn create_interaction(
     if body.as_object().is_none() {
         return Err(validation("request body must be a JSON object"));
     }
-    let prepared = parse_create(&body)?;
+    let mut prepared = parse_create(&body)?;
     let (creator_agent, creator_user) = authorship(&actor)?;
+    require_write_access(&actor, &issue)?;
     // Addressee checks: self-addressee 422; addressee agent must
     // exist in the same company (invokability stays OUT).
     if let Some(addressee) = prepared.addressee_agent_id {
@@ -2109,32 +2300,68 @@ async fn create_interaction(
             return Err(validation("sourceCommentId does not belong to this issue"));
         }
     }
-    // sourceRunId: accepted from the BODY and validated against the
-    // store (company match; for ask_user_questions by an agent actor
-    // also agent match) — never trusted as attribution proof, and
-    // the upstream run-token requirement stays OUT (contract 5.2).
-    if let Some(run_id) = prepared.source_run_id {
-        let row = sqlx::query("SELECT company_id, agent_id FROM heartbeat_runs WHERE id = ?")
-            .bind(run_id.to_string())
-            .fetch_optional(state.store.pool())
-            .await
-            .map_err(db_err)?;
-        let Some(row) = row else {
-            return Err(validation("sourceRunId was not found"));
-        };
-        if row_uuid(&row, "company_id")? != issue.company_id {
-            return Err(validation("sourceRunId does not belong to this company"));
+    // sourceRunId tightening (Phase 8 contract 4.1, BEFORE any wake
+    // path): a run-token actor's body `sourceRunId` must be
+    // absent-or-equal to the authenticated run (422 on mismatch) and
+    // the stored value is the actor run. An API-key agent's body run
+    // must belong to the actor agent in this company, for ALL kinds.
+    // Board-created rows keep the body value (company match still
+    // required in every case).
+    {
+        let mut effective_source_run_id = prepared.source_run_id;
+        match &actor {
+            Actor::Agent {
+                run_id: Some(run), ..
+            } => {
+                if let Some(body_run) = prepared.source_run_id
+                    && body_run != *run
+                {
+                    return Err(validation(
+                        "sourceRunId does not match the authenticated run",
+                    ));
+                }
+                effective_source_run_id = Some(*run);
+            }
+            Actor::Agent { agent_id, .. } => {
+                if let Some(run_id) = prepared.source_run_id {
+                    let row =
+                        sqlx::query("SELECT company_id, agent_id FROM heartbeat_runs WHERE id = ?")
+                            .bind(run_id.to_string())
+                            .fetch_optional(state.store.pool())
+                            .await
+                            .map_err(db_err)?;
+                    let Some(row) = row else {
+                        return Err(validation("sourceRunId was not found"));
+                    };
+                    if row_uuid(&row, "company_id")? != issue.company_id {
+                        return Err(validation("sourceRunId does not belong to this company"));
+                    }
+                    if row_uuid(&row, "agent_id")? != *agent_id {
+                        return Err(validation(
+                            "sourceRunId does not belong to the creating agent",
+                        ));
+                    }
+                }
+            }
+            Actor::Board { .. } | Actor::None => {
+                if let Some(run_id) = prepared.source_run_id {
+                    let row =
+                        sqlx::query("SELECT company_id, agent_id FROM heartbeat_runs WHERE id = ?")
+                            .bind(run_id.to_string())
+                            .fetch_optional(state.store.pool())
+                            .await
+                            .map_err(db_err)?;
+                    let Some(row) = row else {
+                        return Err(validation("sourceRunId was not found"));
+                    };
+                    if row_uuid(&row, "company_id")? != issue.company_id {
+                        return Err(validation("sourceRunId does not belong to this company"));
+                    }
+                }
+            }
         }
-        if prepared.kind == "ask_user_questions"
-            && let Actor::Agent { agent_id, .. } = &actor
-            && row_uuid(&row, "agent_id")? != *agent_id
-        {
-            return Err(validation(
-                "sourceRunId does not belong to the creating agent",
-            ));
-        }
+        prepared.source_run_id = effective_source_run_id;
     }
-    require_write_access(&actor, &issue)?;
     let stamp = fmt_time(now());
     let interaction_id = new_id();
     let origin_comment_ids = match prepared.source_comment_id {
@@ -2249,6 +2476,914 @@ async fn create_interaction(
     )
     .await;
     created(created_row.to_value(false))
+}
+
+// -- interaction resolution (Phase 8 contract section 4) ---------------------
+//
+// Handler order (pinned): load_issue -> scoped interaction fetch ->
+// resolver evaluator -> tx guarded claim -> post-commit wake ->
+// activity log. Deferred verbs/kinds stay loud 422s (verdicts route
+// absent entirely; suggest-tasks accept effects and governed
+// toolAction/secretProposal branches have no Rust tables). Wake
+// failure after commit is logged loudly and never rolls back the
+// resolution; the idempotency key makes a replay safe.
+
+fn value_text(value: &Value, field: &str) -> Result<String, ApiError> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::internal(format!("interaction field {field} missing")))
+}
+
+fn value_opt_text(value: &Value, field: &str) -> Result<Option<String>, ApiError> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(ApiError::internal(format!(
+            "interaction field {field} is not a string"
+        ))),
+    }
+}
+
+fn value_opt_uuid(value: &Value, field: &str) -> Result<Option<Uuid>, ApiError> {
+    match value_opt_text(value, field)? {
+        None => Ok(None),
+        Some(text) => Uuid::parse_str(&text)
+            .map(Some)
+            .map_err(|_| ApiError::internal("stored interaction id is not a UUID")),
+    }
+}
+
+/// Convert the store `get_interaction` projection (camelCase, as in
+/// `interaction_value`) into the handler row shape.
+fn interaction_row_from_value(value: &Value) -> Result<InteractionRow, ApiError> {
+    let payload = value
+        .get("payload")
+        .cloned()
+        .ok_or_else(|| ApiError::internal("interaction payload missing"))?;
+    let result = match value.get("result") {
+        None | Some(Value::Null) => None,
+        Some(other) => Some(other.clone()),
+    };
+    let origin = value
+        .get("originCommentIds")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    Ok(InteractionRow {
+        id: Uuid::parse_str(&value_text(value, "id")?)
+            .map_err(|_| ApiError::internal("stored interaction id is not a UUID"))?,
+        company_id: value_opt_uuid(value, "companyId")?
+            .ok_or_else(|| ApiError::internal("interaction companyId missing"))?,
+        issue_id: value_opt_uuid(value, "issueId")?
+            .ok_or_else(|| ApiError::internal("interaction issueId missing"))?,
+        kind: value_text(value, "kind")?,
+        status: value_text(value, "status")?,
+        continuation_policy: value_text(value, "continuationPolicy")?,
+        requested_resolver_policy: value_text(value, "requestedResolverPolicy")?,
+        effective_resolver_policy: value_text(value, "effectiveResolverPolicy")?,
+        resolver_policy_provenance: value_text(value, "resolverPolicyProvenance")?,
+        effective_resolver_policy_source: value_text(value, "effectiveResolverPolicySource")?,
+        idempotency_key: value_opt_text(value, "idempotencyKey")?,
+        origin_comment_ids: origin.to_string(),
+        source_comment_id: value_opt_uuid(value, "sourceCommentId")?,
+        source_run_id: value_opt_uuid(value, "sourceRunId")?,
+        title: value_opt_text(value, "title")?,
+        summary: value_opt_text(value, "summary")?,
+        created_by_agent_id: value_opt_uuid(value, "createdByAgentId")?,
+        addressee_agent_id: value_opt_uuid(value, "addresseeAgentId")?,
+        addressee_user_id: value_opt_text(value, "addresseeUserId")?,
+        created_by_user_id: value_opt_text(value, "createdByUserId")?,
+        resolved_by_agent_id: value_opt_uuid(value, "resolvedByAgentId")?,
+        resolved_by_run_id: value_opt_uuid(value, "resolvedByRunId")?,
+        resolved_by_user_id: value_opt_text(value, "resolvedByUserId")?,
+        payload,
+        result,
+        resolved_at: value_opt_text(value, "resolvedAt")?,
+        dismissed_at: value_opt_text(value, "dismissedAt")?,
+        dismissed_by_user_id: value_opt_text(value, "dismissedByUserId")?,
+        created_at: value_text(value, "createdAt")?,
+        updated_at: value_text(value, "updatedAt")?,
+    })
+}
+
+/// Canonicalize a stored resolver policy, mirroring upstream
+/// `canonicalizeStoredResolverPolicy`: a pre-provenance
+/// `board_or_agents` row under `legacy_inherited_restriction` stays
+/// `not_creator`; other legacy aliases map as at create.
+fn canonical_stored_policy(policy: &str, provenance: &str) -> String {
+    if provenance == "legacy_inherited_restriction" && policy == "board_or_agents" {
+        return "not_creator".to_owned();
+    }
+    match policy {
+        "board_or_agents" => "anyone".to_owned(),
+        "board_only" => "human_only".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Pure resolver-audience evaluator (Phase 8 contract 4.2, porting
+/// upstream `evaluateIssueThreadInteractionResolverAudience` minus
+/// the system actor, review restrictions, and the relayed-human
+/// exception, which have no Rust actor shape — an agent relay can
+/// therefore never satisfy `human_only` here). Denial messages carry
+/// the upstream denial code token for API consumers.
+fn evaluate_resolver_audience(
+    actor: &Actor,
+    row: &InteractionRow,
+    governed_action: bool,
+) -> Result<(), ApiError> {
+    let persisted = canonical_stored_policy(
+        &row.effective_resolver_policy,
+        &row.resolver_policy_provenance,
+    );
+    let creator_excluded = persisted == "not_creator";
+    let human_only = governed_action || persisted == "human_only";
+    match actor {
+        Actor::Board { .. } => {
+            let user_id = board_user_id(actor);
+            if let Some(addressee) = &row.addressee_user_id
+                && addressee != &user_id
+            {
+                return Err(ApiError::forbidden(
+                    "interaction_addressee_mismatch: Only the addressed user may resolve this issue-thread interaction",
+                ));
+            }
+            if creator_excluded && row.created_by_user_id.as_deref() == Some(user_id.as_str()) {
+                return Err(ApiError::forbidden(
+                    "interaction_creator_excluded: This issue-thread interaction requires a resolver other than its creator",
+                ));
+            }
+            Ok(())
+        }
+        Actor::Agent {
+            agent_id, run_id, ..
+        } => {
+            let Some(run) = run_id else {
+                return Err(ApiError::validation(
+                    "interaction_run_attribution_required: A valid authenticated agent run is required to resolve this issue-thread interaction",
+                ));
+            };
+            if governed_action {
+                return Err(ApiError::forbidden(
+                    "interaction_governed_action_denied: This interaction is bound to a governed action that requires independent authorization",
+                ));
+            }
+            if human_only {
+                return Err(ApiError::forbidden(
+                    "interaction_human_only: This issue-thread interaction is human-only",
+                ));
+            }
+            if row.addressee_user_id.is_some() {
+                return Err(ApiError::forbidden(
+                    "interaction_addressee_mismatch: This issue-thread interaction is addressed to a specific user",
+                ));
+            }
+            if let Some(addressee) = row.addressee_agent_id
+                && addressee != *agent_id
+            {
+                return Err(ApiError::forbidden(
+                    "interaction_addressee_mismatch: Only the addressed agent or an authorized human may resolve this issue-thread interaction",
+                ));
+            }
+            if creator_excluded
+                && (row.created_by_agent_id == Some(*agent_id)
+                    || (row.source_run_id.is_some() && row.source_run_id == Some(*run)))
+            {
+                return Err(ApiError::forbidden(
+                    "interaction_creator_excluded: This issue-thread interaction requires a resolver other than its creator or creating run",
+                ));
+            }
+            Ok(())
+        }
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+/// Governed payloads (`toolAction` / `secretProposal`) have no Rust
+/// tables this phase: accept/reject on them stay loud 422s.
+fn governed_payload(row: &InteractionRow) -> bool {
+    ["toolAction", "secretProposal"]
+        .iter()
+        .any(|field| row.payload.get(*field).is_some_and(|v| !v.is_null()))
+}
+
+async fn load_interaction_for_resolve(
+    state: &AppState,
+    actor: &Actor,
+    issue_raw: &str,
+    interaction_raw: &str,
+) -> Result<(Issue, InteractionRow), ApiError> {
+    let issue = load_issue(state, actor, path_uuid(issue_raw)?).await?;
+    let interaction_id = path_uuid(interaction_raw)?;
+    let value = state
+        .store
+        .get_interaction(issue.company_id, issue.id, interaction_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("interaction not found"))?;
+    Ok((issue, interaction_row_from_value(&value)?))
+}
+
+async fn fetch_interaction_scoped(
+    state: &AppState,
+    issue: &Issue,
+    interaction_id: Uuid,
+) -> Result<InteractionRow, ApiError> {
+    let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(INTERACTION_SELECT);
+    builder
+        .push(" WHERE company_id = ")
+        .push_bind(issue.company_id.to_string())
+        .push(" AND issue_id = ")
+        .push_bind(issue.id.to_string())
+        .push(" AND id = ")
+        .push_bind(interaction_id.to_string());
+    let row = builder
+        .build()
+        .fetch_optional(state.store.pool())
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ApiError::internal("claimed interaction row missing"))?;
+    interaction_from_row(&row)
+}
+
+fn require_issue_open_for_resolve(issue: &Issue) -> Result<(), ApiError> {
+    if issue.status.is_terminal() {
+        Err(ApiError::conflict(
+            "interaction_issue_closed: Cannot resolve an interaction on a closed issue",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn resolver_stamp(actor: &Actor) -> (Option<Uuid>, Option<Uuid>, Option<String>) {
+    let (agent, user) = authorship(actor).unwrap_or((None, None));
+    let run = match actor {
+        Actor::Agent { run_id, .. } => *run_id,
+        _ => None,
+    };
+    (agent, run, user)
+}
+
+/// Terminal-once claim via the pinned store op; `None` from the op
+/// (already resolved) is a 409. Returns the re-read handler row.
+async fn claim_resolution(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    row: &InteractionRow,
+    new_status: &str,
+    result: &Value,
+) -> Result<InteractionRow, ApiError> {
+    let (resolved_agent, resolved_run, resolved_user) = resolver_stamp(actor);
+    let stamp = fmt_time(now());
+    let claimed = state
+        .store
+        .claim_interaction_resolution(
+            issue.company_id,
+            issue.id,
+            row.id,
+            new_status,
+            &result.to_string(),
+            resolved_agent,
+            resolved_run,
+            resolved_user,
+            &stamp,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    if claimed.is_none() {
+        return Err(ApiError::conflict(
+            "interaction_already_resolved: Interaction has already been resolved",
+        ));
+    }
+    fetch_interaction_scoped(state, issue, row.id).await
+}
+
+/// Post-commit wake enqueue (contract 4.3). Gates: issue open,
+/// assignee present, server-evaluated continuation policy allows
+/// (`wake_assignee`, or `wake_assignee_on_accept` + accepted /
+/// answered). Silent no-wake is correct; a wake failure is logged
+/// loudly and never rolls back the resolution.
+async fn wake_after_resolution(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    row: &InteractionRow,
+    source: &str,
+) {
+    if issue.status.is_terminal() {
+        return;
+    }
+    let Some(assignee) = issue.assignee_agent_id else {
+        return;
+    };
+    let policy_allows = row.continuation_policy == "wake_assignee"
+        || (row.continuation_policy == "wake_assignee_on_accept"
+            && (row.status == "accepted" || row.status == "answered"));
+    if !policy_allows {
+        return;
+    }
+    let (actor_type, actor_id) = match actor {
+        Actor::Agent { agent_id, .. } => ("agent", agent_id.to_string()),
+        Actor::Board { .. } => ("user", board_user_id(actor)),
+        Actor::None => return,
+    };
+    let payload = json!({
+        "issueId": issue.id,
+        "interactionId": row.id,
+        "interactionKind": row.kind,
+        "interactionStatus": row.status,
+        "sourceCommentId": row.source_comment_id,
+        "sourceRunId": row.source_run_id,
+        "mutation": "interaction",
+    });
+    let idempotency_key = format!("interaction:{}:{}", row.id, row.status);
+    if let Err(err) = state
+        .store
+        .enqueue_wakeup(
+            issue.company_id,
+            assignee,
+            Some(issue.id),
+            source,
+            None,
+            &payload,
+            Some(&idempotency_key),
+            Some(actor_type),
+            Some(&actor_id),
+        )
+        .await
+    {
+        tracing::error!(%err, interaction_id=%row.id, "interaction wake enqueue failed after commit");
+    }
+}
+
+fn require_json_object(body: &Value) -> Result<(), ApiError> {
+    if body.as_object().is_some() {
+        Ok(())
+    } else {
+        Err(validation("request body must be a JSON object"))
+    }
+}
+
+/// Optional trimmed `reason` (<=4000 chars); blank counts as absent.
+fn opt_reason(body: &Value) -> Result<Option<String>, ApiError> {
+    match body.get("reason") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if char_count(trimmed) > 4000 {
+                return Err(validation("field reason exceeds 4000 characters"));
+            }
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Some(_) => Err(validation("field reason must be a string")),
+    }
+}
+
+/// Optional `selectedOptionIds`: trimmed 1..120 strings, unique, at
+/// most 200 (upstream `REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT`).
+fn opt_selected_option_ids(body: &Value) -> Result<Option<Vec<String>>, ApiError> {
+    match body.get("selectedOptionIds") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            if items.len() > 200 {
+                return Err(validation(
+                    "field selectedOptionIds must contain at most 200 items",
+                ));
+            }
+            let mut out: Vec<String> = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(validation(
+                        "field selectedOptionIds entries must be strings",
+                    ));
+                };
+                let trimmed = p_check_trimmed(text, "selectedOptionIds", 1, 120)?;
+                if out.contains(&trimmed) {
+                    return Err(validation("field selectedOptionIds must be unique"));
+                }
+                out.push(trimmed);
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(validation("field selectedOptionIds must be an array")),
+    }
+}
+
+/// Checkbox selection resolution (upstream
+/// `resolveSelectedCheckboxConfirmationOptions`): body selection or
+/// the payload defaults, validated against the payload options and
+/// min/max counts, returned in payload-option order.
+fn resolve_checkbox_selection(
+    row: &InteractionRow,
+    supplied: Option<&[String]>,
+) -> Result<Vec<String>, ApiError> {
+    let option_ids: Vec<String> = row
+        .payload
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| option.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let default_ids: Vec<String> = row
+        .payload
+        .get("defaultSelectedOptionIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let selected: Vec<String> = supplied.map(<[String]>::to_vec).unwrap_or(default_ids);
+    for option_id in &selected {
+        if !option_ids.contains(option_id) {
+            return Err(validation(format!(
+                "Unknown checkbox confirmation optionId: {option_id}"
+            )));
+        }
+    }
+    let count = selected.len() as i64;
+    let min_selected = row
+        .payload
+        .get("minSelected")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if count < min_selected {
+        return Err(validation(format!(
+            "Select at least {min_selected} checkbox confirmation option(s)"
+        )));
+    }
+    if let Some(max_selected) = row.payload.get("maxSelected").and_then(Value::as_i64)
+        && count > max_selected
+    {
+        return Err(validation(format!(
+            "Select no more than {max_selected} checkbox confirmation option(s)"
+        )));
+    }
+    Ok(option_ids
+        .into_iter()
+        .filter(|id| selected.contains(id))
+        .collect())
+}
+
+async fn log_resolution(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    row: &InteractionRow,
+    action: &str,
+    reason: Option<&str>,
+) {
+    let mut details = json!({
+        "interactionId": row.id,
+        "interactionKind": row.kind,
+        "interactionStatus": row.status,
+    });
+    if let Some(reason) = reason {
+        details["reason"] = json!(reason);
+    }
+    log_activity_best_effort(
+        state,
+        actor,
+        issue.company_id,
+        action,
+        "issue_thread_interaction",
+        row.id,
+        details,
+    )
+    .await;
+}
+
+async fn accept_interaction(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, interaction_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
+    evaluate_resolver_audience(&actor, &row, false)?;
+    if row.kind == "suggest_tasks" {
+        return Err(validation(
+            "suggest_tasks accept effects are deferred: task creation on accept is not implemented",
+        ));
+    }
+    if row.kind != "request_confirmation" && row.kind != "request_checkbox_confirmation" {
+        return Err(validation(format!(
+            "accept is not supported for interaction kind {}",
+            row.kind
+        )));
+    }
+    if governed_payload(&row) {
+        return Err(validation(
+            "governed interaction resolution is not supported",
+        ));
+    }
+    require_issue_open_for_resolve(&issue)?;
+    require_json_object(&body)?;
+    if body.get("rememberAction") == Some(&Value::Bool(true)) {
+        return Err(validation(
+            "Remembered permission is only supported for tool reviews",
+        ));
+    }
+    let selected = opt_selected_option_ids(&body)?;
+    let result = if row.kind == "request_checkbox_confirmation" {
+        let resolved = resolve_checkbox_selection(&row, selected.as_deref())?;
+        json!({ "version": 1, "outcome": "accepted", "selectedOptionIds": resolved })
+    } else {
+        json!({ "version": 1, "outcome": "accepted" })
+    };
+    let updated = claim_resolution(&state, &actor, &issue, &row, "accepted", &result).await?;
+    wake_after_resolution(&state, &actor, &issue, &updated, "issue.interaction.accept").await;
+    log_resolution(
+        &state,
+        &actor,
+        &issue,
+        &updated,
+        "issue.thread_interaction_accepted",
+        None,
+    )
+    .await;
+    ok(updated.to_value(false))
+}
+
+async fn reject_interaction(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, interaction_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
+    evaluate_resolver_audience(&actor, &row, false)?;
+    if row.kind != "request_confirmation" && row.kind != "request_checkbox_confirmation" {
+        return Err(validation(format!(
+            "reject is not supported for interaction kind {}",
+            row.kind
+        )));
+    }
+    if governed_payload(&row) {
+        return Err(validation(
+            "governed interaction resolution is not supported",
+        ));
+    }
+    require_issue_open_for_resolve(&issue)?;
+    require_json_object(&body)?;
+    let reason = opt_reason(&body)?;
+    if row.payload.get("rejectRequiresReason") == Some(&Value::Bool(true)) && reason.is_none() {
+        return Err(validation(
+            "A decline reason is required for this confirmation",
+        ));
+    }
+    let result = json!({
+        "version": 1,
+        "outcome": "rejected",
+        "reason": reason.clone().map(Value::String).unwrap_or(Value::Null),
+    });
+    let updated = claim_resolution(&state, &actor, &issue, &row, "rejected", &result).await?;
+    wake_after_resolution(&state, &actor, &issue, &updated, "issue.interaction.reject").await;
+    log_resolution(
+        &state,
+        &actor,
+        &issue,
+        &updated,
+        "issue.thread_interaction_rejected",
+        reason.as_deref(),
+    )
+    .await;
+    ok(updated.to_value(false))
+}
+
+/// Respond body validation (upstream `askUserQuestionsAnswerSchema`):
+/// answers array <=64 of `{questionId 1..160, optionIds <=129 of
+/// 1..160, otherText <=100000}`; stored normalized (trimmed ids,
+/// unknown fields dropped). `summaryMarkdown` is multiline
+/// normalized, then <=20000 chars, nullable.
+fn parse_respond(body: &Value) -> Result<Value, ApiError> {
+    let items = match body.get("answers") {
+        Some(Value::Array(items)) => items,
+        _ => return Err(validation("missing or invalid required field: answers")),
+    };
+    if items.len() > 64 {
+        return Err(validation("field answers must contain at most 64 items"));
+    }
+    let mut answers: Vec<Value> = Vec::with_capacity(items.len());
+    for item in items {
+        if item.as_object().is_none() {
+            return Err(validation("answers entries must be objects"));
+        }
+        let question_id = p_req_trimmed(item, "questionId", 1, 160)?;
+        let option_items = match item.get("optionIds") {
+            Some(Value::Array(values)) => values,
+            _ => return Err(validation("missing or invalid required field: optionIds")),
+        };
+        if option_items.len() > 129 {
+            return Err(validation("field optionIds must contain at most 129 items"));
+        }
+        let mut option_ids: Vec<String> = Vec::with_capacity(option_items.len());
+        for value in option_items {
+            let Some(text) = value.as_str() else {
+                return Err(validation("field optionIds entries must be strings"));
+            };
+            option_ids.push(p_check_trimmed(text, "optionIds", 1, 160)?);
+        }
+        let mut answer = json!({ "questionId": question_id, "optionIds": option_ids });
+        match item.get("otherText") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => {
+                if char_count(text) > 100_000 {
+                    return Err(validation("field otherText exceeds 100000 characters"));
+                }
+                answer["otherText"] = json!(text);
+            }
+            Some(_) => return Err(validation("field otherText must be a string")),
+        }
+        answers.push(answer);
+    }
+    let summary = match body.get("summaryMarkdown") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(text)) => {
+            let normalized = normalize_multiline(text);
+            if char_count(&normalized) > 20_000 {
+                return Err(validation("field summaryMarkdown exceeds 20000 characters"));
+            }
+            Value::String(normalized)
+        }
+        Some(_) => return Err(validation("field summaryMarkdown must be a string")),
+    };
+    Ok(json!({ "version": 1, "answers": answers, "summaryMarkdown": summary }))
+}
+
+async fn respond_interaction(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, interaction_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
+    evaluate_resolver_audience(&actor, &row, false)?;
+    if row.kind != "ask_user_questions" {
+        return Err(validation(format!(
+            "respond is not supported for interaction kind {}",
+            row.kind
+        )));
+    }
+    require_issue_open_for_resolve(&issue)?;
+    require_json_object(&body)?;
+    let result = parse_respond(&body)?;
+    let result_json = result.to_string();
+    let (answered_agent, answered_run, answered_user) = resolver_stamp(&actor);
+    let stamp = fmt_time(now());
+    // Claim + delivery row in ONE tx (contract 4.4); the delivery
+    // consumer is deferred, so the row persists unconsumed.
+    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    let claimed = paperclip_db::Store::claim_interaction_resolution_tx(
+        &mut tx,
+        issue.company_id,
+        issue.id,
+        row.id,
+        "answered",
+        &result_json,
+        answered_agent,
+        answered_run,
+        answered_user.clone(),
+        &stamp,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    if claimed.is_none() {
+        return Err(ApiError::conflict(
+            "interaction_already_resolved: Interaction has already been resolved",
+        ));
+    }
+    paperclip_db::Store::insert_question_delivery_tx(
+        &mut tx,
+        issue.company_id,
+        issue.id,
+        row.id,
+        answered_agent,
+        answered_user,
+        &result_json,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    tx.commit().await.map_err(db_err)?;
+    let updated = fetch_interaction_scoped(&state, &issue, row.id).await?;
+    log_resolution(
+        &state,
+        &actor,
+        &issue,
+        &updated,
+        "issue.thread_interaction_answered",
+        None,
+    )
+    .await;
+    ok(updated.to_value(false))
+}
+
+async fn withdraw_interaction(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, interaction_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
+    // Withdraw gate (contract 4.2): board, or the creator agent, or
+    // the current assignee agent — agent actors need run attribution.
+    match &actor {
+        Actor::Board { .. } => {}
+        Actor::Agent {
+            agent_id, run_id, ..
+        } => {
+            if run_id.is_none() {
+                return Err(ApiError::validation(
+                    "interaction_run_attribution_required: A valid authenticated agent run is required to resolve this issue-thread interaction",
+                ));
+            }
+            if row.created_by_agent_id != Some(*agent_id)
+                && issue.assignee_agent_id != Some(*agent_id)
+            {
+                return Err(ApiError::forbidden(
+                    "Only the interaction creator, current issue assignee, or a board user may withdraw it",
+                ));
+            }
+        }
+        Actor::None => return Err(ApiError::unauthorized("authentication required")),
+    }
+    require_json_object(&body)?;
+    let reason = opt_reason(&body)?;
+    let reason_value = reason.clone().map(Value::String).unwrap_or(Value::Null);
+    let result = if row.kind == "ask_user_questions" {
+        json!({
+            "version": 1,
+            "outcome": "withdrawn",
+            "reason": reason_value,
+            "answers": [],
+            "summaryMarkdown": Value::Null,
+        })
+    } else {
+        json!({ "version": 1, "outcome": "withdrawn", "reason": reason_value })
+    };
+    let updated = claim_resolution(&state, &actor, &issue, &row, "cancelled", &result).await?;
+    wake_after_resolution(
+        &state,
+        &actor,
+        &issue,
+        &updated,
+        "issue.interaction.withdraw",
+    )
+    .await;
+    log_resolution(
+        &state,
+        &actor,
+        &issue,
+        &updated,
+        "issue.thread_interaction_withdrawn",
+        reason.as_deref(),
+    )
+    .await;
+    ok(updated.to_value(false))
+}
+
+async fn dismiss_interaction(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, interaction_id)): Path<(String, String)>,
+) -> JsonResult {
+    // Board-only gate before the load (contract 4.2); no evaluator,
+    // no status claim, no wake — dismissed stamps only.
+    actor.require_board()?;
+    let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
+    let stamp = fmt_time(now());
+    let dismissed = state
+        .store
+        .dismiss_interaction(
+            issue.company_id,
+            issue.id,
+            row.id,
+            board_user_id(&actor),
+            &stamp,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    if dismissed.is_none() {
+        return Err(ApiError::conflict("interaction already dismissed"));
+    }
+    let updated = fetch_interaction_scoped(&state, &issue, row.id).await?;
+    log_resolution(
+        &state,
+        &actor,
+        &issue,
+        &updated,
+        "issue.thread_interaction_dismissed",
+        None,
+    )
+    .await;
+    ok(updated.to_value(false))
+}
+
+/// Upstream `isAppQuestionCardKey` (mcp-elicitation): an app's
+/// question card, by idempotency-key prefix. Skip wakes only these.
+fn is_app_question_card_key(key: Option<&str>) -> bool {
+    key.is_some_and(|key| {
+        key.starts_with("mcp-elicit:")
+            || key.starts_with("mcp-task-input:")
+            || key.starts_with("mcp-elicitation:")
+    })
+}
+
+async fn skip_interaction(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, interaction_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    // Board-only route (upstream parity); the board evaluator still
+    // applies (addressee / creator-exclusion for the board user).
+    actor.require_board()?;
+    let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
+    evaluate_resolver_audience(&actor, &row, false)?;
+    if row.kind != "ask_user_questions" {
+        return Err(validation(
+            "skip is supported only for ask_user_questions interactions",
+        ));
+    }
+    require_issue_open_for_resolve(&issue)?;
+    require_json_object(&body)?;
+    let reason = opt_reason(&body)?;
+    let reason_value = reason.clone().map(Value::String).unwrap_or(Value::Null);
+    let result = json!({
+        "version": 1,
+        "outcome": "skipped",
+        "reason": reason_value.clone(),
+        "answers": [],
+        "cancelled": true,
+        "cancellationReason": reason_value,
+        "summaryMarkdown": Value::Null,
+    });
+    let updated = claim_resolution(&state, &actor, &issue, &row, "cancelled", &result).await?;
+    if is_app_question_card_key(row.idempotency_key.as_deref()) {
+        wake_after_resolution(&state, &actor, &issue, &updated, "issue.interaction.skip").await;
+    }
+    log_resolution(
+        &state,
+        &actor,
+        &issue,
+        &updated,
+        "issue.thread_interaction_skipped",
+        reason.as_deref(),
+    )
+    .await;
+    ok(updated.to_value(false))
+}
+
+async fn cancel_interaction(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, interaction_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    // Board-only route (upstream parity), ask_user_questions only.
+    actor.require_board()?;
+    let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
+    evaluate_resolver_audience(&actor, &row, false)?;
+    if row.kind != "ask_user_questions" {
+        return Err(validation(
+            "Only ask_user_questions interactions can be cancelled",
+        ));
+    }
+    require_issue_open_for_resolve(&issue)?;
+    require_json_object(&body)?;
+    let reason = opt_reason(&body)?;
+    let result = json!({
+        "version": 1,
+        "answers": [],
+        "cancelled": true,
+        "cancellationReason": reason.clone().map(Value::String).unwrap_or(Value::Null),
+        "summaryMarkdown": Value::Null,
+    });
+    let updated = claim_resolution(&state, &actor, &issue, &row, "cancelled", &result).await?;
+    wake_after_resolution(&state, &actor, &issue, &updated, "issue.interaction.cancel").await;
+    log_resolution(
+        &state,
+        &actor,
+        &issue,
+        &updated,
+        "issue.thread_interaction_cancelled",
+        reason.as_deref(),
+    )
+    .await;
+    ok(updated.to_value(false))
 }
 
 // -- tests -----------------------------------------------------------------
@@ -3673,5 +4808,1098 @@ mod tests {
         assert_eq!(items[0]["result"]["staleTarget"]["key"], json!("plan"));
         assert!(items[0]["resolvedAt"].is_string(), "{body}");
         assert_eq!(items[0]["resolvedByUserId"], json!("local-board"));
+    }
+
+    // -- Phase 8 (contract sections 4/5): resolve/wake + DELETE +
+    // locked-redirect. Run-token actors are constructed in-process
+    // (mint + set_run_token over the seed run row); API-key agents
+    // must NOT resolve (422 attribution).
+
+    const RUN_SECRET: &str = "phase8-test-secret-0123456789";
+
+    async fn setup_with_secret() -> (axum::Router, paperclip_db::Store, Seed) {
+        let (_router, store, seed) = setup().await;
+        let config = Config::from_getter(|key| match key {
+            "PAPERCLIP_SIGNING_SECRET" => Some(RUN_SECRET.to_owned()),
+            _ => None,
+        })
+        .expect("secret config");
+        let state = AppState::new(store.clone(), config);
+        (routes().with_state(state), store, seed)
+    }
+
+    async fn run_actor(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        agent_id: Uuid,
+        issue_id: Uuid,
+    ) -> (String, Uuid) {
+        let run_id = make_run(store, company_id, agent_id, issue_id).await;
+        let token = crate::services::run_token::mint_run_token(
+            RUN_SECRET.as_bytes(),
+            "default",
+            agent_id,
+            company_id,
+            run_id,
+            "user-1",
+        );
+        store
+            .set_run_token(
+                run_id,
+                &crate::auth::sha256_hex(&token),
+                now() + time::Duration::hours(1),
+            )
+            .await
+            .expect("set run token");
+        (token, run_id)
+    }
+
+    fn run_request(
+        method: Method,
+        uri: &str,
+        token: &str,
+        run_id: Uuid,
+        body: Option<Value>,
+    ) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-paperclip-run-id", run_id.to_string())
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(value) => Body::from(value.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request")
+    }
+
+    fn anon_request(method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(value) => Body::from(value.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request")
+    }
+
+    fn verb_uri(issue: Uuid, interaction_id: Uuid, verb: &str) -> String {
+        format!("/api/issues/{issue}/interactions/{interaction_id}/{verb}")
+    }
+
+    async fn create_board_interaction(router: &axum::Router, issue: Uuid, body: Value) -> Value {
+        let (status, created) = send(
+            router.clone(),
+            board_request(Method::POST, &interactions_uri(issue), Some(body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        created
+    }
+
+    async fn queued_run_count(store: &paperclip_db::Store, agent_id: Uuid) -> i64 {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM heartbeat_runs WHERE agent_id = ? AND status = 'queued'",
+        )
+        .bind(agent_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .expect("queued count")
+    }
+
+    async fn delivery_count(store: &paperclip_db::Store, interaction_id: Uuid) -> i64 {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM issue_question_deliveries WHERE interaction_id = ?",
+        )
+        .bind(interaction_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .expect("delivery count")
+    }
+
+    async fn wakeup_payload(store: &paperclip_db::Store, idempotency_key: &str) -> Option<Value> {
+        let row =
+            sqlx::query("SELECT payload FROM agent_wakeup_requests WHERE idempotency_key = ?")
+                .bind(idempotency_key)
+                .fetch_optional(store.pool())
+                .await
+                .expect("wakeup row");
+        row.map(|row| {
+            let text: String = sqlx::Row::try_get(&row, "payload").expect("payload text");
+            serde_json::from_str(&text).expect("payload json")
+        })
+    }
+
+    #[tokio::test]
+    async fn create_source_run_tightening() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        let (token, run_id) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+        let uri = interactions_uri(seed.issue_a);
+
+        // Run-token actor, body absent -> stored actor run.
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &uri,
+                &token,
+                run_id,
+                Some(json!({"kind": "suggest_tasks", "payload": suggest_payload()})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["sourceRunId"], json!(run_id.to_string()));
+
+        // Run-token actor, body equal -> accepted.
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &uri,
+                &token,
+                run_id,
+                Some(json!({
+                    "kind": "suggest_tasks",
+                    "sourceRunId": run_id,
+                    "payload": suggest_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        // Run-token actor, body is another run -> 422.
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &uri,
+                &token,
+                run_id,
+                Some(json!({
+                    "kind": "suggest_tasks",
+                    "sourceRunId": seed.run_a2,
+                    "payload": suggest_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // API-key agent, foreign run on a NON-ask kind -> 422 (the
+        // Phase 8 flip: this was 201 before tightening).
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &uri,
+                "key-a",
+                Some(json!({
+                    "kind": "suggest_tasks",
+                    "sourceRunId": seed.run_a2,
+                    "payload": suggest_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Board-created row keeps the body value.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                Some(json!({
+                    "kind": "suggest_tasks",
+                    "sourceRunId": seed.run_a2,
+                    "payload": suggest_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["sourceRunId"], json!(seed.run_a2.to_string()));
+    }
+
+    #[tokio::test]
+    async fn create_write_gate_precedes_run_existence_oracle() {
+        // Phase 8 review LOW: the write gate now runs before the
+        // sourceRunId existence/company/agent checks, so a
+        // same-company non-assignee learns nothing about a named
+        // run (403, never the old distinguishing 422s). The
+        // assignee still gets the precise 422.
+        let (router, _store, seed) = setup().await;
+        let uri = interactions_uri(seed.issue_a);
+
+        for probe in [seed.run_b, Uuid::new_v4()] {
+            let (status, body) = send(
+                router.clone(),
+                agent_request(
+                    Method::POST,
+                    &uri,
+                    "key-a2",
+                    Some(json!({
+                        "kind": "suggest_tasks",
+                        "sourceRunId": probe,
+                        "payload": suggest_payload(),
+                    })),
+                ),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "non-assignee probe of {probe}: {body}"
+            );
+        }
+
+        let (status, body) = send(
+            router,
+            agent_request(
+                Method::POST,
+                &uri,
+                "key-a",
+                Some(json!({
+                    "kind": "suggest_tasks",
+                    "sourceRunId": seed.run_b,
+                    "payload": suggest_payload(),
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    fn evaluator_row() -> InteractionRow {
+        InteractionRow {
+            id: Uuid::new_v4(),
+            company_id: Uuid::new_v4(),
+            issue_id: Uuid::new_v4(),
+            kind: "request_confirmation".to_owned(),
+            status: "pending".to_owned(),
+            continuation_policy: "wake_assignee".to_owned(),
+            requested_resolver_policy: "anyone".to_owned(),
+            effective_resolver_policy: "anyone".to_owned(),
+            resolver_policy_provenance: "explicit".to_owned(),
+            effective_resolver_policy_source: "requested".to_owned(),
+            idempotency_key: None,
+            origin_comment_ids: "[]".to_owned(),
+            source_comment_id: None,
+            source_run_id: None,
+            title: None,
+            summary: None,
+            created_by_agent_id: None,
+            addressee_agent_id: None,
+            addressee_user_id: None,
+            created_by_user_id: None,
+            resolved_by_agent_id: None,
+            resolved_by_run_id: None,
+            resolved_by_user_id: None,
+            payload: json!({"version": 1, "prompt": "Go?"}),
+            result: None,
+            resolved_at: None,
+            dismissed_at: None,
+            dismissed_by_user_id: None,
+            created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        }
+    }
+
+    fn board_actor() -> Actor {
+        Actor::Board {
+            user_id: Uuid::nil(),
+            source: crate::auth::BoardSource::LocalImplicit,
+            company_scope: None,
+            instance_admin: true,
+            memberships: Vec::new(),
+            read_only: false,
+        }
+    }
+
+    fn agent_actor(run_id: Option<Uuid>) -> Actor {
+        Actor::Agent {
+            agent_id: Uuid::new_v4(),
+            company_id: Uuid::new_v4(),
+            responsible_user_id: "user-1".to_owned(),
+            run_id,
+        }
+    }
+
+    #[test]
+    fn resolver_evaluator_matrix() {
+        let board = board_actor();
+        let run = Uuid::new_v4();
+
+        // User addressee mismatch -> 403 code.
+        let mut row = evaluator_row();
+        row.addressee_user_id = Some("someone-else".to_owned());
+        let err = evaluate_resolver_audience(&board, &row, false).expect_err("addressee");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(
+            err.to_string().contains("interaction_addressee_mismatch"),
+            "{err}"
+        );
+
+        // Creator-excluded board (created the card) -> 403.
+        let mut row = evaluator_row();
+        row.effective_resolver_policy = "not_creator".to_owned();
+        row.created_by_user_id = Some("local-board".to_owned());
+        let err = evaluate_resolver_audience(&board, &row, false).expect_err("creator");
+        assert!(
+            err.to_string().contains("interaction_creator_excluded"),
+            "{err}"
+        );
+
+        // Agent without run attribution -> 422 code.
+        let row = evaluator_row();
+        let err =
+            evaluate_resolver_audience(&agent_actor(None), &row, false).expect_err("missing run");
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            err.to_string()
+                .contains("interaction_run_attribution_required"),
+            "{err}"
+        );
+
+        // Human-only card denies agents even with a run.
+        let mut row = evaluator_row();
+        row.effective_resolver_policy = "human_only".to_owned();
+        let err = evaluate_resolver_audience(&agent_actor(Some(run)), &row, false)
+            .expect_err("human only");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(err.to_string().contains("interaction_human_only"), "{err}");
+
+        // Governed action denies agents (pure evaluator pin; the
+        // HTTP handlers answer the deferred 422 before this).
+        let row = evaluator_row();
+        let err =
+            evaluate_resolver_audience(&agent_actor(Some(run)), &row, true).expect_err("governed");
+        assert!(
+            err.to_string()
+                .contains("interaction_governed_action_denied"),
+            "{err}"
+        );
+
+        // Creator excluded via the creating run -> 403.
+        let actor_for_run = agent_actor(Some(run));
+        let agent_id = match &actor_for_run {
+            Actor::Agent { agent_id, .. } => *agent_id,
+            _ => unreachable!(),
+        };
+        let mut row = evaluator_row();
+        row.effective_resolver_policy = "not_creator".to_owned();
+        row.created_by_agent_id = Some(Uuid::new_v4());
+        row.source_run_id = Some(run);
+        let err = evaluate_resolver_audience(&actor_for_run, &row, false).expect_err("source run");
+        assert!(
+            err.to_string().contains("interaction_creator_excluded"),
+            "{err}"
+        );
+        assert_ne!(row.created_by_agent_id, Some(agent_id));
+
+        // Addressed agent with a run resolves; anyone resolves.
+        let mut row = evaluator_row();
+        row.addressee_agent_id = Some(agent_id);
+        evaluate_resolver_audience(&actor_for_run, &row, false).expect("addressee agent");
+        let row = evaluator_row();
+        evaluate_resolver_audience(&agent_actor(Some(run)), &row, false).expect("anyone");
+        evaluate_resolver_audience(&board, &row, false).expect("board anyone");
+    }
+
+    #[tokio::test]
+    async fn resolve_accept_reject_claim_once_and_wake() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        let (token, run_id) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+
+        // Default continuation (none for confirmations): board
+        // accept resolves, no wake queued.
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({"kind": "request_confirmation", "payload": confirmation_payload()}),
+        )
+        .await;
+        let interaction_id: Uuid =
+            Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, interaction_id, "accept"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("accepted"));
+        assert_eq!(body["result"]["outcome"], json!("accepted"));
+        assert_eq!(body["resolvedByUserId"], json!("local-board"));
+        assert_eq!(queued_run_count(&store, seed.agent_a).await, 0);
+
+        // Claim-once: second accept -> 409.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, interaction_id, "accept"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error")
+                .contains("already_resolved"),
+            "{body}"
+        );
+
+        // wake_assignee: run-token agent accept stamps the run and
+        // queues exactly one wakeup with the pinned payload/key.
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({
+                "kind": "request_confirmation",
+                "continuationPolicy": "wake_assignee",
+                "payload": confirmation_payload(),
+            }),
+        )
+        .await;
+        let wake_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, wake_id, "accept"),
+                &token,
+                run_id,
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["resolvedByRunId"], json!(run_id.to_string()));
+        assert_eq!(body["resolvedByAgentId"], json!(seed.agent_a.to_string()));
+        assert_eq!(queued_run_count(&store, seed.agent_a).await, 1);
+        let payload = wakeup_payload(&store, &format!("interaction:{wake_id}:accepted"))
+            .await
+            .expect("wakeup payload");
+        assert_eq!(payload["mutation"], json!("interaction"));
+        assert_eq!(payload["interactionId"], json!(wake_id.to_string()));
+        assert_eq!(payload["interactionKind"], json!("request_confirmation"));
+        assert_eq!(payload["interactionStatus"], json!("accepted"));
+
+        // Replay accept -> 409, still exactly one queued run.
+        let (status, _) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, wake_id, "accept"),
+                &token,
+                run_id,
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(queued_run_count(&store, seed.agent_a).await, 1);
+
+        // API-key-only agent resolve -> 422 attribution.
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({"kind": "request_confirmation", "payload": confirmation_payload()}),
+        )
+        .await;
+        let api_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, api_id, "accept"),
+                "key-a",
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error")
+                .contains("interaction_run_attribution_required"),
+            "{body}"
+        );
+
+        // suggest_tasks accept -> deferred 422.
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({"kind": "suggest_tasks", "payload": suggest_payload()}),
+        )
+        .await;
+        let suggest_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, suggest_id, "accept"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Governed payload (checkbox create carries toolAction) ->
+        // accept stays a loud 422, never a claim-without-effects.
+        let mut governed_payload = checkbox_payload();
+        governed_payload["toolAction"] = json!({"actionRequestId": "req-1"});
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({
+                "kind": "request_checkbox_confirmation",
+                "payload": governed_payload,
+            }),
+        )
+        .await;
+        let governed_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, governed_id, "accept"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Verdicts route is absent entirely -> 404.
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, governed_id, "verdicts"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Cross-company agent resolve -> 404 at the issue load.
+        let (status, _) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, api_id, "accept"),
+                "key-b",
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Reject: reason required when the payload pins it.
+        let mut reject_payload = confirmation_payload();
+        reject_payload["rejectRequiresReason"] = json!(true);
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({"kind": "request_confirmation", "payload": reject_payload}),
+        )
+        .await;
+        let reject_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, reject_id, "reject"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, reject_id, "reject"),
+                Some(json!({"reason": " not now "})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("rejected"));
+        assert_eq!(body["result"]["reason"], json!("not now"));
+    }
+
+    #[tokio::test]
+    async fn resolve_respond_delivery_row_and_no_wake() {
+        let (router, store, seed) = setup_with_secret().await;
+
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({"kind": "ask_user_questions", "payload": ask_payload()}),
+        )
+        .await;
+        let ask_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+
+        // Malformed respond body -> 422, still pending afterwards.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, ask_id, "respond"),
+                Some(json!({"summaryMarkdown": "x"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, ask_id, "respond"),
+                Some(json!({
+                    "answers": [{"questionId": "q1", "optionIds": ["red"]}],
+                    "summaryMarkdown": "picked red",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("answered"));
+        assert_eq!(body["result"]["answers"][0]["questionId"], json!("q1"));
+        assert_eq!(body["result"]["summaryMarkdown"], json!("picked red"));
+        // Exactly one delivery row; respond never wakes via this path
+        // (default continuation is wake_assignee).
+        assert_eq!(delivery_count(&store, ask_id).await, 1);
+        assert_eq!(queued_run_count(&store, seed.agent_a).await, 0);
+
+        // Second respond -> 409, delivery count unchanged.
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, ask_id, "respond"),
+                Some(json!({"answers": []})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(delivery_count(&store, ask_id).await, 1);
+
+        // Checkbox accept resolves defaults; unknown option -> 422.
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({
+                "kind": "request_checkbox_confirmation",
+                "payload": {
+                    "version": 1,
+                    "prompt": "Pick",
+                    "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+                    "defaultSelectedOptionIds": ["a"],
+                    "minSelected": 1,
+                },
+            }),
+        )
+        .await;
+        let checkbox_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, checkbox_id, "accept"),
+                Some(json!({"selectedOptionIds": ["nope"]})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, checkbox_id, "accept"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["selectedOptionIds"], json!(["a"]));
+    }
+
+    #[tokio::test]
+    async fn resolve_withdraw_dismiss_skip_cancel() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company_a = store
+            .get_issue(seed.issue_a)
+            .await
+            .expect("issue a")
+            .company_id;
+        let (token_a, run_a) = run_actor(&store, company_a, seed.agent_a, seed.issue_a).await;
+        let (token_a2, run_a2) = run_actor(&store, company_a, seed.agent_a2, seed.issue_a).await;
+
+        // Creator (run-token agent) withdraws its own card.
+        let (status, created) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &interactions_uri(seed.issue_a),
+                "key-a",
+                Some(json!({"kind": "ask_user_questions", "payload": ask_payload()})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let withdraw_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        // API-key withdraw by the creator -> 422 attribution.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, withdraw_id, "withdraw"),
+                "key-a",
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        // Non-creator non-assignee run-token agent -> 403.
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, withdraw_id, "withdraw"),
+                &token_a2,
+                run_a2,
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        // Creator run-token withdraw -> 200 cancelled.
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, withdraw_id, "withdraw"),
+                &token_a,
+                run_a,
+                Some(json!({"reason": "changed my mind"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("cancelled"));
+        assert_eq!(body["result"]["outcome"], json!("withdrawn"));
+
+        // Dismiss: agent 403 (board-only), board stamps only, the
+        // status stays pending, and a second dismiss -> 409.
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({"kind": "ask_user_questions", "payload": ask_payload()}),
+        )
+        .await;
+        let dismiss_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, _) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, dismiss_id, "dismiss"),
+                "key-a",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, dismiss_id, "dismiss"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("pending"));
+        assert!(body["dismissedAt"].is_string(), "{body}");
+        assert_eq!(body["dismissedByUserId"], json!("local-board"));
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, dismiss_id, "dismiss"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Skip (board): plain card wakes nobody; an app-question
+        // card (mcp-elicit: key) wakes the assignee.
+        let queued_before = queued_run_count(&store, seed.agent_a).await;
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({
+                "kind": "ask_user_questions",
+                "idempotencyKey": "plain-skip",
+                "payload": ask_payload(),
+            }),
+        )
+        .await;
+        let skip_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, _) = send(
+            router.clone(),
+            agent_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, skip_id, "skip"),
+                "key-a",
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, skip_id, "skip"),
+                Some(json!({"reason": "later"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("cancelled"));
+        assert_eq!(body["result"]["outcome"], json!("skipped"));
+        assert_eq!(queued_run_count(&store, seed.agent_a).await, queued_before);
+
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({
+                "kind": "ask_user_questions",
+                "idempotencyKey": "mcp-elicit:abc",
+                "payload": ask_payload(),
+            }),
+        )
+        .await;
+        let app_skip_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, app_skip_id, "skip"),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            queued_run_count(&store, seed.agent_a).await,
+            queued_before + 1
+        );
+
+        // Cancel (board, ask only) -> cancelled with reason.
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({"kind": "ask_user_questions", "payload": ask_payload()}),
+        )
+        .await;
+        let cancel_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &verb_uri(seed.issue_a, cancel_id, "cancel"),
+                Some(json!({"reason": "no longer needed"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("cancelled"));
+        assert_eq!(body["result"]["cancelled"], Value::Bool(true));
+        assert_eq!(
+            body["result"]["cancellationReason"],
+            json!("no longer needed")
+        );
+    }
+
+    #[tokio::test]
+    async fn document_delete_and_locked_redirect() {
+        let (router, _store, seed) = setup_with_secret().await;
+        let uri = doc_uri(seed.issue_a, "plan");
+
+        // Create, then DELETE (board) -> {ok:true}; GET -> 404;
+        // DELETE again -> 404.
+        let (status, created_doc) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &uri,
+                Some(json!({"format": "markdown", "body": "v1", "title": "Plan"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created_doc}");
+        let rev1 = created_doc["latestRevisionId"]
+            .as_str()
+            .expect("rev1")
+            .to_owned();
+
+        // A confirmation targeting rev1 expires on DELETE (null
+        // current revision in the stale flip).
+        let created = create_board_interaction(
+            &router,
+            seed.issue_a,
+            json!({
+                "kind": "request_confirmation",
+                "payload": {
+                    "version": 1,
+                    "prompt": "Ship?",
+                    "target": {"type": "issue_document", "key": "plan", "revisionId": rev1},
+                },
+            }),
+        )
+        .await;
+        assert_eq!(created["status"], json!("pending"));
+
+        // Agent DELETE -> 403 before load; anonymous -> 401.
+        let (status, _) = send(
+            router.clone(),
+            agent_request(Method::DELETE, &uri, "key-a", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(router.clone(), anon_request(Method::DELETE, &uri, None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = send(router.clone(), board_request(Method::DELETE, &uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"ok": true}));
+        let (status, _) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(router.clone(), board_request(Method::DELETE, &uri, None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &interactions_uri(seed.issue_a), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body.as_array().expect("array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["status"], json!("expired"));
+        assert_eq!(items[0]["result"]["outcome"], json!("stale_target"));
+
+        // Locked document: board DELETE -> 409.
+        let lock_uri = doc_uri(seed.issue_a, "lockme");
+        let (status, locked_doc) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &lock_uri,
+                Some(json!({"format": "markdown", "body": "locked v1"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{locked_doc}");
+        let locked_rev = locked_doc["latestRevisionId"]
+            .as_str()
+            .expect("locked rev")
+            .to_owned();
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::POST, &format!("{lock_uri}/lock"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::DELETE, &lock_uri, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Agent PUT on the locked doc WITH baseRevisionId -> 409.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &lock_uri,
+                "key-a",
+                Some(json!({
+                    "format": "markdown",
+                    "body": "agent v2",
+                    "baseRevisionId": locked_rev,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Board PUT on the locked doc (no base) -> 409 unchanged.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PUT,
+                &lock_uri,
+                Some(json!({"format": "markdown", "body": "board v2"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Agent PUT on the locked doc WITHOUT baseRevisionId ->
+        // 201 redirect to the next free key (guide-2 shape here:
+        // lockme-2), rev 1, original untouched.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PUT,
+                &lock_uri,
+                "key-a",
+                Some(json!({"format": "markdown", "body": "agent redirect"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["key"], json!("lockme-2"));
+        assert_eq!(body["redirectedFromLockedDocument"], json!("lockme"));
+        assert_eq!(body["latestRevisionNumber"], json!(1));
+        assert_eq!(body["body"], json!("agent redirect"));
+
+        let (status, original) =
+            send(router.clone(), board_request(Method::GET, &lock_uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{original}");
+        assert_eq!(original["body"], json!("locked v1"));
+        assert!(original["lockedAt"].is_string(), "{original}");
     }
 }

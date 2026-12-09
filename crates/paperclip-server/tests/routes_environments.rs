@@ -220,7 +220,7 @@ async fn crud_happy_path() {
         json!({
             "name": "prod",
             "description": "production sandboxes",
-            "driver": "docker",
+            "driver": "ssh",
             "config": { "image": "node:22" },
             "envVars": { "NODE_ENV": "production" },
             "metadata": { "owner": "platform" },
@@ -230,7 +230,7 @@ async fn crud_happy_path() {
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["name"], "prod");
     assert_eq!(created["description"], "production sandboxes");
-    assert_eq!(created["driver"], "docker");
+    assert_eq!(created["driver"], "ssh");
     assert_eq!(created["status"], "active");
     assert_eq!(created["config"]["image"], "node:22");
     assert_eq!(created["envVars"]["NODE_ENV"], "production");
@@ -240,7 +240,8 @@ async fn crud_happy_path() {
     let id = env_id(&created);
 
     // Create with only a name: driver defaults to local, JSONs to {}.
-    let (status, local) = create_environment(&router, &cid, json!({ "name": "bare" })).await;
+    let (status, local) =
+        create_environment(&router, &cid, json!({ "name": "bare", "driver": "local" })).await;
     assert_eq!(status, StatusCode::CREATED, "{local}");
     assert_eq!(local["driver"], "local");
     assert_eq!(local["description"], Value::Null);
@@ -263,14 +264,14 @@ async fn crud_happy_path() {
         board_request(
             Method::PATCH,
             &format!("/api/environments/{id}"),
-            Some(json!({ "status": "paused", "description": "renamed purpose" })),
+            Some(json!({ "status": "archived", "description": "renamed purpose" })),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{patched}");
-    assert_eq!(patched["status"], "paused");
+    assert_eq!(patched["status"], "archived");
     assert_eq!(patched["description"], "renamed purpose");
-    assert_eq!(patched["driver"], "docker");
+    assert_eq!(patched["driver"], "ssh");
     assert_eq!(patched["config"]["image"], "node:22");
 
     // Delete: {ok:true}, then the row is gone.
@@ -294,12 +295,8 @@ async fn agent_forbidden_and_anonymous_unauthorized() {
     let router = local_router().await;
     let cid = create_company(&router, "AGT").await;
     let key = agent_key(&router, &cid).await;
-    let (status, created) = create_environment(
-        &router,
-        &cid,
-        json!({ "name": "fleet", "driver": "docker" }),
-    )
-    .await;
+    let (status, created) =
+        create_environment(&router, &cid, json!({ "name": "fleet", "driver": "ssh" })).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let id = env_id(&created);
     let list_uri = format!("/api/companies/{cid}/environments");
@@ -320,7 +317,7 @@ async fn agent_forbidden_and_anonymous_unauthorized() {
         (
             Method::PATCH,
             format!("/api/environments/{id}").as_str(),
-            Some(json!({ "status": "paused" })),
+            Some(json!({ "status": "archived" })),
         ),
         (
             Method::DELETE,
@@ -349,7 +346,7 @@ async fn unknown_and_malformed_id_404() {
     let missing = Uuid::new_v4().to_string();
     for (method, body) in [
         (Method::GET, None),
-        (Method::PATCH, Some(json!({ "status": "paused" }))),
+        (Method::PATCH, Some(json!({ "status": "archived" }))),
         (Method::DELETE, None),
     ] {
         let (status, _) = send(
@@ -374,17 +371,22 @@ async fn duplicate_name_and_second_local_conflicts() {
     let cid = create_company(&router, "CNF").await;
 
     let (status, first) =
-        create_environment(&router, &cid, json!({ "name": "main", "driver": "docker" })).await;
+        create_environment(&router, &cid, json!({ "name": "main", "driver": "ssh" })).await;
     assert_eq!(status, StatusCode::CREATED, "{first}");
     let docker_id = env_id(&first);
 
     // Duplicate name: 409 even with a different driver.
-    let (status, body) =
-        create_environment(&router, &cid, json!({ "name": "main", "driver": "podman" })).await;
+    let (status, body) = create_environment(
+        &router,
+        &cid,
+        json!({ "name": "main", "driver": "sandbox" }),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
-    // First local (driver omitted) is fine; a second local is 409.
-    let (status, local) = create_environment(&router, &cid, json!({ "name": "home" })).await;
+    // First local (explicit driver) is fine; a second local is 409.
+    let (status, local) =
+        create_environment(&router, &cid, json!({ "name": "home", "driver": "local" })).await;
     assert_eq!(status, StatusCode::CREATED, "{local}");
     let local_id = env_id(&local);
     let (status, body) =
@@ -421,26 +423,26 @@ async fn duplicate_name_and_second_local_conflicts() {
 async fn list_filters() {
     let router = local_router().await;
     let cid = create_company(&router, "FLT").await;
-    let (status, e1) = create_environment(
-        &router,
-        &cid,
-        json!({ "name": "alpha", "driver": "docker" }),
-    )
-    .await;
+    let (status, e1) =
+        create_environment(&router, &cid, json!({ "name": "alpha", "driver": "ssh" })).await;
     assert_eq!(status, StatusCode::CREATED, "{e1}");
     let e1_id = env_id(&e1);
-    let (status, e2) =
-        create_environment(&router, &cid, json!({ "name": "beta", "driver": "podman" })).await;
+    let (status, e2) = create_environment(
+        &router,
+        &cid,
+        json!({ "name": "beta", "driver": "sandbox" }),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{e2}");
     let e2_id = env_id(&e2);
 
-    // Pause alpha so status filtering has something to discriminate.
+    // Archive alpha so status filtering has something to discriminate.
     let (status, _) = send(
         router.clone(),
         board_request(
             Method::PATCH,
             &format!("/api/environments/{e1_id}"),
-            Some(json!({ "status": "paused" })),
+            Some(json!({ "status": "archived" })),
         ),
     )
     .await;
@@ -463,15 +465,15 @@ async fn list_filters() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(ids(&body), vec![e1_id.clone(), e2_id.clone()]);
 
-    let (status, body) = list("?driver=docker").await;
+    let (status, body) = list("?driver=ssh").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(ids(&body), vec![e1_id.clone()]);
 
-    let (status, body) = list("?status=paused").await;
+    let (status, body) = list("?status=archived").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(ids(&body), vec![e1_id.clone()]);
 
-    let (status, body) = list("?status=active&driver=podman").await;
+    let (status, body) = list("?status=active&driver=sandbox").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(ids(&body), vec![e2_id.clone()]);
 
@@ -509,12 +511,15 @@ async fn create_and_patch_validation() {
     // Missing, blank, and non-string names; non-object JSON fields;
     // a non-active status on create (see module docs): all 422.
     for body in [
-        json!({ "driver": "docker" }),
-        json!({ "name": "   ", "driver": "docker" }),
-        json!({ "name": 42, "driver": "docker" }),
-        json!({ "name": "x", "driver": "docker", "config": [1, 2] }),
-        json!({ "name": "x", "driver": "docker", "envVars": "nope" }),
-        json!({ "name": "x", "driver": "docker", "status": "paused" }),
+        json!({ "driver": "ssh" }),
+        json!({ "name": "x" }),
+        json!({ "name": "x", "driver": "docker" }),
+        json!({ "name": "   ", "driver": "ssh" }),
+        json!({ "name": 42, "driver": "ssh" }),
+        json!({ "name": "x", "driver": "ssh", "config": [1, 2] }),
+        json!({ "name": "x", "driver": "ssh", "envVars": "nope" }),
+        json!({ "name": "x", "driver": "ssh", "status": "paused" }),
+        json!({ "name": "x", "driver": "ssh", "bogus": 1 }),
         json!({ "name": "x", "driver": "" }),
     ] {
         let (status, resp) = create_environment(&router, &cid, body).await;
@@ -534,13 +539,16 @@ async fn create_and_patch_validation() {
     assert_eq!(status, StatusCode::OK, "{list}");
     assert!(list.as_array().expect("list array").is_empty());
 
-    // Rename on patch is rejected (no name input in the pinned op),
-    // as are non-string tokens; a null name is simply ignored.
+    // Rename on patch now applies (item 5); non-string tokens are
+    // still 422, and a null name is simply ignored.
     let (status, created) =
-        create_environment(&router, &cid, json!({ "name": "keep", "driver": "docker" })).await;
+        create_environment(&router, &cid, json!({ "name": "keep", "driver": "ssh" })).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let id = env_id(&created);
-    for body in [json!({ "name": "renamed" }), json!({ "driver": 7 })] {
+    for body in [
+        json!({ "driver": 7 }),
+        json!({ "name": "renamed", "bogus": true }),
+    ] {
         let (status, resp) = send(
             router.clone(),
             board_request(
@@ -552,18 +560,29 @@ async fn create_and_patch_validation() {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{resp}");
     }
+    let (status, renamed) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/environments/{id}"),
+            Some(json!({ "name": "renamed" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["name"], "renamed");
     let (status, patched) = send(
         router.clone(),
         board_request(
             Method::PATCH,
             &format!("/api/environments/{id}"),
-            Some(json!({ "name": null, "status": "paused" })),
+            Some(json!({ "name": null, "status": "archived" })),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{patched}");
-    assert_eq!(patched["name"], "keep");
-    assert_eq!(patched["status"], "paused");
+    assert_eq!(patched["name"], "renamed");
+    assert_eq!(patched["status"], "archived");
 }
 
 #[tokio::test]
@@ -631,7 +650,9 @@ async fn scoped_board_key_company_gate_404() {
         req
     };
 
-    // Own company: list and create work through the gate.
+    // Own company: list works through the company gate (item 3
+    // read access via the company scope), but create now 403s:
+    // writes require instance admin (item 2 flip, contract 11.1).
     let (status, body) = send(
         router.clone(),
         scoped_request(
@@ -647,12 +668,25 @@ async fn scoped_board_key_company_gate_404() {
         scoped_request(
             Method::POST,
             &format!("/api/companies/{}/environments", company_a.id),
-            Some(json!({ "name": "scoped-env", "driver": "docker" })),
+            Some(json!({ "name": "scoped-env", "driver": "ssh" })),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let scoped_env_id = env_id(&body);
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Seed the row directly so the by-id read checks below run.
+    let scoped_env = store
+        .create_environment(
+            "scoped-env",
+            None,
+            "ssh",
+            None,
+            &json!({ "image": "alpine" }),
+            &json!({ "TOKEN": "tenant-secret" }),
+            &json!({ "owner": "platform" }),
+        )
+        .await
+        .expect("seed scoped env");
+    let scoped_env_id = scoped_env.id.to_string();
 
     // Other company: 404 on list and create — no cross-tenant leak.
     let (status, _) = send(
@@ -670,15 +704,16 @@ async fn scoped_board_key_company_gate_404() {
         scoped_request(
             Method::POST,
             &format!("/api/companies/{}/environments", company_b.id),
-            Some(json!({ "name": "intruder", "driver": "docker" })),
+            Some(json!({ "name": "intruder", "driver": "ssh" })),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // The by-id routes carry no company segment: a scoped board key
-    // still reaches them (instance-scoped rows, board-only gate).
-    let (status, _) = send(
+    // still reads them (item 3 via company scope), redacted
+    // (item 1), but patch/delete now 403 (items 1+2 flips).
+    let (status, body) = send(
         router.clone(),
         scoped_request(
             Method::GET,
@@ -687,5 +722,532 @@ async fn scoped_board_key_company_gate_404() {
         ),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["config"], json!({}));
+    assert_eq!(body["envVars"], json!({}));
+    assert_eq!(body["metadata"], Value::Null);
+    for (method, payload) in [
+        (Method::PATCH, Some(json!({ "description": "nope" }))),
+        (Method::DELETE, None),
+    ] {
+        let (status, body) = send(
+            router.clone(),
+            scoped_request(
+                method,
+                &format!("/api/environments/{scoped_env_id}"),
+                payload,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+}
+
+// -- Phase 8 S5 hardening tests ------------------------------------------------
+
+/// Local-trusted router that also hands back the store handle so
+/// tests can seed rows / instance settings directly.
+async fn local_router_with_store(config: Config) -> (Router, paperclip_db::Store) {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    ensure_environments_table(&store).await;
+    let state = AppState::new(store.clone(), config);
+    let router = routes_core::routes()
+        .merge(routes_environments::routes())
+        .with_state(state);
+    (router, store)
+}
+
+fn cloud_config() -> Config {
+    let home = std::env::temp_dir().join(format!(
+        "paperclip-environments-cloud-test-{}",
+        std::process::id()
+    ));
+    Config::from_getter(|key| match key {
+        "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+        "PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN" => Some("cloud-tenant-token".to_owned()),
+        _ => None,
+    })
+    .expect("cloud config")
+}
+
+async fn seed_env(
+    store: &paperclip_db::Store,
+    name: &str,
+    driver: &str,
+    config: Value,
+    env_vars: Value,
+    metadata: Value,
+) -> String {
+    store
+        .create_environment(name, None, driver, None, &config, &env_vars, &metadata)
+        .await
+        .expect("seed env")
+        .id
+        .to_string()
+}
+
+#[tokio::test]
+async fn restricted_read_redaction_plugin_driver_and_probe_strip() {
+    // Full local-implicit reader: verbatim except the probe key.
+    let (router, store) = local_router_with_store(local_config()).await;
+    let cid = create_company(&router, "RED").await;
+    let probe_id = seed_env(
+        &store,
+        "probe-env",
+        "plugin",
+        json!({ "pluginKey": "acme", "driverKey": "docker", "apiKey": "sk-1" }),
+        json!({ "TOKEN": "tenant" }),
+        json!({ "owner": "platform", "paperclipSandboxPlatformProbes": { "ok": true } }),
+    )
+    .await;
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("/api/environments/{probe_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["config"]["apiKey"], "sk-1");
+    assert_eq!(body["envVars"]["TOKEN"], "tenant");
+    assert_eq!(
+        body["metadata"],
+        json!({ "owner": "platform" }),
+        "probe key stripped for every reader"
+    );
+    assert_eq!(
+        body["pluginDriver"],
+        json!({ "pluginKey": "acme", "driverKey": "docker" })
+    );
+
+    // List on the company route also presents + derives pluginDriver.
+    let (status, list) = send(
+        router.clone(),
+        board_request(
+            Method::GET,
+            &format!("/api/companies/{cid}/environments"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list.as_array().expect("list array")[0]["id"], probe_id);
+}
+
+#[tokio::test]
+async fn read_gate_rejects_unscoped_board_key() {
+    let (router, store) = auth_router().await;
+    // Signed-up user (authenticated mode), then an unscoped board
+    // key: no company scope, no memberships, not instance admin.
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/sign-up")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "name": "Ula",
+                "email": "ula@example.com",
+                "password": "password-1",
+            })
+            .to_string(),
+        ))
+        .expect("request");
+    req.extensions_mut().insert(ConnectInfo(peer(51)));
+    let (status, body) = send(router.clone(), req).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let user_id = body["user"]["id"].as_str().expect("user id").to_owned();
+    let company = store
+        .create_company("GateCo", "GAT")
+        .await
+        .expect("company");
+    let env_id = seed_env(&store, "gate-env", "ssh", json!({}), json!({}), json!({})).await;
+    let raw_key = "env-unscoped-test-key";
+    sqlx::query(
+        "INSERT INTO board_api_keys (id, user_id, company_id, name, key_hash, created_at) \
+         VALUES (?, ?, NULL, 'env-unscoped-test', ?, '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&user_id)
+    .bind(sha256_hex(raw_key))
+    .execute(store.pool())
+    .await
+    .expect("board key row");
+    let unscoped = |method: Method, uri: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {raw_key}"),
+            )
+            .body(Body::empty())
+            .expect("request")
+    };
+    let (status, body) = send(
+        router.clone(),
+        unscoped(
+            Method::GET,
+            format!("/api/companies/{}/environments", company.id),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = send(
+        router.clone(),
+        unscoped(Method::GET, format!("/api/environments/{env_id}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn blast_radius_blocks_local_and_instance_default_delete() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let cid = create_company(&router, "BLA").await;
+    let (status, local) =
+        create_environment(&router, &cid, json!({ "name": "home", "driver": "local" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{local}");
+    let local_id = env_id(&local);
+    let (status, ssh) =
+        create_environment(&router, &cid, json!({ "name": "remote", "driver": "ssh" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{ssh}");
+    let ssh_id = env_id(&ssh);
+
+    let blast = |router: Router, id: String| async move {
+        send(
+            router,
+            board_request(
+                Method::GET,
+                &format!("/api/environments/{id}/blast-radius"),
+                None,
+            ),
+        )
+        .await
+    };
+    let (status, body) = blast(router.clone(), local_id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["canDelete"], false);
+    assert_eq!(body["deleteBlockedReasons"], json!(["managed_local"]));
+    let (status, body) = blast(router.clone(), ssh_id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["canDelete"], true);
+    assert_eq!(body["deleteBlockedReasons"], json!([]));
+
+    // DELETE local -> 409 handler-local body with reasons; row stays.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::DELETE,
+            &format!("/api/environments/{local_id}"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["deleteBlockedReasons"], json!(["managed_local"]));
+    assert!(body["error"].as_str().is_some_and(|e| e.contains("local")));
+    let (status, _) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("/api/environments/{local_id}"), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
+
+    // Instance default blocks too, until cleared.
+    store
+        .set_instance_default_environment(Some(Uuid::parse_str(&ssh_id).expect("uuid")))
+        .await
+        .expect("set default");
+    let (status, body) = blast(router.clone(), ssh_id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleteBlockedReasons"], json!(["instance_default"]));
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::DELETE, &format!("/api/environments/{ssh_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["deleteBlockedReasons"], json!(["instance_default"]));
+    store
+        .set_instance_default_environment(None)
+        .await
+        .expect("clear default");
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::DELETE, &format!("/api/environments/{ssh_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "ok": true }));
+
+    // Unknown id + agent both refused on the blast route.
+    let (status, _) = send(
+        router.clone(),
+        board_request(
+            Method::GET,
+            &format!("/api/environments/{}/blast-radius", Uuid::new_v4()),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let key = agent_key(&router, &cid).await;
+    let (status, _) = send(
+        router.clone(),
+        agent_request(
+            Method::GET,
+            &format!("/api/environments/{local_id}/blast-radius"),
+            &key,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn null_clearing_patch_and_probe_key_rejection() {
+    let router = local_router().await;
+    let cid = create_company(&router, "NUL").await;
+    // Probe key in client metadata -> 422 always (item 8).
+    let (status, body) = create_environment(
+        &router,
+        &cid,
+        json!({
+            "name": "probed", "driver": "ssh",
+            "metadata": { "paperclipSandboxPlatformProbes": { "ok": true } }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // Platform marker on a NON-cloud instance is accepted.
+    let (status, created) = create_environment(
+        &router,
+        &cid,
+        json!({
+            "name": "marked", "driver": "ssh",
+            "metadata": { "managedByPaperclip": true }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = env_id(&created);
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/environments/{id}"),
+            Some(json!({
+                "description": "to clear",
+                "metadata": { "owner": "platform" }
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["description"], "to clear");
+    // Explicit nulls clear (item 9): description -> NULL,
+    // metadata -> stored {} (full reader sees {}).
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/environments/{id}"),
+            Some(json!({ "description": null, "metadata": null })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["description"], Value::Null);
+    assert_eq!(body["metadata"], json!({}));
+    // Absent fields keep the cleared values.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/environments/{id}"),
+            Some(json!({ "status": "archived" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["description"], Value::Null);
+    assert_eq!(body["metadata"], json!({}));
+    // Probe key via patch -> 422 as well.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/environments/{id}"),
+            Some(json!({
+                "metadata": { "paperclipSandboxPlatformProbes": {} }
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+#[tokio::test]
+async fn cloud_platform_floor_strips_secrets_and_guards_patch() {
+    let (router, store) = local_router_with_store(cloud_config()).await;
+    let cid = create_company(&router, "CLD").await;
+    let platform_id = seed_env(
+        &store,
+        "platform-sandbox",
+        "sandbox",
+        json!({
+            "image": "node:22",
+            "apiKey": "sk-platform-secret",
+            "nested": { "password": "hunter2", "region": "eu" },
+            "tokenCount": 7
+        }),
+        json!({ "KEEP": "1" }),
+        json!({ "managedByPaperclip": true, "owner": "platform" }),
+    )
+    .await;
+
+    // Full reader still gets the floor on a platform row (cloud):
+    // secret-like keys stripped recursively, structure kept,
+    // tenant env vars round-trip on the managed sandbox row.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::GET,
+            &format!("/api/environments/{platform_id}"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["config"]["image"], "node:22");
+    assert!(body["config"].get("apiKey").is_none(), "{body}");
+    assert!(body["config"]["nested"].get("password").is_none(), "{body}");
+    assert_eq!(body["config"]["nested"]["region"], "eu");
+    assert!(body["config"].get("tokenCount").is_none(), "{body}");
+    assert_eq!(body["envVars"]["KEEP"], "1");
+    assert_eq!(body["metadata"]["managedByPaperclip"], true);
+
+    // Client-stamped platform marker on create -> 422 (cloud).
+    let (status, body) = create_environment(
+        &router,
+        &cid,
+        json!({
+            "name": "fake-platform", "driver": "sandbox",
+            "metadata": { "managedByPaperclip": true }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Patching the platform row -> 403, except marker-clear-only.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/environments/{platform_id}"),
+            Some(json!({ "description": "tenant edit" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/environments/{platform_id}"),
+            Some(json!({ "metadata": { "managedByPaperclip": null } })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Marker cleared: row is tenant-owned again, patches land.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/environments/{platform_id}"),
+            Some(json!({ "description": "tenant edit" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["description"], "tenant edit");
+}
+
+#[tokio::test]
+async fn managed_sandbox_only_hides_local_from_reads_only() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let cid = create_company(&router, "MSO").await;
+    let local_id = seed_env(&store, "home", "local", json!({}), json!({}), json!({})).await;
+    let ssh_id = seed_env(&store, "remote", "ssh", json!({}), json!({}), json!({})).await;
+
+    sqlx::query(
+        "UPDATE instance_settings SET experimental_json = '{\"enableManagedSandboxOnly\":true}' \
+         WHERE singleton_key = 'default'",
+    )
+    .execute(store.pool())
+    .await
+    .expect("enable managed-sandbox-only");
+
+    let (status, list) = send(
+        router.clone(),
+        board_request(
+            Method::GET,
+            &format!("/api/companies/{cid}/environments"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let ids: Vec<&str> = list
+        .as_array()
+        .expect("list array")
+        .iter()
+        .map(|row| row["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, vec![ssh_id.as_str()], "{list}");
+
+    let (status, _) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("/api/environments/{local_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("/api/environments/{ssh_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Writes unaffected: patching the local row still lands.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("/api/environments/{local_id}"),
+            Some(json!({ "description": "still writable" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Flag off: local visible again.
+    sqlx::query(
+        "UPDATE instance_settings SET experimental_json = '{}' WHERE singleton_key = 'default'",
+    )
+    .execute(store.pool())
+    .await
+    .expect("disable managed-sandbox-only");
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("/api/environments/{local_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["description"], "still writable");
 }

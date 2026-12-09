@@ -157,3 +157,24 @@
   vulnerabilities (1 unmaintained warning: chrono via rmcp),
   both live smokes PASS. See
   docs/reviews/2026-12-09-phase7-review.md.
+- 2026-12-09 — Phase 8 built via Workflow max fan-out (16 agents):
+  MCP tranche 5 (7 tools \u2192 44 total: heartbeat-context tier-1
+  read-model, skills list 0014, execution-workspace read 0015,
+  connections loud-only), interaction resolve/wake slice
+  (sourceRunId tightening, resolver evaluator, terminal-once
+  CAS, post-commit wake; 0016 claim+delivery tx), document
+  DELETE + agent locked-redirect, plugin http.fetch strict
+  SSRF seam + spawn-per-company binding (no production trigger
+  yet) + lifecycle inbox (0018) + set_plugin_config atomic
+  upsert, environments hardening (restricted-view redaction,
+  instance-admin writes, blast-radius DELETE; 0017),
+  grok HOME env fix in heartbeat, residuals: routine webhook
+  HMAC fire bounded slice, egress read redaction,
+  credential-shaped adapter_config reject, WS runId, OpenClaw
+  Debug redaction, CGNAT/reserved SSRF ranges. Security: no
+  blockers; correctness S7 FAIL fixed in gap-fix with
+  mutation-proven tests. Zero new deps. 624 workspace tests
+  green, clippy `-D warnings` clean, cargo audit 0
+  vulnerabilities (1 unmaintained warning: chrono via rmcp),
+  both live smokes PASS. See
+  docs/reviews/2026-12-09-phase8-review.md.
