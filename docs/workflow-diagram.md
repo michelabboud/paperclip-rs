@@ -18,7 +18,7 @@ flowchart TB
     subgraph Server["Paperclip server (Express, server/src)"]
         MW["Middleware: auth actor, board-mutation guard,<br/>private-hostname guard, idle admission, compression"]
         Routes["Routes (~141 files under /api)<br/>companies · agents · issues · goals · projects<br/>approvals · costs · routines · secrets · plugins"]
-        Svc["Services: heartbeat queue, lifecycle driver,<br/>budget enforcement, routines scheduler,<br/>delivery-work coordinator, live events (SSE)"]
+        Svc["Services: heartbeat queue, lifecycle driver,<br/>budget enforcement, routines scheduler,<br/>delivery-work coordinator, live events (WebSocket)"]
         MW --> Routes --> Svc
     end
     Svc --> DB[("Postgres<br/>Drizzle schema, packages/db<br/>embedded-postgres or DATABASE_URL")]
@@ -62,7 +62,7 @@ sequenceDiagram
     S->>DB: settle run (succeeded/failed/timed_out), cost events
     S->>DB: budget check -> pause agent/company at limit
     S->>DB: release checkout, activity_log entry
-    B->>S: poll / SSE live events for progress
+    B->>S: poll / WebSocket live events for progress
 ```
 
 ## 3. Optimized Rust target (this repo)

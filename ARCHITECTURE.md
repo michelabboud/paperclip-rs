@@ -20,8 +20,8 @@ of these are Phase-1 requirements, not hardening later.
 ## Upstream shape in one paragraph
 
 Express server (`server/src`, ~141 route files, ~1,222 route registrations),
-React SPA (`ui/`, 89 page files, served static), `paperclipai` CLI (`cli/`),
-Drizzle/Postgres with **354 tables** in 206 schema files and 522 migrations,
+React SPA (`ui/`, 89 top-level pages, 230 page files, served static), `paperclipai` CLI (`cli/`),
+Drizzle/Postgres with **~350 tables** in 206 schema files and 521 migrations,
 shared contracts (`packages/shared`), 15 built-in adapter types, a native
 runner that is already Rust upstream (`packages/paperclip-runner`), plugins
 as forked JSON-RPC subprocesses, and MCP in four surfaces. Execution core:
@@ -68,6 +68,11 @@ vetting, alternatives, and MSRV: the vetting report.
 | Config | env + dotenvy, TOML file Phase 2 | 0.15.7 | figment 0.10.19 / config 0.15.27: deferred until file config is real code, then vetted in use |
 | Cron | cron | 0.17.0 | full scheduler crates: routines need parse + next-fire only |
 | Cancel | tokio-util CancellationToken | 0.7.20 | ad-hoc atomics per run |
+| Process-group kill | nix | 0.31.x | libc-only hand syscalls (nix is the typed wrapper) |
+| Randomness | rand + getrandom | 0.10.4 / 0.4.4 | — |
+| Async streams | futures | 0.3.34 | tokio-stream alone |
+| Dyn trait objects | async-trait | 0.1.92 | native AFIT (dyn-unfriendly in this shape) |
+| Home dir | dirs | 7.0.0 | deprecated std home_dir |
 | MCP | rmcp (Phase 3, not yet a dependency) | 3.12.1 | hand-rolled JSON-RPC until Phase 3 |
 
 ## Database decision
@@ -85,7 +90,7 @@ accept, because zero-config dev needs an embedded store and Rust has no
 mature embedded-Postgres crate. SQLite (WAL, `BEGIN IMMEDIATE`) is the dev
 default file; `DATABASE_URL=postgres://…` selects Postgres. This dual-dialect
 cost is deliberate and bounded: app-generated UUID v7 TEXT ids, RFC3339 UTC
-TEXT timestamps, JSON as TEXT with `json_valid` checks, money as INTEGER
+TEXT timestamps, JSON as TEXT validated in app code (no dialect-only CHECKs), money as INTEGER
 10⁻⁷-cent units (exact on both engines, no float anywhere), and checkout as
 one conditional `UPDATE … WHERE checkout_run_id IS NULL` — never
 read-then-write. Deviations upstream must gain: a real
@@ -110,8 +115,7 @@ mode (loopback bind + private exposure enforced at startup) grants implicit
 board only on loopback; authenticated mode (browser sessions, board claim,
 first-admin claim) follows in Phase 1.5 with argon2 + origin/CSRF guard +
 hostname allowlist. Approvals decide via `POST /api/approvals/:id/approve`
-and `…/reject` (board only). Live updates: upstream uses one WebSocket per
-company (`/api/companies/{id}/events/ws`); Phase 1 ships REST polling
+and `…/reject` (board only). Live updates: upstream uses one WebSocket per company (`/api/companies/{id}/events/ws`); Phase 1 ships REST polling
 compatibility and Phase 2 adds the socket.
 
 Removed workspace entry: `jsonwebtoken` (see Tokens row). Added:
@@ -170,7 +174,7 @@ no-override semantics. Startup refuses invalid cross-field combos
 
 | Phase | Deliverable |
 | --- | --- |
-| 1 | This task: domain, 23-table DB (SQLite dev + Postgres), axum core API (Phase-1 checklist in workflow doc), process/http adapters, heartbeat settle + budget hard-stop, routines schedule/manual/webhook-lite, clap lifecycle+core client, tests green |
+| 1 | This task: domain, 23-table DB (SQLite dev + Postgres), axum core API (Phase-1 checklist in workflow doc), process/http adapters, heartbeat settle + budget hard-stop, routines schedule/manual (public webhook fire deferred to 1.5, HMAC-signed), clap lifecycle+core client, tests green |
 | 1.5 | Authenticated mode: browser sessions, board claim, CSRF/hostname guards, secrets (`local_encrypted` AES-GCM), run JWTs |
 | 2 | Vendor CLI adapters by config, company WebSocket live events, budgets breakdowns, `service`/`install`/`update`, TOML config compat, skills list/sync |
 | 3 | rmcp MCP server (stdio + streamable HTTP), plugin subprocess JSON-RPC, tool gateway-lite, connectors, ACP/gateway adapters |

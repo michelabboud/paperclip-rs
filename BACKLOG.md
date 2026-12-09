@@ -10,3 +10,9 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-09 · Decision due Phase 2 · CLI home dir `~/.paperclip-rs` vs upstream `~/.paperclip` byte-compat for context/auth stores. Status: open.
 - 2026-12-09 · Upstream defect noted · single-assignee has no DB CHECK upstream (service-only); Rust adds the CHECK (see ARCHITECTURE). Status: handled in port, upstream issue not filed.
 - 2026-12-09 · Not copying upstream · silent port bump (`detectPort`) stays dev-only; production profiles fail fast on a busy port. Source: config lane. Status: noted.
+- 2026-12-09 · Phase 1.5 · Public routine webhook fire with HMAC/bearer verification (moved out of Phase 1 by design review B5; unauthenticated fire would let anyone spend company budget). Status: planned.
+- 2026-12-09 · Phase 1.5 · General egress redaction walker (events/logs/comments/activity), default-deny like upstream `redaction.ts`. Adapter-output redaction lands in Phase 1. Status: planned.
+- 2026-12-09 · Phase 1.5 · Forbid secret-shaped values in adapter_config until secrets land (F19: plaintext in SQLite file). Status: planned.
+- 2026-12-09 · Phase 1 · Cron timezone: trigger `timezone` stored, Phase-1 scheduling is UTC-only (translator + ticker). Status: noted.
+- 2026-12-09 · Phase 1.5 · sqlx native-roots TLS variant for private-CA Postgres (`tls-rustls-ring-native-roots`); verify PG migration batch + `CAST(? AS TEXT)` filters on a real Postgres the owner authorizes. Status: planned.
+- 2026-12-09 · Standing rule · Ports via troll only (3100 server claimed, 10000 UI dev; tests bind 0). Databases: never use an existing PG/Redis without owner consent. Status: in force.

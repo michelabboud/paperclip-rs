@@ -54,3 +54,14 @@ Rust, latest stable crates, choices reviewed before building.
 Independent review of these choices is step 4 of the task and runs against
 the design commit before migration code builds on it (see
 `docs/reviews/`). Findings amend this ADR; they do not silently rewrite it.
+
+
+## Amendment 2026-12-09 (design review)
+
+Review record: docs/reviews/2026-12-09-design-review.md. Runtime-only sqlx
+queries (AnyPool) confirmed deliberate; tower-http gains `fs`; utoipa gains
+`uuid`/`time`; hand-rolled HS256 kept with hmac/subtle deferred to 1.5;
+cron inputs are translated (5-field upstream → 6-field crate), never fed
+through directly; public webhook fire moves to 1.5 with HMAC. Owner rules:
+ports via troll (3100 claimed, 10000 UI dev), never use an existing
+database without owner consent.
