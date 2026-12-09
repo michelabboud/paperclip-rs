@@ -1,5 +1,10 @@
 //! Cursor CLI adapter (`cursor`, contract section 6).
 //!
+//! Legacy adapter: retained byte-identical so existing `cursor`
+//! configurations keep executing; new configurations should use
+//! `grok_local`. (Phase 6 contract section 4.6; marking only —
+//! no behavior, argv, parsing, or probe change.)
+//!
 //! Spawns the Cursor `agent` CLI with `--output-format stream-json`
 //! and parses its JSONL stream for session id, usage, cost, and
 //! terminal errors through the shared [`super::cli_common`] runner.

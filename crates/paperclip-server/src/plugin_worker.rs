@@ -788,6 +788,9 @@ impl Supervisor {
             (record.session.clone(), record.manifest.id.clone())
         };
         let _ = manifest_id;
+        // Stopping drops the incarnation's event subscriptions;
+        // a later start re-registers from scratch.
+        self.host.clear_subscriptions(plugin_id);
         let Some(session) = session else {
             self.set_state(plugin_id, WorkerState::Stopped).await;
             return Ok(());
@@ -1237,7 +1240,11 @@ async fn read_worker_stdout(
         match (method, id) {
             (Some(method), Some(id)) => {
                 let params = parsed.get("params").cloned().unwrap_or(Value::Null);
-                let envelope = host.handle_request(&plugin_id, &method, params).await;
+                // Pass this incarnation's writer sender so
+                // events.subscribe can register onEvent delivery.
+                let envelope = host
+                    .handle_request_with_delivery(&plugin_id, &method, params, Some(tx.clone()))
+                    .await;
                 let reply = envelope_to_wire(&id, &envelope).to_string();
                 if tx.send(reply).await.is_err() {
                     break;
@@ -1252,6 +1259,9 @@ async fn read_worker_stdout(
             }
         }
     }
+    // This incarnation is gone: drop only its own subscriptions
+    // so a successor incarnation's registrations survive.
+    host.clear_subscriptions_for_sender(&plugin_id, &tx);
     shared.fail_pending("worker stdout closed");
 }
 

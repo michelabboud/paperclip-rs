@@ -364,6 +364,10 @@ fn config_fields(type_id: &str) -> Option<Vec<Value>> {
                 None,
             ),
         ],
+        // Legacy adapter: retained byte-identical so existing
+        // `cursor` configurations keep executing; new
+        // configurations should use `grok_local` (Phase 6
+        // contract section 4.6). Comment only, no wire change.
         "cursor" => {
             let mut fields = common_cli_fields("agent", None);
             fields.push(field(
@@ -392,6 +396,27 @@ fn config_fields(type_id: &str) -> Option<Vec<Value>> {
                 "disableWebSearch",
                 "toggle",
                 Some(json!(true)),
+                None,
+                false,
+                None,
+            ));
+            // Session split (Phase 6 contract section 4.2):
+            // `sessionId` resumes; these configure a fresh
+            // session instead. Enum/shape enforced server-side
+            // in the adapter, descriptors stay scalar here.
+            fields.push(field("newSessionId", "text", None, None, false, None));
+            fields.push(field(
+                "forkSession",
+                "toggle",
+                Some(json!(false)),
+                None,
+                false,
+                None,
+            ));
+            fields.push(field(
+                "continueSession",
+                "toggle",
+                Some(json!(false)),
                 None,
                 false,
                 None,

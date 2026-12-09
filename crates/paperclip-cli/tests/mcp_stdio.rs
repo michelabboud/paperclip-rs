@@ -304,6 +304,37 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "paperclipUpdateIssue",
         json!({"issueId": "missing-upd", "title": "Nope"}),
     ));
+    // Tranche 3 (Phase 6 contract section 5): approval links + comments.
+    input.push_str(&tool_call(
+        25,
+        "paperclipListIssueApprovals",
+        json!({"issueId": "issue-la"}),
+    ));
+    input.push_str(&tool_call(
+        26,
+        "paperclipLinkIssueApproval",
+        json!({"issueId": "issue-la", "approvalId": "appr-link"}),
+    ));
+    input.push_str(&tool_call(
+        27,
+        "paperclipUnlinkIssueApproval",
+        json!({"issueId": "issue-la", "approvalId": "appr-link"}),
+    ));
+    input.push_str(&tool_call(
+        28,
+        "paperclipGetApprovalIssues",
+        json!({"approvalId": "appr-link"}),
+    ));
+    input.push_str(&tool_call(
+        29,
+        "paperclipListApprovalComments",
+        json!({"approvalId": "appr-link"}),
+    ));
+    input.push_str(&tool_call(
+        30,
+        "paperclipAddApprovalComment",
+        json!({"approvalId": "appr-link", "body": "looks good"}),
+    ));
 
     let mut child = mcp_command(&home, port)
         .spawn()
@@ -347,7 +378,7 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "initialize must advertise tools capability: {init}"
     );
 
-    // tools/list: exactly the 21 tranche-1+2 names (Phase 5 contract s4).
+    // tools/list: exactly the 28 tranche-1+2+3 names (Phase 6 contract s5).
     let listed = by_id(&messages, 2);
     let names: BTreeSet<String> = listed["result"]["tools"]
         .as_array()
@@ -377,13 +408,20 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "paperclipReleaseIssue",
         "paperclipAddComment",
         "paperclipUpdateIssue",
+        "paperclipApiRequest",
+        "paperclipListIssueApprovals",
+        "paperclipLinkIssueApproval",
+        "paperclipUnlinkIssueApproval",
+        "paperclipGetApprovalIssues",
+        "paperclipListApprovalComments",
+        "paperclipAddApprovalComment",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     assert_eq!(
         names, expected,
-        "tools/list must return exactly tranches 1+2"
+        "tools/list must return exactly tranches 1+2+3 (28 tools)"
     );
     // Advertised schemas use upstream camelCase parameter names.
     let list_issues_tool = listed["result"]["tools"]
@@ -600,6 +638,27 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
     );
     let _missing_update = recorded_req(&requests, "PATCH", "/api/issues/missing-upd");
 
+    // Tranche 3 forwarding: links + approval comments (ids 25-30).
+    let list_links = recorded_req(&requests, "GET", "/api/issues/issue-la/approvals");
+    assert_auth_and_run(list_links);
+    let link = recorded_req(&requests, "POST", "/api/issues/issue-la/approvals");
+    assert_auth_and_run(link);
+    assert_eq!(recorded_body(link), json!({"approvalId": "appr-link"}));
+    let unlink = recorded_req(
+        &requests,
+        "DELETE",
+        "/api/issues/issue-la/approvals/appr-link",
+    );
+    assert_auth_and_run(unlink);
+    assert_eq!(unlink.body, "", "unlink sends no body");
+    let approval_issues = recorded_req(&requests, "GET", "/api/approvals/appr-link/issues");
+    assert_auth_and_run(approval_issues);
+    let list_comments = recorded_req(&requests, "GET", "/api/approvals/appr-link/comments");
+    assert_auth_and_run(list_comments);
+    let add_comment = recorded_req(&requests, "POST", "/api/approvals/appr-link/comments");
+    assert_auth_and_run(add_comment);
+    assert_eq!(recorded_body(add_comment), json!({"body": "looks good"}));
+
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -674,6 +733,174 @@ fn mcp_stdio_checkout_env_agent_fallback() {
             "env PAPERCLIP_AGENT_ID fallback for {issue}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Phase 6 contract section 5.2: `paperclipApiRequest` forwards all
+/// five verbs with `/api` normalization both ways, and every guard
+/// failure (bad verb, missing leading `/`, raw or percent-encoded
+/// traversal, absolute or scheme-relative URL, malformed `jsonBody`)
+/// is a tool error with no request reaching the stub.
+#[test]
+fn mcp_stdio_api_request_forwarding_and_guard() {
+    let (port, recorded) = spawn_stub();
+    let home = temp_home("api-request");
+
+    let mut input = String::new();
+    input.push_str(&rpc_line(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-test", "version": "0"}
+        }
+    })));
+    input.push_str(&rpc_line(json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized"
+    })));
+    // Happy paths: five verbs, both /api normalization directions.
+    input.push_str(&tool_call(
+        2,
+        "paperclipApiRequest",
+        json!({"method": "GET", "path": "/companies/company-env/agents"}),
+    ));
+    input.push_str(&tool_call(
+        3,
+        "paperclipApiRequest",
+        json!({"method": "POST", "path": "/api/companies/company-env/issues", "jsonBody": "{\"title\":\"ViaApi\"}"}),
+    ));
+    input.push_str(&tool_call(
+        4,
+        "paperclipApiRequest",
+        json!({"method": "PUT", "path": "/issues/issue-put", "jsonBody": "{\"title\":\"PutTitle\"}"}),
+    ));
+    input.push_str(&tool_call(
+        5,
+        "paperclipApiRequest",
+        json!({"method": "PATCH", "path": "/issues/issue-patch", "jsonBody": "{\"status\":\"done\"}"}),
+    ));
+    input.push_str(&tool_call(
+        6,
+        "paperclipApiRequest",
+        json!({"method": "DELETE", "path": "/issues/issue-del/comments/cmt-1"}),
+    ));
+    // Guard failures: tool errors, no request may reach the stub.
+    input.push_str(&tool_call(
+        7,
+        "paperclipApiRequest",
+        json!({"method": "GET", "path": "companies/company-env/agents"}),
+    ));
+    input.push_str(&tool_call(
+        8,
+        "paperclipApiRequest",
+        json!({"method": "GET", "path": "/issues/../secret"}),
+    ));
+    input.push_str(&tool_call(
+        9,
+        "paperclipApiRequest",
+        json!({"method": "GET", "path": "/issues/%2e%2e/secret"}),
+    ));
+    input.push_str(&tool_call(
+        10,
+        "paperclipApiRequest",
+        json!({"method": "GET", "path": "https://evil.example/x"}),
+    ));
+    input.push_str(&tool_call(
+        11,
+        "paperclipApiRequest",
+        json!({"method": "GET", "path": "//evil.example/x"}),
+    ));
+    input.push_str(&tool_call(
+        12,
+        "paperclipApiRequest",
+        json!({"method": "POST", "path": "/companies/guard-c/issues", "jsonBody": "{not json"}),
+    ));
+    input.push_str(&tool_call(
+        13,
+        "paperclipApiRequest",
+        json!({"method": "FETCH", "path": "/issues/issue-put"}),
+    ));
+
+    let mut child = mcp_command(&home, port)
+        .spawn()
+        .expect("spawn paperclipai mcp");
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(input.as_bytes())
+        .expect("write MCP input");
+    let output = child.wait_with_output().expect("wait for mcp server");
+    assert!(
+        output.status.success(),
+        "mcp server must exit 0 on stdin EOF; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        !stdout_text.contains(TEST_KEY),
+        "stdout must never contain the API key: {stdout_text}"
+    );
+    let messages: Vec<Value> = stdout_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("stdout line is JSON-RPC"))
+        .collect();
+
+    for id in 2..=6u64 {
+        let result = by_id(&messages, id);
+        assert_ne!(
+            result["result"]["isError"],
+            Value::Bool(true),
+            "api-request id {id} must succeed: {result}"
+        );
+    }
+    for id in 7..=13u64 {
+        let result = by_id(&messages, id);
+        assert_eq!(
+            result["result"]["isError"],
+            Value::Bool(true),
+            "api-request guard id {id} must be a tool error: {result}"
+        );
+    }
+    let bad_body = content_text(&by_id(&messages, 12)["result"]);
+    assert!(
+        bad_body.contains("jsonBody"),
+        "malformed body error names jsonBody: {bad_body}"
+    );
+    let bad_method = content_text(&by_id(&messages, 13)["result"]);
+    assert!(
+        bad_method.contains("method"),
+        "bad verb error names method: {bad_method}"
+    );
+
+    // Exactly the five happy-path requests reached the stub, each as
+    // the configured actor (Bearer + run-id), normalized once.
+    let requests = recorded.lock().expect("record lock").clone();
+    assert_eq!(
+        requests.len(),
+        5,
+        "guard failures must send no request; saw {requests:?}"
+    );
+    let get_req = recorded_req(&requests, "GET", "/api/companies/company-env/agents");
+    assert_auth_and_run(get_req);
+    assert_eq!(get_req.body, "", "absent jsonBody sends no body on GET");
+    let post_req = recorded_req(&requests, "POST", "/api/companies/company-env/issues");
+    assert_auth_and_run(post_req);
+    assert_eq!(recorded_body(post_req), json!({"title": "ViaApi"}));
+    let put_req = recorded_req(&requests, "PUT", "/api/issues/issue-put");
+    assert_auth_and_run(put_req);
+    assert_eq!(recorded_body(put_req), json!({"title": "PutTitle"}));
+    let patch_req = recorded_req(&requests, "PATCH", "/api/issues/issue-patch");
+    assert_auth_and_run(patch_req);
+    assert_eq!(recorded_body(patch_req), json!({"status": "done"}));
+    let delete_req = recorded_req(&requests, "DELETE", "/api/issues/issue-del/comments/cmt-1");
+    assert_auth_and_run(delete_req);
+    assert_eq!(
+        delete_req.body, "",
+        "absent jsonBody sends no body on DELETE"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -12,8 +12,10 @@ pub mod plugin_worker;
 pub mod routes_adapters;
 pub mod routes_auth;
 pub mod routes_core;
+pub mod routes_environments;
 pub mod routes_issues;
 pub mod routes_live;
+pub mod routes_mcp3;
 pub mod routes_plugins;
 pub mod routes_routines;
 pub mod routes_secrets;
@@ -94,6 +96,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
         .merge(routes_secrets::routes())
+        .merge(routes_environments::routes())
+        .merge(routes_mcp3::routes())
         .merge(routes_plugins::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
@@ -639,6 +643,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/adapters/{type}/config-schema",
         &["get"],
         "Adapter config field schema",
+    ),
+    (
+        "/api/companies/{cid}/environments",
+        &["get", "post"],
+        "List and create environments in a company",
+    ),
+    (
+        "/api/environments/{id}",
+        &["get", "patch", "delete"],
+        "Get, update, or delete an environment",
+    ),
+    (
+        "/api/issues/{id}/approvals",
+        &["get", "post"],
+        "List or link approvals for an issue",
+    ),
+    (
+        "/api/issues/{id}/approvals/{approvalId}",
+        &["delete"],
+        "Unlink an approval from an issue",
+    ),
+    (
+        "/api/approvals/{id}/issues",
+        &["get"],
+        "List issues linked to an approval",
+    ),
+    (
+        "/api/approvals/{id}/comments",
+        &["get", "post"],
+        "List or add approval comments",
     ),
     (
         "/api/companies/{cid}/events/ws",

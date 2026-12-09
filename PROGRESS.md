@@ -104,3 +104,31 @@
   clean, cargo audit 0 vulnerabilities (1 unmaintained warning:
   chrono via rmcp), both live smokes PASS. See
   docs/reviews/2026-12-09-phase5-review.md.
+- 2026-12-09 — Phase 6 built via Workflow max fan-out (16 agents):
+  grok_local retargeted to the merged Grok Build 2.0.15 unified
+  binary (forensics on the installed binary: ~/.local/bin/grok →
+  agent-host; stream-json parser rewrite, equals-form
+  --single=/--resume= argv, retired grok-build omit-sentinel,
+  permissionMode enum + closed-gate bypassPermissions Config
+  error, session split resume/new/fork/continue, bounded 2s
+  --version probe rejecting legacy grok); cursor kept
+  byte-identical as legacy (comment-only marking, contract
+  §4.6). MCP tranche 3: 7 tools → 28 total (guarded
+  paperclipApiRequest + approval links/comments; migration 0008;
+  fetch-then-require_company). Plugin events bus
+  (events.emit/subscribe, caps checked first, try_send delivery,
+  clear on EOF/stop; http.fetch stays -32004 pending owner SSRF
+  seam decision). Environments core registry CRUD (migration
+  0009, board-only). Lane D store ops never landed — handlers
+  keep documented pool-SQL helpers as the swap point. Security
+  review: no blockers. Correctness review's 4 blockers
+  adjudicated contract-mandated (dissent recorded); gap-fix
+  fixed 3 real defects with mutation-proven tests (grok probe
+  UTF-8 truncate panic, whitespace emit name, cross-company
+  link-row leak). Coordinator verified first-hand: grok
+  --version = 2.0.15 [unified]; live stream-json wire shape
+  remains fake-pinned only (contract §4.1 spike is fake-harness
+  by design). Zero new deps. 537 workspace tests green, clippy
+  `-D warnings` clean, cargo audit 0 vulnerabilities (1
+  unmaintained warning: chrono via rmcp), both live smokes PASS.
+  See docs/reviews/2026-12-09-phase6-review.md.

@@ -880,14 +880,28 @@ const VENDOR_TYPES: [&str; 8] = [
 async fn probe_found_missing_and_missing_binary_execute_all_vendors() {
     let dir = TestDir::new("probe");
     let (fake, capture) = write_fake(&dir, "fake-any", &[], None, 0);
+    // Grok's probe is the one deliberate exception (phase 6
+    // contract section 4.3): it spawns a bounded `--version`
+    // against a unified-shaped fake instead of spawning nothing.
+    let (grok_fake, grok_capture) = write_grok_fake(&dir, "fake-grok-probe", &[], 0);
     let registry = Registry::new();
     for type_id in VENDOR_TYPES {
-        // Probe found: resolves the absolute fake path, spawns nothing.
+        let (command_path, capture) = if type_id == "grok_local" {
+            (&grok_fake, &grok_capture)
+        } else {
+            (&fake, &capture)
+        };
+        // Probe found: resolves the absolute fake path. Every type
+        // except grok_local spawns nothing (no capture); grok_local
+        // runs only `--version`, which writes no capture either.
         let adapter = registry
-            .from_config(type_id, json!({ "command": fake.to_string_lossy() }))
+            .from_config(
+                type_id,
+                json!({ "command": command_path.to_string_lossy() }),
+            )
             .expect("build adapter");
         assert_eq!(adapter.type_id(), type_id);
-        let ctx = ctx_for(dir.path(), &capture, "prompt");
+        let ctx = ctx_for(dir.path(), capture, "prompt");
         let probe = adapter.probe(&ctx).await.expect("probe found");
         assert!(
             probe.message.contains("found"),
@@ -1308,16 +1322,64 @@ async fn cursor_happy_path_argv_stdin_meta_usage_and_parser_error() {
     );
 }
 
+/// Exact `--version` output of the installed unified binary
+/// (forensics, read-only inspection; tests never run the real one).
+const GROK_VERSION_LINE: &str = "grok 2.0.15 (f5c6f2a85b5a, public 1.0.106) [unified]";
+
 const GROK_HAPPY_LINES: &[&str] = &[
-    r#"{"type":"thought","data":"planning"}"#,
-    r#"{"type":"text","data":"hello"}"#,
-    r#"{"type":"end","sessionId":"sess-7","requestId":"req-3","stopReason":"end_turn","usage":{"input_tokens":120,"output_tokens":25,"cache_read_input_tokens":40},"total_cost_usd":0.09}"#,
+    r#"{"type":"system","subtype":"init","sessionId":"sess-7"}"#,
+    r#"{"type":"thinking","thinking":"planning"}"#,
+    r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}"#,
+    r#"{"type":"result","subtype":"success","sessionId":"sess-7","requestId":"req-3","stopReason":"end_turn","usage":{"input_tokens":120,"output_tokens":25,"cache_read_input_tokens":40},"total_cost_usd":0.09}"#,
 ];
+
+/// Fake replicating the unified grok binary's argv/output shapes:
+/// `--version` prints the unified line and exits 0 (no capture);
+/// any other invocation captures argv/cwd/stdin/env like
+/// [`write_fake`], emits `lines`, and exits `exit_code`.
+fn write_grok_fake(
+    dir: &TestDir,
+    name: &str,
+    lines: &[&str],
+    exit_code: i32,
+) -> (PathBuf, PathBuf) {
+    let script_path = dir.path().join(name);
+    let capture_path = dir.path().join(format!("{name}.capture.json"));
+    let lines_json = serde_json::to_string(&lines).unwrap();
+    let script = format!(
+        "#!{}\n\
+import json, os, sys\n\
+if sys.argv[1:] == [\"--version\"]:\n    print({GROK_VERSION_LINE:?})\n    sys.exit(0)\n\
+stdin_data = sys.stdin.read()\n\
+capture = {{\"argv\": sys.argv[1:], \"cwd\": os.getcwd(), \"stdin\": stdin_data, \"env\": dict(os.environ)}}\n\
+with open(os.environ[\"FAKE_CAPTURE\"], \"w\") as fh:\n    json.dump(capture, fh)\n\
+for line in {lines_json}:\n    print(line, flush=True)\n\
+sys.exit({exit_code})\n",
+        python3_path().display()
+    );
+    write_executable(&script_path, &script);
+    (script_path, capture_path)
+}
+
+/// Fake grok answering `--version` with a legacy (non-unified)
+/// line, for the probe-rejection test.
+fn write_grok_legacy_fake(dir: &TestDir, name: &str) -> PathBuf {
+    let script_path = dir.path().join(name);
+    let script = format!(
+        "#!{}\n\
+import sys\n\
+if sys.argv[1:] == [\"--version\"]:\n    print(\"grok 1.0.100 (abc1234)\")\n    sys.exit(0)\n\
+sys.exit(0)\n",
+        python3_path().display()
+    );
+    write_executable(&script_path, &script);
+    script_path
+}
 
 #[tokio::test]
 async fn grok_happy_path_prompt_argv_meta_usage_and_error() {
     let dir = TestDir::new("grok-happy");
-    let (fake, capture) = write_fake(&dir, "fake-grok", GROK_HAPPY_LINES, None, 0);
+    let (fake, capture) = write_grok_fake(&dir, "fake-grok", GROK_HAPPY_LINES, 0);
     let config = json!({
         "command": fake.to_string_lossy(),
         "model": "grok-4",
@@ -1341,9 +1403,8 @@ async fn grok_happy_path_prompt_argv_meta_usage_and_error() {
             "--cwd",
             cwd_s.as_str(),
             "--output-format",
-            "streaming-json",
-            "--resume",
-            "sess-1",
+            "stream-json",
+            "--resume=sess-1",
             "--model",
             "grok-4",
             "--reasoning-effort",
@@ -1355,10 +1416,9 @@ async fn grok_happy_path_prompt_argv_meta_usage_and_error() {
             "--disable-web-search",
             "--foo",
             "bar",
-            "--single",
-            "grok prompt",
+            "--single=grok prompt",
         ],
-        "fully-loaded grok argv (prompt only after --single)"
+        "fully-loaded grok argv (equals-form prompt last)"
     );
     assert_eq!(cap["stdin"], json!(""), "grok stdin piped closed empty");
     assert_eq!(cap["env"]["TEST_MARKER"], json!("marker-value"));
@@ -1381,11 +1441,13 @@ async fn grok_happy_path_prompt_argv_meta_usage_and_error() {
     assert_eq!(usage[0]["complete"], json!(true));
 
     // Error event with exit 0: parser error wins, exit preserved.
-    let (fake2, capture2) = write_fake(
+    let (fake2, capture2) = write_grok_fake(
         &dir,
         "fake-grok-err",
-        &[r#"{"type":"error","error":{"message":"boom after end"}}"#],
-        None,
+        &[
+            r#"{"type":"result","sessionId":"sess-7","usage":{"input_tokens":1,"output_tokens":1}}"#,
+            r#"{"type":"error","error":{"message":"boom after end"}}"#,
+        ],
         0,
     );
     let config2 = json!({ "command": fake2.to_string_lossy() });
@@ -1398,6 +1460,47 @@ async fn grok_happy_path_prompt_argv_meta_usage_and_error() {
         result2.error.as_deref(),
         Some("boom after end"),
         "result: {result2:?}"
+    );
+}
+
+#[tokio::test]
+async fn grok_probe_requires_unified_version() {
+    let dir = TestDir::new("grok-probe");
+    let registry = Registry::new();
+
+    // Unified fake: probe runs only `--version` (no capture file),
+    // reports the parsed version in details.
+    let (fake, capture) = write_grok_fake(&dir, "fake-grok-probe", GROK_HAPPY_LINES, 0);
+    let adapter = registry
+        .from_config("grok_local", json!({ "command": fake.to_string_lossy() }))
+        .expect("build adapter");
+    let ctx = ctx_for(dir.path(), &capture, "prompt");
+    let probe = adapter.probe(&ctx).await.expect("unified probe");
+    assert!(probe.message.contains("found"), "probe: {}", probe.message);
+    assert_eq!(probe.details["adapterType"], json!("grok_local"));
+    assert_eq!(
+        probe.details["version"],
+        json!(GROK_VERSION_LINE),
+        "details: {}",
+        probe.details
+    );
+    assert!(
+        !capture.exists(),
+        "--version probe must not run a prompt (no capture)"
+    );
+
+    // Legacy fake: recognizable grok version without [unified]
+    // is a loud Probe error, never ProbeOk.
+    let legacy = write_grok_legacy_fake(&dir, "fake-grok-legacy");
+    let legacy_capture = dir.path().join("legacy.capture.json");
+    let adapter = registry
+        .from_config("grok_local", json!({ "command": legacy.to_string_lossy() }))
+        .expect("build adapter");
+    let ctx = ctx_for(dir.path(), &legacy_capture, "prompt");
+    let err = adapter.probe(&ctx).await.unwrap_err();
+    assert!(
+        matches!(err, AdapterError::Probe(_)),
+        "legacy probe expected Probe error, got: {err:?}"
     );
 }
 
@@ -1639,7 +1742,7 @@ async fn phase3_bypass_tokens_deduped_when_gate_on() {
     );
 
     // Grok: gate on (alias key) + --always-approve in extraArgs -> once.
-    let (fake2, capture2) = write_fake(&dir, "fake-grok", GROK_HAPPY_LINES, None, 0);
+    let (fake2, capture2) = write_grok_fake(&dir, "fake-grok", GROK_HAPPY_LINES, 0);
     let config2 = json!({
         "command": fake2.to_string_lossy(),
         "alwaysApprove": true,

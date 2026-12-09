@@ -341,7 +341,10 @@ fn is_secretish_key(lower_key: &str) -> bool {
 /// delivers the run prompt as a `-q` argv element, so its value must
 /// be redacted if the child echoes it, like Gemini's `--prompt`.
 /// Case-sensitivity keeps the boolean `-Q` quiet flag from collecting
-/// the following argument.
+/// the following argument. The grok adapter likewise delivers the run
+/// prompt as `--single=<prompt>` (Phase 6 contract section 4.2), so
+/// `--single` is secret-carrying in both `--single=value` and
+/// separate-value forms even though "single" matches no needle.
 pub(crate) fn secrets_from_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut prev_is_secret_flag = false;
@@ -353,12 +356,16 @@ pub(crate) fn secrets_from_args(args: &[String]) -> Vec<String> {
         prev_is_secret_flag = false;
         if lower.starts_with('-') {
             if let Some((key, _)) = lower.split_once('=') {
-                if (arg.starts_with("-q=") || is_secretish_key(key.trim_start_matches('-')))
+                let bare_key = key.trim_start_matches('-');
+                if (arg.starts_with("-q=") || bare_key == "single" || is_secretish_key(bare_key))
                     && let Some((_, inline)) = arg.split_once('=')
                 {
                     push_secret(&mut out, inline);
                 }
-            } else if arg == "-q" || is_secretish_key(lower.trim_start_matches('-')) {
+            } else if arg == "-q"
+                || lower == "--single"
+                || is_secretish_key(lower.trim_start_matches('-'))
+            {
                 prev_is_secret_flag = true;
             }
         }
@@ -1478,5 +1485,38 @@ mod tests {
             AdapterError::SsrfBlocked(_)
         ));
         assert!(guard_url(&private, true).await.is_ok());
+    }
+
+    #[test]
+    fn secrets_from_args_collects_grok_single_prompt() {
+        // Phase 6 contract section 4.2: grok delivers the run
+        // prompt as `--single=<prompt>`; an echoed prompt must be
+        // redacted from tails like Gemini `--prompt` / Hermes `-q`.
+        let args: Vec<String> = [
+            "--cwd",
+            "/tmp/work",
+            "--single=SECRET PROMPT TEXT",
+            "--model",
+            "grok-build",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            secrets_from_args(&args),
+            vec!["SECRET PROMPT TEXT".to_owned()]
+        );
+        // Separate-value form collects too; empty `--single=`
+        // collects nothing (below the minimum secret length).
+        let separate: Vec<String> = ["--single", "another secret prompt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            secrets_from_args(&separate),
+            vec!["another secret prompt".to_owned()]
+        );
+        let empty: Vec<String> = ["--single="].iter().map(|s| s.to_string()).collect();
+        assert!(secrets_from_args(&empty).is_empty());
     }
 }

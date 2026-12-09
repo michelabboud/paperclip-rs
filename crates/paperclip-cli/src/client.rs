@@ -106,6 +106,27 @@ impl Client {
         self.request(reqwest::Method::PATCH, path, Some(body)).await
     }
 
+    pub async fn put_json(&self, path: &str, body: Value) -> ClientResult<Value> {
+        self.request(reqwest::Method::PUT, path, Some(body)).await
+    }
+
+    pub async fn delete_json(&self, path: &str) -> ClientResult<Value> {
+        self.request(reqwest::Method::DELETE, path, None).await
+    }
+
+    /// Generic verb for `paperclipApiRequest`: same semantics as the
+    /// named wrappers (redirect-none, no-proxy, one 401 env-key retry,
+    /// configured bearer key and run-id header only — never any
+    /// caller-supplied headers).
+    pub async fn request_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> ClientResult<Value> {
+        self.request(method, path, body).await
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base, path.trim_start_matches('/'))
     }

@@ -269,6 +269,32 @@ async fn cursor_cloud_schema_shape() {
 }
 
 #[tokio::test]
+async fn grok_local_schema_defaults() {
+    // Phase 6 contract section 4.4: grok descriptor carries the
+    // section 4.2 session-split keys; the model sentinel is
+    // retired, so `model` has no default and `permissionMode`
+    // stays a free-text descriptor (enum enforced in the adapter).
+    let router = app_with(config_local()).await;
+    let (status, body) = send(router, get("/api/adapters/grok_local/config-schema")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let fields = body["fields"].as_array().expect("fields array");
+    let by_key: HashMap<&str, &Value> = fields
+        .iter()
+        .map(|field| (field["key"].as_str().expect("key"), field))
+        .collect();
+    assert_eq!(by_key["command"]["default"], "grok");
+    assert!(by_key["model"].get("default").is_none());
+    assert_eq!(by_key["permissionMode"]["type"], "text");
+    assert_eq!(by_key["disableWebSearch"]["default"], true);
+    assert_eq!(by_key["newSessionId"]["type"], "text");
+    assert_eq!(by_key["forkSession"]["type"], "toggle");
+    assert_eq!(by_key["forkSession"]["default"], false);
+    assert_eq!(by_key["continueSession"]["type"], "toggle");
+    assert_eq!(by_key["continueSession"]["default"], false);
+    assert!(!by_key.contains_key("engine"), "engine leaked");
+}
+
+#[tokio::test]
 async fn anonymous_list_is_401() {
     let router = app_with(config_authenticated()).await;
     let (status, _body) = send(router, get("/api/adapters")).await;

@@ -118,6 +118,16 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   paperclip_runner (coordinator/PRP-only), real-agent ACP/Cursor
   interoperability (fake-harness proven only), remaining MCP
   tools, plugin http.fetch/events/tools/jobs surface.
+- **Phase 6 (done):** grok_local retargeted to the merged Grok
+  Build 2.0.15 binary (stream-json parser, equals-form argv,
+  bounded `--version` probe; cursor kept byte-identical as
+  legacy), MCP tranche 3 (7 tools, 28 total: guarded
+  paperclipApiRequest + approval links/comments, migration
+  0008), plugin events bus (emit/subscribe, migration-free),
+  and environments core registry CRUD (migration 0009). Still
+  deferred: grok ACP (spike-gated), plugin http.fetch (owner
+  SSRF-seam decision), 16 MCP tools, remaining UI groups,
+  paperclip_runner.
 - **Later:** full UI parity and the deferred slices above.
 
 ## Credits and license

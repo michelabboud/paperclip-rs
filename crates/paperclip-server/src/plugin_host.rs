@@ -6,9 +6,16 @@
 //! `state.delete` behind the `plugin.state.read`/`plugin.state.write`
 //! capabilities backed by the Phase 5 plugin-state store (no store
 //! wired means method-not-implemented behind the gate, never faked),
-//! and ungated `entities.upsert`/`entities.list`. Every other
-//! worker-to-host method is method-not-implemented. The plugin id
-//! is bound from the worker session, never from params. Handlers
+//! and ungated `entities.upsert`/`entities.list`, plus the bounded
+//! in-process events bus (`events.emit`/`events.subscribe` behind
+//! the `events.emit`/`events.subscribe` capabilities; Phase 6
+//! contract section 6.1 — only plugin-emitted events flow: no
+//! core-domain publication, lifecycle inbox, or persistence).
+//! `http.fetch` stays method-not-implemented behind its
+//! `http.outbound` gate (section 6.2, owner decision pending).
+//! Every other worker-to-host method is method-not-implemented.
+//! The plugin id is bound from the worker session, never from
+//! params. Handlers
 //! return the contract reply
 //! envelope `{ok:true, result}` or `{ok:false, error:{code,
 //! message}}`; the worker reader wraps it with the request id in
@@ -35,6 +42,21 @@ pub const UNKNOWN_ERROR: i64 = -32099;
 pub const STATE_READ_CAPABILITY: &str = "plugin.state.read";
 /// Capability required for `state.set`/`state.delete`.
 pub const STATE_WRITE_CAPABILITY: &str = "plugin.state.write";
+/// Capability required for `events.emit` (upstream
+/// `host-client-factory.ts` method-to-capability map).
+pub const EVENTS_EMIT_CAPABILITY: &str = "events.emit";
+/// Capability required for `events.subscribe`.
+pub const EVENTS_SUBSCRIBE_CAPABILITY: &str = "events.subscribe";
+/// Capability `http.fetch` will require when built (Phase 6
+/// contract section 6.2). The method stays
+/// method-not-implemented until the owner SSRF-seam decision.
+pub const HTTP_OUTBOUND_CAPABILITY: &str = "http.outbound";
+
+/// Bounds for the events bus (Phase 6 contract section 6.1).
+const EVENT_NAME_MAX_CHARS: usize = 128;
+const EVENT_PATTERN_MAX_CHARS: usize = 128;
+const EVENT_PAYLOAD_MAX_BYTES: usize = 64 * 1024;
+const MAX_SUBSCRIPTIONS_PER_PLUGIN: usize = 100;
 
 /// The 8 upstream scope kinds (`constants.ts` scope list).
 pub const SCOPE_KINDS: [&str; 8] = [
@@ -67,14 +89,37 @@ pub struct PluginEntrypoints {
     pub ui: Option<String>,
 }
 
+/// One `events.subscribe` registration: event pattern, optional
+/// delivery filter, and the subscribing worker incarnation's
+/// stdin-writer sender (delivery lines are `onEvent`
+/// notifications on that channel).
+struct Subscription {
+    pattern: String,
+    filter: Option<EventFilter>,
+    tx: tokio::sync::mpsc::Sender<String>,
+}
+
+/// Delivery filter (`passesFilter`): every specified field must
+/// match (ANDed). `companyId` compares against the event's
+/// company; `projectId`/`agentId` resolve from the payload's
+/// string fields, mirroring upstream for plugin-emitted events.
+#[derive(Debug, Clone, Default)]
+struct EventFilter {
+    company_id: Option<String>,
+    project_id: Option<String>,
+    agent_id: Option<String>,
+}
+
 /// Seeded host config plus the manifests workers may call against.
 /// Carries the plugin-state store when wired (Phase 5 section 6);
 /// without one, state/entity methods stay method-not-implemented
-/// behind the capability gate, never fake success.
+/// behind the capability gate, never fake success. Also carries
+/// the in-process events-bus registry (Phase 6 section 6.1).
 pub struct PluginHost {
     config: Value,
     manifests: Mutex<HashMap<String, PluginManifest>>,
     store: Option<paperclip_db::Store>,
+    subscriptions: Mutex<HashMap<String, Vec<Subscription>>>,
 }
 
 impl PluginHost {
@@ -87,6 +132,7 @@ impl PluginHost {
             config,
             manifests: Mutex::new(HashMap::new()),
             store,
+            subscriptions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -118,8 +164,26 @@ impl PluginHost {
 
     /// Worker-to-host request dispatch. Always answers with a real
     /// reply envelope; a denied or unimplemented method is an error
-    /// reply, never a fabricated success payload.
+    /// reply, never a fabricated success payload. Delegates with
+    /// no delivery channel, so `events.subscribe` here answers
+    /// `UNKNOWN_ERROR` (no delivery channel).
     pub async fn handle_request(&self, plugin_id: &str, method: &str, params: Value) -> Value {
+        self.handle_request_with_delivery(plugin_id, method, params, None)
+            .await
+    }
+
+    /// Dispatch like [`Self::handle_request`], carrying the
+    /// calling worker incarnation's stdin-writer sender so
+    /// `events.subscribe` can register `onEvent` delivery on it.
+    /// `plugin_id` is bound from the worker session by the
+    /// caller, never taken from `params`.
+    pub async fn handle_request_with_delivery(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+        delivery: Option<tokio::sync::mpsc::Sender<String>>,
+    ) -> Value {
         match method {
             "config.get" => ok_envelope(self.config.clone()),
             "log" => {
@@ -145,6 +209,8 @@ impl PluginHost {
             "entities.upsert" | "entities.list" => {
                 self.handle_entities(plugin_id, method, &params).await
             }
+            "events.emit" => self.handle_events_emit(plugin_id, &params),
+            "events.subscribe" => self.handle_events_subscribe(plugin_id, &params, delivery),
             other => err_envelope(
                 METHOD_NOT_IMPLEMENTED,
                 format!("worker-to-host method {other} is not implemented in this slice"),
@@ -376,6 +442,214 @@ impl PluginHost {
             Err(err) => err_envelope(UNKNOWN_ERROR, err.to_string()),
         }
     }
+
+    fn capability_allowed(&self, plugin_id: &str, capability: &str) -> bool {
+        self.manifests
+            .lock()
+            .expect("manifest lock poisoned")
+            .get(plugin_id)
+            .map(|manifest| manifest.capabilities.iter().any(|c| c == capability))
+            .unwrap_or(false)
+    }
+
+    /// Drop every subscription registered for `plugin_id` (worker
+    /// stop; reader EOF uses the sender-scoped variant so a stale
+    /// incarnation cannot clear its successor's subscriptions).
+    pub fn clear_subscriptions(&self, plugin_id: &str) {
+        self.subscriptions
+            .lock()
+            .expect("subscription lock poisoned")
+            .remove(plugin_id);
+    }
+
+    /// Drop only subscriptions registered on `tx`'s channel.
+    pub fn clear_subscriptions_for_sender(
+        &self,
+        plugin_id: &str,
+        tx: &tokio::sync::mpsc::Sender<String>,
+    ) {
+        let mut subscriptions = self
+            .subscriptions
+            .lock()
+            .expect("subscription lock poisoned");
+        if let Some(subs) = subscriptions.get_mut(plugin_id) {
+            subs.retain(|sub| !sub.tx.same_channel(tx));
+            if subs.is_empty() {
+                subscriptions.remove(plugin_id);
+            }
+        }
+    }
+
+    fn handle_events_subscribe(
+        &self,
+        plugin_id: &str,
+        params: &Value,
+        delivery: Option<tokio::sync::mpsc::Sender<String>>,
+    ) -> Value {
+        if !self.capability_allowed(plugin_id, EVENTS_SUBSCRIBE_CAPABILITY) {
+            return err_envelope(
+                CAPABILITY_DENIED,
+                format!("events.subscribe requires capability {EVENTS_SUBSCRIBE_CAPABILITY}"),
+            );
+        }
+        let Some(tx) = delivery else {
+            return err_envelope(UNKNOWN_ERROR, "events.subscribe: no delivery channel");
+        };
+        let pattern = match params.get("eventPattern").and_then(Value::as_str) {
+            Some(text) if valid_event_pattern(text) => text.to_owned(),
+            _ => {
+                return err_envelope(
+                    UNKNOWN_ERROR,
+                    "events.subscribe requires eventPattern to be a non-empty string \
+                     of at most 128 chars, exact or with a single trailing .*",
+                );
+            }
+        };
+        let filter = match event_filter_param(params) {
+            Ok(value) => value,
+            Err(message) => return err_envelope(UNKNOWN_ERROR, message),
+        };
+        let mut subscriptions = self
+            .subscriptions
+            .lock()
+            .expect("subscription lock poisoned");
+        let subs = subscriptions.entry(plugin_id.to_owned()).or_default();
+        if subs.len() >= MAX_SUBSCRIPTIONS_PER_PLUGIN {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                format!(
+                    "events.subscribe exceeds the maximum of {MAX_SUBSCRIPTIONS_PER_PLUGIN} \
+                     subscriptions per plugin incarnation"
+                ),
+            );
+        }
+        subs.push(Subscription {
+            pattern,
+            filter,
+            tx,
+        });
+        ok_envelope(Value::Null)
+    }
+
+    fn handle_events_emit(&self, plugin_id: &str, params: &Value) -> Value {
+        if !self.capability_allowed(plugin_id, EVENTS_EMIT_CAPABILITY) {
+            return err_envelope(
+                CAPABILITY_DENIED,
+                format!("events.emit requires capability {EVENTS_EMIT_CAPABILITY}"),
+            );
+        }
+        let name = match params.get("name").and_then(Value::as_str) {
+            Some(text)
+                if !text.trim().is_empty()
+                    && text.chars().count() <= EVENT_NAME_MAX_CHARS
+                    && !text.starts_with("plugin.") =>
+            {
+                text.to_owned()
+            }
+            _ => {
+                return err_envelope(
+                    UNKNOWN_ERROR,
+                    "events.emit requires a non-empty name of at most 128 chars \
+                     without the plugin. prefix",
+                );
+            }
+        };
+        let company_id = match params.get("companyId").and_then(Value::as_str) {
+            Some(text) => match text.parse::<uuid::Uuid>() {
+                Ok(id) => id.to_string(),
+                Err(_) => {
+                    return err_envelope(
+                        UNKNOWN_ERROR,
+                        "events.emit requires companyId to be a valid id",
+                    );
+                }
+            },
+            None => {
+                return err_envelope(
+                    UNKNOWN_ERROR,
+                    "events.emit requires companyId to be a valid id",
+                );
+            }
+        };
+        let payload = params.get("payload").cloned().unwrap_or(Value::Null);
+        let serialized = match serde_json::to_string(&payload) {
+            Ok(text) => text,
+            Err(err) => return err_envelope(UNKNOWN_ERROR, err.to_string()),
+        };
+        if serialized.len() > EVENT_PAYLOAD_MAX_BYTES {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                format!("events.emit payload exceeds the {EVENT_PAYLOAD_MAX_BYTES}-byte limit"),
+            );
+        }
+        // plugin_id is bound from the worker session, never from
+        // params; the bus namespaces the bare name under it
+        // (upstream scoped emit, plugin-event-bus.ts).
+        let event = json!({
+            "eventId": uuid::Uuid::new_v4().to_string(),
+            "eventType": format!("plugin.{plugin_id}.{name}"),
+            "companyId": company_id,
+            "occurredAt": occurred_at_now(),
+            "actorType": "plugin",
+            "actorId": plugin_id,
+            "payload": payload,
+        });
+        self.deliver_event(&event);
+        ok_envelope(Value::Null)
+    }
+
+    fn deliver_event(&self, event: &Value) {
+        let event_type = event["eventType"].as_str().unwrap_or_default();
+        let line = json!({
+            "jsonrpc": "2.0",
+            "method": "onEvent",
+            "params": { "event": event },
+        })
+        .to_string();
+        let mut snapshot: Vec<tokio::sync::mpsc::Sender<String>> = Vec::new();
+        {
+            let subscriptions = self
+                .subscriptions
+                .lock()
+                .expect("subscription lock poisoned");
+            for subs in subscriptions.values() {
+                for sub in subs {
+                    if matches_pattern(event_type, &sub.pattern)
+                        && passes_filter(event, sub.filter.as_ref())
+                    {
+                        snapshot.push(sub.tx.clone());
+                    }
+                }
+            }
+        }
+        let mut saw_closed = false;
+        for tx in &snapshot {
+            match tx.try_send(line.clone()) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!(
+                        eventType = %event_type,
+                        "plugin event dropped: subscriber channel full"
+                    );
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    saw_closed = true;
+                }
+            }
+        }
+        if saw_closed {
+            // Prune dead incarnations so later emits stay cheap
+            // and a restarted plugin starts from a clean slate.
+            let mut subscriptions = self
+                .subscriptions
+                .lock()
+                .expect("subscription lock poisoned");
+            for subs in subscriptions.values_mut() {
+                subs.retain(|sub| !sub.tx.is_closed());
+            }
+            subscriptions.retain(|_, subs| !subs.is_empty());
+        }
+    }
 }
 
 fn required_scope_kind(params: &Value) -> Result<String, String> {
@@ -417,6 +691,101 @@ fn entity_record(row: &paperclip_db::PluginEntityRow) -> Value {
     })
 }
 
+/// Subscription pattern validity (Phase 6 contract section 6.1):
+/// non-empty, at most 128 chars, exact or a single trailing `.*`
+/// with no other `*`.
+fn valid_event_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.chars().count() > EVENT_PATTERN_MAX_CHARS {
+        return false;
+    }
+    match pattern.strip_suffix(".*") {
+        Some(prefix) => !prefix.contains('*'),
+        None => !pattern.contains('*'),
+    }
+}
+
+/// Parse the optional subscribe `filter`: object with known
+/// string fields `companyId`/`projectId`/`agentId`; unknown
+/// fields ignored (upstream semantics).
+fn event_filter_param(params: &Value) -> Result<Option<EventFilter>, String> {
+    match params.get("filter") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(_)) => {
+            let filter = params["filter"].clone();
+            Ok(Some(EventFilter {
+                company_id: filter_string_field(&filter, "companyId")?,
+                project_id: filter_string_field(&filter, "projectId")?,
+                agent_id: filter_string_field(&filter, "agentId")?,
+            }))
+        }
+        Some(_) => Err("events.subscribe filter must be an object".to_owned()),
+    }
+}
+
+fn filter_string_field(filter: &Value, name: &str) -> Result<Option<String>, String> {
+    match filter.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("events.subscribe filter {name} must be a string")),
+    }
+}
+
+/// Upstream `matchesPattern` (plugin-event-bus.ts): exact match,
+/// or a trailing `.*` whose prefix (dot kept) is a prefix of the
+/// event type.
+fn matches_pattern(event_type: &str, pattern: &str) -> bool {
+    if pattern == event_type {
+        return true;
+    }
+    if pattern.ends_with(".*") {
+        // Upstream keeps the dot: prefix is pattern without '*'.
+        let prefix = &pattern[..pattern.len() - 1];
+        return event_type.starts_with(prefix);
+    }
+    false
+}
+
+/// Upstream `passesFilter` for plugin-emitted events: specified
+/// fields are ANDed; `companyId` compares against the event,
+/// `projectId`/`agentId` against string payload fields.
+fn passes_filter(event: &Value, filter: Option<&EventFilter>) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    let payload = event.get("payload");
+    let payload_string = |name: &str| {
+        payload
+            .and_then(|value| value.get(name))
+            .and_then(Value::as_str)
+    };
+    if let Some(project_id) = &filter.project_id
+        && payload_string("projectId") != Some(project_id.as_str())
+    {
+        return false;
+    }
+    if let Some(company_id) = &filter.company_id
+        && event.get("companyId").and_then(Value::as_str) != Some(company_id.as_str())
+    {
+        return false;
+    }
+    if let Some(agent_id) = &filter.agent_id
+        && payload_string("agentId") != Some(agent_id.as_str())
+    {
+        return false;
+    }
+    true
+}
+
+fn occurred_at_now() -> String {
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    time::OffsetDateTime::now_utc()
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .expect("OffsetDateTime formats canonically")
+}
+
 /// Capability a worker-to-host method requires; `None` for the
 /// ungated methods. Unknown methods are handled by the caller.
 fn required_capability(method: &str) -> Option<&'static str> {
@@ -424,6 +793,9 @@ fn required_capability(method: &str) -> Option<&'static str> {
         "config.get" | "log" | "entities.upsert" | "entities.list" => None,
         "state.get" => Some(STATE_READ_CAPABILITY),
         "state.set" | "state.delete" => Some(STATE_WRITE_CAPABILITY),
+        "events.emit" => Some(EVENTS_EMIT_CAPABILITY),
+        "events.subscribe" => Some(EVENTS_SUBSCRIBE_CAPABILITY),
+        "http.fetch" => Some(HTTP_OUTBOUND_CAPABILITY),
         _ => Some(""),
     }
 }
@@ -690,5 +1062,346 @@ mod tests {
             &manifest(&[STATE_READ_CAPABILITY, "anything.else"]),
             "secrets.get"
         ));
+        assert!(!host.allows(&manifest(&[]), "events.emit"));
+        assert!(!host.allows(&manifest(&[]), "events.subscribe"));
+        assert!(host.allows(&manifest(&[EVENTS_EMIT_CAPABILITY]), "events.emit"));
+        assert!(host.allows(
+            &manifest(&[EVENTS_SUBSCRIBE_CAPABILITY]),
+            "events.subscribe"
+        ));
+        assert!(!host.allows(&manifest(&[EVENTS_EMIT_CAPABILITY]), "http.fetch"));
+        assert!(host.allows(&manifest(&[HTTP_OUTBOUND_CAPABILITY]), "http.fetch"));
+    }
+
+    const TEST_COMPANY: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn event_manifest(id: &str, capabilities: &[&str]) -> PluginManifest {
+        PluginManifest {
+            id: id.to_owned(),
+            api_version: 1,
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            entrypoints: PluginEntrypoints {
+                worker: "worker.py".to_owned(),
+                ui: None,
+            },
+            api_routes: false,
+        }
+    }
+
+    fn events_host() -> PluginHost {
+        let host = PluginHost::new(json!({}));
+        host.register(event_manifest(
+            "acme.a",
+            &[EVENTS_EMIT_CAPABILITY, EVENTS_SUBSCRIBE_CAPABILITY],
+        ));
+        host.register(event_manifest(
+            "acme.b",
+            &[EVENTS_EMIT_CAPABILITY, EVENTS_SUBSCRIBE_CAPABILITY],
+        ));
+        host
+    }
+
+    #[tokio::test]
+    async fn events_denied_without_capabilities() {
+        let host = PluginHost::new(json!({}));
+        host.register(event_manifest("acme.test", &[]));
+        let emit = host
+            .handle_request(
+                "acme.test",
+                "events.emit",
+                json!({ "name": "x", "companyId": TEST_COMPANY }),
+            )
+            .await;
+        assert_eq!(error_code(&emit), CAPABILITY_DENIED);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<String>(4);
+        let subscribe = host
+            .handle_request_with_delivery(
+                "acme.test",
+                "events.subscribe",
+                json!({ "eventPattern": "plugin.acme.test.*" }),
+                Some(tx),
+            )
+            .await;
+        assert_eq!(error_code(&subscribe), CAPABILITY_DENIED);
+    }
+
+    #[tokio::test]
+    async fn events_subscribe_without_delivery_channel_is_unknown_error() {
+        let host = events_host();
+        let reply = host
+            .handle_request(
+                "acme.b",
+                "events.subscribe",
+                json!({ "eventPattern": "plugin.acme.a.*" }),
+            )
+            .await;
+        assert_eq!(error_code(&reply), UNKNOWN_ERROR);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("no delivery channel"),
+            "reply: {reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn events_emit_validation_errors() {
+        let host = events_host();
+        let cases = [
+            json!({ "name": "plugin.acme.b.x", "companyId": TEST_COMPANY }),
+            json!({ "name": "", "companyId": TEST_COMPANY }),
+            json!({ "name": "   ", "companyId": TEST_COMPANY }),
+            json!({ "name": "x" }),
+            json!({ "name": "x", "companyId": "not-a-uuid" }),
+            json!({ "name": "x".repeat(129), "companyId": TEST_COMPANY }),
+            json!({ "name": "x", "companyId": TEST_COMPANY, "payload": { "data": "y".repeat(70_000) } }),
+        ];
+        for params in cases {
+            let reply = host.handle_request("acme.a", "events.emit", params).await;
+            assert_eq!(error_code(&reply), UNKNOWN_ERROR, "reply: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn events_subscribe_validation_errors() {
+        let host = events_host();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<String>(4);
+        let bad_patterns = ["", "*", "a.*.b", "a*b", "plugin.*.x"];
+        for pattern in bad_patterns {
+            let reply = host
+                .handle_request_with_delivery(
+                    "acme.b",
+                    "events.subscribe",
+                    json!({ "eventPattern": pattern }),
+                    Some(tx.clone()),
+                )
+                .await;
+            assert_eq!(
+                error_code(&reply),
+                UNKNOWN_ERROR,
+                "pattern {pattern}: {reply}"
+            );
+        }
+        let long = "x".repeat(129);
+        let reply = host
+            .handle_request_with_delivery(
+                "acme.b",
+                "events.subscribe",
+                json!({ "eventPattern": long }),
+                Some(tx.clone()),
+            )
+            .await;
+        assert_eq!(error_code(&reply), UNKNOWN_ERROR);
+        let bad_filter = host
+            .handle_request_with_delivery(
+                "acme.b",
+                "events.subscribe",
+                json!({ "eventPattern": "plugin.acme.a.*", "filter": { "companyId": 42 } }),
+                Some(tx.clone()),
+            )
+            .await;
+        assert_eq!(error_code(&bad_filter), UNKNOWN_ERROR);
+        // Unknown filter fields are ignored (upstream semantics).
+        let ok = host
+            .handle_request_with_delivery(
+                "acme.b",
+                "events.subscribe",
+                json!({ "eventPattern": "plugin.acme.a.*", "filter": { "futureField": 1 } }),
+                Some(tx),
+            )
+            .await;
+        assert_eq!(ok["ok"], true, "reply: {ok}");
+    }
+
+    #[tokio::test]
+    async fn events_delivery_namespaces_filters_and_self_delivers() {
+        let host = events_host();
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel::<String>(64);
+        let (tx_wrong, mut rx_wrong) = tokio::sync::mpsc::channel::<String>(64);
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel::<String>(64);
+        let sub = host
+            .handle_request_with_delivery(
+                "acme.b",
+                "events.subscribe",
+                json!({
+                    "eventPattern": "plugin.acme.a.*",
+                    "filter": { "companyId": TEST_COMPANY }
+                }),
+                Some(tx_b),
+            )
+            .await;
+        assert_eq!(sub["ok"], true, "subscribe reply: {sub}");
+        assert_eq!(sub["result"], Value::Null);
+        let _ = host
+            .handle_request_with_delivery(
+                "acme.b",
+                "events.subscribe",
+                json!({
+                    "eventPattern": "plugin.acme.a.*",
+                    "filter": { "companyId": "22222222-2222-4222-8222-222222222222" }
+                }),
+                Some(tx_wrong),
+            )
+            .await;
+        let _ = host
+            .handle_request_with_delivery(
+                "acme.a",
+                "events.subscribe",
+                json!({ "eventPattern": "plugin.acme.a.hello" }),
+                Some(tx_a),
+            )
+            .await;
+        let emit = host
+            .handle_request(
+                "acme.a",
+                "events.emit",
+                json!({
+                    "name": "hello",
+                    "companyId": TEST_COMPANY,
+                    "payload": { "n": 1 }
+                }),
+            )
+            .await;
+        assert_eq!(emit["ok"], true, "emit reply: {emit}");
+        assert_eq!(emit["result"], Value::Null);
+        let line: Value =
+            serde_json::from_str(&rx_b.try_recv().expect("B delivery")).expect("line json");
+        assert_eq!(line["method"], "onEvent");
+        assert!(line.get("id").is_none(), "notification has no id: {line}");
+        let event = &line["params"]["event"];
+        assert_eq!(event["eventType"], "plugin.acme.a.hello");
+        assert_eq!(event["actorType"], "plugin");
+        assert_eq!(event["actorId"], "acme.a");
+        assert_eq!(event["companyId"], TEST_COMPANY);
+        assert_eq!(event["payload"], json!({ "n": 1 }));
+        assert!(
+            event["eventId"].as_str().is_some_and(|s| !s.is_empty()),
+            "event: {event}"
+        );
+        assert!(
+            event["occurredAt"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z')),
+            "event: {event}"
+        );
+        // Self-delivery (exact pattern) and company-filter exclusion.
+        assert!(rx_a.try_recv().is_ok(), "A self-delivery expected");
+        assert!(
+            rx_wrong.try_recv().is_err(),
+            "wrong-company filter must not deliver"
+        );
+    }
+
+    #[test]
+    fn matches_pattern_and_passes_filter_units() {
+        assert!(matches_pattern("issue.created", "issue.created"));
+        assert!(matches_pattern("plugin.acme.x", "plugin.acme.*"));
+        assert!(matches_pattern("plugin.acme.x", "plugin.acme.x"));
+        assert!(!matches_pattern("plugin.acme", "plugin.acme.*"));
+        assert!(!matches_pattern("plugin.acme2.x", "plugin.acme.*"));
+        assert!(!matches_pattern("plugin.acme.x", "plugin.other.*"));
+        assert!(!matches_pattern("anything", ".*"));
+        let event = json!({
+            "companyId": "c1",
+            "payload": { "projectId": "p1", "agentId": "a1" }
+        });
+        assert!(passes_filter(&event, None));
+        assert!(passes_filter(
+            &event,
+            Some(&EventFilter {
+                company_id: Some("c1".to_owned()),
+                project_id: Some("p1".to_owned()),
+                agent_id: Some("a1".to_owned()),
+            })
+        ));
+        assert!(!passes_filter(
+            &event,
+            Some(&EventFilter {
+                company_id: Some("c2".to_owned()),
+                ..Default::default()
+            })
+        ));
+        assert!(!passes_filter(
+            &event,
+            Some(&EventFilter {
+                project_id: Some("p2".to_owned()),
+                ..Default::default()
+            })
+        ));
+        assert!(!passes_filter(
+            &event,
+            Some(&EventFilter {
+                agent_id: Some("a2".to_owned()),
+                ..Default::default()
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn events_subscription_cap_and_clear() {
+        let host = events_host();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4);
+        for _ in 0..MAX_SUBSCRIPTIONS_PER_PLUGIN {
+            let reply = host
+                .handle_request_with_delivery(
+                    "acme.b",
+                    "events.subscribe",
+                    json!({ "eventPattern": "plugin.acme.a.*" }),
+                    Some(tx.clone()),
+                )
+                .await;
+            assert_eq!(reply["ok"], true, "reply: {reply}");
+        }
+        let overflow = host
+            .handle_request_with_delivery(
+                "acme.b",
+                "events.subscribe",
+                json!({ "eventPattern": "plugin.acme.a.*" }),
+                Some(tx.clone()),
+            )
+            .await;
+        assert_eq!(error_code(&overflow), UNKNOWN_ERROR);
+        host.clear_subscriptions("acme.b");
+        let emit = host
+            .handle_request(
+                "acme.a",
+                "events.emit",
+                json!({ "name": "after-clear", "companyId": TEST_COMPANY }),
+            )
+            .await;
+        assert_eq!(emit["ok"], true, "emit after clear: {emit}");
+        assert!(
+            rx.try_recv().is_err(),
+            "cleared subscriptions receive nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_methods_stay_method_not_implemented_with_caps() {
+        let host = PluginHost::new(json!({}));
+        host.register(event_manifest(
+            "acme.test",
+            &[
+                HTTP_OUTBOUND_CAPABILITY,
+                EVENTS_EMIT_CAPABILITY,
+                EVENTS_SUBSCRIBE_CAPABILITY,
+                "http.outbound",
+            ],
+        ));
+        for method in [
+            "http.fetch",
+            "db.query",
+            "secrets.resolve",
+            "events.listLifecycle",
+            "events.acknowledgeLifecycle",
+        ] {
+            let reply = host.handle_request("acme.test", method, json!({})).await;
+            assert_eq!(
+                error_code(&reply),
+                METHOD_NOT_IMPLEMENTED,
+                "{method}: {reply}"
+            );
+        }
     }
 }

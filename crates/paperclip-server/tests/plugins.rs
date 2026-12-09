@@ -823,3 +823,206 @@ async fn worker_entrypoint_escaping_package_root_is_never_executed() {
     assert_eq!(status, StatusCode::OK);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Fake emitter worker (Phase 6 section 6.4): emits `greeting`
+/// during `initialize`, and a fresh `again` event (awaiting the
+/// host reply) on every `handleApiRequest`, echoing all emit
+/// replies via the API body.
+fn event_emitter_script() -> &'static str {
+    r#"#!/usr/bin/env python3
+import json, os, sys
+COMPANY = "11111111-1111-4111-8111-111111111111"
+emit_replies = []
+pending_init = None
+pending_api = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def emit(rid, name, payload):
+    send({"jsonrpc": "2.0", "id": rid, "method": "events.emit",
+          "params": {"name": name, "companyId": COMPANY, "payload": payload}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if "method" in msg:
+        method = msg.get("method")
+        mid = msg.get("id")
+        if method == "initialize":
+            pending_init = mid
+            emit(9201, "greeting", {"hello": "world"})
+        elif method == "health":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+        elif method == "shutdown":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+            os._exit(0)
+        elif method == "handleApiRequest":
+            pending_api = mid
+            emit(9202, "again", {"n": 2})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32004, "message": "no such method"}})
+    else:
+        rid = msg.get("id")
+        if rid in (9201, 9202):
+            emit_replies.append({"result": msg.get("result"), "error": msg.get("error")})
+            if rid == 9201 and pending_init is not None:
+                pid = pending_init
+                pending_init = None
+                send({"jsonrpc": "2.0", "id": pid, "result": {"ok": True, "supportedMethods": ["initialize", "health", "shutdown", "handleApiRequest"]}})
+            elif rid == 9202 and pending_api is not None:
+                pid = pending_api
+                pending_api = None
+                send({"jsonrpc": "2.0", "id": pid, "result": {"status": 200, "headers": {}, "body": {"emitReplies": emit_replies}}})
+"#
+}
+
+/// Fake subscriber worker: subscribes to `plugin.acme.a.*`
+/// during `initialize`, records every `onEvent` notification,
+/// and echoes them via `handleApiRequest`.
+fn event_subscriber_script() -> &'static str {
+    r#"#!/usr/bin/env python3
+import json, os, sys
+events = []
+sub_reply = None
+pending_init = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if "method" in msg:
+        method = msg.get("method")
+        mid = msg.get("id")
+        if method == "initialize":
+            pending_init = mid
+            send({"jsonrpc": "2.0", "id": 9301, "method": "events.subscribe",
+                  "params": {"eventPattern": "plugin.acme.a.*"}})
+        elif method == "onEvent":
+            events.append(msg.get("params", {}).get("event"))
+        elif method == "health":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+        elif method == "shutdown":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+            os._exit(0)
+        elif method == "handleApiRequest":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"status": 200, "headers": {}, "body": {"events": events, "subReply": sub_reply}}})
+        else:
+            if mid is not None:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32004, "message": "no such method"}})
+    else:
+        rid = msg.get("id")
+        if rid == 9301:
+            sub_reply = {"result": msg.get("result"), "error": msg.get("error")}
+            if pending_init is not None:
+                pid = pending_init
+                pending_init = None
+                send({"jsonrpc": "2.0", "id": pid, "result": {"ok": True, "supportedMethods": ["initialize", "health", "shutdown", "handleApiRequest"]}})
+"#
+}
+
+fn write_event_plugin(parent: &Path, id: &str, capabilities: &[&str], script: &str) -> PathBuf {
+    let root = parent.join(id.replace('.', "-"));
+    std::fs::create_dir_all(&root).expect("plugin root");
+    let script_path = root.join("worker.py");
+    std::fs::write(&script_path, script).expect("worker script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod worker");
+    let manifest = json!({
+        "id": id,
+        "apiVersion": 1,
+        "capabilities": capabilities,
+        "entrypoints": { "worker": "worker.py" },
+        "apiRoutes": true,
+    });
+    std::fs::write(
+        root.join("package.json"),
+        json!({ "name": id, "paperclipPlugin": { "manifest": manifest } }).to_string(),
+    )
+    .expect("package.json");
+    root
+}
+
+async fn call_echo(manager: &PluginManager, id: &str) -> Value {
+    let response = manager
+        .call_api(
+            id,
+            PluginApiRequest {
+                method: "GET".to_owned(),
+                path: "echo".to_owned(),
+                query: Vec::new(),
+                body: Value::Null,
+                headers: Vec::new(),
+            },
+        )
+        .await
+        .expect("call api");
+    response.body
+}
+
+#[tokio::test]
+async fn events_bus_delivers_between_workers_and_clears_on_stop() {
+    let dir = temp_plugins_dir("events-bus");
+    write_event_plugin(&dir, "acme.a", &["events.emit"], event_emitter_script());
+    write_event_plugin(
+        &dir,
+        "acme.b",
+        &["events.subscribe"],
+        event_subscriber_script(),
+    );
+    let manager = PluginManager::new(Some(dir.clone()));
+    // Subscriber first so its subscription exists before A emits.
+    manager.start("acme.b").await.expect("start subscriber");
+    manager.start("acme.a").await.expect("start emitter");
+
+    let body = call_echo(&manager, "acme.b").await;
+    assert_eq!(body["subReply"]["error"], Value::Null, "body: {body}");
+    let events = body["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 1, "body: {body}");
+    assert_eq!(events[0]["eventType"], "plugin.acme.a.greeting");
+    assert_eq!(events[0]["actorType"], "plugin");
+    assert_eq!(events[0]["actorId"], "acme.a");
+    assert_eq!(
+        events[0]["companyId"],
+        "11111111-1111-4111-8111-111111111111"
+    );
+    assert_eq!(events[0]["payload"], json!({ "hello": "world" }));
+
+    // Stop B: subscriptions clear; a later emit delivers nowhere
+    // and does not error.
+    manager.stop("acme.b").await.expect("stop subscriber");
+    let body = call_echo(&manager, "acme.a").await;
+    let replies = body["emitReplies"].as_array().expect("emit replies");
+    assert_eq!(replies.len(), 2, "body: {body}");
+    assert_eq!(replies[1]["error"], Value::Null, "body: {body}");
+
+    // Restart B: exactly one fresh subscription, so the next
+    // emit delivers exactly once (no stale duplicates).
+    manager.start("acme.b").await.expect("restart subscriber");
+    let body = call_echo(&manager, "acme.a").await;
+    let replies = body["emitReplies"].as_array().expect("emit replies");
+    assert_eq!(replies.len(), 3, "body: {body}");
+    assert_eq!(replies[2]["error"], Value::Null, "body: {body}");
+    let body = call_echo(&manager, "acme.b").await;
+    let events = body["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 1, "body: {body}");
+    assert_eq!(events[0]["eventType"], "plugin.acme.a.again");
+
+    manager.stop("acme.a").await.expect("stop emitter");
+    manager.stop("acme.b").await.expect("stop subscriber again");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,13 +1,19 @@
-//! Grok CLI adapter (`grok_local`, contract section 7).
+//! Grok CLI adapter (`grok_local`, phase 6 contract section 4).
 //!
-//! Spawns the Grok CLI with `--output-format streaming-json` and
-//! parses its stream for session id, usage, cost, and terminal
+//! Targets the merged Grok Build 2.0.15 `[unified]` binary (the one
+//! binary behind `grok`, `agent`, and `cursor agent`): spawns it
+//! with `--output-format stream-json` and parses the `assistant` /
+//! `result` NDJSON lines for session id, usage, cost, and terminal
 //! errors through the shared [`super::cli_common`] runner. This is
-//! one of the argv-prompt vendors (contract section 2 rule 4): the
-//! prompt travels as the single argv element after `--single`
-//! (visible in the process table, exactly as upstream
-//! `execute.ts:588`), and stdin is piped closed empty. No shell is
-//! ever involved; every config-derived value is one argv entry.
+//! an argv-prompt vendor: the prompt travels as the single
+//! `--single=<prompt>` element (visible in the process table) and
+//! stdin is piped closed empty. `--single` / `--resume` take
+//! OPTIONAL values in the 2.0.15 help, so they always use the
+//! `--flag=value` form; `--single=` is passed even for an empty
+//! prompt (bare omission now risks the interactive TUI). No shell
+//! is ever involved; every config-derived value is one argv entry.
+//! The probe runs the read-only `<command> --version` (bounded)
+//! and rejects legacy non-unified binaries loudly.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,14 +31,25 @@ use super::acp_engine::parse_engine;
 use super::cli_common::{
     ChildRunSpec, LineParser, ParseOutcome, UsageFields, check_bypass_denylist, contains_token,
     get_bool, get_string_array, get_trimmed_string, meta_value, output_session_id, run_child,
-    token_count, truncate_error, usage_value, validate_model, validate_session_id,
+    token_count, truncate_error, usage_value, validate_id, validate_model, validate_session_id,
 };
 
 const TYPE_ID: &str = "grok_local";
 const DEFAULT_COMMAND: &str = "grok";
-/// Default model sentinel: `grok-build` (case-sensitive,
-/// upstream `grok-local/src/index.ts:4`) omits `--model`.
-const DEFAULT_MODEL: &str = "grok-build";
+/// `permissionMode` enum from the 2.0.15 `--help` (phase 6
+/// contract section 4.2): free tokens are a `Config` error.
+const PERMISSION_MODES: [&str; 6] = [
+    "default",
+    "acceptEdits",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+    "plan",
+];
+/// Bounded `--version` probe timeout (contract section 4.3).
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// `--version` output is parsed from at most the first 4 KiB.
+const VERSION_PROBE_MAX_BYTES: usize = 4096;
 
 /// Charset `[A-Za-z0-9][A-Za-z0-9._-]{0,n-1}` validator for the
 /// length-capped token-shaped values (`reasoningEffort`,
@@ -49,10 +66,12 @@ fn valid_token(value: &str, max_len: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-/// Parsed `grok_local` config (contract sections 5 and 7).
+/// Parsed `grok_local` config (phase 6 contract sections 4.2-4.4).
 /// `command` is `None` when absent (vendor default applies) and
 /// `Some("")` when present but empty (error at execute time, allowed
-/// at construction). `model` is the explicit non-`grok-build` model only.
+/// at construction). `model` is the configured model verbatim
+/// (the old `grok-build` omit-sentinel is retired: omitting
+/// `--model` now silently runs whatever `[models] default` says).
 #[derive(Debug, Clone, PartialEq)]
 struct GrokConfig {
     command: Option<String>,
@@ -68,13 +87,19 @@ struct GrokConfig {
     dangerously_skip_permissions: bool,
     disable_web_search: bool,
     session_id: Option<String>,
+    new_session_id: Option<String>,
+    fork_session: bool,
+    continue_session: bool,
 }
 
 impl GrokConfig {
     fn parse(config: &Value) -> Result<Self, AdapterError> {
         let obj = as_object(config, "grok")?;
-        // No ACP spawn-table entry exists for this type (Phase 5
-        // contract section 5.4): `engine: "acp"` (and any invalid
+        // ACP stays spike-gated OFF (phase 6 contract section 4.5):
+        // forensics shows `grok agent stdio` plus ACP-shaped
+        // `streaming-json` updates but does NOT prove the ACP
+        // `protocolVersion=1` handshake, and no spawn-table entry
+        // exists for this type. `engine: "acp"` (and any invalid
         // value) is a loud Config error, never silent CLI execution.
         let _ = parse_engine(&obj, TYPE_ID, false)?;
         let command = match obj.get("command") {
@@ -84,9 +109,11 @@ impl GrokConfig {
                 return Err(AdapterError::Config("command must be a string".into()));
             }
         };
+        // No sentinel: a configured model (including the literal
+        // `grok-build`, now a model id) passes verbatim; absent
+        // omits `--model` and the binary default applies.
         let model = match get_trimmed_string(&obj, "model")? {
             None => None,
-            Some(m) if m == DEFAULT_MODEL => None,
             Some(m) => {
                 validate_model(&m)?;
                 Some(m)
@@ -103,11 +130,12 @@ impl GrokConfig {
         };
         let permission_mode = match get_trimmed_string(&obj, "permissionMode")? {
             None => None,
-            Some(p) if valid_token(&p, 128) => Some(p),
+            Some(p) if PERMISSION_MODES.contains(&p.as_str()) => Some(p),
             Some(_) => {
-                return Err(AdapterError::Config(
-                    "permissionMode has invalid format".into(),
-                ));
+                return Err(AdapterError::Config(format!(
+                    "permissionMode must be one of {}",
+                    PERMISSION_MODES.join(", ")
+                )));
             }
         };
         // `maxTurns` wins; `maxTurnsPerRun` is the accepted alias
@@ -139,6 +167,35 @@ impl GrokConfig {
         if let Some(s) = &session_id {
             validate_session_id(s)?;
         }
+        // Session split (back-compatible): `sessionId` keeps meaning
+        // resume; `newSessionId` starts a new conversation
+        // (`-s/--session-id`, must not already exist);
+        // `continueSession` resumes the most recent session.
+        let new_session_id = get_trimmed_string(&obj, "newSessionId")?;
+        if let Some(s) = &new_session_id {
+            validate_id(s, "newSessionId")?;
+        }
+        let fork_session = get_bool(&obj, "forkSession", false)?;
+        let continue_session = get_bool(&obj, "continueSession", false)?;
+        if continue_session && (session_id.is_some() || new_session_id.is_some()) {
+            return Err(AdapterError::Config(
+                "continueSession conflicts with sessionId/newSessionId".into(),
+            ));
+        }
+        if fork_session && session_id.is_none() && new_session_id.is_none() {
+            return Err(AdapterError::Config(
+                "forkSession requires sessionId or newSessionId".into(),
+            ));
+        }
+        // A bypass permission mode must never ride outside the gate.
+        if permission_mode.as_deref() == Some("bypassPermissions") && !dangerously_skip_permissions
+        {
+            return Err(AdapterError::Config(
+                "permissionMode \"bypassPermissions\" requires \
+                 dangerouslySkipPermissions or alwaysApprove to be enabled"
+                    .into(),
+            ));
+        }
         Ok(Self {
             command,
             args: get_string_array(&obj, "args")?,
@@ -156,6 +213,9 @@ impl GrokConfig {
             // stays true.
             disable_web_search: get_bool(&obj, "disableWebSearch", true)?,
             session_id,
+            new_session_id,
+            fork_session,
+            continue_session,
         })
     }
 
@@ -166,10 +226,10 @@ impl GrokConfig {
             self.dangerously_skip_permissions,
             false,
         )?;
-        // Contract section 5.3 adds `--always-approve` to the shared
-        // denylist (adapters-core lane); until that lands, enforce
-        // the same rule here with the same error shape (list+index,
-        // never the token value) so the gate cannot be evaded.
+        // The shared `DENIED_BYPASS_FLAGS` already contains
+        // `--always-approve`, so the loop below is defense in depth
+        // (same error shape: list+index, never the token value)
+        // rather than the sole enforcement of this rule.
         if !self.dangerously_skip_permissions {
             for (list_name, list) in [("args", &self.args), ("extraArgs", &self.extra_args)] {
                 for (idx, token) in list.iter().enumerate() {
@@ -203,19 +263,30 @@ impl GrokConfig {
         grace_from_secs(self.grace_sec.or(Some(20.0)))
     }
 
-    /// Exact argv per contract section 7 (upstream `execute.ts:572`,
-    /// Rust-gated), left to right. Both operator lists are appended
-    /// (documented divergence from upstream's mutually-exclusive pick).
+    /// Exact argv per phase 6 contract section 4.2, left to right.
+    /// Both operator lists are appended (documented divergence from
+    /// upstream's mutually-exclusive pick). `--resume` and
+    /// `--single` take optional values in the 2.0.15 help, so they
+    /// use `--flag=value` form; `--single=` is always emitted.
     fn build_argv(&self, cwd: &Path, prompt: &str) -> Vec<String> {
         let mut argv: Vec<String> = vec![
             "--cwd".to_owned(),
             cwd.to_string_lossy().into_owned(),
             "--output-format".to_owned(),
-            "streaming-json".to_owned(),
+            "stream-json".to_owned(),
         ];
         if let Some(session_id) = &self.session_id {
-            argv.push("--resume".into());
-            argv.push(session_id.clone());
+            argv.push(format!("--resume={session_id}"));
+        }
+        if let Some(new_session_id) = &self.new_session_id {
+            argv.push("--session-id".into());
+            argv.push(new_session_id.clone());
+        }
+        if self.fork_session {
+            argv.push("--fork-session".into());
+        }
+        if self.continue_session {
+            argv.push("--continue".into());
         }
         if let Some(model) = &self.model {
             argv.push("--model".into());
@@ -244,10 +315,9 @@ impl GrokConfig {
         }
         argv.extend(self.args.iter().cloned());
         argv.extend(self.extra_args.iter().cloned());
-        if !prompt.is_empty() {
-            argv.push("--single".into());
-            argv.push(prompt.to_owned());
-        }
+        // Always `--single=<prompt>`, even empty: omitting the flag
+        // risks the interactive TUI on the unified binary.
+        argv.push(format!("--single={prompt}"));
         argv
     }
 
@@ -332,17 +402,64 @@ impl Adapter for GrokAdapter {
     async fn probe(&self, ctx: &ExecCtx) -> Result<ProbeOk, AdapterError> {
         let (_, command, _) = self.resolved(ctx)?;
         let path_env = ctx.env.get("PATH").map(String::as_str);
-        match resolve_binary(&command, path_env) {
-            Some(path) => Ok(ProbeOk::with_details(
+        let Some(path) = resolve_binary(&command, path_env) else {
+            return Err(AdapterError::Probe(format!(
+                "command {command:?} not found on PATH"
+            )));
+        };
+        // Bounded read-only `--version` probe (contract section
+        // 4.3): PATH existence alone cannot tell legacy 1.0.x from
+        // the unified 2.0.15 binary this adapter's parser targets.
+        // Never spawns a prompt; env_clear + PATH + ctx.env only.
+        let mut cmd = tokio::process::Command::new(&path);
+        cmd.arg("--version")
+            .kill_on_drop(true)
+            .env_clear()
+            .stdin(std::process::Stdio::null());
+        let probe_path = ctx
+            .env
+            .get("PATH")
+            .cloned()
+            .or_else(|| std::env::var("PATH").ok());
+        if let Some(p) = probe_path {
+            cmd.env("PATH", p);
+        }
+        for (key, value) in &ctx.env {
+            cmd.env(key, value);
+        }
+        let output = tokio::time::timeout(VERSION_PROBE_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| {
+                AdapterError::Probe(format!(
+                    "command {command:?} --version probe timed out after 2s"
+                ))
+            })?
+            .map_err(|e| {
+                AdapterError::Probe(format!("command {command:?} --version probe failed: {e}"))
+            })?;
+        if !output.status.success() {
+            return Err(AdapterError::Probe(format!(
+                "command {command:?} --version probe failed with {}",
+                output.status
+            )));
+        }
+        let text = bounded_probe_text(&output.stdout, &output.stderr);
+        match parse_version_output(&text) {
+            VersionVerdict::Unified(version) => Ok(ProbeOk::with_details(
                 format!("command {command} found"),
                 json!({
                     "command": command,
                     "path": path.to_string_lossy(),
                     "adapterType": TYPE_ID,
+                    "version": version,
                 }),
             )),
-            None => Err(AdapterError::Probe(format!(
-                "command {command:?} not found on PATH"
+            VersionVerdict::Legacy(version) => Err(AdapterError::Probe(format!(
+                "command {command:?} ({version}) is a legacy grok binary; \
+                 grok_local requires the unified grok binary"
+            ))),
+            VersionVerdict::Unparseable => Err(AdapterError::Probe(format!(
+                "command {command:?} --version output was not recognized as a grok version"
             ))),
         }
     }
@@ -364,7 +481,14 @@ impl Adapter for GrokAdapter {
             timeout,
             grace,
         );
-        let parser = GrokParser::new(command, cwd, cfg.model.clone(), cfg.session_id.clone());
+        let parser = GrokParser::new(
+            command,
+            cwd,
+            cfg.model.clone(),
+            cfg.session_id
+                .clone()
+                .or_else(|| cfg.new_session_id.clone()),
+        );
         let run = run_child(ctx, spec, &vendor_env, events.clone(), parser).await?;
         if let Some(meta) = &run.parse.meta {
             let _ = events.send(AdapterEvent::Meta(meta.clone())).await;
@@ -377,7 +501,62 @@ impl Adapter for GrokAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// Streaming-json parser (contract section 7; upstream parse.ts)
+// `--version` verdict (contract section 4.3)
+// ---------------------------------------------------------------------------
+
+/// Classification of bounded `--version` output.
+enum VersionVerdict {
+    /// `grok 2.0.15 (...) [unified]` or JSON `channel:"unified"`.
+    Unified(String),
+    /// A recognizable `grok <version>` line without the unified
+    /// channel marker (legacy 1.0.x binary).
+    Legacy(String),
+    /// Nothing recognizable as a grok version.
+    Unparseable,
+}
+
+/// Merge probe stdout+stderr, bounded to the first
+/// `VERSION_PROBE_MAX_BYTES` bytes without splitting a UTF-8
+/// codepoint (`String::truncate` panics off a char boundary).
+fn bounded_probe_text(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(stderr));
+    if text.len() > VERSION_PROBE_MAX_BYTES {
+        let mut end = VERSION_PROBE_MAX_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+/// Classify `--version` text. The unified shapes observed in
+/// forensics are `grok 2.0.15 (f5c6f2a85b5a, public 1.0.106)
+/// [unified]` and `{"currentVersion":"2.0.15 ...","channel":
+/// "unified"}`; any other `grok <digits...>` line is legacy.
+fn parse_version_output(text: &str) -> VersionVerdict {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if text.contains("[unified]") || compact.contains("\"channel\":\"unified\"") {
+        let version = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        return VersionVerdict::Unified(version);
+    }
+    if let Some(line) = text.lines().map(str::trim).find(|l| {
+        l.strip_prefix("grok ")
+            .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    }) {
+        return VersionVerdict::Legacy(line.to_owned());
+    }
+    VersionVerdict::Unparseable
+}
+
+// ---------------------------------------------------------------------------
+// Stream-json parser (phase 6 contract section 4.1)
 // ---------------------------------------------------------------------------
 
 fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -414,6 +593,48 @@ fn first_error_text(obj: &Map<String, Value>, keys: &[&str]) -> String {
     String::new()
 }
 
+/// First token count among `keys` (snake_case and camelCase spellings).
+fn tok_first(obj: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| obj.get(*k).and_then(token_count))
+}
+
+/// First finite, non-negative cost among `keys`.
+fn cost_first(obj: &Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_f64))
+        .filter(|c| c.is_finite() && *c >= 0.0)
+}
+
+/// Whether an assistant `message` value carries any text: a string,
+/// an object with `text`, or content parts of type `text` /
+/// `output_text` (mirrors the cursor parser's detection).
+fn has_message_text(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(items)) => items.iter().any(|i| has_message_text(Some(i))),
+        Some(Value::Object(obj)) => {
+            if !str_field(obj, "text").trim().is_empty() {
+                return true;
+            }
+            match obj.get("content") {
+                Some(Value::Array(parts)) => parts.iter().any(|part| match part {
+                    Value::Object(p) => {
+                        matches!(str_field(p, "type").trim(), "output_text" | "text")
+                            && !str_field(p, "text").trim().is_empty()
+                    }
+                    Value::String(s) => !s.trim().is_empty(),
+                    _ => false,
+                }),
+                Some(nested) => has_message_text(Some(nested)),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+const SESSION_KEYS: [&str; 3] = ["session_id", "sessionId", "sessionID"];
+
 struct GrokParser {
     command: String,
     cwd: PathBuf,
@@ -422,13 +643,14 @@ struct GrokParser {
     session_id: Option<String>,
     request_id: Option<String>,
     stop_reason: Option<String>,
-    end_seen: bool,
+    saw_result: bool,
     final_text_seen: bool,
     error: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
     cached_input_tokens: u64,
-    cost_usd: Option<f64>,
+    cost_total: f64,
+    cost_seen: bool,
 }
 
 impl GrokParser {
@@ -446,13 +668,14 @@ impl GrokParser {
             session_id: None,
             request_id: None,
             stop_reason: None,
-            end_seen: false,
+            saw_result: false,
             final_text_seen: false,
             error: None,
             input_tokens: 0,
             output_tokens: 0,
             cached_input_tokens: 0,
-            cost_usd: None,
+            cost_total: 0.0,
+            cost_seen: false,
         }
     }
 
@@ -463,18 +686,28 @@ impl GrokParser {
         }
     }
 
-    /// The `end` event is the only accounting source (upstream
-    /// `parse.ts:66`): values replace prior ones, last `end` wins. A
-    /// missing/invalid field keeps the prior value (upstream
-    /// `asNumber` fallback), except cost, which only a finite number
-    /// replaces.
-    fn record_end(&mut self, event: &Map<String, Value>) {
-        self.end_seen = true;
-        if let Some(raw) = event.get("sessionId").and_then(Value::as_str)
-            && let Some(valid) = output_session_id(raw)
-        {
-            self.session_id = Some(valid);
+    /// First valid session id on any line wins permanently (cursor
+    /// parser pattern); later ids never replace it.
+    fn capture_session(&mut self, obj: &Map<String, Value>) {
+        if self.session_id.is_some() {
+            return;
         }
+        for key in SESSION_KEYS {
+            if let Some(raw) = obj.get(key).and_then(Value::as_str)
+                && let Some(valid) = output_session_id(raw)
+            {
+                self.session_id = Some(valid);
+                return;
+            }
+        }
+    }
+
+    /// Accumulate one usage object: tokens add, cost sums (cursor
+    /// `result` pattern, not the retired grok replace-on-`end`).
+    /// Falls back to event-level token/cost fields when the event
+    /// carries no `usage` object.
+    fn record_result(&mut self, event: &Map<String, Value>) {
+        self.saw_result = true;
         if let Some(raw) = event.get("requestId").and_then(Value::as_str)
             && let Some(valid) = output_session_id(raw)
         {
@@ -484,23 +717,42 @@ impl GrokParser {
         if valid_token(stop, 64) {
             self.stop_reason = Some(stop.to_owned());
         }
-        if let Some(usage) = event.get("usage").and_then(Value::as_object) {
-            if let Some(v) = usage.get("input_tokens").and_then(token_count) {
-                self.input_tokens = v;
-            }
-            if let Some(v) = usage.get("output_tokens").and_then(token_count) {
-                self.output_tokens = v;
-            }
-            if let Some(v) = usage.get("cache_read_input_tokens").and_then(token_count) {
-                self.cached_input_tokens = v;
-            }
+        let usage = event.get("usage").and_then(Value::as_object);
+        let input = usage
+            .and_then(|u| tok_first(u, &["input_tokens", "inputTokens"]))
+            .or_else(|| tok_first(event, &["input_tokens", "inputTokens"]));
+        let output = usage
+            .and_then(|u| tok_first(u, &["output_tokens", "outputTokens"]))
+            .or_else(|| tok_first(event, &["output_tokens", "outputTokens"]));
+        let cached = usage
+            .and_then(|u| {
+                tok_first(
+                    u,
+                    &[
+                        "cached_input_tokens",
+                        "cachedInputTokens",
+                        "cache_read_input_tokens",
+                    ],
+                )
+            })
+            .or_else(|| tok_first(event, &["cached_input_tokens", "cache_read_input_tokens"]));
+        self.input_tokens = self.input_tokens.saturating_add(input.unwrap_or(0));
+        self.output_tokens = self.output_tokens.saturating_add(output.unwrap_or(0));
+        self.cached_input_tokens = self.cached_input_tokens.saturating_add(cached.unwrap_or(0));
+        if let Some(cost) = cost_first(event, &["total_cost_usd", "cost_usd", "cost"]) {
+            self.cost_total += cost;
+            self.cost_seen = true;
         }
-        if let Some(cost) = event
-            .get("total_cost_usd")
-            .and_then(Value::as_f64)
-            .filter(|c| c.is_finite())
-        {
-            self.cost_usd = Some(cost);
+        if !str_field(event, "result").trim().is_empty() && !self.final_text_seen {
+            self.final_text_seen = true;
+        }
+        let is_error = event.get("is_error") == Some(&Value::Bool(true))
+            || str_field(event, "subtype")
+                .trim()
+                .eq_ignore_ascii_case("error");
+        if is_error {
+            let text = first_error_text(event, &["error", "message", "result"]);
+            self.set_error(text);
         }
     }
 }
@@ -517,16 +769,21 @@ impl LineParser for GrokParser {
         let Some(event) = value.as_object() else {
             return;
         };
+        self.capture_session(event);
         match str_field(event, "type").trim() {
-            // `thought` is log-only; `text` additionally marks final
-            // text seen. Accounting lives solely on `end`.
-            "thought" => {}
-            "text" => {
-                if !str_field(event, "data").trim().is_empty() {
+            // `thinking` (and `system`/`user`/`tool_call`/`retry`)
+            // are log-only: the substrate already emits them.
+            "thinking" => {}
+            "assistant" => {
+                if has_message_text(event.get("message"))
+                    || !str_field(event, "text").trim().is_empty()
+                    || !str_field(event, "content").trim().is_empty()
+                    || !str_field(event, "data").trim().is_empty()
+                {
                     self.final_text_seen = true;
                 }
             }
-            "end" => self.record_end(event),
+            "result" => self.record_result(event),
             "error" => {
                 let text = first_error_text(event, &["error", "message", "detail", "data"]);
                 self.set_error(text);
@@ -536,15 +793,17 @@ impl LineParser for GrokParser {
     }
 
     fn finish(self) -> ParseOutcome {
-        let usage = self.end_seen.then(|| {
+        // No `result` line means no Usage at all (the retired
+        // no-`end` rule, preserved on the new vocabulary).
+        let usage = self.saw_result.then(|| {
             usage_value(&UsageFields {
                 provider: "grok".into(),
                 model: self.configured_model.clone(),
                 input_tokens: Some(self.input_tokens),
                 output_tokens: Some(self.output_tokens),
                 cached_input_tokens: Some(self.cached_input_tokens),
-                cost_usd: self.cost_usd,
-                complete: self.end_seen && self.error.is_none(),
+                cost_usd: self.cost_seen.then_some(self.cost_total),
+                complete: self.saw_result && self.error.is_none(),
                 ..Default::default()
             })
         });
@@ -610,8 +869,9 @@ mod tests {
                 "--cwd",
                 "/tmp/work",
                 "--output-format",
-                "streaming-json",
+                "stream-json",
                 "--disable-web-search",
+                "--single=",
             ])
         );
         assert!(cfg.vendor_env().is_empty());
@@ -643,9 +903,8 @@ mod tests {
                 "--cwd",
                 "/tmp/work",
                 "--output-format",
-                "streaming-json",
-                "--resume",
-                "sess-1",
+                "stream-json",
+                "--resume=sess-1",
                 "--model",
                 "grok-4",
                 "--reasoning-effort",
@@ -658,14 +917,13 @@ mod tests {
                 "--disable-web-search",
                 "--foo",
                 "bar",
-                "--single",
-                "SECRET PROMPT TEXT",
+                "--single=SECRET PROMPT TEXT",
             ])
         );
     }
 
     #[test]
-    fn argv_both_operator_lists_appended_and_empty_prompt_omits_single() {
+    fn argv_both_operator_lists_appended_and_empty_prompt_keeps_single_eq() {
         let cfg = parse_ok(json!({
             "args": ["--from-args"],
             "extraArgs": ["--from-extra"],
@@ -674,23 +932,51 @@ mod tests {
         let argv = cfg.build_argv(&PathBuf::from("/tmp/work"), "");
         assert!(argv.contains(&"--from-args".to_string()));
         assert!(argv.contains(&"--from-extra".to_string()));
+        // Optional-value flag: `--single=` always present, never a
+        // bare value-less `--single`, never omitted.
+        assert_eq!(argv.last().map(String::as_str), Some("--single="));
         assert!(!argv.iter().any(|a| a == "--single"));
         assert!(!argv.contains(&"--disable-web-search".to_string()));
     }
 
     #[test]
-    fn argv_grok_build_sentinel_omits_model_gate_off_omits_approve() {
+    fn argv_model_sentinel_retired_grok_build_passes_verbatim() {
         let cfg = parse_ok(json!({ "model": "grok-build" }));
-        assert_eq!(cfg.model, None);
+        assert_eq!(cfg.model.as_deref(), Some("grok-build"));
         let argv = cfg.build_argv(&PathBuf::from("/tmp/work"), "hi");
-        assert!(!argv.iter().any(|a| a == "--model"));
-        assert!(!argv.iter().any(|a| a == "--always-approve"));
-        // Omitted prompt pair when prompt is empty.
         assert!(
-            !cfg.build_argv(&PathBuf::from("/tmp/work"), "")
-                .iter()
-                .any(|a| a == "--single")
+            argv.windows(2).any(|w| w == ["--model", "grok-build"]),
+            "argv: {argv:?}"
         );
+        assert!(!argv.iter().any(|a| a == "--always-approve"));
+        // Absent model still omits the flag (binary default).
+        let bare = parse_ok(json!({}));
+        assert!(
+            !bare
+                .build_argv(&PathBuf::from("/tmp/work"), "hi")
+                .iter()
+                .any(|a| a == "--model")
+        );
+    }
+
+    #[test]
+    fn argv_session_split_new_fork_continue() {
+        let cfg = parse_ok(json!({
+            "newSessionId": "11111111-2222-3333-4444-555555555555",
+            "forkSession": true,
+        }));
+        let argv = cfg.build_argv(&PathBuf::from("/tmp/work"), "hi");
+        assert!(
+            argv.windows(2)
+                .any(|w| { w == ["--session-id", "11111111-2222-3333-4444-555555555555"] }),
+            "argv: {argv:?}"
+        );
+        assert!(argv.contains(&"--fork-session".to_string()));
+        assert!(!argv.iter().any(|a| a.starts_with("--resume")));
+
+        let cont = parse_ok(json!({ "continueSession": true }));
+        let argv = cont.build_argv(&PathBuf::from("/tmp/work"), "hi");
+        assert!(argv.contains(&"--continue".to_string()));
     }
 
     #[test]
@@ -721,10 +1007,107 @@ mod tests {
         assert!(GrokConfig::parse(&json!({ "alwaysApprove": 1 })).is_err());
         assert!(GrokConfig::parse(&json!({ "extraArgs": [1] })).is_err());
         assert!(GrokConfig::parse(&json!({ "command": 7 })).is_err());
-        // Sentinel is case-sensitive: "Grok-Build" is a real model.
+        // Sentinel retired: "Grok-Build" is just a configured model.
         assert_eq!(
             parse_ok(json!({ "model": "Grok-Build" })).model.as_deref(),
             Some("Grok-Build")
+        );
+        // permissionMode is enum-validated (help values only).
+        assert!(GrokConfig::parse(&json!({ "permissionMode": "turbo" })).is_err());
+        for mode in PERMISSION_MODES {
+            let cfg = json!({ "permissionMode": mode, "dangerouslySkipPermissions": true });
+            assert!(GrokConfig::parse(&cfg).is_ok(), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn config_session_split_conflicts_and_bypass_gate() {
+        // continueSession conflicts with both session keys.
+        assert!(
+            GrokConfig::parse(&json!({
+                "continueSession": true, "sessionId": "sess-1"
+            }))
+            .is_err()
+        );
+        assert!(
+            GrokConfig::parse(&json!({
+                "continueSession": true, "newSessionId": "sess-2"
+            }))
+            .is_err()
+        );
+        // forkSession requires a session key.
+        assert!(GrokConfig::parse(&json!({ "forkSession": true })).is_err());
+        assert!(
+            GrokConfig::parse(&json!({
+                "forkSession": true, "sessionId": "sess-1"
+            }))
+            .is_ok()
+        );
+        assert!(GrokConfig::parse(&json!({ "newSessionId": "bad id" })).is_err());
+        assert!(GrokConfig::parse(&json!({ "forkSession": 1 })).is_err());
+        // bypassPermissions outside the gate is a Config error;
+        // either gate key open admits it.
+        assert!(
+            GrokConfig::parse(&json!({
+                "permissionMode": "bypassPermissions"
+            }))
+            .is_err()
+        );
+        assert!(
+            GrokConfig::parse(&json!({
+                "permissionMode": "bypassPermissions",
+                "dangerouslySkipPermissions": true,
+            }))
+            .is_ok()
+        );
+        assert!(
+            GrokConfig::parse(&json!({
+                "permissionMode": "bypassPermissions",
+                "alwaysApprove": true,
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn version_verdict_unified_legacy_unparseable() {
+        assert!(matches!(
+            parse_version_output("grok 2.0.15 (f5c6f2a85b5a, public 1.0.106) [unified]\n"),
+            VersionVerdict::Unified(_)
+        ));
+        assert!(matches!(
+            parse_version_output(
+                "{\"currentVersion\":\"2.0.15 (f5c6f2a85b5a, public 1.0.106)\",\"channel\":\"unified\"}"
+            ),
+            VersionVerdict::Unified(_)
+        ));
+        assert!(matches!(
+            parse_version_output("grok 1.0.100 (abc123)\n"),
+            VersionVerdict::Legacy(_)
+        ));
+        assert!(matches!(
+            parse_version_output("hello\n"),
+            VersionVerdict::Unparseable
+        ));
+        assert!(matches!(
+            parse_version_output(""),
+            VersionVerdict::Unparseable
+        ));
+    }
+
+    #[test]
+    fn bounded_probe_text_never_splits_codepoint_at_cap() {
+        // One ASCII byte shifts the 2-byte `é` run so byte 4096
+        // falls inside a codepoint: a plain truncate(4096) panics.
+        let stdout = format!("x{}", "é".repeat(3000));
+        let text = bounded_probe_text(stdout.as_bytes(), b"");
+        assert!(text.len() <= VERSION_PROBE_MAX_BYTES, "len: {}", text.len());
+        assert!(text.is_char_boundary(text.len()));
+        assert!(text.starts_with("xé"));
+        // Short output passes through unchanged (stdout+stderr).
+        assert_eq!(
+            bounded_probe_text(b"grok 2.0.15", b" [unified]"),
+            "grok 2.0.15 [unified]"
         );
     }
 
@@ -798,17 +1181,18 @@ mod tests {
         assert!(ok.check_denylist().is_ok());
     }
 
-    // --- parsing recorded upstream-shaped output ---
+    // --- parsing stream-json-shaped output (phase 6 section 4.1) ---
 
     #[test]
-    fn parse_recorded_end_usage_cost_session_and_meta_extras() {
+    fn parse_recorded_result_usage_cost_session_and_meta_extras() {
         let mut p = parser();
         feed_all(
             &mut p,
             &[
-                r#"{"type":"thought","data":"planning"}"#,
-                r#"{"type":"text","data":"hello"}"#,
-                r#"{"type":"end","sessionId":"sess-7","requestId":"req-3","stopReason":"end_turn","usage":{"input_tokens":120,"output_tokens":25,"cache_read_input_tokens":40},"total_cost_usd":0.09}"#,
+                r#"{"type":"system","subtype":"init","sessionId":"sess-7"}"#,
+                r#"{"type":"thinking","thinking":"planning"}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}"#,
+                r#"{"type":"result","subtype":"success","sessionId":"sess-7","requestId":"req-3","stopReason":"end_turn","usage":{"input_tokens":120,"output_tokens":25,"cache_read_input_tokens":40},"total_cost_usd":0.09}"#,
             ],
         );
         let out = p.finish();
@@ -830,35 +1214,50 @@ mod tests {
     }
 
     #[test]
-    fn parse_last_end_replaces_accounting_not_accumulates() {
+    fn parse_results_accumulate_not_replace_first_session_wins() {
         let mut p = parser();
         feed_all(
             &mut p,
             &[
-                r#"{"type":"end","sessionId":"sess-1","usage":{"input_tokens":10,"output_tokens":3,"cache_read_input_tokens":2},"total_cost_usd":0.5}"#,
-                r#"{"type":"end","sessionId":"sess-2","usage":{"input_tokens":99,"output_tokens":7,"cache_read_input_tokens":1},"total_cost_usd":0.25}"#,
+                r#"{"type":"result","sessionId":"sess-1","usage":{"input_tokens":10,"output_tokens":3,"cache_read_input_tokens":2},"total_cost_usd":0.5}"#,
+                r#"{"type":"result","sessionId":"sess-2","usage":{"inputTokens":99,"outputTokens":7,"cachedInputTokens":1},"total_cost_usd":0.25}"#,
             ],
         );
         let out = p.finish();
-        assert_eq!(out.meta.unwrap()["sessionId"], json!("sess-2"));
+        assert_eq!(out.meta.unwrap()["sessionId"], json!("sess-1"));
         let usage = out.usage.unwrap();
-        assert_eq!(usage["inputTokens"], json!(99));
-        assert_eq!(usage["outputTokens"], json!(7));
-        assert_eq!(usage["cachedInputTokens"], json!(1));
-        assert_eq!(usage["costUsd"], json!(0.25));
+        assert_eq!(usage["inputTokens"], json!(109));
+        assert_eq!(usage["outputTokens"], json!(10));
+        assert_eq!(usage["cachedInputTokens"], json!(3));
+        assert_eq!(usage["costUsd"], json!(0.75));
     }
 
     #[test]
-    fn parse_no_end_no_usage_and_error_makes_incomplete() {
+    fn parse_no_result_no_usage_and_error_makes_incomplete() {
         let mut p = parser();
-        feed_all(&mut p, &[r#"{"type":"text","data":"hi"}"#]);
+        feed_all(
+            &mut p,
+            &[r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#],
+        );
+        assert!(p.finish().usage.is_none());
+
+        // Legacy vocabulary is dead: a `text`/`end` stream yields
+        // no usage (the probe rejects such binaries anyway).
+        let mut p = parser();
+        feed_all(
+            &mut p,
+            &[
+                r#"{"type":"text","data":"hi"}"#,
+                r#"{"type":"end","sessionId":"sess-1","usage":{"input_tokens":5,"output_tokens":1}}"#,
+            ],
+        );
         assert!(p.finish().usage.is_none());
 
         let mut p = parser();
         feed_all(
             &mut p,
             &[
-                r#"{"type":"end","sessionId":"sess-1","usage":{"input_tokens":5,"output_tokens":1}}"#,
+                r#"{"type":"result","sessionId":"sess-1","usage":{"input_tokens":5,"output_tokens":1}}"#,
                 r#"{"type":"error","error":{"message":"boom after end"}}"#,
             ],
         );
@@ -884,7 +1283,7 @@ mod tests {
         feed_all(
             &mut p,
             &[
-                r#"{"type":"end","sessionId":"sess-1","requestId":"bad id!","stopReason":"not a reason!!"}"#,
+                r#"{"type":"result","sessionId":"sess-1","requestId":"bad id!","stopReason":"not a reason!!","usage":{"input_tokens":1,"output_tokens":1}}"#,
             ],
         );
         let meta = p.finish().meta.unwrap();

@@ -27,7 +27,16 @@
 //! exactly 21 tools: the 14 tranche-1 tools plus `paperclipInboxLite`,
 //! `paperclipCreateApproval`, `paperclipApprovalDecision`,
 //! `paperclipCheckoutIssue`, `paperclipReleaseIssue`,
-//! `paperclipAddComment`, and `paperclipUpdateIssue`.
+//! `paperclipAddComment`, and `paperclipUpdateIssue`. Tranche 3
+//! (Phase 6 contract section 5) adds exactly 7 more (28 total):
+//! `paperclipApiRequest` (guarded generic forwarding, section 5.2),
+//! the approval issue-link tools (`paperclipListIssueApprovals`,
+//! `paperclipLinkIssueApproval`, `paperclipUnlinkIssueApproval`,
+//! `paperclipGetApprovalIssues`), and the approval-comment tools
+//! (`paperclipListApprovalComments`, `paperclipAddApprovalComment`).
+//! Every tool forwards as the configured actor (the `Client`'s bearer
+//! key and run-id); caller-supplied actor headers are never forwarded
+//! — there is no header parameter on any tool.
 //! Parameter names, optionality, and REST paths mirror the upstream
 //! handlers (`packages/mcp-server/src/tools.ts`) and forwarding rules
 //! (`packages/mcp-server/src/client.ts`). Deviations from upstream, all
@@ -123,6 +132,57 @@ impl PaperclipMcpServer {
         match self.client.patch_json(&path, body).await {
             Ok(value) => Ok(success(value)),
             Err(err) => Ok(tool_error(&err, method, &path)),
+        }
+    }
+
+    async fn forward_put(
+        &self,
+        method: &str,
+        path: String,
+        body: Value,
+    ) -> Result<CallToolResult, McpError> {
+        match self.client.put_json(&path, body).await {
+            Ok(value) => Ok(success(value)),
+            Err(err) => Ok(tool_error(&err, method, &path)),
+        }
+    }
+
+    async fn forward_delete(&self, method: &str, path: String) -> Result<CallToolResult, McpError> {
+        match self.client.delete_json(&path).await {
+            Ok(value) => Ok(success(value)),
+            Err(err) => Ok(tool_error(&err, method, &path)),
+        }
+    }
+
+    /// Generic forwarding for `paperclipApiRequest` (Phase 6 contract
+    /// section 5.2): `method_label` is the validated verb echoed in
+    /// errors; the request itself always goes through the configured
+    /// `Client`, so only the configured credential is ever sent.
+    async fn forward_request(
+        &self,
+        method_label: &str,
+        path: String,
+        body: Option<Value>,
+    ) -> Result<CallToolResult, McpError> {
+        // Named mirrors serve their exact shapes; the generic client
+        // verb covers the remaining optional-body combinations.
+        match (method_label, body) {
+            ("PUT", Some(body)) => return self.forward_put(method_label, path, body).await,
+            ("DELETE", None) => return self.forward_delete(method_label, path).await,
+            (label, body) => {
+                let verb = match label {
+                    "GET" => reqwest::Method::GET,
+                    "POST" => reqwest::Method::POST,
+                    "PUT" => reqwest::Method::PUT,
+                    "PATCH" => reqwest::Method::PATCH,
+                    "DELETE" => reqwest::Method::DELETE,
+                    _ => unreachable!("verb validated before forwarding"),
+                };
+                match self.client.request_json(verb, &path, body).await {
+                    Ok(value) => Ok(success(value)),
+                    Err(err) => Ok(tool_error(&err, label, &path)),
+                }
+            }
         }
     }
 
@@ -668,6 +728,132 @@ impl PaperclipMcpServer {
         self.forward_patch("PATCH", path, Value::Object(object))
             .await
     }
+
+    // -- Tranche 3 (Phase 6 contract section 5): approval links,
+    // approval comments, and the guarded generic request. All forward
+    // as the configured actor; ids ride in the path/body only.
+
+    #[tool(
+        name = "paperclipListIssueApprovals",
+        description = "List approvals linked to an issue"
+    )]
+    async fn paperclip_list_issue_approvals(
+        &self,
+        params: Parameters<IssueIdParam>,
+    ) -> Result<CallToolResult, McpError> {
+        self.forward_get(
+            "GET",
+            format!("/api/issues/{}/approvals", esc(&params.0.issue_id)),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "paperclipLinkIssueApproval",
+        description = "Link an approval to an issue"
+    )]
+    async fn paperclip_link_issue_approval(
+        &self,
+        params: Parameters<LinkIssueApprovalParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let path = format!("/api/issues/{}/approvals", esc(&p.issue_id));
+        self.forward_post("POST", path, json!({ "approvalId": p.approval_id }))
+            .await
+    }
+
+    #[tool(
+        name = "paperclipUnlinkIssueApproval",
+        description = "Unlink an approval from an issue"
+    )]
+    async fn paperclip_unlink_issue_approval(
+        &self,
+        params: Parameters<LinkIssueApprovalParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        self.forward_delete(
+            "DELETE",
+            format!(
+                "/api/issues/{}/approvals/{}",
+                esc(&p.issue_id),
+                esc(&p.approval_id)
+            ),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "paperclipGetApprovalIssues",
+        description = "List issues linked to an approval"
+    )]
+    async fn paperclip_get_approval_issues(
+        &self,
+        params: Parameters<ApprovalIdParam>,
+    ) -> Result<CallToolResult, McpError> {
+        self.forward_get(
+            "GET",
+            format!("/api/approvals/{}/issues", esc(&params.0.approval_id)),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "paperclipListApprovalComments",
+        description = "List comments for an approval"
+    )]
+    async fn paperclip_list_approval_comments(
+        &self,
+        params: Parameters<ApprovalIdParam>,
+    ) -> Result<CallToolResult, McpError> {
+        self.forward_get(
+            "GET",
+            format!("/api/approvals/{}/comments", esc(&params.0.approval_id)),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "paperclipAddApprovalComment",
+        description = "Add a comment to an approval"
+    )]
+    async fn paperclip_add_approval_comment(
+        &self,
+        params: Parameters<AddApprovalCommentParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let path = format!("/api/approvals/{}/comments", esc(&p.approval_id));
+        self.forward_post("POST", path, json!({ "body": p.body }))
+            .await
+    }
+
+    /// Generic forwarding with the contract section 5.2 guard: verb
+    /// allowlist, traversal/absolute/backslash path rejection, `/api`
+    /// normalization, and JSON body parsing — every failure is a tool
+    /// error before any request. The server still derives the actor
+    /// from the configured credential; the guard is defense-in-depth.
+    #[tool(
+        name = "paperclipApiRequest",
+        description = "Make a JSON request to an existing Paperclip /api endpoint for unsupported operations"
+    )]
+    async fn paperclip_api_request(
+        &self,
+        params: Parameters<ApiRequestParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let method = match api_request_method(&p.method) {
+            Ok(method) => method,
+            Err(message) => return Ok(message_error(message)),
+        };
+        let path = match normalize_api_path(&p.path) {
+            Ok(path) => path,
+            Err(message) => return Ok(message_error(message)),
+        };
+        let body = match parse_optional_body(p.json_body.as_deref()) {
+            Ok(body) => body,
+            Err(message) => return Ok(message_error(message)),
+        };
+        self.forward_request(method, path, body).await
+    }
 }
 
 /// Upstream `parseOptionalJson` (`tools.ts`): absent or blank input is
@@ -678,6 +864,134 @@ fn parse_optional_json(raw: Option<&str>) -> Result<Value, String> {
         Some(text) if text.trim().is_empty() => Ok(json!({})),
         Some(text) => serde_json::from_str(text)
             .map_err(|err| format!("payloadJson is not valid JSON: {err}")),
+    }
+}
+
+/// `parseOptionalJson` variant for `paperclipApiRequest` bodies:
+/// absent or blank input means no body (`None`); anything else must
+/// parse as JSON before a request is sent.
+fn parse_optional_body(raw: Option<&str>) -> Result<Option<Value>, String> {
+    match raw {
+        None => Ok(None),
+        Some(text) if text.trim().is_empty() => Ok(None),
+        Some(text) => serde_json::from_str(text)
+            .map(Some)
+            .map_err(|err| format!("jsonBody is not valid JSON: {err}")),
+    }
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// True when `bytes[at..at+3]` is the percent-encoding of `byte`
+/// (hex case-insensitive, e.g. `%2e`/`%2E` for `.`).
+fn pct_byte(bytes: &[u8], at: usize, byte: u8) -> bool {
+    bytes.len() > at + 2
+        && bytes[at] == b'%'
+        && hex_value(bytes[at + 1]) == Some(byte >> 4)
+        && hex_value(bytes[at + 2]) == Some(byte & 0xF)
+}
+
+/// True when `path` contains a `..` traversal, raw or percent-encoded
+/// (`%2e%2e`, `.%2e`, `%2e.` via one decode pass over `%2e`/`%2f`/`%5c`;
+/// double-encoded input such as `%252e` decodes only once to the
+/// harmless literal `%2e` segment, matching one server decode pass).
+fn contains_traversal(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut decoded = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if pct_byte(bytes, i, b'.') {
+            decoded.push('.');
+            i += 3;
+        } else if pct_byte(bytes, i, b'/') {
+            decoded.push('/');
+            i += 3;
+        } else if pct_byte(bytes, i, b'\\') {
+            decoded.push('\\');
+            i += 3;
+        } else {
+            // Push one full UTF-8 char verbatim.
+            let ch_len = utf8_len(bytes[i]);
+            if i + ch_len <= bytes.len()
+                && let Ok(s) = std::str::from_utf8(&bytes[i..i + ch_len])
+            {
+                decoded.push_str(s);
+            }
+            i += ch_len.max(1);
+        }
+    }
+    decoded.contains("..")
+}
+
+fn utf8_len(lead: u8) -> usize {
+    if lead < 0x80 {
+        1
+    } else if lead >= 0xF0 {
+        4
+    } else if lead >= 0xE0 {
+        3
+    } else if lead >= 0xC0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// `paperclipApiRequest` path guard (Phase 6 contract section 5.2,
+/// upstream guard ported and hardened): the path must start with
+/// `/`, must not traverse (`..` raw or percent-encoded), must not be
+/// absolute or scheme-relative, and must not contain backslashes.
+/// Returns the `/api`-prefixed Rust form: an existing `/api` or
+/// `/api/...` path is used verbatim (never double-prefixed); any
+/// other leading-`/` path gets `/api` prepended.
+fn normalize_api_path(raw: &str) -> Result<String, String> {
+    let reject = |why: &str| {
+        format!("path must start with / and be relative to /api, and must not contain '..' ({why})")
+    };
+    if raw.is_empty() {
+        return Err(reject("path is empty"));
+    }
+    if raw.contains('\\') {
+        return Err(reject("backslash paths are not allowed"));
+    }
+    if !raw.starts_with('/') {
+        return Err(reject("path must start with /"));
+    }
+    if raw.starts_with("//") {
+        return Err(reject("scheme-relative paths are not allowed"));
+    }
+    if raw.contains("://") {
+        return Err(reject("absolute URLs are not allowed"));
+    }
+    if contains_traversal(raw) {
+        return Err(reject("path traversal is not allowed"));
+    }
+    if raw == "/api" || raw.starts_with("/api/") {
+        Ok(raw.to_owned())
+    } else {
+        Ok(format!("/api{raw}"))
+    }
+}
+
+/// Validate the `paperclipApiRequest` verb (upstream zod enum,
+/// exact uppercase). Any other value is a tool error, no request.
+fn api_request_method(raw: &str) -> Result<&'static str, String> {
+    match raw {
+        "GET" => Ok("GET"),
+        "POST" => Ok("POST"),
+        "PUT" => Ok("PUT"),
+        "PATCH" => Ok("PATCH"),
+        "DELETE" => Ok("DELETE"),
+        other => Err(format!(
+            "method must be one of GET, POST, PUT, PATCH, DELETE; got {other:?}"
+        )),
     }
 }
 
@@ -739,6 +1053,33 @@ struct CheckoutIssueParam {
     expected_statuses: Option<Vec<String>>,
 }
 
+/// Mirrors upstream `linkIssueApprovalSchema` plus `issueId`
+/// (`tools.ts`): both ids are required strings.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct LinkIssueApprovalParam {
+    issue_id: String,
+    approval_id: String,
+}
+
+/// Mirrors upstream approval-comment tool schema (`tools.ts`):
+/// `approvalId` plus a required `body` string.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct AddApprovalCommentParam {
+    approval_id: String,
+    body: String,
+}
+
+/// Mirrors upstream `apiRequestSchema` (`tools.ts`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ApiRequestParam {
+    method: String,
+    path: String,
+    json_body: Option<String>,
+}
+
 /// Run the stdio MCP server until stdin closes. All diagnostics go to
 /// stderr; stdout is protocol-only.
 pub async fn run_mcp(server: PaperclipMcpServer) -> anyhow::Result<i32> {
@@ -751,4 +1092,73 @@ pub async fn run_mcp(server: PaperclipMcpServer) -> anyhow::Result<i32> {
         .await
         .map_err(|e| anyhow::anyhow!("MCP stdio server task failed: {e}"))?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_path_normalization_prefixes_once() {
+        assert_eq!(
+            normalize_api_path("/companies/c-1/agents").unwrap(),
+            "/api/companies/c-1/agents"
+        );
+        assert_eq!(
+            normalize_api_path("/api/companies/c-1/agents").unwrap(),
+            "/api/companies/c-1/agents",
+            "already-prefixed paths are verbatim, never double-prefixed"
+        );
+        assert_eq!(normalize_api_path("/api").unwrap(), "/api");
+        assert_eq!(
+            normalize_api_path("/apixyz").unwrap(),
+            "/api/apixyz",
+            "only the /api segment counts as already prefixed"
+        );
+        assert_eq!(
+            normalize_api_path("/issues/i-1?status=open").unwrap(),
+            "/api/issues/i-1?status=open"
+        );
+    }
+
+    #[test]
+    fn api_path_guard_rejects_traversal_and_escapes() {
+        for bad in [
+            "",
+            "companies/c-1/agents",
+            "https://evil.example/x",
+            "//evil.example/x",
+            "/../secret",
+            "/issues/../secret",
+            "/issues/%2e%2e/secret",
+            "/issues/%2E%2E/secret",
+            "/issues/.%2e/secret",
+            "/issues/%2e./secret",
+            "/issues\\..\\secret",
+            "/api/../secret",
+        ] {
+            assert!(normalize_api_path(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn api_method_allowlist_is_exact() {
+        for ok in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+            assert_eq!(api_request_method(ok).unwrap(), ok);
+        }
+        for bad in ["get", "FETCH", "", "OPTIONS", "HEAD"] {
+            assert!(api_request_method(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn optional_body_absent_blank_and_parsed() {
+        assert_eq!(parse_optional_body(None).unwrap(), None);
+        assert_eq!(parse_optional_body(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_optional_body(Some("{\"a\":1}")).unwrap(),
+            Some(json!({"a": 1}))
+        );
+        assert!(parse_optional_body(Some("{nope")).is_err());
+    }
 }

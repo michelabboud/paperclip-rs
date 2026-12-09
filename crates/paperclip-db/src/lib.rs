@@ -53,6 +53,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0007_plugin_entities",
         include_str!("../migrations/0007_plugin_entities.sql"),
     ),
+    (
+        "0008_approval_links_comments",
+        include_str!("../migrations/0008_approval_links_comments.sql"),
+    ),
+    (
+        "0009_environments",
+        include_str!("../migrations/0009_environments.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
