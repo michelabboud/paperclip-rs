@@ -1,6 +1,9 @@
-//! Fake-executable integration tests for the four Phase-2 vendor CLI
-//! adapters (contract `docs/plans/2026-12-09-phase2-vendor-adapter-contract.md`
-//! section 11). Every test spawns a python3 fake written into a fresh
+//! Fake-executable integration tests for the Phase-2 vendor CLI
+//! adapters and the four Phase-3 local adapters (`cursor`,
+//! `grok_local`, `kimi_local`, `pi_local`; contracts
+//! `docs/plans/2026-12-09-phase2-vendor-adapter-contract.md` section 11
+//! and `docs/plans/2026-12-09-phase3-contract.md` sections 6-9, 15).
+//! Every test spawns a python3 fake written into a fresh
 //! temp dir; no real vendor binary, database, or network is touched.
 //! The fake records argv/cwd/stdin/env to a capture JSON file (path via
 //! `ctx.env["FAKE_CAPTURE"]`), then emits canned upstream-shaped JSONL.
@@ -862,11 +865,15 @@ async fn opencode_gate_on_runtime_config_and_dir_suppression() {
     );
 }
 
-const VENDOR_TYPES: [&str; 4] = [
+const VENDOR_TYPES: [&str; 8] = [
     "claude_local",
     "codex_local",
     "gemini_local",
     "opencode_local",
+    "cursor",
+    "grok_local",
+    "kimi_local",
+    "pi_local",
 ];
 
 #[tokio::test]
@@ -947,6 +954,9 @@ async fn config_validation_denylist_and_empty_command_never_spawn() {
         ("opencode_local", json!({ "model": "noslash" })),
         ("gemini_local", json!({ "model": "with space" })),
         ("claude_local", json!({ "effort": "banana" })),
+        ("cursor", json!({ "mode": "edit" })),
+        ("kimi_local", json!({ "engine": "acp" })),
+        ("grok_local", json!({ "maxTurns": -1 })),
     ] {
         match registry.from_config(type_id, bad.clone()) {
             Ok(_) => panic!("{type_id} bad config {bad} unexpectedly accepted"),
@@ -959,7 +969,7 @@ async fn config_validation_denylist_and_empty_command_never_spawn() {
 
     // Bypass denylist with the gate off: Config error (at build or
     // execute), and the fake is never spawned.
-    let denylist_cases: [(&str, Value); 4] = [
+    let denylist_cases: [(&str, Value); 8] = [
         (
             "claude_local",
             json!({ "extraArgs": ["--dangerously-skip-permissions"] }),
@@ -970,6 +980,10 @@ async fn config_validation_denylist_and_empty_command_never_spawn() {
         ),
         ("gemini_local", json!({ "extraArgs": ["--yolo"] })),
         ("opencode_local", json!({ "extraArgs": ["--yolo"] })),
+        ("cursor", json!({ "extraArgs": ["--yolo"] })),
+        ("grok_local", json!({ "extraArgs": ["--always-approve"] })),
+        ("kimi_local", json!({ "extraArgs": ["--yolo"] })),
+        ("pi_local", json!({ "extraArgs": ["--yolo"] })),
     ];
     for (type_id, extra) in denylist_cases {
         let mut config = extra;
@@ -1203,5 +1217,492 @@ async fn split_secret_redacted_on_stdout_and_stderr() {
                 "log chunk leaked secret: {chunk:?}"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 local adapters (contract sections 6-9): fake-executable
+// happy/error runs via the registry, canned upstream-shaped JSONL.
+// ---------------------------------------------------------------------------
+
+const CURSOR_HAPPY_LINES: &[&str] = &[
+    r#"{"type":"system","subtype":"init","session_id":"sess-9"}"#,
+    r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}"#,
+    r#"{"type":"result","subtype":"success","is_error":false,"result":"hello","usage":{"input_tokens":100,"output_tokens":20,"cached_input_tokens":30},"total_cost_usd":0.42}"#,
+];
+
+#[tokio::test]
+async fn cursor_happy_path_argv_stdin_meta_usage_and_parser_error() {
+    let dir = TestDir::new("cursor-happy");
+    let (fake, capture) = write_fake(&dir, "fake-cursor", CURSOR_HAPPY_LINES, None, 0);
+    let config = json!({
+        "command": fake.to_string_lossy(),
+        "model": "gpt-5.6-sol",
+        "mode": "plan",
+        "sessionId": "sess-1",
+        "extraArgs": ["--force"],
+    });
+    let mut ctx = ctx_for(dir.path(), &capture, "cursor prompt");
+    ctx.env
+        .insert("TEST_MARKER".to_owned(), "marker-value".to_owned());
+    let (result, events) = run_via_registry("cursor", config, &ctx)
+        .await
+        .expect("cursor execute");
+    let cap = read_capture(&capture);
+    let cwd_s = dir.path().to_string_lossy().to_string();
+    assert_eq!(
+        argv_of(&cap),
+        [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--workspace",
+            cwd_s.as_str(),
+            "--resume",
+            "sess-1",
+            "--model",
+            "gpt-5.6-sol",
+            "--mode",
+            "plan",
+            "--force",
+        ],
+        "fully-loaded cursor argv (prompt never in argv)"
+    );
+    assert_eq!(cap["stdin"], json!("cursor prompt"), "prompt on stdin");
+    assert_eq!(cap["env"]["TEST_MARKER"], json!("marker-value"));
+    assert_eq!(result.exit_code, Some(0), "result: {result:?}");
+    assert_eq!(result.error, None);
+    let metas = metas(&events);
+    assert_eq!(metas.len(), 1, "exactly one Meta: {metas:?}");
+    assert_eq!(metas[0]["adapterType"], json!("cursor"));
+    assert_eq!(metas[0]["sessionId"], json!("sess-9"));
+    assert_eq!(metas[0]["mode"], json!("plan"));
+    let usage = usages(&events);
+    assert_eq!(usage.len(), 1, "exactly one Usage: {usage:?}");
+    assert_eq!(usage[0]["provider"], json!("cursor"));
+    assert_eq!(usage[0]["model"], json!("gpt-5.6-sol"));
+    assert_eq!(usage[0]["inputTokens"], json!(100));
+    assert_eq!(usage[0]["outputTokens"], json!(20));
+    assert_eq!(usage[0]["cachedInputTokens"], json!(30));
+    assert_eq!(usage[0]["costUsd"], json!(0.42));
+    assert_eq!(usage[0]["amountSubCents"], json!(420_000_000));
+    assert_eq!(usage[0]["complete"], json!(true));
+
+    // Parser error with exit 0: error text wins, exit code preserved.
+    let (fake2, capture2) = write_fake(
+        &dir,
+        "fake-cursor-err",
+        &[r#"{"type":"result","is_error":true,"result":"cursor boom"}"#],
+        None,
+        0,
+    );
+    let config2 = json!({ "command": fake2.to_string_lossy() });
+    let ctx2 = ctx_for(dir.path(), &capture2, "prompt");
+    let (result2, _events2) = run_via_registry("cursor", config2, &ctx2)
+        .await
+        .expect("cursor execute");
+    assert_eq!(result2.exit_code, Some(0), "result: {result2:?}");
+    assert_eq!(
+        result2.error.as_deref(),
+        Some("cursor boom"),
+        "result: {result2:?}"
+    );
+}
+
+const GROK_HAPPY_LINES: &[&str] = &[
+    r#"{"type":"thought","data":"planning"}"#,
+    r#"{"type":"text","data":"hello"}"#,
+    r#"{"type":"end","sessionId":"sess-7","requestId":"req-3","stopReason":"end_turn","usage":{"input_tokens":120,"output_tokens":25,"cache_read_input_tokens":40},"total_cost_usd":0.09}"#,
+];
+
+#[tokio::test]
+async fn grok_happy_path_prompt_argv_meta_usage_and_error() {
+    let dir = TestDir::new("grok-happy");
+    let (fake, capture) = write_fake(&dir, "fake-grok", GROK_HAPPY_LINES, None, 0);
+    let config = json!({
+        "command": fake.to_string_lossy(),
+        "model": "grok-4",
+        "reasoningEffort": "high",
+        "maxTurns": 5,
+        "permissionMode": "default",
+        "sessionId": "sess-1",
+        "extraArgs": ["--foo", "bar"],
+    });
+    let mut ctx = ctx_for(dir.path(), &capture, "grok prompt");
+    ctx.env
+        .insert("TEST_MARKER".to_owned(), "marker-value".to_owned());
+    let (result, events) = run_via_registry("grok_local", config, &ctx)
+        .await
+        .expect("grok execute");
+    let cap = read_capture(&capture);
+    let cwd_s = dir.path().to_string_lossy().to_string();
+    assert_eq!(
+        argv_of(&cap),
+        [
+            "--cwd",
+            cwd_s.as_str(),
+            "--output-format",
+            "streaming-json",
+            "--resume",
+            "sess-1",
+            "--model",
+            "grok-4",
+            "--reasoning-effort",
+            "high",
+            "--max-turns",
+            "5",
+            "--permission-mode",
+            "default",
+            "--disable-web-search",
+            "--foo",
+            "bar",
+            "--single",
+            "grok prompt",
+        ],
+        "fully-loaded grok argv (prompt only after --single)"
+    );
+    assert_eq!(cap["stdin"], json!(""), "grok stdin piped closed empty");
+    assert_eq!(cap["env"]["TEST_MARKER"], json!("marker-value"));
+    assert_eq!(result.exit_code, Some(0), "result: {result:?}");
+    assert_eq!(result.error, None);
+    let metas = metas(&events);
+    assert_eq!(metas.len(), 1, "exactly one Meta: {metas:?}");
+    assert_eq!(metas[0]["adapterType"], json!("grok_local"));
+    assert_eq!(metas[0]["sessionId"], json!("sess-7"));
+    assert_eq!(metas[0]["requestId"], json!("req-3"));
+    assert_eq!(metas[0]["stopReason"], json!("end_turn"));
+    let usage = usages(&events);
+    assert_eq!(usage.len(), 1, "exactly one Usage: {usage:?}");
+    assert_eq!(usage[0]["provider"], json!("grok"));
+    assert_eq!(usage[0]["inputTokens"], json!(120));
+    assert_eq!(usage[0]["outputTokens"], json!(25));
+    assert_eq!(usage[0]["cachedInputTokens"], json!(40));
+    assert_eq!(usage[0]["costUsd"], json!(0.09));
+    assert_eq!(usage[0]["amountSubCents"], json!(90_000_000));
+    assert_eq!(usage[0]["complete"], json!(true));
+
+    // Error event with exit 0: parser error wins, exit preserved.
+    let (fake2, capture2) = write_fake(
+        &dir,
+        "fake-grok-err",
+        &[r#"{"type":"error","error":{"message":"boom after end"}}"#],
+        None,
+        0,
+    );
+    let config2 = json!({ "command": fake2.to_string_lossy() });
+    let ctx2 = ctx_for(dir.path(), &capture2, "prompt");
+    let (result2, _events2) = run_via_registry("grok_local", config2, &ctx2)
+        .await
+        .expect("grok execute");
+    assert_eq!(result2.exit_code, Some(0), "result: {result2:?}");
+    assert_eq!(
+        result2.error.as_deref(),
+        Some("boom after end"),
+        "result: {result2:?}"
+    );
+}
+
+const KIMI_HAPPY_LINES: &[&str] = &[
+    r#"{"role":"meta","type":"session.resume_hint","session_id":"sess-9","command":"kimi -r sess-9"}"#,
+    r#"{"role":"assistant","content":"Let me check."}"#,
+    r#"{"role":"assistant","content":"done"}"#,
+];
+
+#[tokio::test]
+async fn kimi_happy_path_prompt_argv_env_meta_usage_and_error() {
+    let dir = TestDir::new("kimi-happy");
+    let (fake, capture) = write_fake(&dir, "fake-kimi", KIMI_HAPPY_LINES, None, 0);
+    let config = json!({
+        "command": fake.to_string_lossy(),
+        "engine": "cli",
+        "model": "kimi-k2",
+        "effort": "high",
+        "sessionId": "sess-1",
+        "args": ["--verbose"],
+        "extraArgs": ["--foo", "bar"],
+    });
+    let mut ctx = ctx_for(dir.path(), &capture, "kimi prompt");
+    // Caller value wins over the headless TERM default.
+    ctx.env.insert("TERM".to_owned(), "xterm".to_owned());
+    let (result, events) = run_via_registry("kimi_local", config, &ctx)
+        .await
+        .expect("kimi execute");
+    let cap = read_capture(&capture);
+    assert_eq!(
+        argv_of(&cap),
+        [
+            "--output-format",
+            "stream-json",
+            "-r",
+            "sess-1",
+            "-m",
+            "kimi-k2",
+            "--verbose",
+            "--foo",
+            "bar",
+            "-p",
+            "kimi prompt",
+        ],
+        "fully-loaded kimi argv (prompt only after -p, args before it)"
+    );
+    assert_eq!(cap["stdin"], json!(""), "kimi stdin piped closed empty");
+    let env = &cap["env"];
+    assert_eq!(env["CI"], json!("1"));
+    assert_eq!(env["NO_COLOR"], json!("1"));
+    assert_eq!(env["KIMI_CODE_NO_AUTO_UPDATE"], json!("1"));
+    assert_eq!(env["TERM"], json!("xterm"), "caller TERM wins");
+    assert_eq!(env["KIMI_MODEL_THINKING_EFFORT"], json!("high"));
+    assert_eq!(result.exit_code, Some(0), "result: {result:?}");
+    assert_eq!(result.error, None);
+    let metas = metas(&events);
+    assert_eq!(metas.len(), 1, "exactly one Meta: {metas:?}");
+    assert_eq!(metas[0]["adapterType"], json!("kimi_local"));
+    assert_eq!(metas[0]["sessionId"], json!("sess-9"));
+    assert_eq!(metas[0]["model"], json!("kimi-k2"));
+    let usage = usages(&events);
+    assert_eq!(usage.len(), 1, "exactly one Usage: {usage:?}");
+    assert_eq!(usage[0]["provider"], json!("moonshot"));
+    assert_eq!(usage[0]["model"], json!("kimi-k2"));
+    assert_eq!(usage[0]["costUsd"], Value::Null, "kimi is unpriced");
+    assert!(usage[0].get("amountSubCents").is_none());
+    assert!(usage[0].get("inputTokens").is_none());
+    assert_eq!(usage[0]["complete"], json!(true));
+
+    // Error role with exit 0: parser error wins, exit preserved.
+    let (fake2, capture2) = write_fake(
+        &dir,
+        "fake-kimi-err",
+        &[r#"{"role":"error","message":"kimi boom"}"#],
+        None,
+        0,
+    );
+    let config2 = json!({ "command": fake2.to_string_lossy() });
+    let ctx2 = ctx_for(dir.path(), &capture2, "prompt");
+    let (result2, _events2) = run_via_registry("kimi_local", config2, &ctx2)
+        .await
+        .expect("kimi execute");
+    assert_eq!(result2.exit_code, Some(0), "result: {result2:?}");
+    assert_eq!(
+        result2.error.as_deref(),
+        Some("kimi boom"),
+        "result: {result2:?}"
+    );
+}
+
+const PI_HAPPY_LINES: &[&str] = &[
+    r#"{"type":"agent_start"}"#,
+    r#"{"type":"turn_end","message":{"role":"assistant","content":"working","usage":{"input":100,"cacheRead":10,"cacheWrite":5,"output":20,"cost":{"total":0.01,"input":0.008,"output":0.002}}}}"#,
+    r#"{"type":"turn_end","message":{"role":"assistant","content":"done","usage":{"input":50,"cacheRead":0,"cacheWrite":0,"output":30,"cost":{"total":0.02}}}}"#,
+    r#"{"type":"agent_end","messages":[{"role":"assistant","content":"done"}]}"#,
+];
+
+#[tokio::test]
+async fn pi_happy_path_session_file_argv_meta_usage_and_error() {
+    let dir = TestDir::new("pi-happy");
+    let (fake, capture) = write_fake(&dir, "fake-pi", PI_HAPPY_LINES, None, 0);
+    let sessions_dir = dir.path().join(".paperclip-pi-sessions");
+    let config = json!({
+        "command": fake.to_string_lossy(),
+        "provider": "openai",
+        "model": "gpt-x",
+        "thinking": "high",
+        "args": ["--verbose"],
+        "extraArgs": ["--foo", "bar"],
+    });
+    let mut ctx = ctx_for(dir.path(), &capture, "pi prompt");
+    ctx.env
+        .insert("TEST_MARKER".to_owned(), "marker-value".to_owned());
+    let run_stem = ctx.run_id.to_string();
+    let session_file = sessions_dir.join(format!("{run_stem}.jsonl"));
+    let (result, events) = run_via_registry("pi_local", config, &ctx)
+        .await
+        .expect("pi execute");
+    let cap = read_capture(&capture);
+    assert_eq!(
+        argv_of(&cap),
+        [
+            "--mode",
+            "json",
+            "-p",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-x",
+            "--thinking",
+            "high",
+            "--tools",
+            "read,bash,edit,write,grep,find,ls",
+            "--session",
+            session_file.to_string_lossy().as_ref(),
+            "--verbose",
+            "--foo",
+            "bar",
+            "pi prompt",
+        ],
+        "fully-loaded pi argv (prompt is the final element)"
+    );
+    assert_eq!(cap["stdin"], json!(""), "pi stdin piped closed empty");
+    assert_eq!(cap["env"]["TEST_MARKER"], json!("marker-value"));
+    assert!(
+        session_file.is_file(),
+        "session file created before spawn: {}",
+        session_file.display()
+    );
+    assert_eq!(result.exit_code, Some(0), "result: {result:?}");
+    assert_eq!(result.error, None);
+    let meta_events = metas(&events);
+    assert_eq!(meta_events.len(), 1, "exactly one Meta: {meta_events:?}");
+    assert_eq!(meta_events[0]["adapterType"], json!("pi_local"));
+    assert_eq!(
+        meta_events[0]["sessionId"],
+        json!(run_stem),
+        "Meta session is the file stem"
+    );
+    assert_eq!(meta_events[0]["provider"], json!("openai"));
+    assert_eq!(meta_events[0]["model"], json!("gpt-x"));
+    let usage = usages(&events);
+    assert_eq!(usage.len(), 1, "exactly one Usage: {usage:?}");
+    assert_eq!(usage[0]["provider"], json!("pi"));
+    assert_eq!(usage[0]["inputTokens"], json!(155), "100+5 cacheWrite + 50");
+    assert_eq!(usage[0]["outputTokens"], json!(50));
+    assert_eq!(usage[0]["cachedInputTokens"], json!(10));
+    assert_eq!(usage[0]["costUsd"], json!(0.03));
+    assert_eq!(usage[0]["amountSubCents"], json!(30_000_000));
+    assert_eq!(usage[0]["complete"], json!(true));
+
+    // Resume: config sessionId names the earlier session file stem.
+    let (fake2, capture2) = write_fake(&dir, "fake-pi-resume", PI_HAPPY_LINES, None, 0);
+    let config2 = json!({
+        "command": fake2.to_string_lossy(),
+        "sessionId": "sess-9",
+    });
+    let ctx2 = ctx_for(dir.path(), &capture2, "resume prompt");
+    let (result2, events2) = run_via_registry("pi_local", config2, &ctx2)
+        .await
+        .expect("pi resume execute");
+    assert_eq!(result2.exit_code, Some(0), "result: {result2:?}");
+    let cap2 = read_capture(&capture2);
+    let argv2 = argv_of(&cap2);
+    assert!(
+        argv2.windows(2).any(|w| w
+            == [
+                "--session",
+                sessions_dir.join("sess-9.jsonl").to_string_lossy().as_ref()
+            ]),
+        "resume --session path: {argv2:?}"
+    );
+    let metas2 = metas(&events2);
+    assert_eq!(metas2[0]["sessionId"], json!("sess-9"));
+
+    // Terminal provider error with exit 0: parser error wins.
+    let (fake3, capture3) = write_fake(
+        &dir,
+        "fake-pi-err",
+        &[
+            r#"{"type":"turn_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider down"}}"#,
+        ],
+        None,
+        0,
+    );
+    let config3 = json!({ "command": fake3.to_string_lossy() });
+    let ctx3 = ctx_for(dir.path(), &capture3, "prompt");
+    let (result3, _events3) = run_via_registry("pi_local", config3, &ctx3)
+        .await
+        .expect("pi execute");
+    assert_eq!(result3.exit_code, Some(0), "result: {result3:?}");
+    assert_eq!(
+        result3.error.as_deref(),
+        Some("provider down"),
+        "result: {result3:?}"
+    );
+}
+
+#[tokio::test]
+async fn phase3_bypass_tokens_deduped_when_gate_on() {
+    let dir = TestDir::new("phase3-dedupe");
+    // Cursor: gate on + --yolo also in extraArgs -> exactly once.
+    let (fake, capture) = write_fake(&dir, "fake-cursor", CURSOR_HAPPY_LINES, None, 0);
+    let config = json!({
+        "command": fake.to_string_lossy(),
+        "dangerouslySkipPermissions": true,
+        "extraArgs": ["--yolo"],
+    });
+    let ctx = ctx_for(dir.path(), &capture, "prompt");
+    let (result, _events) = run_via_registry("cursor", config, &ctx)
+        .await
+        .expect("cursor execute");
+    assert_eq!(result.exit_code, Some(0), "result: {result:?}");
+    let argv = argv_of(&read_capture(&capture));
+    assert_eq!(
+        argv.iter().filter(|a| *a == "--yolo").count(),
+        1,
+        "bypass flag exactly once: {argv:?}"
+    );
+
+    // Grok: gate on (alias key) + --always-approve in extraArgs -> once.
+    let (fake2, capture2) = write_fake(&dir, "fake-grok", GROK_HAPPY_LINES, None, 0);
+    let config2 = json!({
+        "command": fake2.to_string_lossy(),
+        "alwaysApprove": true,
+        "extraArgs": ["--always-approve"],
+    });
+    let ctx2 = ctx_for(dir.path(), &capture2, "prompt");
+    let (result2, _events2) = run_via_registry("grok_local", config2, &ctx2)
+        .await
+        .expect("grok execute");
+    assert_eq!(result2.exit_code, Some(0), "result: {result2:?}");
+    let argv2 = argv_of(&read_capture(&capture2));
+    assert_eq!(
+        argv2.iter().filter(|a| *a == "--always-approve").count(),
+        1,
+        "bypass flag exactly once: {argv2:?}"
+    );
+}
+
+#[tokio::test]
+async fn deferred_types_keep_generic_process_fallback() {
+    // Phase 3 contract section 4/14: deferred built-in types are NOT
+    // registered; `adapter_from_config` keeps the generic
+    // ProcessAdapter fallback (with its warning) for them, and
+    // non-built-in deferred names stay Config errors. Nothing here
+    // spawns a process: construction only.
+    let registry = Registry::new();
+    for type_id in [
+        "cursor_cloud",
+        "hermes_local",
+        "openclaw_gateway",
+        "paperclip_runner",
+    ] {
+        let adapter = registry
+            .from_config(type_id, json!({ "command": "/bin/true" }))
+            .unwrap_or_else(|e| panic!("{type_id} fallback must build, got: {e:?}"));
+        assert_eq!(adapter.type_id(), type_id, "{type_id} fallback type id");
+    }
+    for type_id in ["acpx_local", "headless"] {
+        match registry.from_config(type_id, json!({ "command": "/bin/true" })) {
+            Ok(_) => panic!("{type_id} must be a Config error"),
+            Err(err) => assert!(
+                matches!(err, AdapterError::Config(_)),
+                "{type_id} expected Config, got: {err:?}"
+            ),
+        }
+    }
+    // The five Phase-3 concrete types resolve to their typed adapters.
+    for type_id in [
+        "cursor",
+        "grok_local",
+        "kimi_local",
+        "pi_local",
+        "hermes_gateway",
+    ] {
+        let config = if type_id == "hermes_gateway" {
+            json!({ "apiBaseUrl": "http://127.0.0.1:9" })
+        } else {
+            json!({ "command": "/bin/true" })
+        };
+        let adapter = registry
+            .from_config(type_id, config)
+            .unwrap_or_else(|e| panic!("{type_id} must build its typed adapter, got: {e:?}"));
+        assert_eq!(adapter.type_id(), type_id);
     }
 }

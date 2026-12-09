@@ -6,11 +6,13 @@
 //! (single reqwest request behind an SSRF guard). Phase 2 adds typed
 //! vendor CLI adapters (`claude_local`, `codex_local`, `gemini_local`,
 //! `opencode_local`) under [`vendor`], built on the shared process
-//! substrate; the [`Registry`] still falls back to [`ProcessAdapter`]
-//! for every other built-in type.
+//! substrate. Phase 3 adds `cursor`, `grok_local`, `kimi_local`,
+//! `pi_local`, and the `hermes_gateway` HTTP/SSE adapter; the
+//! [`Registry`] still falls back to [`ProcessAdapter`] for every
+//! other built-in type (deferred vendors stay unregistered).
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +26,10 @@ use uuid::Uuid;
 
 pub mod vendor;
 
-pub use vendor::{ClaudeAdapter, CodexAdapter, GeminiAdapter, OpenCodeAdapter};
+pub use vendor::{
+    ClaudeAdapter, CodexAdapter, CursorAdapter, GeminiAdapter, GrokAdapter, HermesGatewayAdapter,
+    KimiAdapter, OpenCodeAdapter, PiAdapter,
+};
 
 /// Maximum bytes kept in each of `stdout_tail` / `stderr_tail`.
 pub const TAIL_CAP_BYTES: usize = 8 * 1024;
@@ -975,17 +980,19 @@ impl HttpConfig {
 /// Whether an IP must never be contacted without `allowPrivate`:
 /// private, loopback, link-local, unspecified, multicast, broadcast, or
 /// documentation addresses on either family.
+fn ipv4_is_blocked(v4: Ipv4Addr) -> bool {
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+}
+
 fn ip_is_blocked(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-        }
+        IpAddr::V4(v4) => ipv4_is_blocked(v4),
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unicast_link_local()
@@ -994,8 +1001,23 @@ fn ip_is_blocked(ip: IpAddr) -> bool {
                 || v6.is_unique_local()
                 // 2001:db8::/32 documentation range (no stable std helper).
                 || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+                // IPv4-mapped IPv6 (::ffff:a.b.c.d) reaches the embedded
+                // IPv4 target, so it inherits the IPv4 verdict.
+                || v6.to_ipv4_mapped().is_some_and(ipv4_is_blocked)
         }
     }
+}
+
+/// Cloud metadata addresses, in plain IPv4 or IPv4-mapped IPv6 form.
+fn is_cloud_metadata(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4,
+            None => return false,
+        },
+    };
+    v4 == Ipv4Addr::new(169, 254, 254, 254) || v4 == Ipv4Addr::new(169, 254, 169, 254)
 }
 
 /// SSRF guard, run before any bytes are sent: resolve the URL host and
@@ -1015,16 +1037,19 @@ async fn guard_url(
     let host = url
         .host_str()
         .ok_or_else(|| AdapterError::Config("http adapter requires a URL with a host".into()))?;
+    // IPv6 literals keep their brackets in `host_str` (e.g.
+    // "[::ffff:a9fe:a9fe]"), so strip them before parsing as an IP.
+    let bare_host = host.trim_matches(['[', ']']);
     // Cloud metadata endpoints are refused explicitly and unconditionally
     // (both are link-local; allowPrivate does not reopen them).
-    if let Ok(ip) = host.parse::<IpAddr>()
-        && matches!(ip, IpAddr::V4(v4) if v4 == std::net::Ipv4Addr::new(169, 254, 254, 254) || v4 == std::net::Ipv4Addr::new(169, 254, 169, 254))
+    if let Ok(ip) = bare_host.parse::<IpAddr>()
+        && is_cloud_metadata(ip)
     {
         return Err(AdapterError::SsrfBlocked(format!(
             "host {host} ({ip}) is a cloud metadata address; refused unconditionally"
         )));
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
         if !allow_private && ip_is_blocked(ip) {
             return Err(AdapterError::SsrfBlocked(format!(
                 "host {host} ({ip}) is a private/loopback/link-local address; set allowPrivate to permit"
@@ -1048,6 +1073,12 @@ async fn guard_url(
         .map_err(|e| AdapterError::Http(format!("failed to resolve host {host}: {e}")))?
         .collect();
     for addr in &resolved {
+        if is_cloud_metadata(addr.ip()) {
+            return Err(AdapterError::SsrfBlocked(format!(
+                "host {host} resolves to cloud metadata address {}; refused unconditionally",
+                addr.ip()
+            )));
+        }
         if !allow_private && ip_is_blocked(addr.ip()) {
             return Err(AdapterError::SsrfBlocked(format!(
                 "host {host} resolves to blocked address {}; set allowPrivate to permit",
@@ -1318,9 +1349,12 @@ impl Adapter for HttpAdapter {
 /// Build a fresh adapter for `type_id` from `config`.
 ///
 /// `process` and `http` map to their concrete adapters. The four Phase-2
-/// vendor CLI types map to their typed adapters. Every other built-in
-/// type (`BUILT_IN_ADAPTER_TYPES`) falls back to a [`ProcessAdapter`]
-/// built from the same config. Unknown non-built-in types are
+/// vendor CLI types and the five Phase-3 types (`cursor`, `grok_local`,
+/// `kimi_local`, `pi_local`, `hermes_gateway`) map to their typed
+/// adapters. Every other built-in type (`BUILT_IN_ADAPTER_TYPES` — e.g.
+/// the deferred `cursor_cloud`, `hermes_local`, `openclaw_gateway`,
+/// `paperclip_runner`) falls back to a [`ProcessAdapter`] built from
+/// the same config, unchanged. Unknown non-built-in types are
 /// an error; register a custom adapter for them instead.
 pub fn adapter_from_config(type_id: &str, config: Value) -> Result<Arc<dyn Adapter>, AdapterError> {
     match type_id {
@@ -1330,6 +1364,11 @@ pub fn adapter_from_config(type_id: &str, config: Value) -> Result<Arc<dyn Adapt
         "codex_local" => Ok(Arc::new(CodexAdapter::new(config)?)),
         "gemini_local" => Ok(Arc::new(GeminiAdapter::new(config)?)),
         "opencode_local" => Ok(Arc::new(OpenCodeAdapter::new(config)?)),
+        "cursor" => Ok(Arc::new(CursorAdapter::new(config)?)),
+        "grok_local" => Ok(Arc::new(GrokAdapter::new(config)?)),
+        "kimi_local" => Ok(Arc::new(KimiAdapter::new(config)?)),
+        "pi_local" => Ok(Arc::new(PiAdapter::new(config)?)),
+        "hermes_gateway" => Ok(Arc::new(HermesGatewayAdapter::new(config)?)),
         other if BUILT_IN_ADAPTER_TYPES.contains(&other) => {
             tracing::warn!(
                 adapter_type = other,
@@ -1386,5 +1425,47 @@ impl Registry {
             return Ok(Arc::clone(adapter));
         }
         adapter_from_config(type_id, config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn guard_url_refuses_ipv4_mapped_blocked_and_metadata() {
+        // IPv4-mapped IPv6 inherits the embedded IPv4 verdict. Probed
+        // bypass: ::ffff:169.254.169.254 had blocked=false.
+        for mapped in [
+            "::ffff:169.254.169.254", // cloud metadata (link-local)
+            "::ffff:169.254.254.254",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:172.16.0.1",
+            "::ffff:0.0.0.0",
+        ] {
+            let ip: IpAddr = mapped.parse().unwrap();
+            assert!(ip_is_blocked(ip), "{mapped} must be blocked");
+        }
+        assert!(!ip_is_blocked("::ffff:8.8.8.8".parse().unwrap()));
+
+        // Metadata mapped literals are refused unconditionally.
+        let metadata = reqwest::Url::parse("https://[::ffff:169.254.169.254]/").unwrap();
+        for allow_private in [false, true] {
+            let err = guard_url(&metadata, allow_private).await.unwrap_err();
+            assert!(
+                matches!(err, AdapterError::SsrfBlocked(_)),
+                "allow_private={allow_private}: {err:?}"
+            );
+            assert!(err.to_string().contains("metadata"), "{err}");
+        }
+        // Other blocked mapped literals need allowPrivate=false.
+        let private = reqwest::Url::parse("https://[::ffff:10.0.0.1]/").unwrap();
+        assert!(matches!(
+            guard_url(&private, false).await.unwrap_err(),
+            AdapterError::SsrfBlocked(_)
+        ));
+        assert!(guard_url(&private, true).await.is_ok());
     }
 }

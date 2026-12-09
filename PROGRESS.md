@@ -63,3 +63,16 @@
   workspace tests green, clippy/audit clean, both live smokes PASS.
   No real vendor CLIs were invoked (fake executables only); no
   existing database touched.
+- 2026-12-09 — Phase 3 built via Workflow max fan-out (15 agents):
+  typed adapters cursor/grok_local/kimi_local/pi_local on the Phase 2
+  cli_common substrate, hermes_gateway REST+SSE adapter (SSRF-guarded,
+  poll-authoritative, stub-tested), adapter catalog routes with
+  scalar-only config descriptors, and WebSocket live events with
+  pre-upgrade auth plus per-tick revalidation. Security review fixes
+  landed in-workflow (revalidation, mapped-IPv6 SSRF) and by the
+  coordinator (unconditional metadata refusal for DNS-resolved hosts,
+  ?token= URI log redaction, list_activity_since cursor, dead vendor
+  catalog copies removed). MCP deferred (rmcp unverified, upstream
+  stdio-only); deferred protocols stay unregistered by design. 393
+  workspace tests green, clippy/audit clean, both live smokes PASS.
+  See docs/reviews/2026-12-09-phase3-review.md.

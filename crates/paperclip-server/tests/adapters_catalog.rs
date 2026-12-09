@@ -1,0 +1,200 @@
+//! Adapter catalog endpoint tests (Phase 3 contract section 10).
+//!
+//! Driven through the full `app()` router on in-memory SQLite: the
+//! board cases ride the loopback `local_trusted` implicit board, and
+//! the anonymous case proves the unchanged `require_auth`
+//! middleware answers 401 before the handler (no exemption). No
+//! ports are bound; requests run on `oneshot` with `ConnectInfo`.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
+use paperclip_server::config::Config;
+use paperclip_server::{AppState, app};
+use serde_json::Value;
+use tower::ServiceExt;
+
+const TEST_SECRET: &str = "test-signing-secret-0123456789";
+
+fn config_local() -> Config {
+    Config::from_getter(|_| None).expect("local config")
+}
+
+fn config_authenticated() -> Config {
+    let mut vars: HashMap<&str, String> = HashMap::new();
+    vars.insert("PAPERCLIP_DEPLOYMENT_MODE", "authenticated".to_owned());
+    vars.insert("PAPERCLIP_SIGNING_SECRET", TEST_SECRET.to_owned());
+    Config::from_getter(|key| vars.get(key).cloned()).expect("authenticated config")
+}
+
+async fn app_with(config: Config) -> axum::Router {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    app(AppState::new(store, config))
+}
+
+fn loopback_peer() -> SocketAddr {
+    SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 49152)
+}
+
+fn get(uri: &str) -> Request<Body> {
+    let mut req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("host", "localhost")
+        .body(Body::empty())
+        .expect("request");
+    req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+    req
+}
+
+async fn send(router: axum::Router, req: Request<Body>) -> (StatusCode, Value) {
+    let response = router.oneshot(req).await.expect("oneshot");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn list_contains_implemented_types_sorted() {
+    let router = app_with(config_local()).await;
+    let (status, body) = send(router, get("/api/adapters")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let entries = body.as_array().expect("bare JSON array");
+    let types: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["type"].as_str().expect("type string"))
+        .collect();
+
+    // Every concrete Phase 2/3 type is advertised; nothing deferred
+    // (`cursor_cloud`, `openclaw_gateway`, ACP lanes) appears.
+    for implemented in [
+        "process",
+        "http",
+        "claude_local",
+        "codex_local",
+        "gemini_local",
+        "opencode_local",
+        "cursor",
+        "grok_local",
+        "kimi_local",
+        "pi_local",
+        "hermes_gateway",
+    ] {
+        assert!(types.contains(&implemented), "missing {implemented}");
+    }
+    for deferred in [
+        "cursor_cloud",
+        "hermes_local",
+        "openclaw_gateway",
+        "paperclip_runner",
+    ] {
+        assert!(!types.contains(&deferred), "deferred {deferred} listed");
+    }
+
+    let mut sorted = types.clone();
+    sorted.sort_unstable();
+    assert_eq!(types, sorted, "list is sorted ascending by type");
+
+    for entry in entries {
+        assert_eq!(entry["label"], entry["type"]);
+        assert_eq!(entry["source"], "builtin");
+        assert_eq!(entry["modelsCount"], 0);
+        assert_eq!(entry["modelCatalogRefreshable"], false);
+        assert_eq!(entry["loaded"], true);
+        assert_eq!(entry["disabled"], false);
+        assert_eq!(entry["capabilities"]["supportsAcp"], false);
+        assert_eq!(entry["capabilities"]["supportsLocalAgentJwt"], false);
+        assert!(entry.get("login").is_none(), "no login object: {entry}");
+    }
+}
+
+#[tokio::test]
+async fn config_schema_shape_for_one_vendor() {
+    let router = app_with(config_local()).await;
+    let (status, body) = send(router, get("/api/adapters/cursor/config-schema")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let fields = body["fields"].as_array().expect("fields array");
+    let by_key: HashMap<&str, &Value> = fields
+        .iter()
+        .map(|field| (field["key"].as_str().expect("key"), field))
+        .collect();
+
+    let command = by_key["command"];
+    assert_eq!(command["type"], "text");
+    assert_eq!(command["default"], "agent");
+    assert_eq!(command["label"], "Command");
+
+    let gate = by_key["dangerouslySkipPermissions"];
+    assert_eq!(gate["type"], "toggle");
+    assert_eq!(gate["default"], false);
+
+    let mode = by_key["mode"];
+    assert_eq!(mode["type"], "select");
+    let option_values: Vec<&str> = mode["options"]
+        .as_array()
+        .expect("options array")
+        .iter()
+        .map(|option| option["value"].as_str().expect("option value"))
+        .collect();
+    assert_eq!(option_values, ["plan", "ask"]);
+    assert!(mode.get("default").is_none(), "mode has no default");
+
+    // Scalars only (section 10.3): no array/object keys, no engine,
+    // no meta, and field types stay in the upstream union.
+    for forbidden in [
+        "args",
+        "extraArgs",
+        "env",
+        "headers",
+        "payloadTemplate",
+        "engine",
+    ] {
+        assert!(!by_key.contains_key(forbidden), "{forbidden} leaked");
+    }
+    for field in fields {
+        assert!(field.get("meta").is_none(), "meta leaked: {field}");
+        let ty = field["type"].as_str().expect("field type");
+        assert!(
+            matches!(
+                ty,
+                "text" | "select" | "toggle" | "number" | "textarea" | "combobox"
+            ),
+            "unexpected field type {ty}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_type_config_schema_404() {
+    let router = app_with(config_local()).await;
+    for uri in [
+        "/api/adapters/nope/config-schema",
+        // Built-in but unimplemented in Phase 3: same JSON 404.
+        "/api/adapters/cursor_cloud/config-schema",
+    ] {
+        let (status, body) = send(router.clone(), get(uri)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri} body: {body}");
+        assert!(body["error"].is_string(), "{uri} body: {body}");
+    }
+}
+
+#[tokio::test]
+async fn anonymous_list_is_401() {
+    let router = app_with(config_authenticated()).await;
+    let (status, _body) = send(router, get("/api/adapters")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let router = app_with(config_authenticated()).await;
+    let (status, _body) = send(router, get("/api/adapters/cursor/config-schema")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

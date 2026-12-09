@@ -199,6 +199,20 @@ pub fn peek_company_id(token: &str) -> Option<Uuid> {
         .and_then(|s| Uuid::parse_str(s).ok())
 }
 
+/// The `run_id` claim, decoded WITHOUT any verification. Lookup hint
+/// only (see [`peek_company_id`]): callers must re-bind the located
+/// run row to the presented token hash and the actor identity before
+/// trusting it.
+pub fn peek_run_id(token: &str) -> Option<Uuid> {
+    let payload_b64 = token.split('.').nth(1)?;
+    let payload_bytes = b64_decode(payload_b64).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+    value
+        .get("run_id")?
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
 /// Hex-encoded SHA-256 of the whole token string: the only form in
 /// which a run token may be persisted.
 pub fn token_hash(token: &str) -> String {
@@ -268,6 +282,7 @@ mod tests {
         assert_eq!(claims.instance_id, "default");
         assert_eq!(claims.exp - claims.iat, TOKEN_TTL_SECS);
         assert_eq!(peek_company_id(&token), Some(company_id));
+        assert_eq!(peek_run_id(&token), Some(run_id));
         let hash = token_hash(&token);
         assert_eq!(hash.len(), 64);
         assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));

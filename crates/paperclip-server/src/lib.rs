@@ -7,9 +7,11 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod routes_adapters;
 pub mod routes_auth;
 pub mod routes_core;
 pub mod routes_issues;
+pub mod routes_live;
 pub mod routes_routines;
 pub mod routes_secrets;
 pub mod services;
@@ -78,8 +80,10 @@ pub fn app(state: AppState) -> Router {
         .route("/api/openapi.json", get(openapi_json))
         .merge(routes_core::routes())
         .merge(routes_issues::routes())
+        .merge(routes_live::routes())
         .merge(routes_routines::routes())
         .merge(routes_auth::routes())
+        .merge(routes_adapters::routes())
         .merge(routes_secrets::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
@@ -102,7 +106,26 @@ pub fn app(state: AppState) -> Router {
             guard_state,
             host_origin_guard,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(
+            |request: &axum::http::Request<axum::body::Body>| {
+                // Live-events handshakes carry credentials in the
+                // `?token=` query; never log the query for that
+                // path (other URIs keep the full form).
+                let uri = request.uri();
+                let shown: String = if is_live_events_path(uri.path()) {
+                    uri.path().to_owned()
+                } else {
+                    uri.path_and_query()
+                        .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned())
+                };
+                tracing::info_span!(
+                    "http request",
+                    method = %request.method(),
+                    uri = %shown,
+                    version = ?request.version()
+                )
+            },
+        ))
         .with_state(state)
 }
 
@@ -139,7 +162,9 @@ async fn require_auth(
 /// Paths reachable without an authenticated actor: the probes,
 /// `/api/auth/me` (which refuses `Actor::None` itself), the
 /// authentication entry points (sign-up, sign-in, sign-out, get-session),
-/// and the pre-authentication board-claim lookup/redeem pair. The claim
+/// the pre-authentication board-claim lookup/redeem pair, and the
+/// live-events upgrade (whose handler authenticates itself, including
+/// `?token=` credentials). The claim
 /// pair is method- and shape-exact: `GET /api/board-claim/{token}` and
 /// `POST /api/board-claim/{token}/claim` with a single-segment token;
 /// anything deeper stays authenticated.
@@ -154,6 +179,13 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
         | "/api/auth/sign-out"
         | "/api/auth/get-session" => true,
         _ => {
+            // Live-events upgrade: the handler performs full
+            // authentication itself (including `?token=`, which the
+            // header-only middleware cannot see), so a bare `?token=`
+            // handshake is exempt here and nowhere else.
+            if *method == Method::GET && is_live_events_path(path) {
+                return true;
+            }
             let Some(rest) = path.strip_prefix("/api/board-claim/") else {
                 return false;
             };
@@ -169,6 +201,18 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             }
         }
     }
+}
+
+/// True exactly for `GET /api/companies/<one-segment>/events/ws` —
+/// the single-segment company check keeps deeper paths authenticated.
+fn is_live_events_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/companies/") else {
+        return false;
+    };
+    let Some(cid) = rest.strip_suffix("/events/ws") else {
+        return false;
+    };
+    !cid.is_empty() && !cid.contains('/')
 }
 
 /// SPA fallback: unknown `/api/*` paths get the JSON 404 (never the SPA
@@ -579,6 +623,17 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/secrets/{id}",
         &["get", "patch", "delete"],
         "Get, rotate, or delete a secret",
+    ),
+    ("/api/adapters", &["get"], "List concrete adapter types"),
+    (
+        "/api/adapters/{type}/config-schema",
+        &["get"],
+        "Adapter config field schema",
+    ),
+    (
+        "/api/companies/{cid}/events/ws",
+        &["get"],
+        "Company live events WebSocket",
     ),
 ];
 

@@ -98,8 +98,14 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   Gemini, and OpenCode (`claude_local`, `codex_local`, `gemini_local`,
   `opencode_local`) — argv-only execution, streamed output parsing,
   session/usage/cost mapping, permission-bypass gates defaulting off.
-- **Later:** WebSocket live events, MCP (`rmcp`), plugin subprocess
-  host, remaining vendor adapters, full UI parity. See the phased plan.
+- **Phase 3 (done):** Cursor, Grok, Kimi, and Pi CLI adapters plus
+  the Hermes gateway (REST/SSE) adapter; adapter catalog routes
+  (`GET /api/adapters`, `/{type}/config-schema`); WebSocket live
+  events (`/api/companies/{id}/events/ws`) with per-tick actor
+  revalidation. Deferred with reasons in the Phase 3 contract:
+  cursor_cloud (SDK-only), openclaw/acpx/ACP, paperclip_runner, MCP.
+- **Later:** MCP (`rmcp`), plugin subprocess host, deferred adapter
+  protocols, full UI parity. See the phased plan.
 
 ## Credits and license
 

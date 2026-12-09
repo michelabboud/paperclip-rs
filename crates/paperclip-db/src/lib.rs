@@ -1766,6 +1766,19 @@ impl Store {
         Ok(())
     }
 
+    fn activity_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+        Ok(serde_json::json!({
+            "id": text(row, "id")?,
+            "actorType": text(row, "actor_type")?,
+            "actorId": text(row, "actor_id")?,
+            "action": text(row, "action")?,
+            "entityType": text(row, "entity_type")?,
+            "entityId": text(row, "entity_id")?,
+            "agentId": opt_text(row, "agent_id")?,
+            "createdAt": text(row, "created_at")?,
+        }))
+    }
+
     pub async fn list_activity(&self, company_id: Uuid, limit: i64) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
             "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, created_at \
@@ -1775,20 +1788,45 @@ impl Store {
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(serde_json::json!({
-                "id": text(row, "id")?,
-                "actorType": text(row, "actor_type")?,
-                "actorId": text(row, "actor_id")?,
-                "action": text(row, "action")?,
-                "entityType": text(row, "entity_type")?,
-                "entityId": text(row, "entity_id")?,
-                "agentId": opt_text(row, "agent_id")?,
-                "createdAt": text(row, "created_at")?,
-            }));
-        }
-        Ok(out)
+        rows.iter().map(Self::activity_value).collect()
+    }
+
+    /// Activity rows strictly after the `(created_at, id)` cursor,
+    /// oldest first. Canonical fixed-width timestamps make the
+    /// lexical tuple comparison chronological on both engines. With
+    /// no cursor, returns the oldest rows first (up to `limit`).
+    pub async fn list_activity_since(
+        &self,
+        company_id: Uuid,
+        after: Option<&(String, String)>,
+        limit: i64,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = match after {
+            Some((created_at, id)) => {
+                sqlx::query(
+                    "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, created_at \
+                     FROM activity_log WHERE company_id = ? AND (created_at, id) > (?, ?) \
+                     ORDER BY created_at ASC, id ASC LIMIT ?",
+                )
+                .bind(company_id.to_string())
+                .bind(created_at)
+                .bind(id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, created_at \
+                     FROM activity_log WHERE company_id = ? ORDER BY created_at ASC, id ASC LIMIT ?",
+                )
+                .bind(company_id.to_string())
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(Self::activity_value).collect()
     }
 
     pub async fn insert_agent_key(

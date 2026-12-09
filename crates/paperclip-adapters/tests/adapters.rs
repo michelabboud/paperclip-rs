@@ -384,6 +384,31 @@ async fn http_adapter_refuses_metadata_ip_even_with_allow_private() {
 }
 
 #[tokio::test]
+async fn http_adapter_refuses_ipv4_mapped_metadata_ip() {
+    // IPv4-mapped IPv6 spelling of the metadata address must not
+    // bypass the guard, with or without allowPrivate.
+    for allow_private in [false, true] {
+        let config = json!({
+            "url": "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "method": "GET",
+            "allowPrivate": allow_private,
+            "timeoutSec": 2,
+        });
+        let adapter = HttpAdapter::new(config.clone()).unwrap();
+        let ctx = ctx_with(config);
+        let (tx, collector) = collect_events();
+        let err = adapter.execute(&ctx, tx).await.unwrap_err();
+        let _ = finish_events(collector).await;
+
+        assert!(
+            matches!(err, AdapterError::SsrfBlocked(_)),
+            "allowPrivate={allow_private}: expected SsrfBlocked, got: {err:?}"
+        );
+        assert!(err.to_string().contains("metadata"), "got: {err}");
+    }
+}
+
+#[tokio::test]
 async fn registry_falls_back_to_process_for_builtin_cli_types() {
     let registry = Registry::new();
     let adapter = registry

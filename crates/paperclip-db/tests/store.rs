@@ -831,3 +831,53 @@ fn reap_stuck_runs_fails_orphaned_running_run_once() {
         assert_eq!(store.reap_stuck_runs(60).await.expect("reap again"), 0);
     });
 }
+
+#[test]
+fn list_activity_since_pages_forward_from_cursor() {
+    run(async {
+        let store = Store::connect_memory().await.expect("store");
+        let company = make_company(&store, "act").await;
+        for action in ["first", "second", "third"] {
+            store
+                .log_activity(
+                    company.id,
+                    "user",
+                    "user-1",
+                    action,
+                    "issue",
+                    "issue-1",
+                    None,
+                    None,
+                    &json!({}),
+                )
+                .await
+                .expect("log activity");
+        }
+        let key = |row: &serde_json::Value| {
+            (
+                row["createdAt"].as_str().expect("createdAt").to_owned(),
+                row["id"].as_str().expect("id").to_owned(),
+            )
+        };
+        let all = store
+            .list_activity_since(company.id, None, 10)
+            .await
+            .expect("since none");
+        assert_eq!(all.len(), 3);
+        let actions: Vec<&str> = all.iter().map(|r| r["action"].as_str().unwrap()).collect();
+        assert_eq!(actions, ["first", "second", "third"]);
+        let after_first = key(&all[0]);
+        let rest = store
+            .list_activity_since(company.id, Some(&after_first), 10)
+            .await
+            .expect("since first");
+        let rest_actions: Vec<&str> = rest.iter().map(|r| r["action"].as_str().unwrap()).collect();
+        assert_eq!(rest_actions, ["second", "third"]);
+        let after_last = key(&all[2]);
+        let empty = store
+            .list_activity_since(company.id, Some(&after_last), 10)
+            .await
+            .expect("since last");
+        assert!(empty.is_empty());
+    });
+}

@@ -559,11 +559,12 @@ pub(crate) fn validate_model(value: &str) -> Result<(), AdapterError> {
 // Permission-bypass denylist (contract section 9.2)
 // ---------------------------------------------------------------------------
 
-const DENIED_BYPASS_FLAGS: [&str; 4] = [
+const DENIED_BYPASS_FLAGS: [&str; 5] = [
     "--dangerously-skip-permissions",
     "--dangerously-bypass-approvals-and-sandbox",
     "--full-auto",
     "--yolo",
+    "--always-approve",
 ];
 
 fn token_is_denied_bypass(token: &str) -> bool {
@@ -774,6 +775,14 @@ mod tests {
 
     #[test]
     fn denylist_exact_and_equals_forms() {
+        // Phase 3 section 5.3: grok's token is denied gate-off in
+        // both lists (exact and `--flag=value` forms) and accepted
+        // when the gate is open (builder dedupes).
+        assert!(check_bypass_denylist(&strings(&["--always-approve"]), &[], false, false).is_err());
+        assert!(
+            check_bypass_denylist(&[], &strings(&["--always-approve=true"]), false, false).is_err()
+        );
+        assert!(check_bypass_denylist(&strings(&["--always-approve"]), &[], true, false).is_ok());
         assert!(check_bypass_denylist(&strings(&["--yolo"]), &[], false, false).is_err());
         assert!(check_bypass_denylist(&[], &strings(&["--yolo=1"]), false, false).is_err());
         assert!(
