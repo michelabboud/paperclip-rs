@@ -18,6 +18,23 @@ async fn main() -> Result<()> {
 
     let config = Config::from_env().context("load configuration")?;
 
+    // Decision signing secret (Phase 10 contract S2.2): resolve
+    // once, fail-fast — a short env secret or an invalid key file
+    // aborts boot here. This is the only boot path allowed to
+    // create `<home>/secrets/decision-signing.key`; `AppState::new`
+    // never writes the home directory.
+    let decision_signing_secret =
+        paperclip_server::services::decision_signing::resolve_decision_signing_secret(
+            std::env::var(paperclip_server::services::decision_signing::ENV_VAR)
+                .ok()
+                .as_deref(),
+            &paperclip_server::services::decision_signing::decision_signing_key_path(
+                &config.paperclip_home,
+            ),
+            true,
+        )
+        .context("resolve decision signing secret")?;
+
     if let Some(parent) = config
         .database_path()
         .and_then(|path| path.parent().map(std::path::Path::to_owned))
@@ -99,7 +116,8 @@ async fn main() -> Result<()> {
         std::time::Duration::from_secs(30),
     );
 
-    let state = AppState::new(store, config);
+    let mut state = AppState::new(store, config);
+    state.decision_signing_secret = decision_signing_secret;
 
     // Plugin boot seed (Phase 9 contract 3.1): spawn a detached task
     // that starts every configured per-company plugin incarnation.

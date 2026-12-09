@@ -11,10 +11,13 @@ pub mod error;
 pub mod issue_references;
 pub mod plugin_host;
 pub mod plugin_worker;
+pub mod responsibility_bars;
 pub mod routes_adapters;
 pub mod routes_auth;
+pub mod routes_cases;
 pub mod routes_catalog;
 pub mod routes_core;
+pub mod routes_decisions;
 pub mod routes_environments;
 pub mod routes_issues;
 pub mod routes_live;
@@ -22,9 +25,14 @@ pub mod routes_mcp3;
 pub mod routes_mcp4;
 pub mod routes_mcp5;
 pub mod routes_plugins;
+pub mod routes_portability;
+pub mod routes_responsibility;
 pub mod routes_routines;
+pub mod routes_runner;
 pub mod routes_secrets;
+pub mod routes_skills;
 pub mod routes_workspace_preferences;
+pub mod runner_proto;
 pub mod services;
 
 use axum::Json;
@@ -49,20 +57,27 @@ pub struct AppState {
     pub store: paperclip_db::Store,
     pub config: Config,
     pub plugins: std::sync::Arc<plugin_worker::PluginManager>,
+    pub runner: std::sync::Arc<routes_runner::RunnerRegistry>,
+    pub decision_signing_secret: String,
     ready: watch::Sender<bool>,
 }
 
 impl AppState {
     pub fn new(store: paperclip_db::Store, config: Config) -> Self {
         let (tx, _rx) = watch::channel(true);
-        let plugins = std::sync::Arc::new(plugin_worker::PluginManager::new_with_store(
-            config.plugin_dir.clone(),
-            Some(store.clone()),
-        ));
+        let plugins =
+            std::sync::Arc::new(plugin_worker::PluginManager::new_with_store_and_secrets(
+                config.plugin_dir.clone(),
+                Some(store.clone()),
+                services::secrets::global_provider(&config).ok(),
+            ));
+        let decision_signing_secret = decision_secret_for_state(&config);
         Self {
             store,
             config,
             plugins,
+            runner: std::sync::Arc::new(routes_runner::RunnerRegistry::new()),
+            decision_signing_secret,
             ready: tx,
         }
     }
@@ -73,6 +88,35 @@ impl AppState {
 
     pub fn is_ready(&self) -> bool {
         *self.ready.borrow()
+    }
+}
+
+/// Decision signing secret for [`AppState::new`] (Phase 10 contract
+/// S2.2): env `PAPERCLIP_DECISION_SIGNING_SECRET` wins (>=32 chars,
+/// else fail-fast panic — `main.rs` resolves earlier through
+/// `anyhow` and exits first, so this is unreachable in production
+/// boot); else an existing `<home>/secrets/decision-signing.key`;
+/// else an ephemeral per-process secret. This constructor never
+/// creates the key file: it runs in many tests against default
+/// homes, and only `main.rs` boot resolution may write the real
+/// home (`allow_create`). `main.rs` overwrites this field with the
+/// boot-resolved secret before serving.
+fn decision_secret_for_state(config: &Config) -> String {
+    use base64::Engine;
+    let key_path = services::decision_signing::decision_signing_key_path(&config.paperclip_home);
+    let env_value = std::env::var(services::decision_signing::ENV_VAR).ok();
+    match services::decision_signing::resolve_decision_signing_secret(
+        env_value.as_deref(),
+        &key_path,
+        false,
+    ) {
+        Ok(secret) => secret,
+        Err(services::decision_signing::SigningError::KeyFileNotFound(_)) => {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).expect("generate ephemeral decision signing secret");
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        }
+        Err(err) => panic!("decision signing secret: {err}"),
     }
 }
 
@@ -98,6 +142,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_core::routes())
         .merge(routes_issues::routes())
         .merge(routes_live::routes())
+        .merge(routes_runner::routes())
         .merge(routes_routines::routes())
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
@@ -108,7 +153,12 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_mcp5::routes())
         .merge(routes_workspace_preferences::routes())
         .merge(routes_plugins::routes())
-        .merge(routes_catalog::routes());
+        .merge(routes_catalog::routes())
+        .merge(routes_responsibility::routes())
+        .merge(routes_decisions::routes())
+        .merge(routes_cases::routes())
+        .merge(routes_portability::routes())
+        .merge(routes_skills::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
     // auth middleware also covers the fallback: unknown /api paths get
@@ -210,6 +260,17 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             // handshake is exempt here and nowhere else.
             if *method == Method::GET && is_live_events_path(path) {
                 return true;
+            }
+            // Runner spike connect (Phase 10 contract S9.2): the
+            // handler is the auth boundary (in-band ticket proofs),
+            // so this shape-exact GET with a single UUID segment is
+            // exempt; the host-origin guard still applies above it.
+            if *method == Method::GET
+                && let Some(rest) = path.strip_prefix("/api/runner/v1/connect/")
+            {
+                return !rest.is_empty()
+                    && !rest.contains('/')
+                    && uuid::Uuid::parse_str(rest).is_ok();
             }
             // Public routine webhook fire (Phase 9 contract 6.4): the
             // handler self-authenticates per signing mode, so this
@@ -967,6 +1028,173 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/_plugins/{id}/ui/{*path}",
         &["get"],
         "Serve plugin UI asset",
+    ),
+    // Phase 10 (INT integration): finance (S6), responsibilities
+    // (S1), decisions (S2), cases (S3), portability (S4), skills
+    // (S7), runner spike (S9). Adapters stay untouched (S9.4).
+    (
+        "/api/companies/{cid}/finance-events",
+        &["get", "post"],
+        "List or record finance events (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/costs/finance-summary",
+        &["get"],
+        "Finance cost summary (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/costs/finance-by-biller",
+        &["get"],
+        "Finance costs grouped by biller (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/costs/finance-by-kind",
+        &["get"],
+        "Finance costs grouped by kind (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/responsibility-areas",
+        &["get", "post"],
+        "List or create responsibility areas",
+    ),
+    (
+        "/api/responsibility-areas/{id}",
+        &["patch", "delete"],
+        "Update or delete a responsibility area",
+    ),
+    (
+        "/api/companies/{cid}/responsibilities",
+        &["get", "post"],
+        "List or create responsibilities",
+    ),
+    (
+        "/api/responsibilities/{id}",
+        &["get", "patch", "delete"],
+        "Get, update, or delete a responsibility",
+    ),
+    (
+        "/api/responsibilities/{id}/links",
+        &["post"],
+        "Link a responsibility to a target",
+    ),
+    (
+        "/api/responsibilities/{id}/links/{linkId}",
+        &["delete"],
+        "Unlink a responsibility link",
+    ),
+    (
+        "/api/companies/{cid}/decisions",
+        &["get", "post"],
+        "List or create decisions in a company",
+    ),
+    (
+        "/api/companies/{cid}/decision-bundles",
+        &["post"],
+        "Create a decision bundle",
+    ),
+    (
+        "/api/companies/{cid}/decisions/stats",
+        &["get"],
+        "Decision statistics for a company",
+    ),
+    ("/api/decisions/{id}", &["get"], "Get a decision"),
+    (
+        "/api/decisions/{id}/decide",
+        &["post"],
+        "Decide a decision (signed-spec verified)",
+    ),
+    (
+        "/api/decisions/{id}/dismiss",
+        &["post"],
+        "Dismiss a decision",
+    ),
+    ("/api/decisions/{id}/cancel", &["post"], "Cancel a decision"),
+    (
+        "/api/companies/{cid}/cases",
+        &["get", "post"],
+        "List or create cases in a company",
+    ),
+    (
+        "/api/companies/{cid}/cases/types",
+        &["get"],
+        "List case types",
+    ),
+    ("/api/cases/{id}", &["get", "patch"], "Get or update a case"),
+    (
+        "/api/cases/{id}/links",
+        &["post"],
+        "Link a case to an issue",
+    ),
+    ("/api/cases/{id}/events", &["get"], "List a case's events"),
+    (
+        "/api/issues/{issueId}/cases",
+        &["get"],
+        "List cases linked to an issue",
+    ),
+    (
+        "/api/companies/{cid}/export/fidelity",
+        &["get"],
+        "Get a company export fidelity report",
+    ),
+    (
+        "/api/companies/{cid}/export",
+        &["post"],
+        "Export a company (CEO-gated)",
+    ),
+    (
+        "/api/companies/{cid}/exports",
+        &["post"],
+        "Export a company (CEO-gated)",
+    ),
+    (
+        "/api/companies/{cid}/exports/preview",
+        &["post"],
+        "Preview a company export",
+    ),
+    (
+        "/api/companies/{cid}/imports/preview",
+        &["post"],
+        "Preview a company import",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/star",
+        &["post", "delete"],
+        "Star or unstar a company skill",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/comments",
+        &["get", "post"],
+        "List or create skill comments",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/comments/{commentId}",
+        &["patch", "delete"],
+        "Update or delete a skill comment",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/versions",
+        &["get", "post"],
+        "List or create skill versions",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/versions/{versionId}",
+        &["get"],
+        "Get a skill version",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/fork-precheck",
+        &["get"],
+        "Fork precheck for a company skill",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/fork",
+        &["post"],
+        "Fork a company skill",
+    ),
+    (
+        "/api/runner/v1/connect/{runId}",
+        &["get"],
+        "Runner spike WebSocket connect (ticket-proof auth)",
     ),
 ];
 

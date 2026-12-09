@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.11 — 2026-12-09
+
+- Responsibilities bounded core (migration 0023, flag-gated,
+  board-owner writes, bar-template port).
+- Decisions bounded core (0024): HMAC-signed specs, verify on
+  decide/dismiss, lazy expiry; effects execution deferred
+  loud (execution_status NULL, never faked).
+- Cases bounded core (0025): upsert identity, types/list/
+  detail/patch/links/events behind enableCases.
+- Company portability preview slice: fidelity counts,
+  CEO-gated export with recursive credential scrub, agent-safe
+  import preview (apply deferred).
+- Plugin secrets.resolve (0026 bindings, atomic sync on
+  config PUT, 30/min limiter); finance-events B2 (0021,
+  receipt-hash idempotency); skills stars/comments/versions/
+  fork subset (0028) + teams catalog preview/installed.
+- Webhook delivery dedup (0027; `none` mode stays 422 pending
+  owner decision D1).
+- Runner protocol spike (fake-only, PASS): ticket handshake,
+  encrypted channel, terminal commit; production coordinator
+  remains NO-GO.
+- SourceTrust columns landed inert (0022); fused slice
+  deferred loud to Phase 11.
 ## 0.1.10 — 2026-12-09
 
 - Plugin per-company production spawn: explicit start/stop/

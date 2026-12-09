@@ -198,3 +198,19 @@
   audit 0 vulnerabilities (1 unmaintained warning: chrono via
   rmcp), both live smokes PASS. See
   docs/reviews/2026-12-09-phase9-review.md.
+- 2026-12-09 — Phase 10 built via Workflow max fan-out (16 agents):
+  responsibilities core (0023, flag-gated), decisions bounded
+  core (0024, HMAC-signed spec, effectsDeferred honest),
+  cases bounded core (0025), portability export+preview
+  (scrub hardened by gap-fix), plugin secrets.resolve
+  bindings (0026) + declaredTools/Jobs, finance B2 (0021),
+  skills subset (0028), webhook dedup (0027; none mode
+  reverted to 422 — D1 unrecorded), runner SPIKE PASS
+  fake-only (production coordinator still NO-GO), sourceTrust
+  S10 DEFER-LOUD coordinator adjudication (0022 inert, fused
+  slice to Phase 11; renumber would violate no-destructive).
+  Security/correctness BLOCKERs fixed in gap-fix with
+  mutation proofs. Zero new crates. 774 workspace tests green,
+  clippy `-D warnings` clean, cargo audit 0 vulnerabilities
+  (1 unmaintained warning: chrono via rmcp), both live smokes
+  PASS. See docs/reviews/2026-12-09-phase10-review.md.

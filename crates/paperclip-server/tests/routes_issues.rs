@@ -898,3 +898,157 @@ async fn reference_sync_hooks_title_comment_and_delete() {
         "{summary}"
     );
 }
+
+/// Phase 10 S6 finance Tier B2: board-only POST + reads, strict
+/// body, idempotent replay (same → same row, different → 409),
+/// negative/client-source rejections, belongs 404.
+#[tokio::test]
+async fn finance_events_board_only_idempotent_and_validated() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (agent_id, company_id) = seed_agent(&store, "FIN", "agent-key").await;
+    let board_state = AppState::new(store.clone(), board_setup_config());
+    let auth_state = AppState::new(store.clone(), config());
+    let base = json!({
+        "idempotencyKey": "fin-1",
+        "agentId": agent_id.to_string(),
+        "eventKind": "inference_charge",
+        "biller": "openai-billing",
+        "amountCents": "1.5000000",
+        "occurredAt": "2026-01-15T10:00:00Z",
+    });
+
+    // Agent actors refused on POST and reads (board-only pin).
+    for (method, uri) in [
+        (
+            "POST",
+            format!("/api/companies/{company_id}/finance-events"),
+        ),
+        (
+            "GET",
+            format!("/api/companies/{company_id}/costs/finance-summary"),
+        ),
+        ("GET", format!("/api/companies/{company_id}/finance-events")),
+    ] {
+        let (status, _) = send(
+            router(auth_state.clone()),
+            method,
+            &uri,
+            Some("agent-key"),
+            Some(base.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+
+    // Board POST → 201 with exact money rendering.
+    let (status, created) = send(
+        router(board_state.clone()),
+        "POST",
+        &format!("/api/companies/{company_id}/finance-events"),
+        None,
+        Some(base.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["amountCentsExact"], json!("1.5000000"), "{created}");
+    assert_eq!(created["eventKind"], json!("inference_charge"), "{created}");
+    let created_id = created["id"].clone();
+
+    // Idempotent replay: same key + same body → same row.
+    let (status, replayed) = send(
+        router(board_state.clone()),
+        "POST",
+        &format!("/api/companies/{company_id}/finance-events"),
+        None,
+        Some(base.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{replayed}");
+    assert_eq!(replayed["id"], created_id, "{replayed}");
+
+    // Same key, different receipt → 409.
+    let mut changed = base.clone();
+    changed["amountCents"] = json!("2.0000000");
+    let (status, _) = send(
+        router(board_state.clone()),
+        "POST",
+        &format!("/api/companies/{company_id}/finance-events"),
+        None,
+        Some(changed),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Negative money → 422; client-set provider source → 422;
+    // unknown field → 422; bad kind → 422.
+    for mutate in [
+        json!({ "amountCents": "-1.0000000", "idempotencyKey": "fin-neg" }),
+        json!({
+            "idempotencyKey": "fin-src",
+            "metadataJson": { "source": "provider_cost_report" }
+        }),
+        json!({ "idempotencyKey": "fin-unk", "bogusField": 1 }),
+        json!({ "idempotencyKey": "fin-kind", "eventKind": "nope" }),
+    ] {
+        let mut body = base.clone();
+        body.as_object_mut()
+            .expect("object")
+            .extend(mutate.as_object().expect("object").clone());
+        let (status, resp) = send(
+            router(board_state.clone()),
+            "POST",
+            &format!("/api/companies/{company_id}/finance-events"),
+            None,
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{resp}");
+    }
+
+    // Cross-company agentId → 404 (belongs pin).
+    let (foreign_agent, _foreign_company) = seed_agent(&store, "FOR", "foreign-key").await;
+    let mut body = base.clone();
+    body["agentId"] = json!(foreign_agent.to_string());
+    body["idempotencyKey"] = json!("fin-foreign");
+    let (status, _) = send(
+        router(board_state.clone()),
+        "POST",
+        &format!("/api/companies/{company_id}/finance-events"),
+        None,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Board reads: summary + list + by-biller all 200-shaped.
+    let (status, summary) = send(
+        router(board_state.clone()),
+        "GET",
+        &format!("/api/companies/{company_id}/costs/finance-summary"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    let (status, rows) = send(
+        router(board_state.clone()),
+        "GET",
+        &format!("/api/companies/{company_id}/finance-events"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    assert_eq!(rows.as_array().expect("array").len(), 1, "{rows}");
+    let (status, by_biller) = send(
+        router(board_state),
+        "GET",
+        &format!("/api/companies/{company_id}/costs/finance-by-biller"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_biller}");
+}

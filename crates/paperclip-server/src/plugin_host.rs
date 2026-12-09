@@ -36,13 +36,19 @@
 //! message}}`; the worker reader wraps it with the request id in
 //! JSON-RPC 2.0 form (upstream `protocol.ts`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::services::secrets::SecretProvider;
+
+#[path = "plugin_secrets.rs"]
+pub mod plugin_secrets;
 
 /// JSON-RPC server-error code: capability denied (upstream
 /// `PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED`).
@@ -68,6 +74,9 @@ pub const EVENTS_SUBSCRIBE_CAPABILITY: &str = "events.subscribe";
 /// contract section 6.2). The method stays
 /// method-not-implemented until the owner SSRF-seam decision.
 pub const HTTP_OUTBOUND_CAPABILITY: &str = "http.outbound";
+/// Capability `secrets.resolve` requires (Phase 10 S5.2; upstream
+/// `plugin-capability-validator.ts` method-to-capability map).
+pub const SECRETS_READ_REF_CAPABILITY: &str = "secrets.read-ref";
 
 /// Invocation context for one worker-to-host call (Phase 7
 /// contract section 7.1). `plugin_id` is bound from the worker
@@ -254,6 +263,18 @@ pub struct PluginManifest {
     pub entrypoints: PluginEntrypoints,
     #[serde(default, rename = "apiRoutes")]
     pub api_routes: bool,
+    /// Instance config JSON schema (Phase 10 S5.2 manifest widening;
+    /// `format: "secret-ref"` paths drive binding extraction).
+    #[serde(default, rename = "instanceConfigSchema")]
+    pub instance_config_schema: Option<Value>,
+    /// Declared tools passthrough (Phase 10 S5.3 bounded registry
+    /// slice; execution stays `-32004` loud).
+    #[serde(default)]
+    pub tools: Vec<Value>,
+    /// Declared jobs passthrough (Phase 10 S5.3; scheduling stays
+    /// `-32004` loud).
+    #[serde(default)]
+    pub jobs: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +316,12 @@ pub struct PluginHost {
     store: Option<paperclip_db::Store>,
     fetcher: Option<Arc<dyn HttpFetcher>>,
     subscriptions: Mutex<HashMap<String, Vec<Subscription>>>,
+    /// `secrets.resolve` decrypt seam (Phase 10 S5.2). `None`
+    /// keeps the method loud `-32004` behind its capability gate.
+    secrets: Option<Arc<dyn SecretProvider>>,
+    /// Sliding-window resolve attempts per `(company, plugin)`
+    /// (30/60s; Phase 10 S5.2 step 5).
+    secret_rate: Mutex<HashMap<(uuid::Uuid, String), VecDeque<Instant>>>,
 }
 
 impl PluginHost {
@@ -315,12 +342,27 @@ impl PluginHost {
         store: Option<paperclip_db::Store>,
         fetcher: Option<Arc<dyn HttpFetcher>>,
     ) -> Self {
+        Self::with_secrets(config, store, fetcher, None)
+    }
+
+    /// Host with an explicit `secrets.resolve` provider seam
+    /// (Phase 10 S5.2). `None` keeps `secrets.resolve` loud
+    /// `-32004` behind its capability gate (step 6); production
+    /// wiring passes `services::secrets::global_provider`.
+    pub fn with_secrets(
+        config: Value,
+        store: Option<paperclip_db::Store>,
+        fetcher: Option<Arc<dyn HttpFetcher>>,
+        secrets: Option<Arc<dyn SecretProvider>>,
+    ) -> Self {
         Self {
             config,
             manifests: Mutex::new(HashMap::new()),
             store,
             fetcher,
             subscriptions: Mutex::new(HashMap::new()),
+            secrets,
+            secret_rate: Mutex::new(HashMap::new()),
         }
     }
 
@@ -446,6 +488,10 @@ impl PluginHost {
                 self.handle_events_subscribe(plugin_id, company_id, &params, delivery)
             }
             "http.fetch" => self.handle_http_fetch(plugin_id, &params).await,
+            "secrets.resolve" => {
+                self.handle_secrets_resolve(plugin_id, company_id, &params)
+                    .await
+            }
             "events.listLifecycle" | "events.acknowledgeLifecycle" => {
                 self.handle_lifecycle(plugin_id, company_id, method, &params)
                     .await
@@ -570,6 +616,217 @@ impl PluginHost {
         }
     }
 
+    /// `secrets.resolve` (Phase 10 S5.2, handler order pinned):
+    /// capability `secrets.read-ref` first, then bound-company
+    /// required, params-company match, well-formed `secretRef`,
+    /// 30/60s sliding limiter per `(company, plugin)`, provider
+    /// seam (`-32004` when absent), exactly-one binding at the
+    /// requested version selector (else loud `binding_missing` /
+    /// `binding_ambiguous`), company-scoped secret load with the
+    /// latest-only version deviation loud, AAD decrypt. Success
+    /// audits ids only — never the value — and returns the bare
+    /// plaintext string.
+    async fn handle_secrets_resolve(
+        &self,
+        plugin_id: &str,
+        ctx_company_id: Option<uuid::Uuid>,
+        params: &Value,
+    ) -> Value {
+        // 1. Capability first (also for the instance incarnation).
+        if !self.capability_allowed(plugin_id, SECRETS_READ_REF_CAPABILITY) {
+            return err_envelope(
+                CAPABILITY_DENIED,
+                format!("secrets.resolve requires capability {SECRETS_READ_REF_CAPABILITY}"),
+            );
+        }
+        // 2. Bound company required (lifecycle precedent).
+        let Some(company_id) = ctx_company_id else {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                "secrets.resolve requires a company-bound incarnation",
+            );
+        };
+        // 3. Params company must match the context company.
+        if params_company_mismatch(params, company_id) {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                "params companyId does not match the call context company",
+            );
+        }
+        // 4. `secretRef` must be a binding object (string refs are
+        // invalid upstream: `InvalidSecretRefError`).
+        let secret_ref_value = params.get("secretRef");
+        let binding = match secret_ref_value {
+            Some(value) if !value.is_string() => plugin_secrets::parse_secret_ref_binding(value),
+            _ => None,
+        };
+        let Some(binding) = binding else {
+            let rendered = match secret_ref_value {
+                Some(Value::String(text)) => {
+                    if text.trim().is_empty() {
+                        "<empty>".to_owned()
+                    } else {
+                        text.trim().to_owned()
+                    }
+                }
+                Some(other) => other.to_string(),
+                None => "<empty>".to_owned(),
+            };
+            return err_envelope(
+                UNKNOWN_ERROR,
+                format!(
+                    "Invalid secret reference for plugin: {rendered}. \
+                     Use {{ type: \"secret_ref\", secretId, version? }}"
+                ),
+            );
+        };
+        let config_path = match params.get("configPath") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(_) => {
+                return err_envelope(UNKNOWN_ERROR, "secrets.resolve configPath must be a string");
+            }
+        };
+        // 5. Rate limit (30 attempts / 60s per (company, plugin)).
+        if !self.check_secret_rate_limit(company_id, plugin_id) {
+            return err_envelope(UNKNOWN_ERROR, "Rate limit exceeded for secret resolution");
+        }
+        // 6. Provider seam, then store (loud `-32004`, never faked).
+        let Some(provider) = self.secrets.as_ref() else {
+            return err_envelope(
+                METHOD_NOT_IMPLEMENTED,
+                "secrets.resolve is not implemented in this slice (no secret provider configured)",
+            );
+        };
+        let Some(store) = self.store.as_ref() else {
+            return err_envelope(
+                METHOD_NOT_IMPLEMENTED,
+                "secrets.resolve is not implemented in this slice (no plugin store configured)",
+            );
+        };
+        // 7. Exactly one binding at the requested version selector.
+        let rows = match store
+            .list_plugin_secret_bindings(
+                company_id,
+                plugin_id,
+                binding.secret_id,
+                config_path.as_deref(),
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return err_envelope(UNKNOWN_ERROR, err.to_string()),
+        };
+        let requested = binding.version.render();
+        let matching: Vec<&Value> = rows
+            .iter()
+            .filter(|row| binding_version_selector(row) == requested.as_str())
+            .collect();
+        if matching.is_empty() {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                match &config_path {
+                    Some(path) => format!(
+                        "binding_missing: Secret is not bound to plugin:{plugin_id} at {path}"
+                    ),
+                    None => {
+                        format!("binding_missing: Secret is not bound to plugin:{plugin_id}")
+                    }
+                },
+            );
+        }
+        if matching.len() > 1 {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                "binding_ambiguous: Plugin secret reference is ambiguous; \
+                 pass configPath when resolving this secret",
+            );
+        }
+        let bound_config_path = matching[0]
+            .get("configPath")
+            .or_else(|| matching[0].get("config_path"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or(config_path.clone())
+            .unwrap_or_default();
+        // 8. Secret load: same company, company scope, version pin.
+        let secret = match store.get_secret(binding.secret_id).await {
+            Ok(Some(secret)) => secret,
+            Ok(None) => {
+                return err_envelope(
+                    UNKNOWN_ERROR,
+                    format!("secret {} not found", binding.secret_id),
+                );
+            }
+            Err(err) => return err_envelope(UNKNOWN_ERROR, err.to_string()),
+        };
+        if secret.company_id != company_id {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                format!("secret {} belongs to another company", binding.secret_id),
+            );
+        }
+        if secret.scope != "company" {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                format!(
+                    "secret {} is not a company-scoped secret",
+                    binding.secret_id
+                ),
+            );
+        }
+        if let plugin_secrets::VersionSelector::Number(requested_version) = binding.version
+            && requested_version != secret.version
+        {
+            return err_envelope(
+                UNKNOWN_ERROR,
+                format!(
+                    "secret version {requested_version} is not available: \
+                     only latest version {} is stored (version history deferred)",
+                    secret.version
+                ),
+            );
+        }
+        // 9. Decrypt under company AAD; audit ids only, never value.
+        match provider.decrypt(&company_id.to_string(), &secret.ciphertext) {
+            Ok(plaintext) => {
+                tracing::info!(
+                    plugin = %plugin_id,
+                    company = %company_id,
+                    secret_id = %binding.secret_id,
+                    config_path = %bound_config_path,
+                    "plugin secret resolved"
+                );
+                ok_envelope(json!(plaintext))
+            }
+            Err(err) => err_envelope(UNKNOWN_ERROR, err.to_string()),
+        }
+    }
+
+    /// Sliding-window limiter step (Phase 10 S5.2 step 5): prune
+    /// the touched key to the trailing 60s, refuse at 30, else
+    /// record the attempt. Clear-all past 4096 keys bounds memory.
+    fn check_secret_rate_limit(&self, company_id: uuid::Uuid, plugin_id: &str) -> bool {
+        const MAX_ATTEMPTS: usize = 30;
+        const WINDOW: Duration = Duration::from_secs(60);
+        const MAX_KEYS: usize = 4096;
+        let now = Instant::now();
+        let cutoff = now.checked_sub(WINDOW).unwrap_or(now);
+        let mut rate = self.secret_rate.lock().expect("secret rate lock poisoned");
+        if rate.len() > MAX_KEYS {
+            rate.clear();
+        }
+        let attempts = rate.entry((company_id, plugin_id.to_owned())).or_default();
+        while attempts.front().is_some_and(|t| *t <= cutoff) {
+            attempts.pop_front();
+        }
+        if attempts.len() >= MAX_ATTEMPTS {
+            return false;
+        }
+        attempts.push_back(now);
+        true
+    }
+
     /// `events.listLifecycle` / `events.acknowledgeLifecycle`
     /// (Phase 8 section 6.5): capability `events.subscribe`
     /// first, then the bound-company context — the `None`
@@ -681,6 +938,25 @@ impl PluginHost {
         };
         store
             .set_plugin_config(plugin_id, company_id, config)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    /// Atomic config-plus-bindings write (Phase 10 S5.2 PUT path):
+    /// replaces the company's plugin bindings with `refs` and
+    /// upserts the config row in one store transaction.
+    pub async fn sync_and_set_plugin_config(
+        &self,
+        plugin_id: &str,
+        company_id: uuid::Uuid,
+        config: &Value,
+        refs: &[Value],
+    ) -> Result<(), String> {
+        let Some(store) = self.store.as_ref() else {
+            return Err("no plugin config store configured".to_owned());
+        };
+        store
+            .sync_and_set_plugin_config(plugin_id, company_id, config, refs)
             .await
             .map_err(|err| err.to_string())
     }
@@ -1391,8 +1667,46 @@ fn required_capability(method: &str) -> Option<&'static str> {
             Some(EVENTS_SUBSCRIBE_CAPABILITY)
         }
         "http.fetch" => Some(HTTP_OUTBOUND_CAPABILITY),
+        "secrets.resolve" => Some(SECRETS_READ_REF_CAPABILITY),
         _ => Some(""),
     }
+}
+
+/// Rendered version selector of one binding row (Phase 10 S5.2
+/// step 7): string as stored, integer rendered decimal, absent
+/// defaults to `"latest"` (column default).
+fn binding_version_selector(row: &Value) -> String {
+    let value = row
+        .get("versionSelector")
+        .or_else(|| row.get("version_selector"));
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => "latest".to_owned(),
+    }
+}
+
+/// Declared tool names for `GET /api/plugins` (Phase 10 S5.3):
+/// `tools[].name` strings only; malformed entries are skipped,
+/// never fabricated.
+pub fn manifest_declared_tool_names(manifest: &PluginManifest) -> Vec<String> {
+    manifest
+        .tools
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Declared job keys for `GET /api/plugins` (Phase 10 S5.3):
+/// `jobs[].jobKey` strings only.
+pub fn manifest_declared_job_keys(manifest: &PluginManifest) -> Vec<String> {
+    manifest
+        .jobs
+        .iter()
+        .filter_map(|job| job.get("jobKey").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn is_known_ungated(method: &str) -> bool {
@@ -1424,6 +1738,9 @@ mod tests {
                 ui: None,
             },
             api_routes: false,
+            instance_config_schema: None,
+            tools: Vec::new(),
+            jobs: Vec::new(),
         }
     }
 
@@ -1689,6 +2006,9 @@ mod tests {
                 ui: None,
             },
             api_routes: false,
+            instance_config_schema: None,
+            tools: Vec::new(),
+            jobs: Vec::new(),
         }
     }
 
@@ -1981,6 +2301,316 @@ mod tests {
         );
     }
 
+    fn secrets_provider() -> Arc<dyn SecretProvider> {
+        Arc::new(crate::services::secrets::LocalEncryptedProvider::from_master_key(&[7u8; 32]))
+    }
+
+    async fn secrets_fixture_store() -> (paperclip_db::Store, uuid::Uuid, uuid::Uuid, uuid::Uuid) {
+        let store = paperclip_db::Store::connect_memory()
+            .await
+            .expect("memory store");
+        let company = store
+            .create_company("SecCo", "SEC")
+            .await
+            .expect("company")
+            .id;
+        let other = store
+            .create_company("OtherSecCo", "SO2")
+            .await
+            .expect("other company")
+            .id;
+        let provider = secrets_provider();
+        let ciphertext = provider
+            .encrypt(&company.to_string(), "s3cret-value")
+            .expect("encrypt");
+        let secret_id = store
+            .create_secret(company, "api-key", "company", &ciphertext, Some("user-1"))
+            .await
+            .expect("secret");
+        (store, company, other, secret_id)
+    }
+
+    fn secrets_host(
+        store: paperclip_db::Store,
+        capabilities: &[&str],
+        with_provider: bool,
+    ) -> PluginHost {
+        let provider = if with_provider {
+            Some(secrets_provider())
+        } else {
+            None
+        };
+        let host = PluginHost::with_secrets(
+            json!({}),
+            Some(store),
+            None,
+            provider.map(|p| p as Arc<dyn SecretProvider>),
+        );
+        host.register(manifest(capabilities));
+        host
+    }
+
+    fn secret_ref(secret_id: uuid::Uuid) -> Value {
+        json!({ "type": "secret_ref", "secretId": secret_id.to_string() })
+    }
+
+    #[tokio::test]
+    async fn secrets_resolve_denial_order_matrix() {
+        let (store, company, _other, secret_id) = secrets_fixture_store().await;
+        let params = json!({ "secretRef": secret_ref(secret_id) });
+
+        // 1. No capability: denied even for the instance context.
+        let host = secrets_host(store.clone(), &[], true);
+        let reply = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", None),
+                "secrets.resolve",
+                params.clone(),
+            )
+            .await;
+        assert_eq!(error_code(&reply), CAPABILITY_DENIED, "{reply}");
+
+        // 2. Instance incarnation + capability: bound company required.
+        let host = secrets_host(store.clone(), &[SECRETS_READ_REF_CAPABILITY], true);
+        let reply = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", None),
+                "secrets.resolve",
+                params.clone(),
+            )
+            .await;
+        assert_eq!(error_code(&reply), UNKNOWN_ERROR, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("company-bound")),
+            "{reply}"
+        );
+
+        // 3. Params companyId spoof against the bound company.
+        let mut spoofed = params.clone();
+        spoofed["companyId"] = json!(_other.to_string());
+        let reply = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "secrets.resolve",
+                spoofed,
+            )
+            .await;
+        assert_eq!(error_code(&reply), UNKNOWN_ERROR, "{reply}");
+
+        // 4a. String secretRef is invalid (never a bare lookup).
+        let reply = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "secrets.resolve",
+                json!({ "secretRef": secret_id.to_string() }),
+            )
+            .await;
+        assert_eq!(error_code(&reply), UNKNOWN_ERROR, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Invalid secret reference")),
+            "{reply}"
+        );
+
+        // 4b. Malformed binding object.
+        let reply = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "secrets.resolve",
+                json!({ "secretRef": { "type": "secret_ref", "secretId": "x" } }),
+            )
+            .await;
+        assert_eq!(error_code(&reply), UNKNOWN_ERROR, "{reply}");
+
+        // 6. No provider injected: loud -32004 behind the gate.
+        let host = secrets_host(store.clone(), &[SECRETS_READ_REF_CAPABILITY], false);
+        let reply = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company)),
+                "secrets.resolve",
+                params,
+            )
+            .await;
+        assert_eq!(error_code(&reply), METHOD_NOT_IMPLEMENTED, "{reply}");
+    }
+
+    #[tokio::test]
+    async fn secrets_resolve_happy_binding_version_and_limiter() {
+        let (store, company, other, secret_id) = secrets_fixture_store().await;
+        let host = secrets_host(store.clone(), &[SECRETS_READ_REF_CAPABILITY], true);
+        let ctx = WorkerHostCallContext::new("acme.test", Some(company));
+        let ref_value = |extra: Value| {
+            let mut value = secret_ref(secret_id);
+            value
+                .as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            value
+        };
+        let sync = |refs: Vec<Value>| {
+            let store = store.clone();
+            async move {
+                store
+                    .sync_and_set_plugin_config(
+                        "acme.test",
+                        company,
+                        &json!({ "apiKey": refs.first().cloned().unwrap_or(Value::Null) }),
+                        &refs,
+                    )
+                    .await
+                    .expect("sync bindings")
+            }
+        };
+        let binding_row = |path: &str, version: &str| {
+            json!({
+                "secretId": secret_id.to_string(),
+                "configPath": path,
+                "versionSelector": version,
+                "required": true,
+                "label": path,
+            })
+        };
+
+        // Missing binding is loud, never a bare secret lookup.
+        let reply = host
+            .handle_request_with_ctx(
+                ctx.clone(),
+                "secrets.resolve",
+                json!({ "secretRef": secret_ref(secret_id) }),
+            )
+            .await;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("binding_missing")),
+            "{reply}"
+        );
+
+        // Happy path: bound company incarnation decrypts its own ref.
+        sync(vec![binding_row("apiKey", "latest")]).await;
+        let reply = host
+            .handle_request_with_ctx(
+                ctx.clone(),
+                "secrets.resolve",
+                json!({ "secretRef": secret_ref(secret_id) }),
+            )
+            .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"], json!("s3cret-value"), "{reply}");
+
+        // Cross-company context sees no binding (loud missing).
+        let reply = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(other)),
+                "secrets.resolve",
+                json!({ "secretRef": secret_ref(secret_id) }),
+            )
+            .await;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("binding_missing")),
+            "{reply}"
+        );
+
+        // Ambiguous without configPath; disambiguated with it.
+        sync(vec![
+            binding_row("apiKey", "latest"),
+            binding_row("backupKey", "latest"),
+        ])
+        .await;
+        let reply = host
+            .handle_request_with_ctx(
+                ctx.clone(),
+                "secrets.resolve",
+                json!({ "secretRef": secret_ref(secret_id) }),
+            )
+            .await;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("binding_ambiguous")),
+            "{reply}"
+        );
+        let reply = host
+            .handle_request_with_ctx(
+                ctx.clone(),
+                "secrets.resolve",
+                json!({ "secretRef": secret_ref(secret_id), "configPath": "apiKey" }),
+            )
+            .await;
+        assert_eq!(reply["result"], json!("s3cret-value"), "{reply}");
+
+        // Numeric version: stored version (1) resolves, others loud.
+        sync(vec![binding_row("apiKey", "1")]).await;
+        let reply = host
+            .handle_request_with_ctx(
+                ctx.clone(),
+                "secrets.resolve",
+                json!({ "secretRef": ref_value(json!({ "version": 1 })), "configPath": "apiKey" }),
+            )
+            .await;
+        assert_eq!(reply["result"], json!("s3cret-value"), "{reply}");
+        // Binding filter is by requested selector: version-1 binding
+        // does not satisfy a version-99 request.
+        let missing = host
+            .handle_request_with_ctx(
+                ctx.clone(),
+                "secrets.resolve",
+                json!({ "secretRef": ref_value(json!({ "version": 99 })), "configPath": "apiKey" }),
+            )
+            .await;
+        assert!(
+            missing["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("binding_missing")),
+            "{missing}"
+        );
+        // A version-99 binding satisfies the filter, then the
+        // latest-only storage deviation answers loud.
+        sync(vec![binding_row("apiKey", "99")]).await;
+        let reply = host
+            .handle_request_with_ctx(
+                ctx.clone(),
+                "secrets.resolve",
+                json!({ "secretRef": ref_value(json!({ "version": 99 })), "configPath": "apiKey" }),
+            )
+            .await;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("version history deferred")),
+            "{reply}"
+        );
+
+        // Limiter: fresh host (fresh key), 30 pass, 31st refused.
+        sync(vec![binding_row("apiKey", "1")]).await;
+        let limited = secrets_host(store.clone(), &[SECRETS_READ_REF_CAPABILITY], true);
+        let ok_params = json!({
+            "secretRef": ref_value(json!({ "version": 1 })),
+            "configPath": "apiKey",
+        });
+        for attempt in 1..=30 {
+            let reply = limited
+                .handle_request_with_ctx(ctx.clone(), "secrets.resolve", ok_params.clone())
+                .await;
+            assert_eq!(reply["ok"], true, "attempt {attempt}: {reply}");
+        }
+        let reply = limited
+            .handle_request_with_ctx(ctx, "secrets.resolve", ok_params)
+            .await;
+        assert_eq!(error_code(&reply), UNKNOWN_ERROR, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Rate limit exceeded")),
+            "{reply}"
+        );
+    }
+
     #[tokio::test]
     async fn deferred_methods_stay_method_not_implemented_with_caps() {
         let host = PluginHost::new(json!({}));
@@ -1997,8 +2627,10 @@ mod tests {
         // host has no fetcher seam injected (Phase 8 section
         // 6.1; seam tests below cover the injected case). The
         // lifecycle pair left this set when section 6.5 landed
-        // its bounded read/ack slice.
-        for method in ["http.fetch", "db.query", "secrets.resolve"] {
+        // its bounded read/ack slice; `secrets.resolve` left it
+        // when Phase 10 S5 landed (capability-denied without
+        // `secrets.read-ref`, covered in the resolve matrix).
+        for method in ["http.fetch", "db.query"] {
             let reply = host.handle_request("acme.test", method, json!({})).await;
             assert_eq!(
                 error_code(&reply),

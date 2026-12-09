@@ -89,6 +89,24 @@ pub fn routes() -> axum::Router<AppState> {
         )
         .route("/api/companies/{cid}/budgets", patch(patch_company_budget))
         .route("/api/companies/{cid}/cost-events", post(create_cost_event))
+        // Phase 10 Tier B2 finance events (board-only; migration
+        // 0021). CLI finance verbs stay deferred loud.
+        .route(
+            "/api/companies/{cid}/finance-events",
+            post(create_finance_event).get(list_finance_events_route),
+        )
+        .route(
+            "/api/companies/{cid}/costs/finance-summary",
+            get(finance_summary),
+        )
+        .route(
+            "/api/companies/{cid}/costs/finance-by-biller",
+            get(finance_by_biller),
+        )
+        .route(
+            "/api/companies/{cid}/costs/finance-by-kind",
+            get(finance_by_kind),
+        )
         .route(
             "/api/companies/{cid}/activity",
             get(list_activity).post(create_activity),
@@ -1453,6 +1471,182 @@ async fn resolve_budget_incident(
         .await
         .map_err(ApiError::from)?;
     Ok(json_response(StatusCode::OK, incident))
+}
+
+// -- Phase 10 Tier B2 finance events (board-only) -------------------------
+//
+// `record_finance_event` ports the upstream validator + service
+// store-side (enums, money scaler, receipt hash, idempotency,
+// belongs checks, provider_cost_report exclusion). The handler
+// pins the wire contract: strict body keys, required RFC3339
+// `occurredAt`, client-set `metadata.source =
+// 'provider_cost_report'` refused 422, and store `InvalidData`
+// mapped to 422 (Conflict → 409, NotFound → 404 via `ApiError`).
+// Reads reuse the B1 range/limit contract; an absent bound maps
+// to the lexical sentinels the store range compare expects.
+
+const FINANCE_BODY_KEYS: [&str; 21] = [
+    "idempotencyKey",
+    "agentId",
+    "issueId",
+    "projectId",
+    "goalId",
+    "heartbeatRunId",
+    "costEventId",
+    "billingCode",
+    "description",
+    "eventKind",
+    "direction",
+    "biller",
+    "provider",
+    "executionAdapterType",
+    "pricingTier",
+    "region",
+    "model",
+    "quantity",
+    "unit",
+    "amountCents",
+    "currency",
+];
+
+/// Finance store errors → wire: validation-grade `InvalidData`
+/// is a 422 here (the store validated client input), not a 500.
+fn finance_store_error(err: paperclip_db::StoreError) -> ApiError {
+    match err {
+        paperclip_db::StoreError::InvalidData(field, message) => {
+            ApiError::validation(format!("{field}: {message}"))
+        }
+        other => ApiError::from(other),
+    }
+}
+
+fn finance_range(query: &HashMap<String, String>) -> Result<(String, String, usize), ApiError> {
+    let (from, to) = parse_cost_range(query)?;
+    let limit = parse_cost_limit(query)?;
+    Ok((
+        from.unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned()),
+        to.unwrap_or_else(|| "9999-12-31T23:59:59.999Z".to_owned()),
+        limit,
+    ))
+}
+
+async fn create_finance_event(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let Some(record) = body.as_object() else {
+        return Err(validation("request body must be a JSON object"));
+    };
+    for key in record.keys() {
+        if !FINANCE_BODY_KEYS.contains(&key.as_str())
+            && !matches!(
+                key.as_str(),
+                "estimated" | "externalInvoiceId" | "metadataJson" | "occurredAt"
+            )
+        {
+            return Err(validation(format!("unknown field '{key}'")));
+        }
+    }
+    let occurred_at = record
+        .get("occurredAt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| validation("occurredAt is required"))?;
+    time::OffsetDateTime::parse(occurred_at, &time::format_description::well_known::Rfc3339)
+        .map_err(|_| validation("occurredAt must be an RFC3339 datetime"))?;
+    if record
+        .get("metadataJson")
+        .and_then(|meta| meta.get("source"))
+        .and_then(Value::as_str)
+        == Some("provider_cost_report")
+    {
+        return Err(validation(
+            "metadataJson.source provider_cost_report is server-forced",
+        ));
+    }
+    let event = state
+        .store
+        .record_finance_event(cid, &body)
+        .await
+        .map_err(finance_store_error)?;
+    Ok(json_response(StatusCode::CREATED, event))
+}
+
+async fn finance_summary(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let (from, to, _limit) = finance_range(&query)?;
+    let summary = state
+        .store
+        .finance_summary(cid, &from, &to)
+        .await
+        .map_err(finance_store_error)?;
+    Ok(json_response(StatusCode::OK, summary))
+}
+
+async fn finance_by_biller(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let (from, to, limit) = finance_range(&query)?;
+    let mut rows = state
+        .store
+        .finance_by_biller(cid, &from, &to)
+        .await
+        .map_err(finance_store_error)?;
+    if let Some(array) = rows.as_array_mut() {
+        array.truncate(limit);
+    }
+    Ok(json_response(StatusCode::OK, rows))
+}
+
+async fn finance_by_kind(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let (from, to, limit) = finance_range(&query)?;
+    let mut rows = state
+        .store
+        .finance_by_kind(cid, &from, &to)
+        .await
+        .map_err(finance_store_error)?;
+    if let Some(array) = rows.as_array_mut() {
+        array.truncate(limit);
+    }
+    Ok(json_response(StatusCode::OK, rows))
+}
+
+async fn list_finance_events_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_board_company(&actor, cid)?;
+    let (from, to, limit) = finance_range(&query)?;
+    let rows = state
+        .store
+        .list_finance_events(cid, &from, &to, limit as i64)
+        .await
+        .map_err(finance_store_error)?;
+    Ok(json_response(StatusCode::OK, rows))
 }
 
 // -- activity ----------------------------------------------------------------

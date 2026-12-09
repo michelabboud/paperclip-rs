@@ -17,9 +17,10 @@
 use std::str::FromStr;
 
 use paperclip_domain::{
-    AdapterType, Agent, AgentRole, AgentStatus, Approval, ApprovalStatus, ApprovalType, Company,
-    CompanyStatus, CostEvent, Goal, GoalLevel, GoalStatus, HeartbeatRun, HeartbeatRunStatus, Issue,
-    IssuePriority, IssueStatus, Project, ProjectStatus, format_issue_identifier, new_id, now,
+    AdapterType, Agent, AgentRole, AgentStatus, Approval, ApprovalStatus, ApprovalType,
+    BUILT_IN_ADAPTER_TYPES, Company, CompanyStatus, CostEvent, Goal, GoalLevel, GoalStatus,
+    HeartbeatRun, HeartbeatRunStatus, Issue, IssuePriority, IssueStatus, Project, ProjectStatus,
+    format_issue_identifier, new_id, now,
 };
 use serde_json::Value;
 use sqlx::AnyPool;
@@ -104,6 +105,35 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0020_issue_reference_mentions",
         include_str!("../migrations/0020_issue_reference_mentions.sql"),
+    ),
+    (
+        "0021_finance_events",
+        include_str!("../migrations/0021_finance_events.sql"),
+    ),
+    (
+        "0022_trust_policy_columns",
+        include_str!("../migrations/0022_trust_policy_columns.sql"),
+    ),
+    (
+        "0023_responsibilities",
+        include_str!("../migrations/0023_responsibilities.sql"),
+    ),
+    (
+        "0024_decisions",
+        include_str!("../migrations/0024_decisions.sql"),
+    ),
+    ("0025_cases", include_str!("../migrations/0025_cases.sql")),
+    (
+        "0026_company_secret_bindings",
+        include_str!("../migrations/0026_company_secret_bindings.sql"),
+    ),
+    (
+        "0027_routine_run_idempotency",
+        include_str!("../migrations/0027_routine_run_idempotency.sql"),
+    ),
+    (
+        "0028_company_skill_widening",
+        include_str!("../migrations/0028_company_skill_widening.sql"),
     ),
 ];
 
@@ -3053,12 +3083,13 @@ impl Store {
         source: &str,
         linked_issue_id: Option<Uuid>,
         status: &str,
+        idempotency_key: Option<&str>,
     ) -> StoreResult<Uuid> {
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
-            "INSERT INTO routine_runs (id, company_id, routine_id, trigger_id, source, status, triggered_at, linked_issue_id, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO routine_runs (id, company_id, routine_id, trigger_id, source, status, triggered_at, linked_issue_id, idempotency_key, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -3068,10 +3099,17 @@ impl Store {
         .bind(status)
         .bind(&stamp)
         .bind(linked_issue_id.map(|u| u.to_string()))
+        .bind(idempotency_key)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "a routine run for this delivery already exists".to_owned(),
+            )
+        })?;
         sqlx::query(
             "UPDATE routines SET last_triggered_at = ?, last_enqueued_at = ?, updated_at = ? WHERE id = ?",
         )
@@ -5538,6 +5576,3750 @@ impl Store {
     }
 }
 
+// -- Phase 10 store ops (contract docs/plans/
+//    2026-12-09-phase10-contract.md S1-S10; migrations
+//    0021-0028) ------------------------------------------------------
+//
+// Signatures are pinned by the contract verbatim; server lanes
+// call these and own HTTP validation/gates. Validation failures
+// here are `InvalidData` (route layers map/pre-validate to 422);
+// missing or cross-company rows are `NotFound` unless a section
+// pins `Conflict`.
+
+fn p10_invalid(what: &str, message: impl Into<String>) -> StoreError {
+    StoreError::InvalidData(what.to_owned(), message.into())
+}
+
+fn p10_str<'a>(value: &'a Value, key: &str) -> StoreResult<Option<&'a str>> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(p10_invalid(key, "must be a string")),
+    }
+}
+
+fn p10_req_str(value: &Value, key: &str) -> StoreResult<String> {
+    p10_str(value, key)?
+        .map(str::to_owned)
+        .ok_or_else(|| p10_invalid(key, "is required"))
+}
+
+fn p10_uuid(value: &Value, key: &str) -> StoreResult<Option<Uuid>> {
+    match p10_str(value, key)? {
+        Some(raw) => Uuid::parse_str(raw)
+            .map(Some)
+            .map_err(|_| p10_invalid(key, format!("invalid uuid {raw}"))),
+        None => Ok(None),
+    }
+}
+
+fn p10_bool(value: &Value, key: &str, default: bool) -> StoreResult<bool> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(p10_invalid(key, "must be a boolean")),
+    }
+}
+
+fn p10_i64(value: &Value, key: &str) -> StoreResult<Option<i64>> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| p10_invalid(key, "must be an integer")),
+        Some(_) => Err(p10_invalid(key, "must be an integer")),
+    }
+}
+
+fn p10_f64(value: &Value, key: &str) -> StoreResult<Option<f64>> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| p10_invalid(key, "must be a number")),
+        Some(_) => Err(p10_invalid(key, "must be a number")),
+    }
+}
+
+fn p10_encode(value: &Value) -> StoreResult<String> {
+    serde_json::to_string(value).map_err(|e| p10_invalid("json", e.to_string()))
+}
+
+fn p10_canonical(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k.as_str()).unwrap_or_default(),
+                        p10_canonical(&map[k.as_str()])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(p10_canonical).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_owned()),
+    }
+}
+
+fn p10_sha256_hex(text: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Parse an exact-cents money input (string or number) to i64
+/// sub-cents: decimal digits with optional exponent, rounded
+/// once half away from zero at 7 fractional places (upstream
+/// `money.ts` decimalUnits). Negative magnitudes and values
+/// above `i64::MAX` are rejected loud (contract S6.2 pin;
+/// upstream numeric(24,7) divergence recorded there).
+fn p10_parse_sub_cents(value: &Value) -> StoreResult<i64> {
+    let text = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => {
+            return Err(p10_invalid(
+                "amountCents",
+                "must be a decimal string or number",
+            ));
+        }
+    };
+    let t = text.trim();
+    if t.is_empty() || t.len() > 160 {
+        return Err(p10_invalid("amountCents", "invalid decimal money amount"));
+    }
+    let (negative, rest) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
+        Some((m, e)) => {
+            let exp: i32 = e
+                .parse()
+                .map_err(|_| p10_invalid("amountCents", "invalid money exponent"))?;
+            if exp.unsigned_abs() > 100 {
+                return Err(p10_invalid("amountCents", "money exponent out of range"));
+            }
+            (m, exp)
+        }
+        None => (rest, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    let valid_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if int_part.is_empty()
+        || !valid_digits(int_part)
+        || !valid_digits(frac_part)
+        || (mantissa.contains('.') && frac_part.is_empty() && int_part.is_empty())
+    {
+        return Err(p10_invalid("amountCents", "invalid decimal money amount"));
+    }
+    let digits_text = format!("{int_part}{frac_part}");
+    let significant = digits_text.trim_start_matches('0');
+    if significant.len() > 38 {
+        return Err(p10_invalid("amountCents", "money exceeds supported range"));
+    }
+    let digits: u128 = if significant.is_empty() {
+        0
+    } else {
+        significant
+            .parse()
+            .map_err(|_| p10_invalid("amountCents", "invalid decimal money amount"))?
+    };
+    let shift: i32 = 7 + exponent - frac_part.len() as i32;
+    let magnitude: u128 = if shift >= 0 {
+        let factor = 10u128
+            .checked_pow(shift as u32)
+            .ok_or_else(|| p10_invalid("amountCents", "money exceeds supported range"))?;
+        digits
+            .checked_mul(factor)
+            .ok_or_else(|| p10_invalid("amountCents", "money exceeds supported range"))?
+    } else if -shift > 38 {
+        0
+    } else {
+        let divisor = 10u128.pow((-shift) as u32);
+        (digits + divisor / 2) / divisor
+    };
+    if negative && magnitude > 0 {
+        return Err(p10_invalid("amountCents", "money cannot be negative"));
+    }
+    if magnitude > i64::MAX as u128 {
+        return Err(p10_invalid(
+            "amountCents",
+            "money exceeds i64 sub-cent storage",
+        ));
+    }
+    Ok(magnitude as i64)
+}
+
+fn p10_opt_f64(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Option<f64>> {
+    row.try_get::<Option<f64>, _>(column)
+        .map_err(|e| StoreError::InvalidData(column.to_owned(), e.to_string()))
+}
+
+fn p10_merge_meta(base: &Value, extras: &[(&str, Value)]) -> Value {
+    let mut object = match base {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    for (key, value) in extras {
+        object.insert((*key).to_owned(), value.clone());
+    }
+    Value::Object(object)
+}
+
+const FINANCE_EVENT_KINDS: &[&str] = &[
+    "inference_charge",
+    "platform_fee",
+    "credit_purchase",
+    "credit_refund",
+    "credit_expiry",
+    "byok_fee",
+    "gateway_overhead",
+    "log_storage_charge",
+    "logpush_charge",
+    "provisioned_capacity_charge",
+    "training_charge",
+    "custom_model_import_charge",
+    "custom_model_storage_charge",
+    "manual_adjustment",
+];
+const FINANCE_UNITS: &[&str] = &[
+    "input_token",
+    "output_token",
+    "cached_input_token",
+    "request",
+    "credit_usd",
+    "credit_unit",
+    "model_unit_minute",
+    "model_unit_hour",
+    "gb_month",
+    "train_token",
+    "unknown",
+];
+
+fn finance_event_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    let amount = int(row, "amount_sub_cents")?;
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "agentId": opt_text(row, "agent_id")?,
+        "issueId": opt_text(row, "issue_id")?,
+        "projectId": opt_text(row, "project_id")?,
+        "goalId": opt_text(row, "goal_id")?,
+        "heartbeatRunId": opt_text(row, "heartbeat_run_id")?,
+        "costEventId": opt_text(row, "cost_event_id")?,
+        "idempotencyKey": opt_text(row, "idempotency_key")?,
+        "receiptHash": opt_text(row, "receipt_hash")?,
+        "billingCode": opt_text(row, "billing_code")?,
+        "description": opt_text(row, "description")?,
+        "eventKind": text(row, "event_kind")?,
+        "direction": text(row, "direction")?,
+        "biller": text(row, "biller")?,
+        "provider": opt_text(row, "provider")?,
+        "executionAdapterType": opt_text(row, "execution_adapter_type")?,
+        "pricingTier": opt_text(row, "pricing_tier")?,
+        "region": opt_text(row, "region")?,
+        "model": opt_text(row, "model")?,
+        "quantity": opt_int(row, "quantity")?,
+        "unit": opt_text(row, "unit")?,
+        "amountSubCents": amount,
+        "amountCentsExact": cost_exact_cents(amount),
+        "amountCents": cost_spend_cents(amount),
+        "currency": text(row, "currency")?,
+        "estimated": int(row, "estimated")? != 0,
+        "externalInvoiceId": opt_text(row, "external_invoice_id")?,
+        "metadataJson": opt_json(row, "metadata_json")?,
+        "occurredAt": text(row, "occurred_at")?,
+        "createdAt": text(row, "created_at")?,
+    }))
+}
+
+fn responsibility_area_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    // Mirrors upstream `toResponsibilityArea` (no ownerUserId).
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "title": text(row, "title")?,
+        "description": opt_text(row, "description")?,
+        "status": text(row, "status")?,
+        "source": text(row, "source")?,
+        "proposedByAgentId": opt_text(row, "proposed_by_agent_id")?,
+        "sortOrder": int(row, "sort_order")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn responsibility_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    let metric_kind_raw = opt_text(row, "metric_kind")?;
+    let metric_unit = opt_text(row, "metric_unit")?;
+    // Upstream legacy default: percentage when unit is "%".
+    let metric_kind = Some(metric_kind_raw.unwrap_or_else(|| {
+        if metric_unit.as_deref() == Some("%") {
+            "percentage".to_owned()
+        } else {
+            "volume".to_owned()
+        }
+    }));
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "ownerUserId": text(row, "owner_user_id")?,
+        "areaId": opt_text(row, "area_id")?,
+        "title": text(row, "title")?,
+        "description": opt_text(row, "description")?,
+        "standard": opt_text(row, "standard")?,
+        "metricKind": metric_kind,
+        "metricName": opt_text(row, "metric_name")?,
+        "metricUnit": metric_unit,
+        "metricTarget": p10_opt_f64(row, "metric_target")?,
+        "metricLow": p10_opt_f64(row, "metric_low")?,
+        "metricHigh": p10_opt_f64(row, "metric_high")?,
+        "metricCurrent": p10_opt_f64(row, "metric_current")?,
+        "metricDirection": opt_text(row, "metric_direction")?,
+        "metricUpdatedAt": opt_text(row, "metric_updated_at")?,
+        "runByAgentId": opt_text(row, "run_by_agent_id")?,
+        "status": text(row, "status")?,
+        "source": text(row, "source")?,
+        "evidence": opt_text(row, "evidence")?,
+        "healthOverride": opt_text(row, "health_override")?,
+        "healthNote": opt_text(row, "health_note")?,
+        "sortOrder": int(row, "sort_order")?,
+        "proposedByAgentId": opt_text(row, "proposed_by_agent_id")?,
+        "confirmedAt": opt_text(row, "confirmed_at")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn responsibility_link_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "responsibilityId": text(row, "responsibility_id")?,
+        "projectId": opt_text(row, "project_id")?,
+        "issueId": opt_text(row, "issue_id")?,
+        "routineId": opt_text(row, "routine_id")?,
+        "skillId": opt_text(row, "skill_id")?,
+        "createdAt": text(row, "created_at")?,
+    }))
+}
+
+fn decision_bundle_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "title": text(row, "title")?,
+        "summary": text(row, "summary")?,
+        "originAgentId": text(row, "origin_agent_id")?,
+        "originIssueId": text(row, "origin_issue_id")?,
+        "originRunId": text(row, "origin_run_id")?,
+        "createdAt": text(row, "created_at")?,
+    }))
+}
+
+fn decision_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "bundleId": opt_text(row, "bundle_id")?,
+        "originAgentId": text(row, "origin_agent_id")?,
+        "originIssueId": text(row, "origin_issue_id")?,
+        "originRunId": text(row, "origin_run_id")?,
+        "ruleKey": opt_text(row, "rule_key")?,
+        "title": text(row, "title")?,
+        "body": text(row, "body")?,
+        "options": json_text(row, "options_json")?,
+        "inputs": opt_json(row, "inputs_json")?,
+        "status": text(row, "status")?,
+        "executionStatus": opt_text(row, "execution_status")?,
+        "chosenOptionId": opt_text(row, "chosen_option_id")?,
+        "inputValues": opt_json(row, "input_values_json")?,
+        "decidedByUserId": opt_text(row, "decided_by_user_id")?,
+        "decidedAt": opt_text(row, "decided_at")?,
+        "expiresAt": text(row, "expires_at")?,
+        "idempotencyKey": opt_text(row, "idempotency_key")?,
+        "signedSpec": text(row, "signed_spec")?,
+        "targetSnapshots": json_text(row, "target_snapshots_json")?,
+        "continuationPolicy": text(row, "continuation_policy")?,
+        "metadata": json_text(row, "metadata_json")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn case_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "projectId": opt_text(row, "project_id")?,
+        "caseNumber": int(row, "case_number")?,
+        "identifier": text(row, "identifier")?,
+        "caseType": text(row, "case_type")?,
+        "key": opt_text(row, "key")?,
+        "title": text(row, "title")?,
+        "summary": opt_text(row, "summary")?,
+        "status": text(row, "status")?,
+        "fields": json_text(row, "fields_json")?,
+        "parentCaseId": opt_text(row, "parent_case_id")?,
+        "createdByAgentId": opt_text(row, "created_by_agent_id")?,
+        "createdByUserId": opt_text(row, "created_by_user_id")?,
+        "completedAt": opt_text(row, "completed_at")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn case_event_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "caseId": text(row, "case_id")?,
+        "kind": text(row, "kind")?,
+        "actorType": text(row, "actor_type")?,
+        "actorUserId": opt_text(row, "actor_user_id")?,
+        "actorAgentId": opt_text(row, "actor_agent_id")?,
+        "runId": opt_text(row, "run_id")?,
+        "payload": json_text(row, "payload_json")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn case_link_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "caseId": text(row, "case_id")?,
+        "issueId": text(row, "issue_id")?,
+        "role": text(row, "role")?,
+        "createdByRunId": opt_text(row, "created_by_run_id")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn secret_binding_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "secretId": text(row, "secret_id")?,
+        "targetType": text(row, "target_type")?,
+        "targetId": text(row, "target_id")?,
+        "configPath": text(row, "config_path")?,
+        "versionSelector": text(row, "version_selector")?,
+        "required": int(row, "required")? != 0,
+        "label": opt_text(row, "label")?,
+        "projectionClass": text(row, "projection_class")?,
+        "projectionAllowlistKey": opt_text(row, "projection_allowlist_key")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn routine_run_delivery_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "routineId": text(row, "routine_id")?,
+        "triggerId": opt_text(row, "trigger_id")?,
+        "source": text(row, "source")?,
+        "status": text(row, "status")?,
+        "triggeredAt": text(row, "triggered_at")?,
+        "linkedIssueId": opt_text(row, "linked_issue_id")?,
+        "failureReason": opt_text(row, "failure_reason")?,
+        "idempotencyKey": opt_text(row, "idempotency_key")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn skill_comment_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "companySkillId": text(row, "company_skill_id")?,
+        "parentCommentId": opt_text(row, "parent_comment_id")?,
+        "authorAgentId": opt_text(row, "author_agent_id")?,
+        "authorUserId": opt_text(row, "author_user_id")?,
+        "body": text(row, "body")?,
+        "deletedAt": opt_text(row, "deleted_at")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn skill_version_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "companySkillId": text(row, "company_skill_id")?,
+        "revisionNumber": int(row, "revision_number")?,
+        "label": opt_text(row, "label")?,
+        "releaseId": opt_text(row, "release_id")?,
+        "releaseName": opt_text(row, "release_name")?,
+        "releasedAt": opt_text(row, "released_at")?,
+        "fileInventory": json_text(row, "file_inventory_json")?,
+        "authorAgentId": opt_text(row, "author_agent_id")?,
+        "authorUserId": opt_text(row, "author_user_id")?,
+        "createdAt": text(row, "created_at")?,
+    }))
+}
+
+// __P10_OPS__
+
+impl Store {
+    // -- finance Tier B2 (Phase 10 S6, migration 0021) ----------------
+
+    async fn finance_belongs_to_company(
+        &self,
+        table: &str,
+        label: &str,
+        id: Option<Uuid>,
+        company_id: Uuid,
+    ) -> StoreResult<()> {
+        let Some(id) = id else { return Ok(()) };
+        let row = match table {
+            "agents" => {
+                sqlx::query("SELECT company_id FROM agents WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "issues" => {
+                sqlx::query("SELECT company_id FROM issues WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "projects" => {
+                sqlx::query("SELECT company_id FROM projects WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "goals" => {
+                sqlx::query("SELECT company_id FROM goals WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "heartbeat_runs" => {
+                sqlx::query("SELECT company_id FROM heartbeat_runs WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "cost_events" => {
+                sqlx::query("SELECT company_id FROM cost_events WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            other => {
+                return Err(p10_invalid("table", other.to_owned()));
+            }
+        };
+        // Contract S6.2 pin: missing or cross-company -> NotFound.
+        let Some(row) = row else {
+            return Err(StoreError::NotFound(format!("{label} not found")));
+        };
+        if parse_uuid("company_id", &text(&row, "company_id")?)? != company_id {
+            return Err(StoreError::NotFound(format!("{label} not found")));
+        }
+        Ok(())
+    }
+
+    async fn finance_event_by_key(
+        &self,
+        company_id: Uuid,
+        key: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT * FROM finance_events WHERE company_id = ? AND idempotency_key = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(finance_event_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn record_finance_event(
+        &self,
+        company_id: Uuid,
+        input: &Value,
+    ) -> StoreResult<Value> {
+        if !input.is_object() {
+            return Err(p10_invalid("finance event", "must be a JSON object"));
+        }
+        let idempotency_key = p10_str(input, "idempotencyKey")?.map(str::trim);
+        if let Some(key) = idempotency_key
+            && (key.is_empty() || key.len() > 200)
+        {
+            return Err(p10_invalid("idempotencyKey", "must be 1..=200 characters"));
+        }
+        let agent_id = p10_uuid(input, "agentId")?;
+        let issue_id = p10_uuid(input, "issueId")?;
+        let project_id = p10_uuid(input, "projectId")?;
+        let goal_id = p10_uuid(input, "goalId")?;
+        let heartbeat_run_id = p10_uuid(input, "heartbeatRunId")?;
+        let cost_event_id = p10_uuid(input, "costEventId")?;
+        let billing_code = p10_str(input, "billingCode")?.map(str::to_owned);
+        let description = p10_str(input, "description")?.map(str::to_owned);
+        if let Some(d) = &description
+            && d.len() > 500
+        {
+            return Err(p10_invalid("description", "must be <= 500 characters"));
+        }
+        let event_kind = p10_req_str(input, "eventKind")?;
+        if !FINANCE_EVENT_KINDS.contains(&event_kind.as_str()) {
+            return Err(p10_invalid("eventKind", "unsupported finance event kind"));
+        }
+        let direction = p10_str(input, "direction")?.unwrap_or("debit").to_owned();
+        if direction != "debit" && direction != "credit" {
+            return Err(p10_invalid("direction", "must be debit or credit"));
+        }
+        let biller = p10_req_str(input, "biller")?;
+        if biller.trim().is_empty() {
+            return Err(p10_invalid("biller", "must not be empty"));
+        }
+        let provider = p10_str(input, "provider")?.map(str::to_owned);
+        let execution_adapter_type = p10_str(input, "executionAdapterType")?.map(str::to_owned);
+        if let Some(adapter) = &execution_adapter_type
+            && !BUILT_IN_ADAPTER_TYPES.contains(&adapter.as_str())
+        {
+            return Err(p10_invalid(
+                "executionAdapterType",
+                "unsupported execution adapter type",
+            ));
+        }
+        let pricing_tier = p10_str(input, "pricingTier")?.map(str::to_owned);
+        let region = p10_str(input, "region")?.map(str::to_owned);
+        let model = p10_str(input, "model")?.map(str::to_owned);
+        let quantity = p10_i64(input, "quantity")?;
+        if let Some(q) = quantity
+            && q < 0
+        {
+            return Err(p10_invalid("quantity", "must be nonnegative"));
+        }
+        let unit = p10_str(input, "unit")?.map(str::to_owned);
+        if let Some(u) = &unit
+            && !FINANCE_UNITS.contains(&u.as_str())
+        {
+            return Err(p10_invalid("unit", "unsupported finance unit"));
+        }
+        let amount_value = input
+            .get("amountCents")
+            .ok_or_else(|| p10_invalid("amountCents", "is required"))?;
+        let amount_sub_cents = p10_parse_sub_cents(amount_value)?;
+        let currency_raw = p10_str(input, "currency")?.unwrap_or("USD");
+        if currency_raw.len() != 3 || !currency_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(p10_invalid("currency", "must be a 3-letter code"));
+        }
+        let currency = currency_raw.to_uppercase();
+        let estimated = p10_bool(input, "estimated", false)?;
+        let external_invoice_id = p10_str(input, "externalInvoiceId")?.map(str::to_owned);
+        let metadata_json = match input.get("metadataJson") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(_)) => Some(input["metadataJson"].clone()),
+            Some(_) => {
+                return Err(p10_invalid("metadataJson", "must be an object"));
+            }
+        };
+        if let Some(meta) = &metadata_json
+            && meta.get("source").and_then(Value::as_str) == Some("provider_cost_report")
+        {
+            return Err(p10_invalid(
+                "metadataJson.source",
+                "provider_cost_report source is server-forced",
+            ));
+        }
+        let occurred_raw = p10_req_str(input, "occurredAt")?;
+        let occurred_at = fmt_time(parse_time("occurredAt", &occurred_raw)?);
+        let receipt_values = serde_json::json!({
+            "agentId": agent_id.map(|u| u.to_string()),
+            "amountCents": cost_exact_cents(amount_sub_cents),
+            "billingCode": billing_code,
+            "biller": biller,
+            "costEventId": cost_event_id.map(|u| u.to_string()),
+            "currency": currency,
+            "description": description,
+            "direction": direction,
+            "estimated": estimated,
+            "eventKind": event_kind,
+            "executionAdapterType": execution_adapter_type,
+            "externalInvoiceId": external_invoice_id,
+            "goalId": goal_id.map(|u| u.to_string()),
+            "heartbeatRunId": heartbeat_run_id.map(|u| u.to_string()),
+            "idempotencyKey": idempotency_key,
+            "issueId": issue_id.map(|u| u.to_string()),
+            "metadataJson": metadata_json,
+            "model": model,
+            "occurredAt": occurred_at,
+            "pricingTier": pricing_tier,
+            "projectId": project_id.map(|u| u.to_string()),
+            "provider": provider,
+            "quantity": quantity,
+            "region": region,
+            "unit": unit,
+        });
+        let receipt_hash = p10_sha256_hex(&p10_canonical(&receipt_values));
+        if let Some(key) = idempotency_key
+            && let Some(existing) = self.finance_event_by_key(company_id, key).await?
+        {
+            if existing.get("receiptHash").and_then(Value::as_str) != Some(receipt_hash.as_str()) {
+                return Err(StoreError::Conflict(
+                    "Idempotency key already used for a different finance receipt".to_owned(),
+                ));
+            }
+            return Ok(existing);
+        }
+        self.finance_belongs_to_company("agents", "Agent", agent_id, company_id)
+            .await?;
+        self.finance_belongs_to_company("issues", "Issue", issue_id, company_id)
+            .await?;
+        self.finance_belongs_to_company("projects", "Project", project_id, company_id)
+            .await?;
+        self.finance_belongs_to_company("goals", "Goal", goal_id, company_id)
+            .await?;
+        self.finance_belongs_to_company(
+            "heartbeat_runs",
+            "Heartbeat run",
+            heartbeat_run_id,
+            company_id,
+        )
+        .await?;
+        self.finance_belongs_to_company("cost_events", "Cost event", cost_event_id, company_id)
+            .await?;
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let uuid_text = |v: Option<Uuid>| v.map(|u| u.to_string());
+        let metadata_text = receipt_values["metadataJson"]
+            .as_object()
+            .map(|_| p10_encode(&receipt_values["metadataJson"]))
+            .transpose()?;
+        let insert = sqlx::query(
+            "INSERT INTO finance_events (id, company_id, agent_id, issue_id, project_id, goal_id, \
+             heartbeat_run_id, cost_event_id, idempotency_key, receipt_hash, billing_code, \
+             description, event_kind, direction, biller, provider, execution_adapter_type, \
+             pricing_tier, region, model, quantity, unit, amount_sub_cents, currency, estimated, \
+             external_invoice_id, metadata_json, occurred_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(uuid_text(agent_id))
+        .bind(uuid_text(issue_id))
+        .bind(uuid_text(project_id))
+        .bind(uuid_text(goal_id))
+        .bind(uuid_text(heartbeat_run_id))
+        .bind(uuid_text(cost_event_id))
+        .bind(idempotency_key)
+        .bind(&receipt_hash)
+        .bind(receipt_values["billingCode"].as_str())
+        .bind(receipt_values["description"].as_str())
+        .bind(receipt_values["eventKind"].as_str())
+        .bind(receipt_values["direction"].as_str())
+        .bind(receipt_values["biller"].as_str())
+        .bind(receipt_values["provider"].as_str())
+        .bind(receipt_values["executionAdapterType"].as_str())
+        .bind(receipt_values["pricingTier"].as_str())
+        .bind(receipt_values["region"].as_str())
+        .bind(receipt_values["model"].as_str())
+        .bind(quantity)
+        .bind(receipt_values["unit"].as_str())
+        .bind(amount_sub_cents)
+        .bind(receipt_values["currency"].as_str())
+        .bind(estimated as i64)
+        .bind(receipt_values["externalInvoiceId"].as_str())
+        .bind(metadata_text)
+        .bind(receipt_values["occurredAt"].as_str())
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await;
+        if let Err(e) = insert {
+            let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
+            if unique
+                && let Some(key) = idempotency_key
+                && let Some(existing) = self.finance_event_by_key(company_id, key).await?
+            {
+                if existing.get("receiptHash").and_then(Value::as_str)
+                    != Some(receipt_hash.as_str())
+                {
+                    return Err(StoreError::Conflict(
+                        "Idempotency key already used for a different finance receipt".to_owned(),
+                    ));
+                }
+                return Ok(existing);
+            }
+            return Err(StoreError::Database(e));
+        }
+        self.log_activity(
+            company_id,
+            "system",
+            "finance_accounting",
+            "finance_event.reported",
+            "finance_event",
+            &id.to_string(),
+            agent_id,
+            heartbeat_run_id,
+            &serde_json::json!({
+                "amountCentsExact": cost_exact_cents(amount_sub_cents),
+                "currency": receipt_values["currency"].clone(),
+                "biller": receipt_values["biller"].clone(),
+                "eventKind": receipt_values["eventKind"].clone(),
+                "direction": receipt_values["direction"].clone(),
+            }),
+        )
+        .await?;
+        let row = sqlx::query("SELECT * FROM finance_events WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        finance_event_from(&row)
+    }
+
+    fn finance_money_row(
+        currency: String,
+        debit: i64,
+        credit: i64,
+        estimated_debit: i64,
+        event_count: i64,
+        provider_reported: i64,
+    ) -> Value {
+        let net = debit - credit;
+        serde_json::json!({
+            "currency": currency,
+            "debitCents": cost_spend_cents(debit),
+            "debitCentsExact": cost_exact_cents(debit),
+            "creditCents": cost_spend_cents(credit),
+            "creditCentsExact": cost_exact_cents(credit),
+            "estimatedDebitCents": cost_spend_cents(estimated_debit),
+            "estimatedDebitCentsExact": cost_exact_cents(estimated_debit),
+            "providerReportedCentsExact": cost_exact_cents(provider_reported),
+            "providerReportedCents": cost_spend_cents(provider_reported),
+            "eventCount": event_count,
+            "netCents": cost_spend_cents(net),
+            "netCentsExact": cost_exact_cents(net),
+        })
+    }
+
+    pub async fn finance_summary(
+        &self,
+        company_id: Uuid,
+        from_rfc3339: &str,
+        to_rfc3339: &str,
+    ) -> StoreResult<Value> {
+        let (from, to) = cost_range_bounds(Some(from_rfc3339), Some(to_rfc3339))?;
+        let rows = sqlx::query(
+            "SELECT currency AS currency, \
+             COALESCE(SUM(CASE WHEN direction = 'debit' AND json_extract(metadata_json, '$.source') IS NOT 'provider_cost_report' THEN amount_sub_cents ELSE 0 END), 0) AS debit, \
+             COALESCE(SUM(CASE WHEN direction = 'credit' AND json_extract(metadata_json, '$.source') IS NOT 'provider_cost_report' THEN amount_sub_cents ELSE 0 END), 0) AS credit, \
+             COALESCE(SUM(CASE WHEN direction = 'debit' AND estimated = 1 AND json_extract(metadata_json, '$.source') IS NOT 'provider_cost_report' THEN amount_sub_cents ELSE 0 END), 0) AS estimated_debit, \
+             COALESCE(SUM(CASE WHEN json_extract(metadata_json, '$.source') = 'provider_cost_report' THEN CASE WHEN direction = 'credit' THEN -amount_sub_cents ELSE amount_sub_cents END ELSE 0 END), 0) AS provider_reported, \
+             COUNT(*) AS event_count \
+             FROM finance_events WHERE company_id = ? AND occurred_at >= ? AND occurred_at <= ? \
+             GROUP BY currency ORDER BY currency ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut currencies = Vec::with_capacity(rows.len());
+        let mut usd: Option<Value> = None;
+        for row in &rows {
+            let value = Self::finance_money_row(
+                text(row, "currency")?,
+                int(row, "debit")?,
+                int(row, "credit")?,
+                int(row, "estimated_debit")?,
+                int(row, "event_count")?,
+                int(row, "provider_reported")?,
+            );
+            if value.get("currency").and_then(Value::as_str) == Some("USD") {
+                usd = Some(value.clone());
+            }
+            currencies.push(value);
+        }
+        let zero = Self::finance_money_row("USD".to_owned(), 0, 0, 0, 0, 0);
+        let top = usd.unwrap_or(zero);
+        Ok(serde_json::json!({
+            "companyId": company_id.to_string(),
+            "currency": "USD",
+            "providerReportedCentsExact": top["providerReportedCentsExact"],
+            "providerReportedCents": top["providerReportedCents"],
+            "currencies": currencies,
+            "debitCents": top["debitCents"],
+            "creditCents": top["creditCents"],
+            "netCents": top["netCents"],
+            "netCentsExact": top["netCentsExact"],
+            "debitCentsExact": top["debitCentsExact"],
+            "creditCentsExact": top["creditCentsExact"],
+            "estimatedDebitCentsExact": top["estimatedDebitCentsExact"],
+            "estimatedDebitCents": top["estimatedDebitCents"],
+            "eventCount": top["eventCount"],
+        }))
+    }
+
+    pub async fn finance_by_biller(
+        &self,
+        company_id: Uuid,
+        from_rfc3339: &str,
+        to_rfc3339: &str,
+    ) -> StoreResult<Value> {
+        let (from, to) = cost_range_bounds(Some(from_rfc3339), Some(to_rfc3339))?;
+        let rows = sqlx::query(
+            "SELECT biller AS biller, currency AS currency, \
+             COALESCE(SUM(CASE WHEN direction = 'debit' THEN amount_sub_cents ELSE 0 END), 0) AS debit, \
+             COALESCE(SUM(CASE WHEN direction = 'credit' THEN amount_sub_cents ELSE 0 END), 0) AS credit, \
+             COALESCE(SUM(CASE WHEN direction = 'debit' AND estimated = 1 THEN amount_sub_cents ELSE 0 END), 0) AS estimated_debit, \
+             COUNT(*) AS event_count, COUNT(DISTINCT event_kind) AS kind_count \
+             FROM finance_events \
+             WHERE company_id = ? AND occurred_at >= ? AND occurred_at <= ? \
+             AND json_extract(metadata_json, '$.source') IS NOT 'provider_cost_report' \
+             GROUP BY biller, currency ORDER BY (debit - credit) DESC, biller ASC, currency ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let debit = int(row, "debit")?;
+            let credit = int(row, "credit")?;
+            let estimated_debit = int(row, "estimated_debit")?;
+            let net = debit - credit;
+            out.push(serde_json::json!({
+                "biller": text(row, "biller")?,
+                "currency": text(row, "currency")?,
+                "debitCents": cost_spend_cents(debit),
+                "debitCentsExact": cost_exact_cents(debit),
+                "creditCents": cost_spend_cents(credit),
+                "creditCentsExact": cost_exact_cents(credit),
+                "estimatedDebitCents": cost_spend_cents(estimated_debit),
+                "estimatedDebitCentsExact": cost_exact_cents(estimated_debit),
+                "eventCount": int(row, "event_count")?,
+                "kindCount": int(row, "kind_count")?,
+                "netCents": cost_spend_cents(net),
+                "netCentsExact": cost_exact_cents(net),
+            }));
+        }
+        Ok(Value::Array(out))
+    }
+
+    pub async fn finance_by_kind(
+        &self,
+        company_id: Uuid,
+        from_rfc3339: &str,
+        to_rfc3339: &str,
+    ) -> StoreResult<Value> {
+        let (from, to) = cost_range_bounds(Some(from_rfc3339), Some(to_rfc3339))?;
+        let rows = sqlx::query(
+            "SELECT event_kind AS event_kind, currency AS currency, \
+             COALESCE(SUM(CASE WHEN direction = 'debit' THEN amount_sub_cents ELSE 0 END), 0) AS debit, \
+             COALESCE(SUM(CASE WHEN direction = 'credit' THEN amount_sub_cents ELSE 0 END), 0) AS credit, \
+             COALESCE(SUM(CASE WHEN direction = 'debit' AND estimated = 1 THEN amount_sub_cents ELSE 0 END), 0) AS estimated_debit, \
+             COUNT(*) AS event_count, COUNT(DISTINCT biller) AS biller_count \
+             FROM finance_events \
+             WHERE company_id = ? AND occurred_at >= ? AND occurred_at <= ? \
+             AND json_extract(metadata_json, '$.source') IS NOT 'provider_cost_report' \
+             GROUP BY event_kind, currency ORDER BY (debit - credit) DESC, event_kind ASC, currency ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let debit = int(row, "debit")?;
+            let credit = int(row, "credit")?;
+            let estimated_debit = int(row, "estimated_debit")?;
+            let net = debit - credit;
+            out.push(serde_json::json!({
+                "eventKind": text(row, "event_kind")?,
+                "currency": text(row, "currency")?,
+                "debitCents": cost_spend_cents(debit),
+                "debitCentsExact": cost_exact_cents(debit),
+                "creditCents": cost_spend_cents(credit),
+                "creditCentsExact": cost_exact_cents(credit),
+                "estimatedDebitCents": cost_spend_cents(estimated_debit),
+                "estimatedDebitCentsExact": cost_exact_cents(estimated_debit),
+                "eventCount": int(row, "event_count")?,
+                "billerCount": int(row, "biller_count")?,
+                "netCents": cost_spend_cents(net),
+                "netCentsExact": cost_exact_cents(net),
+            }));
+        }
+        Ok(Value::Array(out))
+    }
+
+    pub async fn list_finance_events(
+        &self,
+        company_id: Uuid,
+        from_rfc3339: &str,
+        to_rfc3339: &str,
+        limit: i64,
+    ) -> StoreResult<Value> {
+        let (from, to) = cost_range_bounds(Some(from_rfc3339), Some(to_rfc3339))?;
+        let limit = if limit <= 0 { 100 } else { limit };
+        let rows = sqlx::query(
+            "SELECT * FROM finance_events WHERE company_id = ? AND occurred_at >= ? AND occurred_at <= ? \
+             ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(company_id.to_string())
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(finance_event_from(row)?);
+        }
+        Ok(Value::Array(out))
+    }
+    // -- sourceTrust substrate (Phase 10 S10, migration 0022) -------
+    //
+    // Store half only: policy columns + snapshot overwrite.
+    // Writers/redaction live in the S10 server lane; the whole
+    // slice is conditional on owner decision D2.
+
+    pub async fn get_project_execution_policy(
+        &self,
+        project_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query("SELECT execution_workspace_policy FROM projects WHERE id = ?")
+            .bind(project_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => opt_json(&row, "execution_workspace_policy"),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_issue_execution_policy(&self, issue_id: Uuid) -> StoreResult<Option<Value>> {
+        let row = sqlx::query("SELECT execution_policy FROM issues WHERE id = ?")
+            .bind(issue_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => opt_json(&row, "execution_policy"),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn set_project_execution_policy(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+        policy: &Value,
+    ) -> StoreResult<Value> {
+        if !policy.is_object() {
+            return Err(p10_invalid("executionPolicy", "must be a JSON object"));
+        }
+        let encoded = p10_encode(policy)?;
+        let result = sqlx::query(
+            "UPDATE projects SET execution_workspace_policy = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(&encoded)
+        .bind(fmt_time(now()))
+        .bind(project_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("project {project_id}")));
+        }
+        Ok(policy.clone())
+    }
+
+    pub async fn set_issue_execution_policy(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        policy: &Value,
+    ) -> StoreResult<Value> {
+        if !policy.is_object() {
+            return Err(p10_invalid("executionPolicy", "must be a JSON object"));
+        }
+        let encoded = p10_encode(policy)?;
+        let result = sqlx::query(
+            "UPDATE issues SET execution_policy = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(&encoded)
+        .bind(fmt_time(now()))
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("issue {issue_id}")));
+        }
+        Ok(policy.clone())
+    }
+
+    pub async fn stamp_run_execution_policy(
+        &self,
+        run_id: Uuid,
+        policy: &Value,
+    ) -> StoreResult<()> {
+        if !policy.is_object() {
+            return Err(p10_invalid("executionPolicy", "must be a JSON object"));
+        }
+        let row = sqlx::query("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
+            .bind(run_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {run_id}")))?;
+        let mut snapshot = match opt_text(&row, "context_snapshot")? {
+            Some(raw) => {
+                serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| serde_json::json!({}))
+            }
+            None => serde_json::json!({}),
+        };
+        if !snapshot.is_object() {
+            snapshot = serde_json::json!({});
+        }
+        snapshot["executionPolicy"] = policy.clone();
+        let encoded = p10_encode(&snapshot)?;
+        sqlx::query("UPDATE heartbeat_runs SET context_snapshot = ?, updated_at = ? WHERE id = ?")
+            .bind(&encoded)
+            .bind(fmt_time(now()))
+            .bind(run_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_run_context_snapshot(&self, run_id: Uuid) -> StoreResult<Option<Value>> {
+        let row = sqlx::query("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
+            .bind(run_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => opt_json(&row, "context_snapshot"),
+            None => Ok(None),
+        }
+    }
+
+    // -- responsibilities core (Phase 10 S1, migration 0023)----------
+
+    pub async fn list_responsibility_areas(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+        include_archived: bool,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM responsibility_areas WHERE company_id = ? AND owner_user_id = ? \
+             AND (? = 1 OR status <> 'archived') \
+             ORDER BY sort_order ASC, lower(title) ASC, created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .bind(include_archived as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(responsibility_area_from).collect()
+    }
+
+    pub async fn get_responsibility_area_in_company(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+        area_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT * FROM responsibility_areas \
+             WHERE id = ? AND company_id = ? AND owner_user_id = ?",
+        )
+        .bind(area_id.to_string())
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(responsibility_area_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn responsibility_area_live_by_title(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+        title: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT * FROM responsibility_areas WHERE company_id = ? AND owner_user_id = ? \
+             AND lower(title) = lower(?) AND status <> 'archived' \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .bind(title)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(responsibility_area_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn create_responsibility_area(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+        title: &str,
+        description: Option<&str>,
+        sort_order: i64,
+        status: &str,
+        source: &str,
+        proposed_by_agent_id: Option<Uuid>,
+    ) -> StoreResult<(Value, bool)> {
+        if !matches!(status, "proposed" | "active" | "archived") {
+            return Err(p10_invalid("status", "unsupported area status"));
+        }
+        if !matches!(source, "manual" | "onboarding") {
+            return Err(p10_invalid("source", "unsupported area source"));
+        }
+        if let Some(existing) = self
+            .responsibility_area_live_by_title(company_id, owner_user_id, title)
+            .await?
+        {
+            return Ok((existing, false));
+        }
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "INSERT INTO responsibility_areas (id, company_id, owner_user_id, title, description, \
+             status, source, proposed_by_agent_id, sort_order, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .bind(title)
+        .bind(description)
+        .bind(status)
+        .bind(source)
+        .bind(proposed_by_agent_id.map(|u| u.to_string()))
+        .bind(sort_order)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await;
+        if let Err(e) = result {
+            let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
+            if unique
+                && let Some(existing) = self
+                    .responsibility_area_live_by_title(company_id, owner_user_id, title)
+                    .await?
+            {
+                return Ok((existing, false));
+            }
+            return Err(constraint_conflict(
+                e,
+                format!("Another area is already called \"{title}\""),
+            ));
+        }
+        let row = sqlx::query("SELECT * FROM responsibility_areas WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        Ok((responsibility_area_from(&row)?, true))
+    }
+
+    pub async fn update_responsibility_area(
+        &self,
+        company_id: Uuid,
+        area_id: Uuid,
+        patch: &Value,
+    ) -> StoreResult<Value> {
+        let row = sqlx::query("SELECT * FROM responsibility_areas WHERE id = ? AND company_id = ?")
+            .bind(area_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("responsibility area {area_id}")))?;
+        let title = match patch.get("title") {
+            None | Some(Value::Null) => text(&row, "title")?,
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err(p10_invalid("title", "must be a string")),
+        };
+        let description = match patch.get("description") {
+            None => opt_text(&row, "description")?,
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err(p10_invalid("description", "must be a string")),
+        };
+        let status = match patch.get("status") {
+            None | Some(Value::Null) => text(&row, "status")?,
+            Some(Value::String(s)) => {
+                if !matches!(s.as_str(), "proposed" | "active" | "archived") {
+                    return Err(p10_invalid("status", "unsupported area status"));
+                }
+                s.clone()
+            }
+            Some(_) => return Err(p10_invalid("status", "must be a string")),
+        };
+        let sort_order = match patch.get("sortOrder") {
+            None | Some(Value::Null) => int(&row, "sort_order")?,
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .ok_or_else(|| p10_invalid("sortOrder", "must be an integer"))?,
+            Some(_) => return Err(p10_invalid("sortOrder", "must be an integer")),
+        };
+        sqlx::query(
+            "UPDATE responsibility_areas SET title = ?, description = ?, status = ?, \
+             sort_order = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(&title)
+        .bind(&description)
+        .bind(&status)
+        .bind(sort_order)
+        .bind(fmt_time(now()))
+        .bind(area_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            constraint_conflict(e, format!("Another area is already called \"{title}\""))
+        })?;
+        let row = sqlx::query("SELECT * FROM responsibility_areas WHERE id = ?")
+            .bind(area_id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        responsibility_area_from(&row)
+    }
+
+    pub async fn remove_responsibility_area(
+        &self,
+        company_id: Uuid,
+        area_id: Uuid,
+        move_to: Option<Uuid>,
+    ) -> StoreResult<Option<Value>> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT * FROM responsibility_areas WHERE id = ? AND company_id = ?")
+            .bind(area_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let owner = opt_text(&row, "owner_user_id")?;
+        let mut moved: i64 = 0;
+        if let Some(target_id) = move_to {
+            if target_id == area_id {
+                return Err(StoreError::Conflict(
+                    "Move its responsibilities to a different area".to_owned(),
+                ));
+            }
+            let target = sqlx::query(
+                "SELECT * FROM responsibility_areas \
+                 WHERE id = ? AND company_id = ? AND owner_user_id = ?",
+            )
+            .bind(target_id.to_string())
+            .bind(company_id.to_string())
+            .bind(&owner)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                StoreError::NotFound("Area to move responsibilities to not found".to_owned())
+            })?;
+            if text(&target, "status")? == "archived" {
+                return Err(StoreError::Conflict(
+                    "That area is archived; restore it or choose another area".to_owned(),
+                ));
+            }
+            let stamp = fmt_time(now());
+            let result = sqlx::query(
+                "UPDATE responsibilities SET area_id = ?, updated_at = ? \
+                 WHERE company_id = ? AND area_id = ?",
+            )
+            .bind(target_id.to_string())
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(area_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            moved = result.rows_affected() as i64;
+        }
+        let area = responsibility_area_from(&row)?;
+        sqlx::query("DELETE FROM responsibility_areas WHERE id = ? AND company_id = ?")
+            .bind(area_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let mut value = area;
+        value["movedResponsibilities"] = serde_json::json!(moved);
+        Ok(Some(value))
+    }
+
+    pub async fn activate_responsibility_area_if_proposed(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+        area_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let result = sqlx::query(
+            "UPDATE responsibility_areas SET status = 'active', updated_at = ? \
+             WHERE id = ? AND company_id = ? AND owner_user_id = ? AND status = 'proposed'",
+        )
+        .bind(fmt_time(now()))
+        .bind(area_id.to_string())
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_responsibility_area_in_company(company_id, owner_user_id, area_id)
+            .await
+    }
+
+    pub async fn list_responsibilities(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+        include_let_go: bool,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM responsibilities WHERE company_id = ? AND owner_user_id = ? \
+             AND status <> 'dismissed' AND (? = 1 OR status <> 'let_go') \
+             ORDER BY sort_order ASC, created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .bind(include_let_go as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(responsibility_from).collect()
+    }
+
+    pub async fn get_responsibility(&self, id: Uuid) -> StoreResult<Value> {
+        let row = sqlx::query("SELECT * FROM responsibilities WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("responsibility {id}")))?;
+        responsibility_from(&row)
+    }
+
+    async fn responsibility_area_owner_check(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+        area_id: Uuid,
+    ) -> StoreResult<()> {
+        let row =
+            sqlx::query("SELECT company_id, owner_user_id FROM responsibility_areas WHERE id = ?")
+                .bind(area_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(row) = row else {
+            return Err(StoreError::Conflict(format!(
+                "responsibility area {area_id} belongs to another owner or does not exist"
+            )));
+        };
+        if parse_uuid("company_id", &text(&row, "company_id")?)? != company_id
+            || opt_text(&row, "owner_user_id")?.as_deref() != Some(owner_user_id)
+        {
+            return Err(StoreError::Conflict(format!(
+                "responsibility area {area_id} belongs to another owner or does not exist"
+            )));
+        }
+        Ok(())
+    }
+    pub async fn create_responsibility(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+        input: &Value,
+    ) -> StoreResult<Value> {
+        if !input.is_object() {
+            return Err(p10_invalid("responsibility", "must be a JSON object"));
+        }
+        let title = p10_req_str(input, "title")?;
+        let area_id = p10_uuid(input, "areaId")?;
+        if let Some(area) = area_id {
+            self.responsibility_area_owner_check(company_id, owner_user_id, area)
+                .await?;
+        }
+        let description = p10_str(input, "description")?.map(str::to_owned);
+        let standard = p10_str(input, "standard")?.map(str::to_owned);
+        let metric_kind = p10_str(input, "metricKind")?.map(str::to_owned);
+        let metric_name = p10_str(input, "metricName")?.map(str::to_owned);
+        let metric_unit = p10_str(input, "metricUnit")?.map(str::to_owned);
+        let metric_target = p10_f64(input, "metricTarget")?;
+        let metric_low = p10_f64(input, "metricLow")?;
+        let metric_high = p10_f64(input, "metricHigh")?;
+        let metric_current = p10_f64(input, "metricCurrent")?;
+        let metric_direction = p10_str(input, "metricDirection")?
+            .unwrap_or("at_least")
+            .to_owned();
+        if metric_direction != "at_least" && metric_direction != "at_most" {
+            return Err(p10_invalid(
+                "metricDirection",
+                "must be at_least or at_most",
+            ));
+        }
+        let metric_updated_at = if metric_current.is_some() {
+            Some(fmt_time(now()))
+        } else {
+            None
+        };
+        let run_by_agent_id = p10_uuid(input, "runByAgentId")?;
+        let status = p10_str(input, "status")?.unwrap_or("proposed").to_owned();
+        if !matches!(
+            status.as_str(),
+            "proposed" | "active" | "let_go" | "dismissed"
+        ) {
+            return Err(p10_invalid("status", "unsupported responsibility status"));
+        }
+        let source = p10_str(input, "source")?.unwrap_or("manual").to_owned();
+        if source != "manual" && source != "onboarding" {
+            return Err(p10_invalid("source", "unsupported responsibility source"));
+        }
+        let evidence = p10_str(input, "evidence")?.map(str::to_owned);
+        let health_override = p10_str(input, "healthOverride")?.map(str::to_owned);
+        if let Some(h) = &health_override
+            && !matches!(h.as_str(), "behind" | "at_risk" | "on_track")
+        {
+            return Err(p10_invalid("healthOverride", "unsupported health override"));
+        }
+        let health_note = p10_str(input, "healthNote")?.map(str::to_owned);
+        let sort_order = p10_i64(input, "sortOrder")?.unwrap_or(0);
+        let proposed_by_agent_id = p10_uuid(input, "proposedByAgentId")?;
+        let stamp = fmt_time(now());
+        let confirmed_at = if status == "active" {
+            Some(stamp.clone())
+        } else {
+            None
+        };
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO responsibilities (id, company_id, owner_user_id, area_id, title, \
+             description, standard, metric_kind, metric_name, metric_unit, metric_target, \
+             metric_low, metric_high, metric_current, metric_direction, metric_updated_at, \
+             run_by_agent_id, status, source, evidence, health_override, health_note, \
+             sort_order, proposed_by_agent_id, confirmed_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .bind(area_id.map(|u| u.to_string()))
+        .bind(&title)
+        .bind(&description)
+        .bind(&standard)
+        .bind(&metric_kind)
+        .bind(&metric_name)
+        .bind(&metric_unit)
+        .bind(metric_target)
+        .bind(metric_low)
+        .bind(metric_high)
+        .bind(metric_current)
+        .bind(&metric_direction)
+        .bind(&metric_updated_at)
+        .bind(run_by_agent_id.map(|u| u.to_string()))
+        .bind(&status)
+        .bind(&source)
+        .bind(&evidence)
+        .bind(&health_override)
+        .bind(&health_note)
+        .bind(sort_order)
+        .bind(proposed_by_agent_id.map(|u| u.to_string()))
+        .bind(&confirmed_at)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| constraint_conflict(e, "responsibility reference does not exist".to_owned()))?;
+        self.get_responsibility(id).await
+    }
+
+    pub async fn update_responsibility(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        set: &Value,
+    ) -> StoreResult<Value> {
+        let row = sqlx::query("SELECT * FROM responsibilities WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("responsibility {id}")))?;
+        if parse_uuid("company_id", &text(&row, "company_id")?)? != company_id {
+            return Err(StoreError::NotFound(format!("responsibility {id}")));
+        }
+        let owner_user_id = text(&row, "owner_user_id")?;
+        let has = |key: &str| set.get(key).is_some();
+        let new_area_id = if has("areaId") {
+            p10_uuid(set, "areaId")?
+        } else {
+            opt_uuid(&row, "area_id")?
+        };
+        if has("areaId")
+            && let Some(area) = new_area_id
+        {
+            self.responsibility_area_owner_check(company_id, &owner_user_id, area)
+                .await?;
+        }
+        let pick_str = |key: &str, column: &str| -> StoreResult<Option<String>> {
+            if has(key) {
+                Ok(p10_str(set, key)?.map(str::to_owned))
+            } else {
+                opt_text(&row, column)
+            }
+        };
+        let title = match pick_str("title", "title")? {
+            Some(t) => t,
+            None => return Err(p10_invalid("title", "must not be null")),
+        };
+        let description = pick_str("description", "description")?;
+        let standard = pick_str("standard", "standard")?;
+        let metric_kind = pick_str("metricKind", "metric_kind")?;
+        let metric_name = pick_str("metricName", "metric_name")?;
+        let metric_unit = pick_str("metricUnit", "metric_unit")?;
+        let pick_f64 = |key: &str, column: &str| -> StoreResult<Option<f64>> {
+            if has(key) {
+                p10_f64(set, key)
+            } else {
+                p10_opt_f64(&row, column)
+            }
+        };
+        let metric_target = pick_f64("metricTarget", "metric_target")?;
+        let metric_low = pick_f64("metricLow", "metric_low")?;
+        let metric_high = pick_f64("metricHigh", "metric_high")?;
+        let metric_current = pick_f64("metricCurrent", "metric_current")?;
+        let metric_direction = match pick_str("metricDirection", "metric_direction")? {
+            Some(d) => {
+                if d != "at_least" && d != "at_most" {
+                    return Err(p10_invalid(
+                        "metricDirection",
+                        "must be at_least or at_most",
+                    ));
+                }
+                d
+            }
+            None => return Err(p10_invalid("metricDirection", "must not be null")),
+        };
+        let stamp = fmt_time(now());
+        let metric_updated_at = if has("metricCurrent") {
+            Some(stamp.clone())
+        } else {
+            opt_text(&row, "metric_updated_at")?
+        };
+        let run_by_agent_id = if has("runByAgentId") {
+            p10_uuid(set, "runByAgentId")?
+        } else {
+            opt_uuid(&row, "run_by_agent_id")?
+        };
+        let status = match pick_str("status", "status")? {
+            Some(s) => {
+                if !matches!(s.as_str(), "proposed" | "active" | "let_go" | "dismissed") {
+                    return Err(p10_invalid("status", "unsupported responsibility status"));
+                }
+                s
+            }
+            None => return Err(p10_invalid("status", "must not be null")),
+        };
+        let source = match pick_str("source", "source")? {
+            Some(s) => {
+                if s != "manual" && s != "onboarding" {
+                    return Err(p10_invalid("source", "unsupported responsibility source"));
+                }
+                s
+            }
+            None => return Err(p10_invalid("source", "must not be null")),
+        };
+        let evidence = pick_str("evidence", "evidence")?;
+        let health_override = pick_str("healthOverride", "health_override")?;
+        if let Some(h) = &health_override
+            && !matches!(h.as_str(), "behind" | "at_risk" | "on_track")
+        {
+            return Err(p10_invalid("healthOverride", "unsupported health override"));
+        }
+        let health_note = pick_str("healthNote", "health_note")?;
+        let sort_order = if has("sortOrder") {
+            p10_i64(set, "sortOrder")?
+                .ok_or_else(|| p10_invalid("sortOrder", "must not be null"))?
+        } else {
+            int(&row, "sort_order")?
+        };
+        let proposed_by_agent_id = if has("proposedByAgentId") {
+            p10_uuid(set, "proposedByAgentId")?
+        } else {
+            opt_uuid(&row, "proposed_by_agent_id")?
+        };
+        let confirmed_at = if status == "active" && opt_text(&row, "confirmed_at")?.is_none() {
+            Some(stamp.clone())
+        } else {
+            opt_text(&row, "confirmed_at")?
+        };
+        sqlx::query(
+            "UPDATE responsibilities SET area_id = ?, title = ?, description = ?, standard = ?, \
+             metric_kind = ?, metric_name = ?, metric_unit = ?, metric_target = ?, metric_low = ?, \
+             metric_high = ?, metric_current = ?, metric_direction = ?, metric_updated_at = ?, \
+             run_by_agent_id = ?, status = ?, source = ?, evidence = ?, health_override = ?, \
+             health_note = ?, sort_order = ?, proposed_by_agent_id = ?, confirmed_at = ?, \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(new_area_id.map(|u| u.to_string()))
+        .bind(&title)
+        .bind(&description)
+        .bind(&standard)
+        .bind(&metric_kind)
+        .bind(&metric_name)
+        .bind(&metric_unit)
+        .bind(metric_target)
+        .bind(metric_low)
+        .bind(metric_high)
+        .bind(metric_current)
+        .bind(&metric_direction)
+        .bind(&metric_updated_at)
+        .bind(run_by_agent_id.map(|u| u.to_string()))
+        .bind(&status)
+        .bind(&source)
+        .bind(&evidence)
+        .bind(&health_override)
+        .bind(&health_note)
+        .bind(sort_order)
+        .bind(proposed_by_agent_id.map(|u| u.to_string()))
+        .bind(&confirmed_at)
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            constraint_conflict(e, "responsibility reference does not exist".to_owned())
+        })?;
+        self.get_responsibility(id).await
+    }
+
+    pub async fn remove_responsibility(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let existing = sqlx::query("SELECT * FROM responsibilities WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = existing else {
+            return Ok(None);
+        };
+        if parse_uuid("company_id", &text(&row, "company_id")?)? != company_id {
+            return Ok(None);
+        }
+        let value = responsibility_from(&row)?;
+        sqlx::query("DELETE FROM responsibilities WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(Some(value))
+    }
+
+    pub async fn list_responsibility_links(
+        &self,
+        responsibility_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM responsibility_links WHERE responsibility_id = ? \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(responsibility_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(responsibility_link_from).collect()
+    }
+
+    pub async fn link_responsibility(
+        &self,
+        company_id: Uuid,
+        responsibility_id: Uuid,
+        target_kind: &str,
+        target_id: Uuid,
+    ) -> StoreResult<(Value, bool)> {
+        let (column, label): (&str, &str) = match target_kind {
+            "project" => ("project_id", "Project"),
+            "issue" => ("issue_id", "Issue"),
+            "routine" => ("routine_id", "Routine"),
+            "skill" => ("skill_id", "Company skill"),
+            other => {
+                return Err(p10_invalid(
+                    "targetKind",
+                    format!("unsupported link target kind {other}"),
+                ));
+            }
+        };
+        let resp = sqlx::query("SELECT company_id FROM responsibilities WHERE id = ?")
+            .bind(responsibility_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("responsibility {responsibility_id}")))?;
+        if parse_uuid("company_id", &text(&resp, "company_id")?)? != company_id {
+            return Err(StoreError::NotFound(format!(
+                "responsibility {responsibility_id}"
+            )));
+        }
+        let target_row = match column {
+            "project_id" => {
+                sqlx::query("SELECT company_id FROM projects WHERE id = ?")
+                    .bind(target_id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "issue_id" => {
+                sqlx::query("SELECT company_id FROM issues WHERE id = ?")
+                    .bind(target_id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "routine_id" => {
+                sqlx::query("SELECT company_id FROM routines WHERE id = ?")
+                    .bind(target_id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            _ => {
+                sqlx::query("SELECT company_id FROM company_skills WHERE id = ?")
+                    .bind(target_id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+        };
+        let Some(target_row) = target_row else {
+            return Err(StoreError::NotFound(format!("{label} {target_id}")));
+        };
+        if parse_uuid("company_id", &text(&target_row, "company_id")?)? != company_id {
+            return Err(StoreError::NotFound(format!("{label} {target_id}")));
+        }
+        let existing = sqlx::query(
+            "SELECT * FROM responsibility_links WHERE responsibility_id = ? AND project_id = ? \
+             OR responsibility_id = ? AND issue_id = ? \
+             OR responsibility_id = ? AND routine_id = ? \
+             OR responsibility_id = ? AND skill_id = ?",
+        )
+        .bind(responsibility_id.to_string())
+        .bind(if column == "project_id" {
+            Some(target_id.to_string())
+        } else {
+            None
+        })
+        .bind(responsibility_id.to_string())
+        .bind(if column == "issue_id" {
+            Some(target_id.to_string())
+        } else {
+            None
+        })
+        .bind(responsibility_id.to_string())
+        .bind(if column == "routine_id" {
+            Some(target_id.to_string())
+        } else {
+            None
+        })
+        .bind(responsibility_id.to_string())
+        .bind(if column == "skill_id" {
+            Some(target_id.to_string())
+        } else {
+            None
+        })
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(row) = existing {
+            return Ok((responsibility_link_from(&row)?, false));
+        }
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let (project_id, issue_id, routine_id, skill_id) = match column {
+            "project_id" => (Some(target_id.to_string()), None, None, None),
+            "issue_id" => (None, Some(target_id.to_string()), None, None),
+            "routine_id" => (None, None, Some(target_id.to_string()), None),
+            _ => (None, None, None, Some(target_id.to_string())),
+        };
+        let result = sqlx::query(
+            "INSERT INTO responsibility_links (id, company_id, responsibility_id, project_id, \
+             issue_id, routine_id, skill_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(responsibility_id.to_string())
+        .bind(&project_id)
+        .bind(&issue_id)
+        .bind(&routine_id)
+        .bind(&skill_id)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await;
+        if let Err(e) = result {
+            let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
+            if unique {
+                for link in &self.list_responsibility_links(responsibility_id).await? {
+                    let hit = match column {
+                        "project_id" => link["projectId"].as_str() == Some(&target_id.to_string()),
+                        "issue_id" => link["issueId"].as_str() == Some(&target_id.to_string()),
+                        "routine_id" => link["routineId"].as_str() == Some(&target_id.to_string()),
+                        _ => link["skillId"].as_str() == Some(&target_id.to_string()),
+                    };
+                    if hit {
+                        return Ok((link.clone(), false));
+                    }
+                }
+            }
+            return Err(constraint_conflict(
+                e,
+                "responsibility link target does not exist".to_owned(),
+            ));
+        }
+        let row = sqlx::query("SELECT * FROM responsibility_links WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        Ok((responsibility_link_from(&row)?, true))
+    }
+
+    pub async fn unlink_responsibility(
+        &self,
+        responsibility_id: Uuid,
+        link_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT * FROM responsibility_links WHERE id = ? AND responsibility_id = ?",
+        )
+        .bind(link_id.to_string())
+        .bind(responsibility_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let value = responsibility_link_from(&row)?;
+        sqlx::query("DELETE FROM responsibility_links WHERE id = ?")
+            .bind(link_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(Some(value))
+    }
+    // -- decisions bounded core (Phase 10 S2, migration 0024)--------
+
+    pub async fn get_run_provenance(
+        &self,
+        run_id: Uuid,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<Option<(Option<Uuid>, Option<String>)>> {
+        let row = sqlx::query(
+            "SELECT issue_id, responsible_user_id FROM heartbeat_runs \
+             WHERE id = ? AND company_id = ? AND agent_id = ?",
+        )
+        .bind(run_id.to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some((
+                opt_uuid(&row, "issue_id")?,
+                opt_text(&row, "responsible_user_id")?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn create_decision_bundle(
+        &self,
+        company_id: Uuid,
+        origin_agent_id: Uuid,
+        origin_issue_id: Uuid,
+        origin_run_id: Uuid,
+        title: &str,
+        summary: &str,
+    ) -> StoreResult<Value> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO decision_bundles (id, company_id, title, summary, origin_agent_id, \
+             origin_issue_id, origin_run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(title)
+        .bind(summary)
+        .bind(origin_agent_id.to_string())
+        .bind(origin_issue_id.to_string())
+        .bind(origin_run_id.to_string())
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| constraint_conflict(e, "decision origin does not exist".to_owned()))?;
+        let row = sqlx::query("SELECT * FROM decision_bundles WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        decision_bundle_from(&row)
+    }
+
+    pub async fn create_decision(
+        &self,
+        id: Uuid,
+        company_id: Uuid,
+        bundle_id: Option<Uuid>,
+        origin_agent_id: Uuid,
+        origin_issue_id: Uuid,
+        origin_run_id: Uuid,
+        rule_key: Option<&str>,
+        title: &str,
+        body: &str,
+        options: &Value,
+        inputs: Option<&Value>,
+        expires_at: &str,
+        idempotency_key: Option<&str>,
+        signed_spec: &str,
+        target_snapshots: &Value,
+        continuation_policy: &str,
+        metadata: &Value,
+        target_issue_ids: &[Uuid],
+    ) -> StoreResult<Value> {
+        if let Some(key) = idempotency_key
+            && let Some(existing) = self
+                .get_decision_by_idempotency_key(company_id, key)
+                .await?
+        {
+            return Ok(existing);
+        }
+        let stamp = fmt_time(now());
+        let expires = fmt_time(parse_time("expires_at", expires_at)?);
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "INSERT INTO decisions (id, company_id, bundle_id, origin_agent_id, origin_issue_id, \
+             origin_run_id, rule_key, title, body, options_json, inputs_json, status, \
+             execution_status, chosen_option_id, input_values_json, decided_by_user_id, \
+             decided_at, expires_at, idempotency_key, signed_spec, target_snapshots_json, \
+             continuation_policy, metadata_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(bundle_id.map(|u| u.to_string()))
+        .bind(origin_agent_id.to_string())
+        .bind(origin_issue_id.to_string())
+        .bind(origin_run_id.to_string())
+        .bind(rule_key)
+        .bind(title)
+        .bind(body)
+        .bind(p10_encode(options)?)
+        .bind(inputs.map(p10_encode).transpose()?)
+        .bind(&expires)
+        .bind(idempotency_key)
+        .bind(signed_spec)
+        .bind(p10_encode(target_snapshots)?)
+        .bind(continuation_policy)
+        .bind(p10_encode(metadata)?)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await;
+        if let Err(e) = result {
+            tx.rollback().await.ok();
+            let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
+            if unique
+                && let Some(key) = idempotency_key
+                && let Some(existing) = self
+                    .get_decision_by_idempotency_key(company_id, key)
+                    .await?
+            {
+                return Ok(existing);
+            }
+            return Err(constraint_conflict(
+                e,
+                "decision origin does not exist".to_owned(),
+            ));
+        }
+        for target_id in target_issue_ids {
+            sqlx::query(
+                "INSERT INTO decision_target_issues (decision_id, issue_id, company_id) \
+                 VALUES (?, ?, ?) ON CONFLICT (decision_id, issue_id) DO NOTHING",
+            )
+            .bind(id.to_string())
+            .bind(target_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                constraint_conflict(e, "decision target issue does not exist".to_owned())
+            })?;
+        }
+        tx.commit().await?;
+        self.get_decision(id).await
+    }
+
+    pub async fn get_decision(&self, id: Uuid) -> StoreResult<Value> {
+        let row = sqlx::query("SELECT * FROM decisions WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("decision {id}")))?;
+        decision_from(&row)
+    }
+
+    pub async fn get_decision_by_idempotency_key(
+        &self,
+        company_id: Uuid,
+        key: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row =
+            sqlx::query("SELECT * FROM decisions WHERE company_id = ? AND idempotency_key = ?")
+                .bind(company_id.to_string())
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        match row {
+            Some(row) => Ok(Some(decision_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn count_open_decisions(
+        &self,
+        company_id: Uuid,
+        origin_agent_id: Uuid,
+    ) -> StoreResult<i64> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM decisions \
+             WHERE company_id = ? AND origin_agent_id = ? AND status = 'open'",
+        )
+        .bind(company_id.to_string())
+        .bind(origin_agent_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        int(&row, "n")
+    }
+
+    pub async fn list_decisions(
+        &self,
+        company_id: Uuid,
+        status: Option<&str>,
+        bundle_id: Option<Uuid>,
+        target_issue_id: Option<Uuid>,
+        origin_agent_id: Option<Uuid>,
+        limit: i64,
+    ) -> StoreResult<Vec<Value>> {
+        let limit = if limit <= 0 { 50 } else { limit };
+        let rows = sqlx::query(
+            "SELECT d.* FROM decisions d \
+             WHERE d.company_id = ? \
+             AND (? IS NULL OR d.status = ?) \
+             AND (? IS NULL OR d.bundle_id = ?) \
+             AND (? IS NULL OR d.origin_agent_id = ?) \
+             AND (? IS NULL OR EXISTS (SELECT 1 FROM decision_target_issues t \
+                  WHERE t.decision_id = d.id AND t.issue_id = ?)) \
+             ORDER BY d.created_at DESC, d.id DESC LIMIT ?",
+        )
+        .bind(company_id.to_string())
+        .bind(status)
+        .bind(status)
+        .bind(bundle_id.map(|u| u.to_string()))
+        .bind(bundle_id.map(|u| u.to_string()))
+        .bind(origin_agent_id.map(|u| u.to_string()))
+        .bind(origin_agent_id.map(|u| u.to_string()))
+        .bind(target_issue_id.map(|u| u.to_string()))
+        .bind(target_issue_id.map(|u| u.to_string()))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(decision_from).collect()
+    }
+
+    async fn decision_claim_conflict(&self, id: Uuid) -> StoreResult<StoreError> {
+        match self.get_decision(id).await {
+            Ok(_) => Ok(StoreError::Conflict("decision_already_resolved".to_owned())),
+            Err(StoreError::NotFound(_)) => Ok(StoreError::NotFound(format!("decision {id}"))),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn claim_decision_decide(
+        &self,
+        id: Uuid,
+        option_id: &str,
+        input_values: &Value,
+        decided_by_user_id: &str,
+        decide_idempotency_key: Option<&str>,
+        dismissed: bool,
+        dismiss_reason: Option<&str>,
+        metadata: &Value,
+    ) -> StoreResult<Value> {
+        let mut extras: Vec<(&str, Value)> = vec![(
+            "decideIdempotencyKey",
+            decide_idempotency_key.map_or(Value::Null, |k| Value::String(k.to_owned())),
+        )];
+        if dismissed {
+            extras.push(("dismissed", Value::Bool(true)));
+            extras.push((
+                "dismissReason",
+                dismiss_reason.map_or(Value::Null, |r| Value::String(r.to_owned())),
+            ));
+        }
+        let merged = p10_merge_meta(metadata, &extras);
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE decisions SET status = 'decided', chosen_option_id = ?, \
+             input_values_json = ?, decided_by_user_id = ?, decided_at = ?, \
+             metadata_json = ?, updated_at = ? WHERE id = ? AND status = 'open'",
+        )
+        .bind(option_id)
+        .bind(p10_encode(input_values)?)
+        .bind(decided_by_user_id)
+        .bind(&stamp)
+        .bind(p10_encode(&merged)?)
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            // execution_status intentionally stays NULL (bounded:
+            // effects deferred loud, contract S2 honesty verdict).
+            return Err(self.decision_claim_conflict(id).await?);
+        }
+        self.get_decision(id).await
+    }
+
+    pub async fn claim_decision_dismiss(
+        &self,
+        id: Uuid,
+        decided_by_user_id: &str,
+        dismiss_reason: Option<&str>,
+        metadata: &Value,
+    ) -> StoreResult<Value> {
+        let merged = p10_merge_meta(
+            metadata,
+            &[
+                ("dismissed", Value::Bool(true)),
+                (
+                    "dismissReason",
+                    dismiss_reason.map_or(Value::Null, |r| Value::String(r.to_owned())),
+                ),
+            ],
+        );
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE decisions SET status = 'decided', chosen_option_id = 'dismissed', \
+             decided_by_user_id = ?, decided_at = ?, metadata_json = ?, updated_at = ? \
+             WHERE id = ? AND status = 'open'",
+        )
+        .bind(decided_by_user_id)
+        .bind(&stamp)
+        .bind(p10_encode(&merged)?)
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(self.decision_claim_conflict(id).await?);
+        }
+        self.get_decision(id).await
+    }
+
+    pub async fn claim_decision_cancel(
+        &self,
+        id: Uuid,
+        decided_by_user_id: Option<&str>,
+        cancel_reason: Option<&str>,
+        metadata: &Value,
+    ) -> StoreResult<Value> {
+        let extras: Vec<(&str, Value)> = match cancel_reason {
+            Some(reason) if !reason.trim().is_empty() => {
+                vec![("cancelReason", Value::String(reason.trim().to_owned()))]
+            }
+            _ => Vec::new(),
+        };
+        let merged = p10_merge_meta(metadata, &extras);
+        let stamp = fmt_time(now());
+        let result = match decided_by_user_id {
+            Some(user_id) => {
+                sqlx::query(
+                    "UPDATE decisions SET status = 'cancelled', decided_by_user_id = ?, \
+                     decided_at = ?, metadata_json = ?, updated_at = ? \
+                     WHERE id = ? AND status = 'open'",
+                )
+                .bind(user_id)
+                .bind(&stamp)
+                .bind(p10_encode(&merged)?)
+                .bind(&stamp)
+                .bind(id.to_string())
+                .execute(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE decisions SET status = 'cancelled', metadata_json = ?, \
+                     updated_at = ? WHERE id = ? AND status = 'open'",
+                )
+                .bind(p10_encode(&merged)?)
+                .bind(&stamp)
+                .bind(id.to_string())
+                .execute(&self.pool)
+                .await?
+            }
+        };
+        if result.rows_affected() == 0 {
+            // Already-cancelled is idempotent (upstream parity).
+            let current = self.get_decision(id).await?;
+            if current.get("status").and_then(Value::as_str) == Some("cancelled") {
+                return Ok(current);
+            }
+            return Err(StoreError::Conflict("decision_already_resolved".to_owned()));
+        }
+        self.get_decision(id).await
+    }
+
+    pub async fn expire_decision_if_due(
+        &self,
+        id: Uuid,
+        now_rfc3339: &str,
+        metadata: &Value,
+    ) -> StoreResult<bool> {
+        let due = fmt_time(parse_time("now", now_rfc3339)?);
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE decisions SET status = 'expired', metadata_json = ?, updated_at = ? \
+             WHERE id = ? AND status = 'open' AND expires_at <= ?",
+        )
+        .bind(p10_encode(metadata)?)
+        .bind(&stamp)
+        .bind(id.to_string())
+        .bind(&due)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn decision_stats(
+        &self,
+        company_id: Uuid,
+        origin_agent_id: Option<Uuid>,
+        since: Option<&str>,
+    ) -> StoreResult<Value> {
+        let since_stamp = match since {
+            Some(v) => Some(fmt_time(parse_time("since", v)?)),
+            None => None,
+        };
+        let rows = sqlx::query(
+            "SELECT rule_key AS rule_key, status AS status, chosen_option_id AS chosen, \
+             COALESCE(json_extract(metadata_json, '$.dismissed'), 0) AS dismissed, \
+             COUNT(*) AS n FROM decisions \
+             WHERE company_id = ? AND (? IS NULL OR origin_agent_id = ?) \
+             AND (? IS NULL OR created_at >= ?) \
+             GROUP BY rule_key, status, chosen_option_id, dismissed",
+        )
+        .bind(company_id.to_string())
+        .bind(origin_agent_id.map(|u| u.to_string()))
+        .bind(origin_agent_id.map(|u| u.to_string()))
+        .bind(&since_stamp)
+        .bind(&since_stamp)
+        .fetch_all(&self.pool)
+        .await?;
+        #[derive(Default)]
+        struct Group {
+            proposed: i64,
+            accepted: i64,
+            rejected: i64,
+            expired: i64,
+            chosen: std::collections::BTreeMap<String, i64>,
+        }
+        let mut totals = Group::default();
+        let mut groups: std::collections::BTreeMap<Option<String>, Group> =
+            std::collections::BTreeMap::new();
+        for row in &rows {
+            let value = int(row, "n")?;
+            let rule_key = opt_text(row, "rule_key")?;
+            let status_text = text(row, "status")?;
+            let chosen = opt_text(row, "chosen")?;
+            let dismissed = int(row, "dismissed")? != 0;
+            let group = groups.entry(rule_key).or_default();
+            totals.proposed += value;
+            group.proposed += value;
+            if status_text == "expired" {
+                totals.expired += value;
+                group.expired += value;
+                continue;
+            }
+            if status_text != "decided" {
+                continue;
+            }
+            let rejected = chosen.as_deref() == Some("dismissed") || dismissed;
+            if rejected {
+                totals.rejected += value;
+                group.rejected += value;
+                continue;
+            }
+            totals.accepted += value;
+            group.accepted += value;
+            if let Some(option_id) = chosen {
+                *group.chosen.entry(option_id).or_insert(0) += value;
+            }
+        }
+        let mut group_rows: Vec<Value> = groups
+            .into_iter()
+            .map(|(rule_key, group)| {
+                let mut chosen_options: Vec<Value> = group
+                    .chosen
+                    .iter()
+                    .map(|(option_id, count)| {
+                        serde_json::json!({ "optionId": option_id, "count": count })
+                    })
+                    .collect();
+                chosen_options.sort_by(|a, b| {
+                    let ca = a.get("count").and_then(Value::as_i64).unwrap_or(0);
+                    let cb = b.get("count").and_then(Value::as_i64).unwrap_or(0);
+                    cb.cmp(&ca).then_with(|| {
+                        a.get("optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .cmp(
+                                b.get("optionId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default(),
+                            )
+                    })
+                });
+                serde_json::json!({
+                    "ruleKey": rule_key,
+                    "proposed": group.proposed,
+                    "accepted": group.accepted,
+                    "rejected": group.rejected,
+                    "expired": group.expired,
+                    "chosenOptions": chosen_options,
+                })
+            })
+            .collect();
+        group_rows.sort_by(|a, b| {
+            let ka = a.get("ruleKey").cloned().unwrap_or(Value::Null);
+            let kb = b.get("ruleKey").cloned().unwrap_or(Value::Null);
+            match (&ka, &kb) {
+                (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+                (Value::Null, _) => std::cmp::Ordering::Greater,
+                (_, Value::Null) => std::cmp::Ordering::Less,
+                _ => ka
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(kb.as_str().unwrap_or_default()),
+            }
+        });
+        Ok(serde_json::json!({
+            "groupBy": "ruleKey",
+            "filters": {
+                "originAgentId": origin_agent_id.map(|u| u.to_string()),
+                "since": since_stamp,
+            },
+            "totals": {
+                "proposed": totals.proposed,
+                "accepted": totals.accepted,
+                "rejected": totals.rejected,
+                "expired": totals.expired,
+            },
+            "groups": group_rows,
+        }))
+    }
+    // -- cases bounded core (Phase 10 S3, migration 0025)------------
+
+    async fn case_row_in_company(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+    ) -> StoreResult<sqlx::any::AnyRow> {
+        sqlx::query("SELECT * FROM cases WHERE id = ? AND company_id = ?")
+            .bind(case_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("case {case_id}")))
+    }
+
+    fn case_completed_at(status: &str, previous: Option<String>, stamp: &str) -> Option<String> {
+        if status == "done" || status == "cancelled" {
+            Some(previous.unwrap_or_else(|| stamp.to_owned()))
+        } else {
+            None
+        }
+    }
+
+    pub async fn create_case_upsert(
+        &self,
+        company_id: Uuid,
+        input: &Value,
+    ) -> StoreResult<(Value, bool)> {
+        if !input.is_object() {
+            return Err(p10_invalid("case", "must be a JSON object"));
+        }
+        let case_type = p10_req_str(input, "caseType")?;
+        let key = p10_str(input, "key")?.map(str::to_owned);
+        let title = p10_req_str(input, "title")?;
+        let summary = p10_str(input, "summary")?.map(str::to_owned);
+        let status_in = p10_str(input, "status")?.map(str::to_owned);
+        if let Some(s) = &status_in
+            && !matches!(
+                s.as_str(),
+                "draft" | "in_progress" | "in_review" | "approved" | "done" | "cancelled"
+            )
+        {
+            return Err(p10_invalid("status", "unsupported case status"));
+        }
+        let project_id = p10_uuid(input, "projectId")?;
+        let parent_case_id = p10_uuid(input, "parentCaseId")?;
+        let fields = match input.get("fields") {
+            None | Some(Value::Null) => None,
+            Some(v @ Value::Object(_)) => Some(v.clone()),
+            Some(_) => return Err(p10_invalid("fields", "must be an object")),
+        };
+        let created_by_agent_id = p10_uuid(input, "createdByAgentId")?;
+        let created_by_user_id = p10_str(input, "createdByUserId")?.map(str::to_owned);
+        let actor_type: &str = if created_by_agent_id.is_some() {
+            "agent"
+        } else if created_by_user_id.is_some() {
+            "user"
+        } else {
+            "system"
+        };
+        if let Some(pid) = project_id {
+            self.finance_belongs_to_company("projects", "Project", Some(pid), company_id)
+                .await?;
+        }
+        // Read the prefix before BEGIN: the in-memory pool has one
+        // connection, so a pool query inside the tx would deadlock.
+        let company = self.get_company(company_id).await?;
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            "SELECT * FROM cases WHERE company_id = ? AND case_type = ? \
+             AND ((key = ? AND ? IS NOT NULL) OR (key IS NULL AND ? IS NULL))",
+        )
+        .bind(company_id.to_string())
+        .bind(&case_type)
+        .bind(&key)
+        .bind(&key)
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let stamp = fmt_time(now());
+        if let Some(row) = existing {
+            let status = status_in
+                .clone()
+                .unwrap_or_else(|| text(&row, "status").unwrap_or_else(|_| "draft".to_owned()));
+            let completed_at =
+                Self::case_completed_at(&status, opt_text(&row, "completed_at")?, &stamp);
+            let new_project = project_id.or(opt_uuid(&row, "project_id")?);
+            if let Some(pid) = project_id {
+                // project checked above against the pool.
+                let _ = pid;
+            }
+            let new_summary = summary.or(opt_text(&row, "summary")?);
+            let new_parent = parent_case_id.or(opt_uuid(&row, "parent_case_id")?);
+            let new_fields = fields.clone().unwrap_or_else(|| {
+                json_text(&row, "fields_json").unwrap_or_else(|_| serde_json::json!({}))
+            });
+            sqlx::query(
+                "UPDATE cases SET project_id = ?, title = ?, summary = ?, status = ?, \
+                 fields_json = ?, parent_case_id = ?, completed_at = ?, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(new_project.map(|u| u.to_string()))
+            .bind(&title)
+            .bind(&new_summary)
+            .bind(&status)
+            .bind(p10_encode(&new_fields)?)
+            .bind(new_parent.map(|u| u.to_string()))
+            .bind(&completed_at)
+            .bind(&stamp)
+            .bind(text(&row, "id")?)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
+                 actor_user_id, actor_agent_id, run_id, payload_json, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'updated', ?, ?, ?, NULL, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(text(&row, "id")?)
+            .bind(actor_type)
+            .bind(&created_by_user_id)
+            .bind(created_by_agent_id.map(|u| u.to_string()))
+            .bind(p10_encode(&serde_json::json!({ "upsert": true }))?)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(pid) = project_id {
+                sqlx::query(
+                    "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, \
+                     source_id, created_at) VALUES (?, ?, ?, 'project', ?, ?) \
+                     ON CONFLICT (case_id, source_kind, source_id) DO NOTHING",
+                )
+                .bind(new_id().to_string())
+                .bind(company_id.to_string())
+                .bind(text(&row, "id")?)
+                .bind(pid.to_string())
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            let case_id = parse_uuid("id", &text(&row, "id")?)?;
+            let fresh = self.case_row_in_company(company_id, case_id).await?;
+            return Ok((case_from(&fresh)?, false));
+        }
+        // Create path with identity retry (contract: UNIQUE
+        // arbiters + retry inside tx). Prefix read pre-BEGIN above.
+        let prefix = company.issue_prefix.to_uppercase();
+        let status = status_in.unwrap_or_else(|| "draft".to_owned());
+        let completed_at = Self::case_completed_at(&status, None, &stamp);
+        let fields_value = fields.unwrap_or_else(|| serde_json::json!({}));
+        let mut inserted_id: Option<Uuid> = None;
+        let mut last_error: Option<sqlx::Error> = None;
+        for _attempt in 0..8 {
+            let number_row = sqlx::query(
+                "SELECT COALESCE(MAX(case_number), 0) AS n FROM cases WHERE company_id = ?",
+            )
+            .bind(company_id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            let case_number = int(&number_row, "n")? + 1;
+            let identifier = format!("{prefix}-C{case_number}");
+            let id = new_id();
+            let result = sqlx::query(
+                "INSERT INTO cases (id, company_id, project_id, case_number, identifier, \
+                 case_type, key, title, summary, status, fields_json, parent_case_id, \
+                 created_by_agent_id, created_by_user_id, completed_at, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .bind(project_id.map(|u| u.to_string()))
+            .bind(case_number)
+            .bind(&identifier)
+            .bind(&case_type)
+            .bind(&key)
+            .bind(&title)
+            .bind(&summary)
+            .bind(&status)
+            .bind(p10_encode(&fields_value)?)
+            .bind(parent_case_id.map(|u| u.to_string()))
+            .bind(created_by_agent_id.map(|u| u.to_string()))
+            .bind(&created_by_user_id)
+            .bind(&completed_at)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await;
+            match result {
+                Ok(_) => {
+                    inserted_id = Some(id);
+                    break;
+                }
+                Err(e) => {
+                    let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
+                    if !unique {
+                        tx.rollback().await.ok();
+                        return Err(constraint_conflict(
+                            e,
+                            "case reference does not exist".to_owned(),
+                        ));
+                    }
+                    last_error = Some(e);
+                }
+            }
+        }
+        let Some(case_id) = inserted_id else {
+            tx.rollback().await.ok();
+            return Err(match last_error {
+                Some(e) => constraint_conflict(e, "case identity conflict".to_owned()),
+                None => StoreError::Conflict("case identity conflict".to_owned()),
+            });
+        };
+        sqlx::query(
+            "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
+             actor_user_id, actor_agent_id, run_id, payload_json, created_at, updated_at) \
+             VALUES (?, ?, ?, 'created', ?, ?, ?, NULL, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(case_id.to_string())
+        .bind(actor_type)
+        .bind(&created_by_user_id)
+        .bind(created_by_agent_id.map(|u| u.to_string()))
+        .bind(p10_encode(
+            &serde_json::json!({ "caseType": case_type, "key": key }),
+        )?)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(pid) = project_id {
+            sqlx::query(
+                "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, \
+                 source_id, created_at) VALUES (?, ?, ?, 'project', ?, ?) \
+                 ON CONFLICT (case_id, source_kind, source_id) DO NOTHING",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(pid.to_string())
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        let fresh = self.case_row_in_company(company_id, case_id).await?;
+        Ok((case_from(&fresh)?, true))
+    }
+
+    pub async fn list_cases(
+        &self,
+        company_id: Uuid,
+        filters: &Value,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<Vec<Value>> {
+        for unsupported in ["label", "labels", "labelIds", "includeAncestors", "groupBy"] {
+            if filters.get(unsupported).is_some_and(|v| !v.is_null()) {
+                return Err(p10_invalid(
+                    unsupported,
+                    "case filter is deferred loud (no labels substrate)",
+                ));
+            }
+        }
+        let case_type = p10_str(filters, "caseType")?
+            .or(p10_str(filters, "type")?)
+            .map(str::to_owned);
+        let status = p10_str(filters, "status")?.map(str::to_owned);
+        let project_id = p10_uuid(filters, "projectId")?;
+        let parent_case_id = p10_uuid(filters, "parentCaseId")?;
+        let q = p10_str(filters, "q")?.map(str::to_owned);
+        let pattern = q.map(|raw| {
+            let escaped = raw
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{}%", escaped.to_lowercase())
+        });
+        let sort = p10_str(filters, "sort")?.unwrap_or("updated");
+        let order = match sort {
+            "created" => "ORDER BY created_at DESC, id DESC",
+            "title" => "ORDER BY lower(title) ASC, id ASC",
+            "updated" => "ORDER BY updated_at DESC, id DESC",
+            other => {
+                return Err(p10_invalid(
+                    "sort",
+                    format!("unsupported case sort {other}"),
+                ));
+            }
+        };
+        let limit = if limit <= 0 { 100 } else { limit };
+        let offset = offset.max(0);
+        let sql = format!(
+            "SELECT * FROM cases WHERE company_id = ? \
+             AND (? IS NULL OR case_type = ?) \
+             AND (? IS NULL OR status = ?) \
+             AND (? IS NULL OR project_id = ?) \
+             AND (? IS NULL OR parent_case_id = ?) \
+             AND (? IS NULL OR lower(title) LIKE ? ESCAPE '\\' \
+                  OR lower(COALESCE(summary, '')) LIKE ? ESCAPE '\\' \
+                  OR lower(identifier) LIKE ? ESCAPE '\\') \
+             {order} LIMIT ? OFFSET ?"
+        );
+        // `order` is an internal match literal above (sort key
+        // validated), never user input; AssertSqlSafe records
+        // that audit at the call site.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(case_type.clone())
+            .bind(&case_type)
+            .bind(&status)
+            .bind(&status)
+            .bind(project_id.map(|u| u.to_string()))
+            .bind(project_id.map(|u| u.to_string()))
+            .bind(parent_case_id.map(|u| u.to_string()))
+            .bind(parent_case_id.map(|u| u.to_string()))
+            .bind(&pattern)
+            .bind(&pattern)
+            .bind(&pattern)
+            .bind(&pattern)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(case_from).collect()
+    }
+
+    pub async fn list_case_types(&self, company_id: Uuid) -> StoreResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT case_type AS t FROM cases WHERE company_id = ? ORDER BY t ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|row| text(row, "t")).collect()
+    }
+
+    pub async fn get_case_by_ref(
+        &self,
+        company_id: Uuid,
+        case_ref: &str,
+    ) -> StoreResult<Option<Value>> {
+        if let Ok(case_uuid) = Uuid::parse_str(case_ref) {
+            let row = sqlx::query("SELECT * FROM cases WHERE id = ? AND company_id = ?")
+                .bind(case_uuid.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+            if let Some(row) = row {
+                return Ok(Some(case_from(&row)?));
+            }
+        }
+        let row = sqlx::query(
+            "SELECT * FROM cases WHERE company_id = ? AND lower(identifier) = lower(?) \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(case_ref)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(case_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn patch_case(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        set: &Value,
+    ) -> StoreResult<Value> {
+        let row = self.case_row_in_company(company_id, case_id).await?;
+        let has = |key: &str| set.get(key).is_some();
+        let project_id = if has("projectId") {
+            p10_uuid(set, "projectId")?
+        } else {
+            opt_uuid(&row, "project_id")?
+        };
+        if has("projectId")
+            && let Some(pid) = project_id
+        {
+            self.finance_belongs_to_company("projects", "Project", Some(pid), company_id)
+                .await?;
+        }
+        let title = if has("title") {
+            match p10_str(set, "title")? {
+                Some(t) => t.to_owned(),
+                None => return Err(p10_invalid("title", "must not be null")),
+            }
+        } else {
+            text(&row, "title")?
+        };
+        let summary = if has("summary") {
+            p10_str(set, "summary")?.map(str::to_owned)
+        } else {
+            opt_text(&row, "summary")?
+        };
+        let current_status = text(&row, "status")?;
+        let status = if has("status") {
+            match p10_str(set, "status")? {
+                Some(s)
+                    if matches!(
+                        s,
+                        "draft" | "in_progress" | "in_review" | "approved" | "done" | "cancelled"
+                    ) =>
+                {
+                    s.to_owned()
+                }
+                Some(_) => return Err(p10_invalid("status", "unsupported case status")),
+                None => return Err(p10_invalid("status", "must not be null")),
+            }
+        } else {
+            current_status.clone()
+        };
+        let fields = if has("fields") {
+            match set.get("fields") {
+                Some(v @ Value::Object(_)) => v.clone(),
+                _ => return Err(p10_invalid("fields", "must be an object")),
+            }
+        } else {
+            json_text(&row, "fields_json")?
+        };
+        let parent_case_id = if has("parentCaseId") {
+            p10_uuid(set, "parentCaseId")?
+        } else {
+            opt_uuid(&row, "parent_case_id")?
+        };
+        let stamp = fmt_time(now());
+        let completed_at = if has("status") {
+            Self::case_completed_at(&status, opt_text(&row, "completed_at")?, &stamp)
+        } else {
+            opt_text(&row, "completed_at")?
+        };
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE cases SET project_id = ?, title = ?, summary = ?, status = ?, \
+             fields_json = ?, parent_case_id = ?, completed_at = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(project_id.map(|u| u.to_string()))
+        .bind(&title)
+        .bind(&summary)
+        .bind(&status)
+        .bind(p10_encode(&fields)?)
+        .bind(parent_case_id.map(|u| u.to_string()))
+        .bind(&completed_at)
+        .bind(&stamp)
+        .bind(case_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        // Event kinds (contract S3.3): status_changed when the
+        // status actually changes, fields_changed when fields are
+        // in the set, else updated. Actor keys ride along in
+        // `set` when the handler supplies them.
+        let actor_type = p10_str(set, "actorType")?.unwrap_or("system");
+        let actor_agent_id = p10_uuid(set, "actorAgentId")?;
+        let actor_user_id = p10_str(set, "actorUserId")?.map(str::to_owned);
+        let (kind, payload): (&str, Value) = if has("status") && status != current_status {
+            (
+                "status_changed",
+                serde_json::json!({ "from": current_status, "to": status }),
+            )
+        } else if has("fields") {
+            ("fields_changed", serde_json::json!({}))
+        } else {
+            ("updated", serde_json::json!({}))
+        };
+        sqlx::query(
+            "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
+             actor_user_id, actor_agent_id, run_id, payload_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(case_id.to_string())
+        .bind(kind)
+        .bind(actor_type)
+        .bind(&actor_user_id)
+        .bind(actor_agent_id.map(|u| u.to_string()))
+        .bind(p10_encode(&payload)?)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let fresh = self.case_row_in_company(company_id, case_id).await?;
+        case_from(&fresh)
+    }
+
+    pub async fn insert_case_event(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        kind: &str,
+        actor_type: &str,
+        actor_agent_id: Option<Uuid>,
+        payload: &Value,
+    ) -> StoreResult<Value> {
+        self.case_row_in_company(company_id, case_id).await?;
+        const KINDS: &[&str] = &[
+            "created",
+            "updated",
+            "fields_changed",
+            "status_changed",
+            "issue_linked",
+            "issue_unlinked",
+            "document_revised",
+            "child_linked",
+            "attachment_added",
+            "label_added",
+            "label_removed",
+            "handoff_requested",
+            "handoff_applied",
+            "handoff_delivered",
+            "handoff_completed",
+            "handoff_cancelled",
+        ];
+        if !KINDS.contains(&kind) {
+            return Err(p10_invalid("kind", "unsupported case event kind"));
+        }
+        if !matches!(actor_type, "user" | "agent" | "system") {
+            return Err(p10_invalid("actorType", "unsupported case actor type"));
+        }
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
+             actor_user_id, actor_agent_id, run_id, payload_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(case_id.to_string())
+        .bind(kind)
+        .bind(actor_type)
+        .bind(actor_agent_id.map(|u| u.to_string()))
+        .bind(p10_encode(payload)?)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query("SELECT * FROM case_events WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        case_event_from(&row)
+    }
+
+    pub async fn list_case_events(&self, case_id: Uuid, limit: i64) -> StoreResult<Vec<Value>> {
+        let limit = if limit <= 0 { 100 } else { limit.min(500) };
+        let rows = sqlx::query(
+            "SELECT * FROM case_events WHERE case_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(case_id.to_string())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(case_event_from).collect()
+    }
+
+    pub async fn create_case_link(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        issue_id: Uuid,
+        role: &str,
+        retain_source: bool,
+    ) -> StoreResult<Value> {
+        if !matches!(role, "origin" | "work" | "reference") {
+            return Err(p10_invalid("role", "unsupported case link role"));
+        }
+        self.case_row_in_company(company_id, case_id).await?;
+        self.finance_belongs_to_company("issues", "Issue", Some(issue_id), company_id)
+            .await?;
+        let mut tx = self.pool.begin().await?;
+        let stamp = fmt_time(now());
+        let id = new_id();
+        let inserted = sqlx::query(
+            "INSERT INTO case_issue_links (id, company_id, case_id, issue_id, role, \
+             created_by_run_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?) \
+             ON CONFLICT (case_id, issue_id) DO NOTHING",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(case_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(role)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let is_new = inserted.rows_affected() > 0;
+        if retain_source {
+            sqlx::query(
+                "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, \
+                 source_id, created_at) VALUES (?, ?, ?, 'issue', ?, ?) \
+                 ON CONFLICT (case_id, source_kind, source_id) DO NOTHING",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(issue_id.to_string())
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if is_new {
+            sqlx::query(
+                "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
+                 actor_user_id, actor_agent_id, run_id, payload_json, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'issue_linked', 'system', NULL, NULL, NULL, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(p10_encode(
+                &serde_json::json!({ "issueId": issue_id.to_string(), "role": role }),
+            )?)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        let row = sqlx::query("SELECT * FROM case_issue_links WHERE case_id = ? AND issue_id = ?")
+            .bind(case_id.to_string())
+            .bind(issue_id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        case_link_from(&row)
+    }
+
+    pub async fn list_cases_for_issue(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT c.* FROM cases c JOIN case_issue_links l ON l.case_id = c.id \
+             WHERE c.company_id = ? AND l.issue_id = ? \
+             ORDER BY c.updated_at DESC, c.id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(case_from).collect()
+    }
+
+    // -- portability fidelity (Phase 10 S4) ---------------------------
+
+    pub async fn portability_fidelity_counts(&self, company_id: Uuid) -> StoreResult<Value> {
+        let mut counts = serde_json::Map::new();
+        for (name, sql) in [
+            (
+                "issueBlockerRelations",
+                "SELECT COUNT(*) AS n FROM issue_relations WHERE company_id = ?",
+            ),
+            (
+                "issueDocuments",
+                "SELECT COUNT(*) AS n FROM issue_documents WHERE company_id = ?",
+            ),
+            (
+                "approvals",
+                "SELECT COUNT(*) AS n FROM approvals WHERE company_id = ?",
+            ),
+            (
+                "costEvents",
+                "SELECT COUNT(*) AS n FROM cost_events WHERE company_id = ?",
+            ),
+            (
+                "activityLogEntries",
+                "SELECT COUNT(*) AS n FROM activity_log WHERE company_id = ?",
+            ),
+        ] {
+            let row = sqlx::query(sql)
+                .bind(company_id.to_string())
+                .fetch_one(&self.pool)
+                .await?;
+            counts.insert(name.to_owned(), serde_json::json!(int(&row, "n")?));
+        }
+        Ok(Value::Object(counts))
+    }
+
+    // -- plugin secret bindings (Phase 10 S5, migration 0026)---------
+
+    pub async fn sync_and_set_plugin_config(
+        &self,
+        plugin_id: &str,
+        company_id: Uuid,
+        config: &Value,
+        refs: &[Value],
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let company_text = company_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM company_secret_bindings WHERE company_id = ? \
+             AND target_type = 'plugin' AND target_id = ?",
+        )
+        .bind(&company_text)
+        .bind(plugin_id)
+        .execute(&mut *tx)
+        .await?;
+        for reference in refs {
+            let secret_id = p10_uuid(reference, "secretId")?
+                .ok_or_else(|| p10_invalid("secretId", "is required"))?;
+            let config_path = p10_req_str(reference, "configPath")?;
+            let version_selector = p10_str(reference, "versionSelector")?.unwrap_or("latest");
+            let required = p10_bool(reference, "required", true)?;
+            let label = p10_str(reference, "label")?.map(str::to_owned);
+            let projection_class = p10_str(reference, "projectionClass")?.unwrap_or("unclassified");
+            let projection_allowlist_key =
+                p10_str(reference, "projectionAllowlistKey")?.map(str::to_owned);
+            sqlx::query(
+                "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
+                 target_id, config_path, version_selector, required, label, projection_class, \
+                 projection_allowlist_key, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'plugin', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(&company_text)
+            .bind(secret_id.to_string())
+            .bind(plugin_id)
+            .bind(&config_path)
+            .bind(version_selector)
+            .bind(required as i64)
+            .bind(&label)
+            .bind(projection_class)
+            .bind(&projection_allowlist_key)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                constraint_conflict(
+                    e,
+                    "plugin secret binding reference does not exist".to_owned(),
+                )
+            })?;
+        }
+        let encoded = p10_encode(config)?;
+        sqlx::query(
+            "INSERT INTO plugin_configs (plugin_id, company_id, config_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (plugin_id, company_id) DO UPDATE SET \
+                 config_json = excluded.config_json, updated_at = excluded.updated_at",
+        )
+        .bind(plugin_id)
+        .bind(&company_text)
+        .bind(&encoded)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_plugin_secret_bindings(
+        &self,
+        company_id: Uuid,
+        plugin_id: &str,
+        secret_id: Uuid,
+        config_path: Option<&str>,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM company_secret_bindings \
+             WHERE company_id = ? AND target_type = 'plugin' AND target_id = ? \
+             AND secret_id = ? AND (? IS NULL OR config_path = ?) \
+             ORDER BY config_path ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(plugin_id)
+        .bind(secret_id.to_string())
+        .bind(config_path)
+        .bind(config_path)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(secret_binding_from).collect()
+    }
+    // -- webhook dedup (Phase 10 S8, migration 0027) -----------------
+
+    pub async fn find_routine_run_by_delivery(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        trigger_id: Uuid,
+        source: &str,
+        idempotency_key: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT * FROM routine_runs WHERE company_id = ? AND routine_id = ? \
+             AND trigger_id = ? AND source = ? AND idempotency_key = ? \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(trigger_id.to_string())
+        .bind(source)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(routine_run_delivery_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn count_routine_runs_since(
+        &self,
+        trigger_id: Uuid,
+        since_rfc3339: &str,
+    ) -> StoreResult<i64> {
+        let since = fmt_time(parse_time("since", since_rfc3339)?);
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM routine_runs \
+             WHERE trigger_id = ? AND created_at >= ?",
+        )
+        .bind(trigger_id.to_string())
+        .bind(&since)
+        .fetch_one(&self.pool)
+        .await?;
+        int(&row, "n")
+    }
+
+    // -- skills widening (Phase 10 S7, migration 0028) ----------------
+
+    pub async fn set_skill_star(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        actor_kind: &str,
+        actor_id: &str,
+        present: bool,
+    ) -> StoreResult<Value> {
+        self.get_company_skill(company_id, skill_id).await?;
+        if actor_kind != "agent" && actor_kind != "user" {
+            return Err(p10_invalid("actorKind", "must be agent or user"));
+        }
+        let agent_text: Option<String> = if actor_kind == "agent" {
+            Some(
+                Uuid::parse_str(actor_id)
+                    .map_err(|_| p10_invalid("actorId", "invalid agent uuid"))?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let user_text: Option<String> = if actor_kind == "user" {
+            Some(actor_id.to_owned())
+        } else {
+            None
+        };
+        let mut tx = self.pool.begin().await?;
+        if present {
+            sqlx::query(
+                "INSERT INTO company_skill_stars (id, company_id, company_skill_id, agent_id, \
+                 user_id, created_at) VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(skill_id.to_string())
+            .bind(&agent_text)
+            .bind(&user_text)
+            .bind(fmt_time(now()))
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "DELETE FROM company_skill_stars WHERE company_id = ? AND company_skill_id = ? \
+                 AND ((agent_id = ? AND ? IS NOT NULL) OR (user_id = ? AND ? IS NOT NULL))",
+            )
+            .bind(company_id.to_string())
+            .bind(skill_id.to_string())
+            .bind(&agent_text)
+            .bind(&agent_text)
+            .bind(&user_text)
+            .bind(&user_text)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let count_row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM company_skill_stars \
+             WHERE company_id = ? AND company_skill_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let star_count = int(&count_row, "n")?;
+        sqlx::query(
+            "UPDATE company_skills SET star_count = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(star_count)
+        .bind(fmt_time(now()))
+        .bind(skill_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(serde_json::json!({
+            "skillId": skill_id.to_string(),
+            "starred": present,
+            "starCount": star_count,
+        }))
+    }
+
+    pub async fn list_skill_comments(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        self.get_company_skill(company_id, skill_id).await?;
+        let rows = sqlx::query(
+            "SELECT * FROM company_skill_comments \
+             WHERE company_id = ? AND company_skill_id = ? AND deleted_at IS NULL \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(skill_comment_from).collect()
+    }
+
+    pub async fn create_skill_comment(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        author_kind: &str,
+        author_id: &str,
+        body: &str,
+        parent_comment_id: Option<Uuid>,
+    ) -> StoreResult<Value> {
+        self.get_company_skill(company_id, skill_id).await?;
+        if author_kind != "agent" && author_kind != "user" {
+            return Err(p10_invalid("authorKind", "must be agent or user"));
+        }
+        let (author_agent_id, author_user_id) = if author_kind == "agent" {
+            (
+                Some(
+                    Uuid::parse_str(author_id)
+                        .map_err(|_| p10_invalid("authorId", "invalid agent uuid"))?,
+                ),
+                None,
+            )
+        } else {
+            (None, Some(author_id.to_owned()))
+        };
+        if let Some(parent_id) = parent_comment_id {
+            let parent = sqlx::query(
+                "SELECT id FROM company_skill_comments \
+                 WHERE id = ? AND company_id = ? AND company_skill_id = ? \
+                 AND deleted_at IS NULL",
+            )
+            .bind(parent_id.to_string())
+            .bind(company_id.to_string())
+            .bind(skill_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+            if parent.is_none() {
+                return Err(StoreError::NotFound(format!("parent comment {parent_id}")));
+            }
+        }
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO company_skill_comments (id, company_id, company_skill_id, \
+             parent_comment_id, author_agent_id, author_user_id, body, deleted_at, \
+             created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(parent_comment_id.map(|u| u.to_string()))
+        .bind(author_agent_id.map(|u| u.to_string()))
+        .bind(&author_user_id)
+        .bind(body)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query("SELECT * FROM company_skill_comments WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        skill_comment_from(&row)
+    }
+
+    async fn skill_comment_row(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        comment_id: Uuid,
+    ) -> StoreResult<sqlx::any::AnyRow> {
+        sqlx::query(
+            "SELECT * FROM company_skill_comments \
+             WHERE id = ? AND company_id = ? AND company_skill_id = ? \
+             AND deleted_at IS NULL",
+        )
+        .bind(comment_id.to_string())
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("skill comment {comment_id}")))
+    }
+
+    pub async fn update_skill_comment(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        comment_id: Uuid,
+        body: &str,
+    ) -> StoreResult<Value> {
+        self.skill_comment_row(company_id, skill_id, comment_id)
+            .await?;
+        sqlx::query("UPDATE company_skill_comments SET body = ?, updated_at = ? WHERE id = ?")
+            .bind(body)
+            .bind(fmt_time(now()))
+            .bind(comment_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        let row = self
+            .skill_comment_row(company_id, skill_id, comment_id)
+            .await?;
+        skill_comment_from(&row)
+    }
+
+    pub async fn delete_skill_comment(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        comment_id: Uuid,
+    ) -> StoreResult<Value> {
+        self.skill_comment_row(company_id, skill_id, comment_id)
+            .await?;
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE company_skill_comments SET deleted_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(comment_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query("SELECT * FROM company_skill_comments WHERE id = ?")
+            .bind(comment_id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        skill_comment_from(&row)
+    }
+
+    pub async fn list_skill_versions(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        self.get_company_skill(company_id, skill_id).await?;
+        let rows = sqlx::query(
+            "SELECT * FROM company_skill_versions \
+             WHERE company_id = ? AND company_skill_id = ? \
+             ORDER BY revision_number DESC, created_at DESC, id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(skill_version_from).collect()
+    }
+
+    pub async fn get_skill_version(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        version_id: Uuid,
+    ) -> StoreResult<Value> {
+        let row = sqlx::query(
+            "SELECT * FROM company_skill_versions \
+             WHERE id = ? AND company_id = ? AND company_skill_id = ?",
+        )
+        .bind(version_id.to_string())
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("skill version {version_id}")))?;
+        skill_version_from(&row)
+    }
+
+    fn skill_version_author(
+        author_kind: &str,
+        author_id: &str,
+    ) -> StoreResult<(Option<Uuid>, Option<String>)> {
+        match author_kind {
+            "agent" => Ok((
+                Some(
+                    Uuid::parse_str(author_id)
+                        .map_err(|_| p10_invalid("authorId", "invalid agent uuid"))?,
+                ),
+                None,
+            )),
+            "user" => Ok((None, Some(author_id.to_owned()))),
+            other => Err(p10_invalid(
+                "authorKind",
+                format!("unsupported author kind {other}"),
+            )),
+        }
+    }
+
+    pub async fn create_skill_version_snapshot(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        label: Option<&str>,
+        author_kind: &str,
+        author_id: &str,
+    ) -> StoreResult<Value> {
+        let (author_agent_id, author_user_id) = Self::skill_version_author(author_kind, author_id)?;
+        let mut tx = self.pool.begin().await?;
+        let skill = sqlx::query("SELECT * FROM company_skills WHERE id = ? AND company_id = ?")
+            .bind(skill_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("company skill {skill_id}")))?;
+        let markdown = text(&skill, "markdown")?;
+        let max_row = sqlx::query(
+            "SELECT COALESCE(MAX(revision_number), 0) AS n FROM company_skill_versions \
+             WHERE company_id = ? AND company_skill_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let revision = int(&max_row, "n")? + 1;
+        let inventory = serde_json::json!([
+            { "path": "SKILL.md", "kind": "skill", "content": markdown }
+        ]);
+        let version_id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO company_skill_versions (id, company_id, company_skill_id, \
+             revision_number, label, release_id, release_name, released_at, \
+             file_inventory_json, author_agent_id, author_user_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)",
+        )
+        .bind(version_id.to_string())
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(revision)
+        .bind(label)
+        .bind(p10_encode(&inventory)?)
+        .bind(author_agent_id.map(|u| u.to_string()))
+        .bind(&author_user_id)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE company_skills SET current_version_id = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(version_id.to_string())
+        .bind(&stamp)
+        .bind(skill_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_skill_version(company_id, skill_id, version_id)
+            .await
+    }
+
+    pub async fn fork_skill_db_only(
+        &self,
+        company_id: Uuid,
+        source_skill_id: Uuid,
+        name: &str,
+        slug: &str,
+    ) -> StoreResult<Value> {
+        let mut tx = self.pool.begin().await?;
+        let source = sqlx::query("SELECT * FROM company_skills WHERE id = ? AND company_id = ?")
+            .bind(source_skill_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("company skill {source_skill_id}")))?;
+        let key = format!("company/{company_id}/{slug}");
+        let clash = sqlx::query("SELECT id FROM company_skills WHERE company_id = ? AND key = ?")
+            .bind(company_id.to_string())
+            .bind(&key)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if clash.is_some() {
+            return Err(StoreError::Conflict(
+                "a skill with this key already exists in this company".to_owned(),
+            ));
+        }
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO company_skills (id, company_id, key, slug, name, description, \
+             markdown, categories_json, sharing_scope, star_count, fork_count, \
+             current_version_id, forked_from_skill_id, forked_from_company_id, \
+             created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(&key)
+        .bind(slug)
+        .bind(name)
+        .bind(&opt_text(&source, "description")?)
+        .bind(text(&source, "markdown")?)
+        .bind(text(&source, "categories_json")?)
+        .bind(text(&source, "sharing_scope")?)
+        .bind(source_skill_id.to_string())
+        .bind(company_id.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "a skill with this key already exists in this company".to_owned(),
+            )
+        })?;
+        let inventory = serde_json::json!([
+            { "path": "SKILL.md", "kind": "skill", "content": text(&source, "markdown")? }
+        ]);
+        let version_id = new_id();
+        sqlx::query(
+            "INSERT INTO company_skill_versions (id, company_id, company_skill_id, \
+             revision_number, label, release_id, release_name, released_at, \
+             file_inventory_json, author_agent_id, author_user_id, created_at) \
+             VALUES (?, ?, ?, 1, NULL, NULL, NULL, NULL, ?, NULL, NULL, ?)",
+        )
+        .bind(version_id.to_string())
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .bind(p10_encode(&inventory)?)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE company_skills SET current_version_id = ?, fork_count = fork_count + 1, \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(version_id.to_string())
+        .bind(&stamp)
+        .bind(source_skill_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE company_skills SET current_version_id = ? WHERE id = ?")
+            .bind(version_id.to_string())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.get_company_skill(company_id, id).await
+    }
+}
+
 // -- document annotations (Phase 9 contract section 5.1, migration
 //    0019) + reference mentions (section 5.2, migration 0020) --------
 //
@@ -6339,6 +10121,13 @@ fn company_skill_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "markdown": text(row, "markdown")?,
         "categories": json_text(row, "categories_json")?,
         "sharingScope": text(row, "sharing_scope")?,
+        // Phase 10 widening (migration 0028): star/fork counters
+        // and the current-version/fork pointers.
+        "starCount": int(row, "star_count")?,
+        "forkCount": int(row, "fork_count")?,
+        "currentVersionId": opt_text(row, "current_version_id")?,
+        "forkedFromSkillId": opt_text(row, "forked_from_skill_id")?,
+        "forkedFromCompanyId": opt_text(row, "forked_from_company_id")?,
         "createdAt": text(row, "created_at")?,
         "updatedAt": text(row, "updated_at")?,
     }))

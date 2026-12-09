@@ -1044,16 +1044,27 @@ impl PluginManager {
     /// section 6). Without a store, state/entity worker calls stay
     /// method-not-implemented behind the capability gate.
     pub fn new_with_store(dir: Option<PathBuf>, store: Option<paperclip_db::Store>) -> Self {
-        // Production wiring injects the strict `http.fetch`
-        // fetcher (Phase 8 section 6.1); hosts built any other
-        // way keep the loud no-seam `-32004`.
+        Self::new_with_store_and_secrets(dir, store, None)
+    }
+
+    /// Manager with store + `secrets.resolve` provider seam
+    /// (Phase 10 S5.2). Production wiring injects the strict
+    /// `http.fetch` fetcher (Phase 8 section 6.1) and the global
+    /// secrets provider; hosts built any other way keep the loud
+    /// no-seam `-32004`.
+    pub fn new_with_store_and_secrets(
+        dir: Option<PathBuf>,
+        store: Option<paperclip_db::Store>,
+        secrets: Option<Arc<dyn crate::services::secrets::SecretProvider>>,
+    ) -> Self {
         Self::with_config(
             dir,
             SupervisorConfig::default(),
-            Arc::new(PluginHost::with_fetcher(
+            Arc::new(PluginHost::with_secrets(
                 json!({}),
                 store,
                 Some(Arc::new(super::plugin_host::StrictHttpFetcher)),
+                secrets,
             )),
         )
     }

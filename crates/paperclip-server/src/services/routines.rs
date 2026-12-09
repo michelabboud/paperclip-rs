@@ -29,6 +29,43 @@ pub enum RoutineError {
     InvalidRoutine(String),
     #[error("routine {0} has no assignee agent")]
     NoAssignee(Uuid),
+    /// Duplicate delivery of a replay-protected (timestamped
+    /// HMAC) webhook: 409 `Webhook replay detected` (Phase 10
+    /// S8.1).
+    #[error("Webhook replay detected")]
+    WebhookReplay,
+    /// Duplicate delivery whose original run failed (no linked
+    /// issue): 409 `previous delivery failed` (Phase 10 S8.1).
+    #[error("previous delivery failed")]
+    DuplicateDeliveryFailed,
+}
+
+/// Idempotency delivery context for webhook fires (Phase 10
+/// S8.1): `key` is the derived delivery key stored on the run;
+/// `reject_replay` marks timestamped-HMAC deliveries, whose
+/// duplicates are rejected instead of joined.
+#[derive(Debug, Clone)]
+pub struct WebhookDelivery {
+    pub idempotency_key: String,
+    pub reject_replay: bool,
+}
+
+/// Deterministic scoped run id (Phase 10 S8.1): ports upstream
+/// `routineScopedRunId` (`routines.ts:546`) shape with a
+/// SHA-256-truncated digest pinned (sha1 absent from the tree;
+/// zero deps). Ids are opaque internal PKs.
+pub fn routine_scoped_run_id(routine_id: Uuid, source: &str, idempotency_key: &str) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(routine_id.simple().to_string().as_bytes());
+    let canonical = serde_json::json!(["paperclip.routine-run.v1", source, idempotency_key]);
+    hasher.update(canonical.to_string().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
 }
 
 /// Canonical UTC text form shared with `paperclip-db` (`fmt_time`):
@@ -280,6 +317,34 @@ fn routine_opt_uuid(routine: &Value, field: &str) -> Option<Uuid> {
         .and_then(|text| Uuid::parse_str(text).ok())
 }
 
+/// Resolve one existing delivery row (Phase 10 S8.1 duplicate
+/// handling): replay-protected deliveries refuse, joinable runs
+/// (linked issue) return their ids, failed originals refuse.
+fn duplicate_delivery_outcome(
+    existing: &Value,
+    delivery: &WebhookDelivery,
+) -> Result<(Uuid, Uuid), RoutineError> {
+    if delivery.reject_replay {
+        return Err(RoutineError::WebhookReplay);
+    }
+    let run_id = existing
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(|| {
+            RoutineError::InvalidRoutine("duplicate routine run row missing id".to_owned())
+        })?;
+    let linked = existing
+        .get("linkedIssueId")
+        .or_else(|| existing.get("linked_issue_id"))
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok());
+    match linked {
+        Some(issue_id) => Ok((issue_id, run_id)),
+        None => Err(RoutineError::DuplicateDeliveryFailed),
+    }
+}
+
 /// Fire one routine: create its issue, record the run, enqueue the
 /// assignee's wakeup. Returns `(issue_id, routine_run_id)`.
 ///
@@ -287,11 +352,20 @@ fn routine_opt_uuid(routine: &Value, field: &str) -> Option<Uuid> {
 /// no wakeup) and [`RoutineError::NoAssignee`] is returned. If the
 /// wakeup enqueue fails after the issue and run exist, the error
 /// propagates; the issue and `issue_created` run already landed.
+///
+/// Phase 10 S8.1: with a webhook `delivery`, an existing run for
+/// the same `(company, routine, trigger, source, key)` is resolved
+/// BEFORE any issue is created — joined when it linked an issue,
+/// refused as replay/previous-failure otherwise. A unique-violation
+/// race on insert re-finds and applies the same handling (the
+/// just-created issue is orphaned in that race; SQLite serializes
+/// writers, so this is PG-only).
 pub async fn fire_routine(
     store: &Store,
     routine: &Value,
     trigger_id: Option<Uuid>,
     source: &str,
+    delivery: Option<&WebhookDelivery>,
 ) -> Result<(Uuid, Uuid), RoutineError> {
     let routine_id = routine_uuid(routine, "id")?;
     let company_id = routine_uuid(routine, "companyId")?;
@@ -307,9 +381,36 @@ pub async fn fire_routine(
         .and_then(|text| IssuePriority::from_str(text).ok())
         .unwrap_or(IssuePriority::Medium);
 
+    // Dedup is trigger-scoped; a delivery without a trigger id
+    // cannot join, so it behaves as an undelivered fire.
+    let delivery = delivery.filter(|_| trigger_id.is_some());
+    if let (Some(delivery), Some(trigger)) = (delivery, trigger_id) {
+        let existing = store
+            .find_routine_run_by_delivery(
+                company_id,
+                routine_id,
+                trigger,
+                source,
+                &delivery.idempotency_key,
+            )
+            .await?;
+        if let Some(existing) = existing {
+            return duplicate_delivery_outcome(&existing, delivery);
+        }
+    }
+    let idempotency_key = delivery.map(|d| d.idempotency_key.as_str());
+
     let Some(assignee) = routine_opt_uuid(routine, "assigneeAgentId") else {
         store
-            .insert_routine_run(company_id, routine_id, trigger_id, source, None, "failed")
+            .insert_routine_run(
+                company_id,
+                routine_id,
+                trigger_id,
+                source,
+                None,
+                "failed",
+                idempotency_key,
+            )
             .await?;
         return Err(RoutineError::NoAssignee(routine_id));
     };
@@ -330,7 +431,7 @@ pub async fn fire_routine(
         )
         .await?;
 
-    let run_id = store
+    let run_id = match store
         .insert_routine_run(
             company_id,
             routine_id,
@@ -338,8 +439,37 @@ pub async fn fire_routine(
             source,
             Some(issue.id),
             "issue_created",
+            idempotency_key,
         )
-        .await?;
+        .await
+    {
+        Ok(run_id) => run_id,
+        Err(StoreError::Conflict(_)) => {
+            // Unique backstop fired: re-find and apply duplicate
+            // handling (orphan issue documented above).
+            let (Some(delivery), Some(trigger)) = (delivery, trigger_id) else {
+                return Err(RoutineError::InvalidRoutine(
+                    "routine run insert conflict without delivery context".to_owned(),
+                ));
+            };
+            let existing = store
+                .find_routine_run_by_delivery(
+                    company_id,
+                    routine_id,
+                    trigger,
+                    source,
+                    &delivery.idempotency_key,
+                )
+                .await?;
+            return match existing {
+                Some(existing) => duplicate_delivery_outcome(&existing, delivery),
+                None => Err(RoutineError::InvalidRoutine(
+                    "routine run insert conflict without existing delivery".to_owned(),
+                )),
+            };
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     store
         .enqueue_wakeup(
@@ -507,7 +637,7 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
         let Some(routine) = routine else {
             continue;
         };
-        match fire_routine(store, &routine, Some(trigger_id), "schedule").await {
+        match fire_routine(store, &routine, Some(trigger_id), "schedule", None).await {
             Ok(_) => {
                 fired += 1;
                 if let Err(e) = store.mark_trigger_fired(trigger_id, next, "ok").await {
@@ -566,6 +696,19 @@ mod tests {
 
     fn next(cron: &str, after: &str) -> Option<OffsetDateTime> {
         next_fire_after(cron, dt(after))
+    }
+
+    #[test]
+    fn scoped_run_id_is_deterministic_and_version_pinned() {
+        let routine = Uuid::parse_str("11111111-2222-4333-8444-555555555555").expect("uuid");
+        let first = routine_scoped_run_id(routine, "webhook", "key-1");
+        assert_eq!(first, routine_scoped_run_id(routine, "webhook", "key-1"));
+        assert_ne!(first, routine_scoped_run_id(routine, "webhook", "key-2"));
+        assert_ne!(first, routine_scoped_run_id(routine, "schedule", "key-1"));
+        // Version-5 / variant nibbles pinned (upstream shape).
+        let text = first.to_string();
+        assert_eq!(&text[14..15], "5", "{text}");
+        assert!(matches!(&text[19..20], "8" | "9" | "a" | "b"), "{text}");
     }
 
     #[test]
@@ -751,7 +894,7 @@ mod tests {
             .await
             .unwrap();
 
-        let err = fire_routine(&store, &routine, None, "manual").await;
+        let err = fire_routine(&store, &routine, None, "manual", None).await;
         assert!(matches!(err, Err(RoutineError::NoAssignee(id)) if id == routine_id(&routine)));
 
         let runs = store.list_routine_runs(routine_id(&routine)).await.unwrap();

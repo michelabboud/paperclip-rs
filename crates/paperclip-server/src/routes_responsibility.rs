@@ -1,0 +1,2570 @@
+//! Responsibilities core routes (Phase 10 contract section S1):
+//! areas + responsibilities + links CRUD over migration 0023,
+//! flag-gated FIRST on `experimental.enableResponsibilities`
+//! (default false -> 404 `Responsibilities are not enabled`).
+//!
+//! Authz pins (S1.2): the owner is the board actor's user id
+//! (LocalImplicit nil UUID string, deterministic recorded
+//! divergence); board writes require row owner == actor else
+//! 403 `Only the person who owns this responsibility can change
+//! it`; a requested `ownerUserId` mismatch answers 404. Agent
+//! writes are ALL deferred loud (403 before the store; no
+//! `onBehalfOfUserId` / directed-run substrate in Rust). Agent
+//! reads are company-scoped with an explicit `ownerUserId` on
+//! lists, or any owner row in their own company on get/detail
+//! (recorded bounded divergence D3). Deferred loud with no
+//! route: file/unfile/delegate/lookup, overview totals/loose,
+//! detail embeds, rollups, metric history, agent changes.
+//!
+//! Shapes (S1.3): rows are the store's camelCase rows with the
+//! effective metric kind resolved plus additive `health` +
+//! `attainment` (computed by the pure `responsibility_bars`
+//! port); list is `{ownerUserId, areas, responsibilities,
+//! proposed}` with the upstream split (non-proposed vs
+//! proposed); detail adds `area:{id,title,status}|null` and
+//! `links`, no embeds. Area rows drop `ownerUserId`
+//! (upstream `toResponsibilityArea` parity).
+//!
+//! Data layer: L-DB pinned ops (contract S1.4). One direct pool
+//! read locates an area by id (every pinned area op is
+//! company-first and the PATCH/DELETE routes carry no company
+//! segment), mirroring the workspace-preferences membership
+//! re-check precedent; all writes go through the pinned ops.
+//! Wiring (`pub mod`, `app()` merge, ROUTE_CATALOG) is INT's.
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use paperclip_db::StoreError;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::Actor;
+use crate::error::ApiError;
+use crate::responsibility_bars as bars;
+
+const OWNER_WRITE_MESSAGE: &str = "Only the person who owns this responsibility can change it";
+const MAX_LONG_TEXT_CHARS: usize = 10_000;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_METRIC_VALUE: f64 = 1e15;
+
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route(
+            "/api/companies/{cid}/responsibility-areas",
+            get(list_areas).post(create_area),
+        )
+        .route(
+            "/api/responsibility-areas/{id}",
+            axum::routing::patch(patch_area).delete(delete_area),
+        )
+        .route(
+            "/api/companies/{cid}/responsibilities",
+            get(list_responsibilities).post(create_responsibility),
+        )
+        .route(
+            "/api/responsibilities/{id}",
+            get(get_responsibility)
+                .patch(patch_responsibility)
+                .delete(delete_responsibility),
+        )
+        .route("/api/responsibilities/{id}/links", post(create_link))
+        .route(
+            "/api/responsibilities/{id}/links/{link_id}",
+            axum::routing::delete(delete_link),
+        )
+}
+
+type HandlerResult = Result<Response, ApiError>;
+
+fn json_response(status: StatusCode, value: Value) -> HandlerResult {
+    Ok((status, Json(value)).into_response())
+}
+
+fn fmt_now() -> String {
+    paperclip_domain::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+// -- gates ---------------------------------------------------------------------
+
+/// Flag check FIRST on every S1 route (contract section 2.3).
+async fn assert_enabled(state: &AppState) -> Result<(), ApiError> {
+    let settings = state.store.get_instance_settings().await?;
+    let enabled = settings
+        .get("experimental")
+        .and_then(|e| e.get("enableResponsibilities"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if enabled {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("Responsibilities are not enabled"))
+    }
+}
+
+fn board_user_id(actor: &Actor) -> Result<String, ApiError> {
+    match actor {
+        Actor::Board { user_id, .. } => Ok(user_id.to_string()),
+        Actor::Agent { .. } => Err(ApiError::forbidden("board access required")),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+/// Board writes only: every agent write is deferred loud (403
+/// before the store, contract S1.1/S1.2).
+fn require_board_writer(actor: &Actor) -> Result<String, ApiError> {
+    board_user_id(actor)
+}
+
+fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found("company not found"))
+}
+
+fn parse_uuid(raw: &str, label: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found(format!("{label} not found")))
+}
+
+/// List owner resolution: board defaults to itself (requested
+/// mismatch -> 404); agents must name the owner explicitly
+/// (upstream `dashboardOwner` directed-run rule, bounded).
+fn resolve_list_owner(actor: &Actor, requested: Option<&str>) -> Result<String, ApiError> {
+    match actor {
+        Actor::Board { user_id, .. } => {
+            let own = user_id.to_string();
+            match requested {
+                Some(req) if req != own => Err(ApiError::not_found("Dashboard item not found")),
+                _ => Ok(own),
+            }
+        }
+        Actor::Agent { .. } => match requested {
+            Some(req) if !req.trim().is_empty() => Ok(req.trim().to_owned()),
+            _ => Err(ApiError::forbidden(
+                "A personal dashboard requires a user or a run directed by that user",
+            )),
+        },
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+fn query_bool(params: &HashMap<String, String>, key: &str) -> Result<bool, ApiError> {
+    match params.get(key).map(String::as_str) {
+        None | Some("false") | Some("0") => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some(_) => Err(ApiError::validation(format!(
+            "query parameter {key} must be a boolean"
+        ))),
+    }
+}
+
+async fn log_activity_best_effort(
+    state: &AppState,
+    company_id: Uuid,
+    actor_id: &str,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    details: &Value,
+) {
+    if let Err(err) = state
+        .store
+        .log_activity(
+            company_id,
+            "user",
+            actor_id,
+            action,
+            entity_type,
+            entity_id,
+            None,
+            None,
+            details,
+        )
+        .await
+    {
+        tracing::warn!(%err, %action, %entity_id, "responsibility activity log failed");
+    }
+}
+
+// -- row shaping -----------------------------------------------------------------
+
+fn row_str(row: &Value, key: &str) -> Option<String> {
+    bars::row_string(row, key).or_else(|| bars::row_string(row, &snake(key)))
+}
+
+fn snake(camel: &str) -> String {
+    let mut out = String::new();
+    for ch in camel.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('_');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn row_company_id(row: &Value) -> Option<Uuid> {
+    row_str(row, "companyId").and_then(|s| Uuid::parse_str(&s).ok())
+}
+
+/// `toResponsibility` (svc:153-166) plus additive health and
+/// attainment: effective metric kind resolved, metric numbers
+/// coerced from numeric strings, direction/override keys stable.
+fn responsibility_json(row: &Value) -> Value {
+    let mut obj = match row.as_object() {
+        Some(map) => map.clone(),
+        None => return row.clone(),
+    };
+    let kind = bars::resolve_metric_kind(
+        row_str(row, "metricKind").as_deref(),
+        row_str(row, "metricUnit").as_deref(),
+    );
+    obj.insert("metricKind".to_owned(), json!(kind));
+    for key in ["metricTarget", "metricLow", "metricHigh", "metricCurrent"] {
+        if let Some(num) = bars::row_number(row, key) {
+            obj.insert(key.to_owned(), json!(num));
+        }
+    }
+    if !obj.contains_key("metricDirection") {
+        obj.insert("metricDirection".to_owned(), Value::Null);
+    }
+    if !obj.contains_key("healthOverride") {
+        obj.insert("healthOverride".to_owned(), Value::Null);
+    }
+    let attainment = bars::row_attainment(row);
+    let health = bars::row_health(row);
+    obj.insert(
+        "attainment".to_owned(),
+        attainment.map_or(Value::Null, |v| json!(v)),
+    );
+    obj.insert("health".to_owned(), json!(health));
+    Value::Object(obj)
+}
+
+/// Upstream `toResponsibilityArea` omits the owner field.
+fn area_json(row: &Value) -> Value {
+    match row.as_object() {
+        Some(map) => {
+            let mut map = map.clone();
+            map.remove("ownerUserId");
+            map.remove("owner_user_id");
+            Value::Object(map)
+        }
+        None => row.clone(),
+    }
+}
+
+// -- body validation -------------------------------------------------------------
+
+fn body_object(body: &Value) -> Result<&Map<String, Value>, ApiError> {
+    body.as_object()
+        .ok_or_else(|| ApiError::validation("request body must be a JSON object"))
+}
+
+fn reject_only_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
+    if let Some(object) = body.as_object() {
+        for key in object.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(ApiError::validation(format!("unknown field: {key}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn present(body: &Value, key: &str) -> bool {
+    body.as_object().is_some_and(|o| o.contains_key(key))
+}
+
+fn trimmed_string(
+    body: &Value,
+    key: &str,
+    required: bool,
+    max_chars: usize,
+) -> Result<Option<String>, ApiError> {
+    match body.get(key) {
+        None => {
+            if required {
+                Err(ApiError::validation(format!("field {key} is required")))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(Value::Null) => {
+            if required {
+                Err(ApiError::validation(format!(
+                    "field {key} must be a string of 1 to {max_chars} characters"
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(Value::String(raw)) => {
+            let text = raw.trim();
+            let len = text.chars().count();
+            if required && len == 0 || len > max_chars {
+                return Err(ApiError::validation(format!(
+                    "field {key} must be a string of 1 to {max_chars} characters"
+                )));
+            }
+            Ok(Some(text.to_owned()))
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field {key} must be a string"
+        ))),
+    }
+}
+
+fn optional_long_text(
+    body: &Value,
+    key: &str,
+    patch: &mut Map<String, Value>,
+) -> Result<(), ApiError> {
+    if present(body, key) {
+        match trimmed_string(body, key, false, MAX_LONG_TEXT_CHARS)? {
+            Some(text) => {
+                patch.insert(key.to_owned(), json!(text));
+            }
+            None => {
+                patch.insert(key.to_owned(), Value::Null);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn metric_value(body: &Value, key: &str) -> Result<Option<f64>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(v) if v.is_finite() && v.abs() <= MAX_METRIC_VALUE => Ok(Some(v)),
+            _ => Err(ApiError::validation(format!(
+                "field {key} must be a finite number"
+            ))),
+        },
+        Some(_) => Err(ApiError::validation(format!(
+            "field {key} must be a finite number"
+        ))),
+    }
+}
+
+fn metric_reading(body: &Value, key: &str) -> Result<Option<bars::Reading>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(bars::Reading::Bool(*b))),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(v) if v.is_finite() && v.abs() <= MAX_METRIC_VALUE => {
+                Ok(Some(bars::Reading::Number(v)))
+            }
+            _ => Err(ApiError::validation(format!(
+                "field {key} must be a finite number or boolean"
+            ))),
+        },
+        Some(_) => Err(ApiError::validation(format!(
+            "field {key} must be a finite number or boolean"
+        ))),
+    }
+}
+
+fn optional_uuid(
+    body: &Value,
+    key: &str,
+    patch: &mut Map<String, Value>,
+) -> Result<Option<Uuid>, ApiError> {
+    if !present(body, key) {
+        return Ok(None);
+    }
+    match body.get(key) {
+        None | Some(Value::Null) => {
+            patch.insert(key.to_owned(), Value::Null);
+            Ok(None)
+        }
+        Some(Value::String(raw)) => {
+            let id = Uuid::parse_str(raw)
+                .map_err(|_| ApiError::validation(format!("field {key} must be a UUID string")))?;
+            patch.insert(key.to_owned(), json!(id.to_string()));
+            Ok(Some(id))
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field {key} must be a UUID string or null"
+        ))),
+    }
+}
+
+fn optional_sort_order(body: &Value, patch: &mut Map<String, Value>) -> Result<(), ApiError> {
+    if present(body, "sortOrder") {
+        match body.get("sortOrder").and_then(Value::as_i64) {
+            Some(v) if (-1_000_000..=1_000_000).contains(&v) => {
+                patch.insert("sortOrder".to_owned(), json!(v));
+            }
+            _ => {
+                return Err(ApiError::validation(
+                    "field sortOrder must be an integer between -1000000 and 1000000",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn opt_f64(value: Option<f64>) -> Value {
+    value.map_or(Value::Null, |v| json!(v))
+}
+
+// -- area loaders ----------------------------------------------------------------
+
+struct AreaRow {
+    row: Value,
+    company_id: Uuid,
+    owner: String,
+}
+
+/// Locate an area by id (company-first pinned ops cannot), then
+/// load the full row through the pinned company-scoped op.
+/// Cross-company actors answer 404 via `require_company`.
+async fn load_area_by_id(
+    state: &AppState,
+    actor: &Actor,
+    raw_id: &str,
+) -> Result<AreaRow, ApiError> {
+    let area_id = parse_uuid(raw_id, "Area")?;
+    let found =
+        sqlx::query("SELECT company_id, owner_user_id FROM responsibility_areas WHERE id = ?")
+            .bind(area_id.to_string())
+            .fetch_optional(state.store.pool())
+            .await
+            .map_err(|e| ApiError::from(StoreError::Database(e)))?;
+    let Some(found) = found else {
+        return Err(ApiError::not_found("Area not found"));
+    };
+    let company_id: String = sqlx::Row::try_get(&found, "company_id").unwrap_or_default();
+    let owner: Option<String> = sqlx::Row::try_get(&found, "owner_user_id").unwrap_or_default();
+    let (Ok(company_id), Some(owner)) = (
+        Uuid::parse_str(&company_id),
+        owner.filter(|o| !o.is_empty()),
+    ) else {
+        return Err(ApiError::not_found("Area not found"));
+    };
+    actor.require_company(company_id)?;
+    let row = state
+        .store
+        .get_responsibility_area_in_company(company_id, &owner, area_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Area not found"))?;
+    Ok(AreaRow {
+        row,
+        company_id,
+        owner,
+    })
+}
+
+fn require_owner(actor: &Actor, owner: &str) -> Result<String, ApiError> {
+    let own = board_user_id(actor)?;
+    if own != owner {
+        return Err(ApiError::forbidden(OWNER_WRITE_MESSAGE));
+    }
+    Ok(own)
+}
+
+// -- area handlers ---------------------------------------------------------------
+
+async fn list_areas(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    let owner = resolve_list_owner(&actor, params.get("ownerUserId").map(String::as_str))?;
+    let include_archived = query_bool(&params, "includeArchived")?;
+    let rows = state
+        .store
+        .list_responsibility_areas(company_id, &owner, include_archived)
+        .await?;
+    json_response(
+        StatusCode::OK,
+        Value::Array(rows.iter().map(area_json).collect()),
+    )
+}
+
+const AREA_CREATE_KEYS: [&str; 5] = ["title", "description", "sortOrder", "status", "source"];
+
+async fn create_area(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    let owner = require_board_writer(&actor)?;
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    body_object(&body)?;
+    reject_only_keys(&body, &AREA_CREATE_KEYS)?;
+    let title =
+        trimmed_string(&body, "title", true, MAX_TITLE_CHARS)?.expect("required title validated");
+    let mut patch = Map::new();
+    optional_long_text(&body, "description", &mut patch)?;
+    optional_sort_order(&body, &mut patch)?;
+    let status = match body.get("status") {
+        None => "active",
+        Some(Value::String(s)) if s == "proposed" || s == "active" => {
+            if s == "proposed" {
+                "proposed"
+            } else {
+                "active"
+            }
+        }
+        _ => {
+            return Err(ApiError::validation(
+                "field status must be one of proposed, active",
+            ));
+        }
+    };
+    let source = match body.get("source") {
+        None => "manual",
+        Some(Value::String(s)) if s == "manual" || s == "onboarding" => {
+            if s == "manual" {
+                "manual"
+            } else {
+                "onboarding"
+            }
+        }
+        _ => {
+            return Err(ApiError::validation(
+                "field source must be one of manual, onboarding",
+            ));
+        }
+    };
+    let description = patch
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let sort_order = patch.get("sortOrder").and_then(Value::as_i64).unwrap_or(0);
+    let (area, created) = state
+        .store
+        .create_responsibility_area(
+            company_id,
+            &owner,
+            &title,
+            description.as_deref(),
+            sort_order,
+            status,
+            source,
+            None,
+        )
+        .await?;
+    let area = area_json(&area);
+    if !created {
+        return json_response(StatusCode::OK, area);
+    }
+    log_activity_best_effort(
+        &state,
+        company_id,
+        &owner,
+        "responsibility_area.created",
+        "responsibility_area",
+        area.get("id").and_then(Value::as_str).unwrap_or_default(),
+        &json!({
+            "title": area.get("title").cloned().unwrap_or(Value::Null),
+            "status": area.get("status").cloned().unwrap_or(Value::Null),
+            "source": area.get("source").cloned().unwrap_or(Value::Null),
+        }),
+    )
+    .await;
+    json_response(StatusCode::CREATED, area)
+}
+
+const AREA_UPDATE_KEYS: [&str; 4] = ["title", "description", "sortOrder", "status"];
+
+fn parse_area_patch(body: &Value) -> Result<Value, ApiError> {
+    body_object(body)?;
+    reject_only_keys(body, &AREA_UPDATE_KEYS)?;
+    let mut patch = Map::new();
+    if present(body, "title") {
+        let title = trimmed_string(body, "title", true, MAX_TITLE_CHARS)?
+            .expect("required title validated");
+        patch.insert("title".to_owned(), json!(title));
+    }
+    optional_long_text(body, "description", &mut patch)?;
+    optional_sort_order(body, &mut patch)?;
+    if present(body, "status") {
+        match body.get("status") {
+            Some(Value::String(s)) if ["proposed", "active", "archived"].contains(&s.as_str()) => {
+                patch.insert("status".to_owned(), json!(s));
+            }
+            _ => {
+                return Err(ApiError::validation(
+                    "field status must be one of proposed, active, archived",
+                ));
+            }
+        }
+    }
+    Ok(Value::Object(patch))
+}
+
+async fn patch_area(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    require_board_writer(&actor)?;
+    let patch = parse_area_patch(&body)?;
+    let loaded = load_area_by_id(&state, &actor, &id).await?;
+    require_owner(&actor, &loaded.owner)?;
+    let from_status = row_str(&loaded.row, "status");
+    let from_title = row_str(&loaded.row, "title");
+    let updated = state
+        .store
+        .update_responsibility_area(loaded.company_id, parse_uuid(&id, "Area")?, &patch)
+        .await?;
+    let mut details = json!({
+        "fields": patch.as_object().map(|o| Value::Array(o.keys().map(|k| json!(k)).collect())).unwrap_or(Value::Null),
+    });
+    if let Some(obj) = details.as_object_mut() {
+        if present(&patch, "status") {
+            obj.insert("fromStatus".to_owned(), json!(from_status));
+            obj.insert(
+                "toStatus".to_owned(),
+                updated.get("status").cloned().unwrap_or(Value::Null),
+            );
+        }
+        if present(&patch, "title") {
+            obj.insert("fromTitle".to_owned(), json!(from_title));
+            obj.insert(
+                "toTitle".to_owned(),
+                updated.get("title").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    log_activity_best_effort(
+        &state,
+        loaded.company_id,
+        &loaded.owner,
+        "responsibility_area.updated",
+        "responsibility_area",
+        &id,
+        &details,
+    )
+    .await;
+    json_response(StatusCode::OK, area_json(&updated))
+}
+
+async fn delete_area(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    require_board_writer(&actor)?;
+    let move_to = match params.get("moveResponsibilitiesTo") {
+        None => None,
+        Some(raw) => Some(Uuid::parse_str(raw).map_err(|_| {
+            ApiError::validation("query parameter moveResponsibilitiesTo must be a UUID")
+        })?),
+    };
+    let loaded = load_area_by_id(&state, &actor, &id).await?;
+    require_owner(&actor, &loaded.owner)?;
+    let area_id = parse_uuid(&id, "Area")?;
+    let removed = state
+        .store
+        .remove_responsibility_area(loaded.company_id, area_id, move_to)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Area not found"))?;
+    // The store returns the deleted area; normalize the moved
+    // count key to the contract shape when the store reports it
+    // under the upstream service name.
+    let mut removed = removed;
+    if let Some(obj) = removed.as_object_mut()
+        && !obj.contains_key("movedResponsibilities")
+        && let Some(moved) = obj.remove("moved")
+    {
+        obj.insert("movedResponsibilities".to_owned(), moved);
+    }
+    let mut details = json!({
+        "title": row_str(&loaded.row, "title"),
+    });
+    if let Some(obj) = details.as_object_mut()
+        && let Some(target) = move_to
+    {
+        obj.insert(
+            "movedResponsibilitiesTo".to_owned(),
+            json!(target.to_string()),
+        );
+        obj.insert(
+            "moved".to_owned(),
+            removed
+                .get("movedResponsibilities")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+    }
+    log_activity_best_effort(
+        &state,
+        loaded.company_id,
+        &loaded.owner,
+        "responsibility_area.deleted",
+        "responsibility_area",
+        &id,
+        &details,
+    )
+    .await;
+    json_response(StatusCode::OK, area_json(&removed))
+}
+
+// -- responsibility loaders -------------------------------------------------------
+
+struct LoadedResponsibility {
+    row: Value,
+    company_id: Uuid,
+    owner: String,
+}
+
+async fn load_responsibility(
+    state: &AppState,
+    actor: &Actor,
+    raw_id: &str,
+    write: bool,
+) -> Result<LoadedResponsibility, ApiError> {
+    let id = parse_uuid(raw_id, "Responsibility")?;
+    let row = state
+        .store
+        .get_responsibility(id)
+        .await
+        .map_err(|err| match err {
+            StoreError::NotFound(_) => ApiError::not_found("Responsibility not found"),
+            other => ApiError::from(other),
+        })?;
+    let company_id = row_company_id(&row)
+        .ok_or_else(|| ApiError::internal("responsibility row missing company"))?;
+    actor.require_company(company_id)?;
+    let owner = row_str(&row, "ownerUserId")
+        .ok_or_else(|| ApiError::internal("responsibility row missing owner"))?;
+    match actor {
+        Actor::Board { user_id, .. } => {
+            let own = user_id.to_string();
+            if write && own != owner {
+                return Err(ApiError::forbidden(OWNER_WRITE_MESSAGE));
+            }
+            if !write && own != owner {
+                return Err(ApiError::not_found("Dashboard item not found"));
+            }
+        }
+        Actor::Agent { .. } if write => {
+            return Err(ApiError::forbidden("board access required"));
+        }
+        _ => {}
+    }
+    Ok(LoadedResponsibility {
+        row,
+        company_id,
+        owner,
+    })
+}
+
+async fn assert_area_usable(
+    state: &AppState,
+    company_id: Uuid,
+    owner: &str,
+    area_id: Uuid,
+) -> Result<(), ApiError> {
+    let area = state
+        .store
+        .get_responsibility_area_in_company(company_id, owner, area_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Area not found"))?;
+    if row_str(&area, "status").as_deref() == Some("archived") {
+        return Err(ApiError::validation(
+            "That area is archived; restore it or choose another area",
+        ));
+    }
+    Ok(())
+}
+
+async fn assert_agent_in_company(
+    state: &AppState,
+    company_id: Uuid,
+    agent_id: Uuid,
+) -> Result<(), ApiError> {
+    let agent = state
+        .store
+        .get_agent(agent_id)
+        .await
+        .map_err(|err| match err {
+            StoreError::NotFound(_) => ApiError::not_found("Agent not found"),
+            other => ApiError::from(other),
+        })?;
+    if agent.company_id != company_id {
+        return Err(ApiError::not_found("Agent not found"));
+    }
+    Ok(())
+}
+
+async fn activate_area_for(state: &AppState, actor_id: &str, row: &Value) -> Result<(), ApiError> {
+    let company_id = match row_company_id(row) {
+        Some(cid) => cid,
+        None => return Ok(()),
+    };
+    let owner = match row_str(row, "ownerUserId") {
+        Some(owner) => owner,
+        None => return Ok(()),
+    };
+    if row_str(row, "status").as_deref() != Some("active") {
+        return Ok(());
+    }
+    let Some(area_id) = row_str(row, "areaId").and_then(|s| Uuid::parse_str(&s).ok()) else {
+        return Ok(());
+    };
+    if let Some(area) = state
+        .store
+        .activate_responsibility_area_if_proposed(company_id, &owner, area_id)
+        .await?
+    {
+        log_activity_best_effort(
+            state,
+            company_id,
+            actor_id,
+            "responsibility_area.activated",
+            "responsibility_area",
+            &area_id.to_string(),
+            &json!({
+                "title": area.get("title").cloned().unwrap_or(Value::Null),
+                "responsibilityId": row.get("id").cloned().unwrap_or(Value::Null),
+            }),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+// -- responsibility body parsing ---------------------------------------------------
+
+const CREATE_KEYS: [&str; 19] = [
+    "title",
+    "description",
+    "standard",
+    "metricKind",
+    "metricName",
+    "metricUnit",
+    "metricDirection",
+    "metricTarget",
+    "metricLow",
+    "metricHigh",
+    "metricCurrent",
+    "areaId",
+    "areaTitle",
+    "runByAgentId",
+    "evidence",
+    "ownerUserId",
+    "status",
+    "source",
+    "sortOrder",
+];
+
+const CREATE_METRIC_KEYS: [&str; 8] = [
+    "metricKind",
+    "metricName",
+    "metricUnit",
+    "metricDirection",
+    "metricTarget",
+    "metricLow",
+    "metricHigh",
+    "metricCurrent",
+];
+
+struct ParsedCreate {
+    input: Value,
+    owner_requested: Option<String>,
+    area_id: Option<Uuid>,
+    run_by_agent_id: Option<Uuid>,
+}
+
+fn parse_create_body(body: &Value) -> Result<ParsedCreate, ApiError> {
+    body_object(body)?;
+    if present(body, "areaTitle") {
+        return Err(ApiError::validation(
+            "areaTitle is not supported in this bounded slice",
+        ));
+    }
+    reject_only_keys(body, &CREATE_KEYS)?;
+    let title =
+        trimmed_string(body, "title", true, MAX_TITLE_CHARS)?.expect("required title validated");
+    let mut scratch = Map::new();
+    optional_long_text(body, "description", &mut scratch)?;
+    optional_long_text(body, "standard", &mut scratch)?;
+    optional_long_text(body, "evidence", &mut scratch)?;
+    let description = scratch
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // svc create: standard trims to null when empty.
+    let standard = scratch
+        .get("standard")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|s| !s.is_empty());
+    let evidence = scratch
+        .get("evidence")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let metric_kind = if present(body, "metricKind") {
+        match body.get("metricKind") {
+            Some(Value::String(s)) if bars::is_metric_kind(Some(s)) => Some(s.clone()),
+            _ => {
+                return Err(ApiError::validation(
+                    "field metricKind must be one of volume, percentage, yes_no, range",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let metric_name = if present(body, "metricName") {
+        Some(
+            trimmed_string(body, "metricName", true, MAX_TITLE_CHARS)?
+                .expect("required metricName validated"),
+        )
+    } else {
+        None
+    };
+    let metric_unit =
+        if present(body, "metricUnit") && !body.get("metricUnit").is_some_and(Value::is_null) {
+            trimmed_string(body, "metricUnit", true, 40).expect("required metricUnit validated")
+        } else {
+            None
+        };
+    let metric_direction = if present(body, "metricDirection") {
+        match body.get("metricDirection") {
+            Some(Value::String(s)) if s == "at_least" || s == "at_most" => Some(s.clone()),
+            _ => {
+                return Err(ApiError::validation(
+                    "field metricDirection must be one of at_least, at_most",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let metric_target = metric_value(body, "metricTarget")?;
+    let metric_low = metric_value(body, "metricLow")?;
+    let metric_high = metric_value(body, "metricHigh")?;
+    let metric_current = metric_reading(body, "metricCurrent")?;
+
+    // Whole-bar refine (validators:91-104): any metric input
+    // makes the sentence, the metric name and the template
+    // inputs required.
+    let measured = CREATE_METRIC_KEYS
+        .iter()
+        .any(|k| present(body, k) && !body.get(*k).is_some_and(Value::is_null));
+    if measured {
+        let mut issues: Vec<String> = Vec::new();
+        if standard.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            issues.push(
+                "A responsibility with a metric needs its bar as a sentence (standard)".to_owned(),
+            );
+        }
+        if metric_name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            issues.push(
+                "A responsibility with a metric needs what is measured (metricName)".to_owned(),
+            );
+        }
+        let kind = metric_kind
+            .clone()
+            .unwrap_or_else(|| bars::resolve_metric_kind(None, metric_unit.as_deref()).to_owned());
+        let bar_input = bars::BarInput {
+            metric_kind: kind,
+            metric_unit: metric_unit.clone(),
+            metric_direction: metric_direction.clone(),
+            metric_target,
+            metric_low,
+            metric_high,
+            metric_current,
+        };
+        for issue in bars::bar_issues(&bar_input, true) {
+            issues.push(issue.message);
+        }
+        if !issues.is_empty() {
+            return Err(ApiError::validation(issues.join("; ")));
+        }
+    }
+
+    let mut uuids = Map::new();
+    let area_id = optional_uuid(body, "areaId", &mut uuids)?;
+    let run_by_agent_id = optional_uuid(body, "runByAgentId", &mut uuids)?;
+    let owner_requested = if present(body, "ownerUserId") {
+        Some(
+            trimmed_string(body, "ownerUserId", true, MAX_LONG_TEXT_CHARS)?
+                .expect("required ownerUserId validated"),
+        )
+    } else {
+        None
+    };
+    let status = if present(body, "status") {
+        match body.get("status") {
+            Some(Value::String(s))
+                if ["proposed", "active", "let_go", "dismissed"].contains(&s.as_str()) =>
+            {
+                s.clone()
+            }
+            _ => {
+                return Err(ApiError::validation(
+                    "field status must be one of proposed, active, let_go, dismissed",
+                ));
+            }
+        }
+    } else {
+        "active".to_owned()
+    };
+    let source = if present(body, "source") {
+        match body.get("source") {
+            Some(Value::String(s)) if s == "manual" || s == "onboarding" => s.clone(),
+            _ => {
+                return Err(ApiError::validation(
+                    "field source must be one of manual, onboarding",
+                ));
+            }
+        }
+    } else {
+        "manual".to_owned()
+    };
+    let mut sort_patch = Map::new();
+    optional_sort_order(body, &mut sort_patch)?;
+
+    // svc create common values: no metric name -> every metric
+    // column null; with a bar -> normalized template inputs.
+    let bar = metric_name.as_ref().map(|name| {
+        bars::normalize_bar(&bars::NormalizedBarInput {
+            standard: standard.clone().unwrap_or_default(),
+            metric_kind: metric_kind.clone().unwrap_or_else(|| {
+                bars::resolve_metric_kind(None, metric_unit.as_deref()).to_owned()
+            }),
+            metric_name: name.clone(),
+            metric_unit: metric_unit.clone(),
+            metric_direction: metric_direction.clone(),
+            metric_target,
+            metric_low,
+            metric_high,
+        })
+    });
+    let reading = bars::normalize_reading(metric_current);
+    let input = json!({
+        "title": title,
+        "description": description,
+        "standard": standard,
+        "metricKind": bar.as_ref().map(|b| Value::String(b.metric_kind.clone())),
+        "metricName": bar.as_ref().map(|b| Value::String(b.metric_name.clone())),
+        "metricUnit": bar.as_ref().and_then(|b| b.metric_unit.clone()).map(Value::String),
+        "metricDirection": bar.as_ref().and_then(|b| b.metric_direction.clone()).map(Value::String),
+        "metricTarget": bar.as_ref().and_then(|b| b.metric_target).map(|v| json!(v)),
+        "metricLow": bar.as_ref().and_then(|b| b.metric_low).map(|v| json!(v)),
+        "metricHigh": bar.as_ref().and_then(|b| b.metric_high).map(|v| json!(v)),
+        "metricCurrent": if bar.is_some() { reading.map(|v| json!(v)) } else { None },
+        "areaId": uuids.get("areaId").cloned().unwrap_or(Value::Null),
+        "runByAgentId": uuids.get("runByAgentId").cloned().unwrap_or(Value::Null),
+        "evidence": evidence,
+        "status": status,
+        "source": source,
+        "sortOrder": sort_patch.get("sortOrder").cloned().unwrap_or(Value::Null),
+    });
+    Ok(ParsedCreate {
+        input,
+        owner_requested,
+        area_id,
+        run_by_agent_id,
+    })
+}
+
+const UPDATE_KEYS: [&str; 19] = [
+    "title",
+    "description",
+    "standard",
+    "metricName",
+    "metricKind",
+    "metricTarget",
+    "metricLow",
+    "metricHigh",
+    "metricCurrent",
+    "metricUnit",
+    "metricDirection",
+    "areaId",
+    "areaTitle",
+    "runByAgentId",
+    "evidence",
+    "sortOrder",
+    "healthOverride",
+    "healthNote",
+    "status",
+];
+
+fn parse_update_patch(body: &Value) -> Result<Value, ApiError> {
+    body_object(body)?;
+    if present(body, "areaTitle") {
+        return Err(ApiError::validation(
+            "areaTitle is not supported in this bounded slice",
+        ));
+    }
+    reject_only_keys(body, &UPDATE_KEYS)?;
+    let mut patch = Map::new();
+    if present(body, "title") {
+        let title = trimmed_string(body, "title", true, MAX_TITLE_CHARS)?
+            .expect("required title validated");
+        patch.insert("title".to_owned(), json!(title));
+    }
+    for key in ["description", "standard", "evidence", "healthNote"] {
+        optional_long_text(body, key, &mut patch)?;
+    }
+    if present(body, "metricName") {
+        if body.get("metricName").is_some_and(Value::is_null) {
+            patch.insert("metricName".to_owned(), Value::Null);
+        } else {
+            let name = trimmed_string(body, "metricName", true, MAX_TITLE_CHARS)?
+                .expect("required metricName validated");
+            patch.insert("metricName".to_owned(), json!(name));
+        }
+    }
+    if present(body, "metricKind") {
+        match body.get("metricKind") {
+            Some(Value::String(s)) if bars::is_metric_kind(Some(s)) => {
+                patch.insert("metricKind".to_owned(), json!(s));
+            }
+            _ => {
+                return Err(ApiError::validation(
+                    "field metricKind must be one of volume, percentage, yes_no, range",
+                ));
+            }
+        }
+    }
+    for key in ["metricTarget", "metricLow", "metricHigh"] {
+        if present(body, key) {
+            let value = metric_value(body, key)?;
+            patch.insert(key.to_owned(), opt_f64(value));
+        }
+    }
+    if present(body, "metricCurrent") {
+        metric_reading(body, "metricCurrent")?;
+        patch.insert(
+            "metricCurrent".to_owned(),
+            body.get("metricCurrent").cloned().unwrap_or(Value::Null),
+        );
+    }
+    if present(body, "metricUnit") {
+        if body.get("metricUnit").is_some_and(Value::is_null) {
+            patch.insert("metricUnit".to_owned(), Value::Null);
+        } else {
+            let unit = trimmed_string(body, "metricUnit", true, 40)
+                .expect("required metricUnit validated");
+            patch.insert("metricUnit".to_owned(), json!(unit));
+        }
+    }
+    if present(body, "metricDirection") {
+        match body.get("metricDirection") {
+            Some(Value::Null) => {
+                patch.insert("metricDirection".to_owned(), Value::Null);
+            }
+            Some(Value::String(s)) if s == "at_least" || s == "at_most" => {
+                patch.insert("metricDirection".to_owned(), json!(s));
+            }
+            _ => {
+                return Err(ApiError::validation(
+                    "field metricDirection must be one of at_least, at_most",
+                ));
+            }
+        }
+    }
+    optional_uuid(body, "areaId", &mut patch)?;
+    optional_uuid(body, "runByAgentId", &mut patch)?;
+    optional_sort_order(body, &mut patch)?;
+    if present(body, "healthOverride") {
+        match body.get("healthOverride") {
+            Some(Value::Null) => {
+                patch.insert("healthOverride".to_owned(), Value::Null);
+            }
+            Some(Value::String(s)) if ["behind", "at_risk", "on_track"].contains(&s.as_str()) => {
+                patch.insert("healthOverride".to_owned(), json!(s));
+            }
+            _ => {
+                return Err(ApiError::validation(
+                    "field healthOverride must be one of behind, at_risk, on_track",
+                ));
+            }
+        }
+    }
+    if present(body, "status") {
+        match body.get("status") {
+            Some(Value::String(s))
+                if ["proposed", "active", "let_go", "dismissed"].contains(&s.as_str()) =>
+            {
+                patch.insert("status".to_owned(), json!(s));
+            }
+            _ => {
+                return Err(ApiError::validation(
+                    "field status must be one of proposed, active, let_go, dismissed",
+                ));
+            }
+        }
+    }
+    Ok(Value::Object(patch))
+}
+
+// -- responsibility handlers -------------------------------------------------------
+
+async fn list_responsibilities(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    let owner = resolve_list_owner(&actor, params.get("ownerUserId").map(String::as_str))?;
+    let include_let_go = query_bool(&params, "includeLetGo")?;
+    let rows = state
+        .store
+        .list_responsibilities(company_id, &owner, include_let_go)
+        .await?;
+    let areas = state
+        .store
+        .list_responsibility_areas(company_id, &owner, false)
+        .await?;
+    let shaped: Vec<Value> = rows.iter().map(responsibility_json).collect();
+    let (responsibilities, proposed): (Vec<Value>, Vec<Value>) = shaped
+        .iter()
+        .cloned()
+        .partition(|row| row_str(row, "status").as_deref() != Some("proposed"));
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ownerUserId": owner,
+            "areas": areas.iter().map(area_json).collect::<Vec<Value>>(),
+            "responsibilities": responsibilities,
+            "proposed": proposed,
+        }),
+    )
+}
+
+async fn create_responsibility(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    let owner = require_board_writer(&actor)?;
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    let parsed = parse_create_body(&body)?;
+    if let Some(requested) = &parsed.owner_requested
+        && requested != &owner
+    {
+        return Err(ApiError::not_found("Dashboard item not found"));
+    }
+    if let Some(area_id) = parsed.area_id {
+        assert_area_usable(&state, company_id, &owner, area_id).await?;
+    }
+    if let Some(agent_id) = parsed.run_by_agent_id {
+        assert_agent_in_company(&state, company_id, agent_id).await?;
+    }
+    let created = state
+        .store
+        .create_responsibility(company_id, &owner, &parsed.input)
+        .await?;
+    activate_area_for(&state, &owner, &created).await?;
+    log_activity_best_effort(
+        &state,
+        company_id,
+        &owner,
+        "responsibility.created",
+        "responsibility",
+        created
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        &json!({
+            "title": created.get("title").cloned().unwrap_or(Value::Null),
+            "ownerUserId": owner,
+            "status": created.get("status").cloned().unwrap_or(Value::Null),
+            "source": created.get("source").cloned().unwrap_or(Value::Null),
+            "areaId": created.get("areaId").cloned().unwrap_or(Value::Null),
+        }),
+    )
+    .await;
+    json_response(StatusCode::CREATED, responsibility_json(&created))
+}
+
+async fn get_responsibility(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    let loaded = load_responsibility(&state, &actor, &id, false).await?;
+    let resp_id = parse_uuid(&id, "Responsibility")?;
+    let mut shaped = responsibility_json(&loaded.row);
+    let area = match row_str(&loaded.row, "areaId").and_then(|s| Uuid::parse_str(&s).ok()) {
+        Some(area_id) => state
+            .store
+            .get_responsibility_area_in_company(loaded.company_id, &loaded.owner, area_id)
+            .await?
+            .map(|a| {
+                json!({
+                    "id": a.get("id").cloned().unwrap_or(Value::Null),
+                    "title": a.get("title").cloned().unwrap_or(Value::Null),
+                    "status": a.get("status").cloned().unwrap_or(Value::Null),
+                })
+            }),
+        None => None,
+    };
+    let links = state.store.list_responsibility_links(resp_id).await?;
+    if let Some(obj) = shaped.as_object_mut() {
+        obj.insert("area".to_owned(), area.unwrap_or(Value::Null));
+        obj.insert("links".to_owned(), Value::Array(links));
+    }
+    json_response(StatusCode::OK, shaped)
+}
+
+async fn patch_responsibility(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    require_board_writer(&actor)?;
+    let patch = parse_update_patch(&body)?;
+    let loaded = load_responsibility(&state, &actor, &id, true).await?;
+    let resp_id = parse_uuid(&id, "Responsibility")?;
+    let row = &loaded.row;
+
+    if present(&patch, "areaId")
+        && let Some(area_id) = patch
+            .get("areaId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        assert_area_usable(&state, loaded.company_id, &loaded.owner, area_id).await?;
+    }
+    if present(&patch, "runByAgentId")
+        && let Some(agent_id) = patch
+            .get("runByAgentId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        assert_agent_in_company(&state, loaded.company_id, agent_id).await?;
+    }
+
+    let existing_status = row_str(row, "status").unwrap_or_default();
+    let next_status = patch
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| existing_status.clone());
+    // Board semantics (svc:1541): complete when landing active,
+    // metric clearing allowed.
+    let bar =
+        bars::merge_bar_patch(row, &patch, next_status == "active", true).map_err(|issues| {
+            ApiError::validation(
+                issues
+                    .iter()
+                    .map(|i| i.message.clone())
+                    .collect::<Vec<String>>()
+                    .join("; "),
+            )
+        })?;
+
+    let becoming_active = next_status == "active" && existing_status != "active";
+    let clearing_on_active = next_status == "active"
+        && ([
+            "standard",
+            "metricName",
+            "metricTarget",
+            "metricLow",
+            "metricHigh",
+        ]
+        .iter()
+        .any(|k| present(&patch, k) && patch.get(*k).is_some_and(Value::is_null))
+            || bar.kind_changed);
+    if becoming_active || clearing_on_active {
+        // Merged row for the completeness check (svc:1543-1553).
+        let mut merged = row.as_object().cloned().unwrap_or_default();
+        if let Some(bar_set) = bar.set.as_object() {
+            for (key, value) in bar_set {
+                if key != "metricCurrent" && key != "metricUpdatedAt" {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        if present(&patch, "standard") {
+            merged.insert(
+                "standard".to_owned(),
+                patch.get("standard").cloned().unwrap_or(Value::Null),
+            );
+        }
+        if present(&patch, "metricCurrent") {
+            let reading = match patch.get("metricCurrent") {
+                Some(Value::Bool(b)) => Some(bars::Reading::Bool(*b)),
+                Some(Value::Number(n)) => n.as_f64().map(bars::Reading::Number),
+                _ => None,
+            };
+            merged.insert(
+                "metricCurrent".to_owned(),
+                bars::normalize_reading(reading).map_or(Value::Null, |v| json!(v)),
+            );
+        } else if let Some(current) = bar.set.get("metricCurrent") {
+            merged.insert("metricCurrent".to_owned(), current.clone());
+        }
+        bars::assert_can_be_active(&Value::Object(merged), true).map_err(ApiError::validation)?;
+    }
+
+    // Column set: bar merge, then direct patch fields, then the
+    // reading stamp. The older-reading branch (svc:1582-1589) is
+    // unreachable bounded: readingAt is always now.
+    let mut set = bar.set.as_object().cloned().unwrap_or_default();
+    for key in [
+        "title",
+        "description",
+        "standard",
+        "evidence",
+        "sortOrder",
+        "healthOverride",
+        "healthNote",
+        "status",
+        "areaId",
+        "runByAgentId",
+    ] {
+        if present(&patch, key) {
+            set.insert(
+                key.to_owned(),
+                patch.get(key).cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    if present(&patch, "metricCurrent") {
+        let raw = patch.get("metricCurrent").cloned().unwrap_or(Value::Null);
+        let reading = match &raw {
+            Value::Bool(b) => Some(bars::Reading::Bool(*b)),
+            Value::Number(n) => n.as_f64().map(bars::Reading::Number),
+            _ => None,
+        };
+        set.insert(
+            "metricCurrent".to_owned(),
+            bars::normalize_reading(reading).map_or(Value::Null, |v| json!(v)),
+        );
+        if raw.is_null() {
+            set.insert("metricUpdatedAt".to_owned(), Value::Null);
+        } else {
+            set.insert("metricUpdatedAt".to_owned(), json!(fmt_now()));
+        }
+    }
+    // Store adaptation: the pinned update op refuses a null
+    // metricDirection (its column defaults at_least). Dropping a
+    // null direction keeps the stored direction instead of
+    // clearing it (recorded divergence from svc merge).
+    if set.get("metricDirection").is_some_and(Value::is_null) {
+        set.remove("metricDirection");
+    }
+
+    let updated = state
+        .store
+        .update_responsibility(loaded.company_id, resp_id, &Value::Object(set))
+        .await?;
+    activate_area_for(&state, &loaded.owner, &updated).await?;
+
+    let other_fields: Vec<Value> = patch
+        .as_object()
+        .map(|o| {
+            o.keys()
+                .filter(|k| k.as_str() != "metricCurrent")
+                .map(|k| json!(k))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !other_fields.is_empty() {
+        let mut details = Map::new();
+        details.insert("fields".to_owned(), Value::Array(other_fields));
+        if present(&patch, "status") {
+            details.insert("fromStatus".to_owned(), json!(existing_status));
+            details.insert(
+                "toStatus".to_owned(),
+                updated.get("status").cloned().unwrap_or(Value::Null),
+            );
+        }
+        if present(&patch, "healthOverride") {
+            details.insert(
+                "healthOverride".to_owned(),
+                updated
+                    .get("healthOverride")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
+        if present(&patch, "areaId") {
+            details.insert(
+                "fromAreaId".to_owned(),
+                row.get("areaId").cloned().unwrap_or(Value::Null),
+            );
+            details.insert(
+                "toAreaId".to_owned(),
+                updated.get("areaId").cloned().unwrap_or(Value::Null),
+            );
+        }
+        if present(&patch, "runByAgentId") {
+            details.insert(
+                "fromRunByAgentId".to_owned(),
+                row.get("runByAgentId").cloned().unwrap_or(Value::Null),
+            );
+            details.insert(
+                "toRunByAgentId".to_owned(),
+                updated.get("runByAgentId").cloned().unwrap_or(Value::Null),
+            );
+        }
+        log_activity_best_effort(
+            &state,
+            loaded.company_id,
+            &loaded.owner,
+            "responsibility.updated",
+            "responsibility",
+            &id,
+            &Value::Object(details),
+        )
+        .await;
+    }
+    if present(&patch, "metricCurrent") {
+        let from = bars::row_number(row, "metricCurrent");
+        let to = bars::row_number(&updated, "metricCurrent");
+        log_activity_best_effort(
+            &state,
+            loaded.company_id,
+            &loaded.owner,
+            "responsibility.metric_updated",
+            "responsibility",
+            &id,
+            &json!({
+                "metricName": updated.get("metricName").cloned().unwrap_or(Value::Null),
+                "from": from.map_or(Value::Null, |v| json!(v)),
+                "to": to.map_or(Value::Null, |v| json!(v)),
+            }),
+        )
+        .await;
+    }
+    json_response(StatusCode::OK, responsibility_json(&updated))
+}
+
+async fn delete_responsibility(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    require_board_writer(&actor)?;
+    let loaded = load_responsibility(&state, &actor, &id, true).await?;
+    let resp_id = parse_uuid(&id, "Responsibility")?;
+    let removed = state
+        .store
+        .remove_responsibility(loaded.company_id, resp_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Responsibility not found"))?;
+    log_activity_best_effort(
+        &state,
+        loaded.company_id,
+        &loaded.owner,
+        "responsibility.deleted",
+        "responsibility",
+        &id,
+        &json!({ "title": removed.get("title").cloned().unwrap_or(Value::Null) }),
+    )
+    .await;
+    json_response(StatusCode::OK, responsibility_json(&removed))
+}
+
+// -- link handlers -------------------------------------------------------------------
+
+async fn create_link(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    require_board_writer(&actor)?;
+    let loaded = load_responsibility(&state, &actor, &id, true).await?;
+    let resp_id = parse_uuid(&id, "Responsibility")?;
+    body_object(&body)?;
+    reject_only_keys(&body, &["projectId", "issueId", "routineId", "skillId"])?;
+    let targets: Vec<(&str, &str)> = ["projectId", "issueId", "routineId", "skillId"]
+        .iter()
+        .filter(|k| present(&body, k))
+        .map(|k| {
+            (
+                match *k {
+                    "projectId" => "project",
+                    "issueId" => "issue",
+                    "routineId" => "routine",
+                    _ => "skill",
+                },
+                *k,
+            )
+        })
+        .collect();
+    if targets.len() != 1 {
+        return Err(ApiError::validation(
+            "Provide exactly one of projectId, issueId, routineId or skillId",
+        ));
+    }
+    let (kind, field) = targets[0];
+    let target_id = match body.get(field) {
+        Some(Value::String(raw)) => Uuid::parse_str(raw)
+            .map_err(|_| ApiError::validation(format!("field {field} must be a UUID string")))?,
+        _ => {
+            return Err(ApiError::validation(format!(
+                "field {field} must be a UUID string"
+            )));
+        }
+    };
+    // Target must exist in the responsibility's company
+    // (upstream assertTargetInCompany messages).
+    match kind {
+        "project" => {
+            let project = state
+                .store
+                .get_project(target_id)
+                .await
+                .map_err(|err| match err {
+                    StoreError::NotFound(_) => ApiError::not_found("Project not found"),
+                    other => ApiError::from(other),
+                })?;
+            if project.company_id != loaded.company_id {
+                return Err(ApiError::not_found("Project not found"));
+            }
+        }
+        "issue" => {
+            let issue = state
+                .store
+                .get_issue(target_id)
+                .await
+                .map_err(|err| match err {
+                    StoreError::NotFound(_) => ApiError::not_found("Task not found"),
+                    other => ApiError::from(other),
+                })?;
+            if issue.company_id != loaded.company_id {
+                return Err(ApiError::not_found("Task not found"));
+            }
+        }
+        "routine" => {
+            let routine = state
+                .store
+                .get_routine(target_id)
+                .await
+                .map_err(|err| match err {
+                    StoreError::NotFound(_) => ApiError::not_found("Routine not found"),
+                    other => ApiError::from(other),
+                })?;
+            if row_company_id(&routine) != Some(loaded.company_id) {
+                return Err(ApiError::not_found("Routine not found"));
+            }
+        }
+        _ => {
+            state
+                .store
+                .get_company_skill(loaded.company_id, target_id)
+                .await
+                .map_err(|err| match err {
+                    StoreError::NotFound(_) => ApiError::not_found("Skill not found"),
+                    other => ApiError::from(other),
+                })?;
+        }
+    }
+    let (link, created) = state
+        .store
+        .link_responsibility(loaded.company_id, resp_id, kind, target_id)
+        .await?;
+    if created {
+        log_activity_best_effort(
+            &state,
+            loaded.company_id,
+            &loaded.owner,
+            "responsibility.linked",
+            "responsibility",
+            &id,
+            &json!({
+                "linkId": link.get("id").cloned().unwrap_or(Value::Null),
+                "targetType": kind,
+                "targetId": target_id.to_string(),
+            }),
+        )
+        .await;
+    }
+    json_response(
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        json!({ "link": link }),
+    )
+}
+
+async fn delete_link(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, link_id)): Path<(String, String)>,
+) -> HandlerResult {
+    assert_enabled(&state).await?;
+    require_board_writer(&actor)?;
+    let loaded = load_responsibility(&state, &actor, &id, true).await?;
+    let resp_id = parse_uuid(&id, "Responsibility")?;
+    let link_uuid = parse_uuid(&link_id, "Link")?;
+    let removed = state
+        .store
+        .unlink_responsibility(resp_id, link_uuid)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Link not found"))?;
+    let (target_type, target_id) = if removed.get("projectId").is_some_and(|v| !v.is_null()) {
+        (
+            "project",
+            removed.get("projectId").cloned().unwrap_or(Value::Null),
+        )
+    } else if removed.get("issueId").is_some_and(|v| !v.is_null()) {
+        (
+            "issue",
+            removed.get("issueId").cloned().unwrap_or(Value::Null),
+        )
+    } else if removed.get("routineId").is_some_and(|v| !v.is_null()) {
+        (
+            "routine",
+            removed.get("routineId").cloned().unwrap_or(Value::Null),
+        )
+    } else {
+        (
+            "skill",
+            removed.get("skillId").cloned().unwrap_or(Value::Null),
+        )
+    };
+    log_activity_best_effort(
+        &state,
+        loaded.company_id,
+        &loaded.owner,
+        "responsibility.unlinked",
+        "responsibility",
+        &id,
+        &json!({
+            "linkId": link_uuid.to_string(),
+            "targetType": target_type,
+            "targetId": target_id,
+        }),
+    )
+    .await;
+    json_response(StatusCode::OK, removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, SocketAddr};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Method, Request};
+    use paperclip_db::NewIssue;
+    use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
+    use tower::ServiceExt;
+
+    use crate::auth::hash_agent_key;
+    use crate::config::Config;
+
+    #[allow(dead_code)]
+    struct Seed {
+        company_a: Uuid,
+        company_b: Uuid,
+        agent_a: Uuid,
+        key_a: String,
+        key_b: String,
+        project_a: Uuid,
+        issue_a: Uuid,
+        issue_b: Uuid,
+    }
+
+    fn peer() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 49152)
+    }
+
+    async fn make_agent(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        name: &str,
+        key: &str,
+    ) -> Uuid {
+        let agent = store
+            .create_agent(
+                company_id,
+                name,
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("agent");
+        store
+            .insert_agent_key(agent.id, company_id, "t", &hash_agent_key(key), "user-1")
+            .await
+            .expect("agent key");
+        agent.id
+    }
+
+    async fn make_issue(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        title: &str,
+        assignee: Option<Uuid>,
+    ) -> Uuid {
+        store
+            .create_issue(
+                company_id,
+                NewIssue {
+                    project_id: None,
+                    goal_id: None,
+                    parent_id: None,
+                    title: title.to_owned(),
+                    description: None,
+                    priority: IssuePriority::Medium,
+                    assignee_agent_id: assignee,
+                    assignee_user_id: None,
+                },
+            )
+            .await
+            .expect("issue")
+            .id
+    }
+
+    async fn setup(enabled: bool) -> (Router, paperclip_db::Store, Seed) {
+        let store = paperclip_db::Store::connect_memory()
+            .await
+            .expect("memory store");
+        let company_a = store
+            .create_company("Alpha", "ALA")
+            .await
+            .expect("company a");
+        let company_b = store
+            .create_company("Beta", "BET")
+            .await
+            .expect("company b");
+        let agent_a = make_agent(&store, company_a.id, "Worker", "key-a").await;
+        let agent_b = make_agent(&store, company_b.id, "Outsider", "key-b").await;
+        let project_a = store
+            .create_project(company_a.id, None, "Proj", None)
+            .await
+            .expect("project")
+            .id;
+        let issue_a = make_issue(&store, company_a.id, "Issue A", Some(agent_a)).await;
+        let issue_b = make_issue(&store, company_b.id, "Issue B", Some(agent_b)).await;
+        if enabled {
+            store
+                .set_instance_experimental(&json!({ "enableResponsibilities": true }))
+                .await
+                .expect("flag on");
+        }
+        let config = Config::from_getter(|_| None).expect("local_trusted config");
+        let state = AppState::new(store.clone(), config);
+        let router = Router::new()
+            .merge(routes())
+            .merge(crate::routes_environments::routes())
+            .with_state(state);
+        (
+            router,
+            store,
+            Seed {
+                company_a: company_a.id,
+                company_b: company_b.id,
+                agent_a,
+                key_a: "key-a".to_owned(),
+                key_b: "key-b".to_owned(),
+                project_a,
+                issue_a,
+                issue_b,
+            },
+        )
+    }
+
+    fn board_request(method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(value) => Body::from(value.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request");
+        req.extensions_mut().insert(ConnectInfo(peer()));
+        req
+    }
+
+    fn agent_request(method: Method, uri: &str, key: &str, body: Option<Value>) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(value) => Body::from(value.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request")
+    }
+
+    async fn send(router: Router, req: Request<Body>) -> (StatusCode, Value) {
+        let response = router.oneshot(req).await.expect("oneshot");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    fn areas_uri(cid: Uuid) -> String {
+        format!("/api/companies/{cid}/responsibility-areas")
+    }
+
+    fn resps_uri(cid: Uuid) -> String {
+        format!("/api/companies/{cid}/responsibilities")
+    }
+
+    fn resp_uri(id: &str) -> String {
+        format!("/api/responsibilities/{id}")
+    }
+
+    fn nil_owner() -> String {
+        Uuid::nil().to_string()
+    }
+
+    #[tokio::test]
+    async fn flag_off_404_then_public_setter_round_trip() {
+        let (router, _store, seed) = setup(false).await;
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &areas_uri(seed.company_a), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Responsibilities are not enabled"));
+
+        // Widened setter validation: empty, non-bool, unknown all 422.
+        for payload in [
+            json!({}),
+            json!({ "enableResponsibilities": "yes" }),
+            json!({ "bogus": true }),
+        ] {
+            let (status, body) = send(
+                router.clone(),
+                board_request(
+                    Method::PATCH,
+                    "/api/instance/settings/experimental",
+                    Some(payload),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                "/api/instance/settings/experimental",
+                Some(json!({ "enableResponsibilities": true })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enableResponsibilities"], json!(true));
+
+        // The cases key round-trips through the same widened setter
+        // without disturbing the responsibilities flag.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                "/api/instance/settings/experimental",
+                Some(json!({ "enableCases": true })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enableCases"], json!(true));
+        assert_eq!(body["enableResponsibilities"], json!(true));
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &areas_uri(seed.company_a), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!([]));
+    }
+
+    #[tokio::test]
+    async fn board_owner_crud_health_shape_and_list_split() {
+        let (router, _store, seed) = setup(true).await;
+        let (status, area) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &areas_uri(seed.company_a),
+                Some(json!({ "title": "Ops" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{area}");
+        assert_eq!(area["status"], json!("active"));
+        assert!(
+            area.get("ownerUserId").is_none(),
+            "area row drops owner: {area}"
+        );
+        let area_id = area["id"].as_str().expect("area id").to_owned();
+
+        // Duplicate live title (any case) returns the existing row at 200.
+        let (status, dupe) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &areas_uri(seed.company_a),
+                Some(json!({ "title": "ops" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{dupe}");
+        assert_eq!(dupe["id"], json!(area_id));
+
+        let (status, resp) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &resps_uri(seed.company_a),
+                Some(json!({
+                    "title": "Support",
+                    "areaId": area_id,
+                    "standard": "No ticket waits over a day.",
+                    "metricName": "Tickets waiting",
+                    "metricKind": "volume",
+                    "metricDirection": "at_most",
+                    "metricTarget": 2,
+                    "metricCurrent": 4,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{resp}");
+        assert_eq!(resp["metricKind"], json!("volume"));
+        assert_eq!(resp["attainment"], json!(0.5));
+        assert_eq!(resp["health"], json!("behind"));
+        assert_eq!(resp["status"], json!("active"));
+        let resp_id = resp["id"].as_str().expect("resp id").to_owned();
+
+        let (status, proposed) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &resps_uri(seed.company_a),
+                Some(json!({ "title": "Later", "status": "proposed" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{proposed}");
+
+        let (status, list) = send(
+            router.clone(),
+            board_request(Method::GET, &resps_uri(seed.company_a), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["ownerUserId"], json!(nil_owner()));
+        assert_eq!(list["responsibilities"].as_array().expect("resps").len(), 1);
+        assert_eq!(list["proposed"].as_array().expect("proposed").len(), 1);
+        assert_eq!(list["areas"].as_array().expect("areas").len(), 1);
+
+        let (status, detail) = send(
+            router.clone(),
+            board_request(Method::GET, &resp_uri(&resp_id), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["area"]["id"], json!(area_id));
+        assert_eq!(detail["area"]["title"], json!("Ops"));
+        assert_eq!(detail["links"], json!([]));
+
+        let (status, patched) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &resp_uri(&resp_id),
+                Some(json!({ "metricCurrent": 1 })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["metricCurrent"], json!(1.0));
+        assert_eq!(patched["health"], json!("on_track"));
+
+        let (status, removed) = send(
+            router.clone(),
+            board_request(Method::DELETE, &resp_uri(&resp_id), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::GET, &resp_uri(&resp_id), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn cross_owner_403_and_cross_company_404_matrix() {
+        let (router, store, seed) = setup(true).await;
+        let seeded = store
+            .create_responsibility(
+                seed.company_a,
+                "other-user",
+                &json!({ "title": "Theirs", "status": "active" }),
+            )
+            .await
+            .expect("seeded foreign-owner row");
+        let their_id = seeded["id"].as_str().expect("id").to_owned();
+
+        // Board read of another owner's row: dashboard 404.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &resp_uri(&their_id), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Board writes by a non-owner: pinned 403 message.
+        for (method, uri, payload) in [
+            (
+                Method::PATCH,
+                resp_uri(&their_id),
+                Some(json!({ "title": "Hijack" })),
+            ),
+            (Method::DELETE, resp_uri(&their_id), None),
+            (
+                Method::POST,
+                format!("{}/links", resp_uri(&their_id)),
+                Some(json!({ "projectId": seed.project_a.to_string() })),
+            ),
+        ] {
+            let (status, body) = send(router.clone(), board_request(method, &uri, payload)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(
+                body["error"],
+                json!("Only the person who owns this responsibility can change it")
+            );
+        }
+
+        // Agent of the same company may read any owner's row.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::GET, &resp_uri(&their_id), &seed.key_a, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Agent of another company: 404 everywhere.
+        let (status, _) = send(
+            router.clone(),
+            agent_request(Method::GET, &resp_uri(&their_id), &seed.key_b, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(
+            router.clone(),
+            agent_request(Method::GET, &areas_uri(seed.company_a), &seed.key_b, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Requested owner mismatch on list and create: 404.
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{}?ownerUserId=other-user", resps_uri(seed.company_a)),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &resps_uri(seed.company_a),
+                Some(json!({ "title": "X", "ownerUserId": "other-user" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn agent_writes_403_before_store_and_bounded_reads() {
+        let (router, _store, seed) = setup(true).await;
+        let (status, resp) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &resps_uri(seed.company_a),
+                Some(json!({ "title": "Owned", "status": "proposed" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{resp}");
+        let resp_id = resp["id"].as_str().expect("id").to_owned();
+
+        for (method, uri, payload) in [
+            (
+                Method::POST,
+                areas_uri(seed.company_a),
+                Some(json!({ "title": "AgentArea" })),
+            ),
+            (
+                Method::POST,
+                resps_uri(seed.company_a),
+                Some(json!({ "title": "AgentResp" })),
+            ),
+            (
+                Method::PATCH,
+                resp_uri(&resp_id),
+                Some(json!({ "metricCurrent": 3 })),
+            ),
+            (Method::DELETE, resp_uri(&resp_id), None),
+            (
+                Method::POST,
+                format!("{}/links", resp_uri(&resp_id)),
+                Some(json!({ "projectId": seed.project_a.to_string() })),
+            ),
+        ] {
+            let (status, body) = send(
+                router.clone(),
+                agent_request(method, &uri, &seed.key_a, payload),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri} {body}");
+        }
+
+        // Agent list needs an explicit owner; with one it reads.
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::GET, &resps_uri(seed.company_a), &seed.key_a, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::GET,
+                &format!("{}?ownerUserId={}", resps_uri(seed.company_a), nil_owner()),
+                &seed.key_a,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["proposed"].as_array().expect("proposed").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bar_validation_and_active_completeness_matrix() {
+        let (router, store, seed) = setup(true).await;
+        let post = |router: Router, payload: Value| async move {
+            send(
+                router,
+                board_request(Method::POST, &resps_uri(seed.company_a), Some(payload)),
+            )
+            .await
+        };
+
+        // Half a bar on create: whole-bar refine 422.
+        let (status, body) = post(
+            router.clone(),
+            json!({ "title": "Half", "metricName": "M" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Percentage reading out of 0..=100.
+        let (status, body) = post(
+            router.clone(),
+            json!({
+                "title": "Pct", "standard": "S", "metricName": "M",
+                "metricKind": "percentage", "metricTarget": 90, "metricCurrent": 101,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // areaTitle deferred loud; unknown keys 422.
+        let (status, _) = post(router.clone(), json!({ "title": "T", "areaTitle": "Ops" })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = post(router.clone(), json!({ "title": "T", "bogus": 1 })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // yes_no bool reading normalizes to 1.
+        let (status, yes) = post(
+            router.clone(),
+            json!({
+                "title": "Pack", "standard": "Board pack sent.", "metricName": "Board pack sent",
+                "metricKind": "yes_no", "metricCurrent": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{yes}");
+        assert_eq!(yes["metricCurrent"], json!(1.0));
+        assert_eq!(yes["health"], json!("on_track"));
+
+        // A bare proposed row may activate (bar optional, no metric).
+        let (status, bare) = post(
+            router.clone(),
+            json!({ "title": "Bare", "status": "proposed" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{bare}");
+        let bare_id = bare["id"].as_str().expect("id").to_owned();
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &resp_uri(&bare_id),
+                Some(json!({ "status": "active" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // A partial metric seeded directly cannot activate.
+        let partial = store
+            .create_responsibility(
+                seed.company_a,
+                &nil_owner(),
+                &json!({ "title": "Partial", "status": "proposed", "metricName": "M" }),
+            )
+            .await
+            .expect("partial seed");
+        let partial_id = partial["id"].as_str().expect("id").to_owned();
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &resp_uri(&partial_id),
+                Some(json!({ "status": "active" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error")
+                .contains("before it can be active"),
+            "{body}"
+        );
+
+        // Kind change clears unused inputs and the reading.
+        let (status, vol) = post(
+            router.clone(),
+            json!({
+                "title": "Vol", "standard": "S", "metricName": "M", "metricKind": "volume",
+                "metricTarget": 20, "metricCurrent": 5,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{vol}");
+        let vol_id = vol["id"].as_str().expect("id").to_owned();
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &resp_uri(&vol_id),
+                Some(json!({ "metricKind": "range", "metricLow": 1, "metricHigh": 10 })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["metricKind"], json!("range"));
+        assert_eq!(body["metricTarget"], Value::Null);
+        assert_eq!(body["metricCurrent"], Value::Null);
+        assert_eq!(body["metricLow"], json!(1.0));
+    }
+
+    #[tokio::test]
+    async fn links_exactly_one_idempotent_and_unlink() {
+        let (router, _store, seed) = setup(true).await;
+        let (status, resp) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &resps_uri(seed.company_a),
+                Some(json!({ "title": "Linked", "status": "proposed" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{resp}");
+        let resp_id = resp["id"].as_str().expect("id").to_owned();
+        let links_uri = format!("{}/links", resp_uri(&resp_id));
+
+        for payload in [
+            json!({}),
+            json!({
+                "projectId": seed.project_a.to_string(),
+                "issueId": seed.issue_a.to_string(),
+            }),
+        ] {
+            let (status, body) = send(
+                router.clone(),
+                board_request(Method::POST, &links_uri, Some(payload)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &links_uri,
+                Some(json!({ "projectId": seed.project_a.to_string() })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let link_id = body["link"]["id"].as_str().expect("link id").to_owned();
+        assert_eq!(body["link"]["projectId"], json!(seed.project_a.to_string()));
+
+        let (status, again) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &links_uri,
+                Some(json!({ "projectId": seed.project_a.to_string() })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["link"]["id"], json!(link_id));
+
+        // Cross-company target: 404 Task not found.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &links_uri,
+                Some(json!({ "issueId": seed.issue_b.to_string() })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        let (status, removed) = send(
+            router.clone(),
+            board_request(Method::DELETE, &format!("{links_uri}/{link_id}"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::DELETE, &format!("{links_uri}/{link_id}"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn area_patch_clash_and_delete_moves_responsibilities() {
+        let (router, _store, seed) = setup(true).await;
+        let create_area = |title: &str| {
+            let router = router.clone();
+            let cid = seed.company_a;
+            let title = title.to_owned();
+            async move {
+                send(
+                    router,
+                    board_request(
+                        Method::POST,
+                        &areas_uri(cid),
+                        Some(json!({ "title": title })),
+                    ),
+                )
+                .await
+            }
+        };
+        let (status, a) = create_area("Alpha Area").await;
+        assert_eq!(status, StatusCode::CREATED, "{a}");
+        let (status, b) = create_area("Beta Area").await;
+        assert_eq!(status, StatusCode::CREATED, "{b}");
+        let a_id = a["id"].as_str().expect("a").to_owned();
+        let b_id = b["id"].as_str().expect("b").to_owned();
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &format!("/api/responsibility-areas/{b_id}"),
+                Some(json!({ "title": "alpha area" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        let (status, resp) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &resps_uri(seed.company_a),
+                Some(json!({ "title": "Mover", "status": "proposed", "areaId": a_id })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{resp}");
+        let resp_id = resp["id"].as_str().expect("id").to_owned();
+
+        let (status, removed) = send(
+            router.clone(),
+            board_request(
+                Method::DELETE,
+                &format!("/api/responsibility-areas/{a_id}?moveResponsibilitiesTo={b_id}"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!(removed["movedResponsibilities"], json!(1));
+
+        let (status, detail) = send(
+            router.clone(),
+            board_request(Method::GET, &resp_uri(&resp_id), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["area"]["id"], json!(b_id));
+    }
+}

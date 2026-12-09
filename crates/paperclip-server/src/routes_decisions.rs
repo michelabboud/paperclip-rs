@@ -1,0 +1,2756 @@
+//! Decisions bounded-core routes (Phase 10 contract section S2):
+//! HMAC-signed decision specs with provenance + snapshot
+//! existence on create, signature verification on decide/dismiss,
+//! lazy expiry, stats, and board/gated cancel. Effects execution,
+//! continuations delivery, the expiry sweep, and archive
+//! proposals are DEFERRED LOUD (contract section 10): decide
+//! records the choice honestly with `executionStatus` staying
+//! NULL, `metadata.effectsDeferred=true`, and
+//! `executions: []` in responses — never a fake running state.
+//! `continuationPending` is never set bounded.
+//!
+//! Authz pins: create/bundle require company then an agent with
+//! run context (403 otherwise); list is board-only; stats are
+//! board|agent with agents forced to their own origin; get is
+//! board|agent with agents origin-only; decide/dismiss are
+//! board-only (`local-implicit-board` for LocalImplicit, mirroring
+//! upstream `boardUserId`); cancel is board|agent origin-only.
+//! Archive proposals have no route (deferred substrate).
+//!
+//! Signing: the secret is the `decision_signing_secret` String
+//! INT stores on `AppState` at boot (resolved once fail-fast by
+//! `services::decision_signing`, never a OnceLock). The signed
+//! spec is `{decisionId, options, targetSnapshots}` under the
+//! manual canonical serializer.
+//!
+//! The handler generates the decision id before insert, signs
+//! the spec over it, and passes it to the store as the row id
+//! (upstream likewise generates the id before insert), so
+//! decide-time verification over the row id matches.
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::{Actor, BoardSource};
+use crate::error::ApiError;
+use crate::services::decision_signing as signing;
+
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route(
+            "/api/companies/{cid}/decisions",
+            post(create_decision).get(list_decisions),
+        )
+        .route("/api/companies/{cid}/decision-bundles", post(create_bundle))
+        .route("/api/companies/{cid}/decisions/stats", get(decision_stats))
+        .route("/api/decisions/{id}", get(get_decision))
+        .route("/api/decisions/{id}/decide", post(decide_decision))
+        .route("/api/decisions/{id}/dismiss", post(dismiss_decision))
+        .route("/api/decisions/{id}/cancel", post(cancel_decision))
+}
+
+type HandlerResult = Result<Response, ApiError>;
+
+fn json_response(status: StatusCode, value: Value) -> HandlerResult {
+    Ok((status, Json(value)).into_response())
+}
+
+fn signing_secret(state: &AppState) -> &str {
+    &state.decision_signing_secret
+}
+
+fn fmt_rfc3339(at: OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+fn parse_rfc3339_loose(raw: &str) -> Option<OffsetDateTime> {
+    let text = raw.trim();
+    if let Ok(parsed) = OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+    {
+        return Some(parsed);
+    }
+    let date = time::Date::parse(
+        text,
+        &time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .ok()?;
+    Some(time::PrimitiveDateTime::new(date, time::Time::MIDNIGHT).assume_utc())
+}
+
+fn now() -> OffsetDateTime {
+    paperclip_domain::now()
+}
+
+// -- actor helpers -----------------------------------------------------------------
+
+/// Decided-by identity: the board user id string, with the
+/// upstream `local-implicit-board` literal for LocalImplicit.
+fn board_user_id(actor: &Actor) -> Result<String, ApiError> {
+    match actor {
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        } => Ok("local-implicit-board".to_owned()),
+        Actor::Board { user_id, .. } => Ok(user_id.to_string()),
+        Actor::Agent { .. } => Err(ApiError::forbidden("board access required")),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+fn require_board_or_agent(actor: &Actor) -> Result<(), ApiError> {
+    match actor {
+        Actor::Board { .. } | Actor::Agent { .. } => Ok(()),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+/// Create requires an agent acting inside a run (API-key agents
+/// carry `run_id None` and correctly 403).
+fn agent_context(actor: &Actor) -> Result<(Uuid, Uuid), ApiError> {
+    match actor {
+        Actor::Agent {
+            agent_id,
+            run_id: Some(run_id),
+            ..
+        } => Ok((*agent_id, *run_id)),
+        _ => Err(ApiError::forbidden("Agent run context required")),
+    }
+}
+
+fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found("company not found"))
+}
+
+fn parse_decision_id(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found("Decision not found"))
+}
+
+fn row_company_id(row: &Value) -> Option<Uuid> {
+    row.get("companyId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+async fn load_decision(
+    state: &AppState,
+    actor: &Actor,
+    raw_id: &str,
+) -> Result<(Value, Uuid, Uuid), ApiError> {
+    let id = parse_decision_id(raw_id)?;
+    let row = state
+        .store
+        .get_decision(id)
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::NotFound(_) => ApiError::not_found("Decision not found"),
+            other => ApiError::from(other),
+        })?;
+    let company_id =
+        row_company_id(&row).ok_or_else(|| ApiError::internal("decision row missing company"))?;
+    actor.require_company(company_id)?;
+    let origin_agent_id = row
+        .get("originAgentId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| ApiError::internal("decision row missing origin agent"))?;
+    Ok((row, company_id, origin_agent_id))
+}
+
+fn outcome(mut row: Value) -> Value {
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert("executions".to_owned(), json!([]));
+    }
+    row
+}
+
+async fn log_decision_activity(
+    state: &AppState,
+    company_id: Uuid,
+    actor_type: &str,
+    actor_id: &str,
+    action: &str,
+    decision: &Value,
+    details: &Value,
+) {
+    let agent_id = decision
+        .get("originAgentId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let run_id = decision
+        .get("originRunId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    if let Err(err) = state
+        .store
+        .log_activity(
+            company_id,
+            actor_type,
+            actor_id,
+            action,
+            "decision",
+            decision
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            agent_id,
+            run_id,
+            details,
+        )
+        .await
+    {
+        tracing::warn!(%err, %action, "decision activity log failed");
+    }
+}
+
+// -- body validation -------------------------------------------------------------
+
+fn body_object(body: &Value) -> Result<&Map<String, Value>, ApiError> {
+    body.as_object()
+        .ok_or_else(|| ApiError::validation("request body must be a JSON object"))
+}
+
+fn reject_only_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
+    if let Some(object) = body.as_object() {
+        for key in object.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(ApiError::validation(format!("unknown field: {key}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn req_trimmed(body: &Value, key: &str, min: usize, max: usize) -> Result<String, ApiError> {
+    match body.get(key) {
+        Some(Value::String(raw)) => {
+            let text = raw.trim();
+            let len = text.chars().count();
+            if len < min || len > max {
+                return Err(ApiError::validation(format!(
+                    "field {key} must be a string of {min} to {max} characters"
+                )));
+            }
+            Ok(text.to_owned())
+        }
+        _ => Err(ApiError::validation(format!("field {key} is required"))),
+    }
+}
+
+fn opt_trimmed_nullable(
+    body: &Value,
+    key: &str,
+    min: usize,
+    max: usize,
+) -> Result<Option<String>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let text = raw.trim();
+            let len = text.chars().count();
+            if len < min || len > max {
+                return Err(ApiError::validation(format!(
+                    "field {key} must be a string of {min} to {max} characters"
+                )));
+            }
+            Ok(Some(text.to_owned()))
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field {key} must be a string"
+        ))),
+    }
+}
+
+fn req_string_max(body: &Value, key: &str, max: usize) -> Result<String, ApiError> {
+    match body.get(key) {
+        Some(Value::String(raw)) if raw.chars().count() <= max => Ok(raw.clone()),
+        Some(Value::String(_)) => Err(ApiError::validation(format!(
+            "field {key} must be at most {max} characters"
+        ))),
+        _ => Err(ApiError::validation(format!("field {key} is required"))),
+    }
+}
+
+fn uuid_field(value: &Value, field: &str) -> Result<Uuid, ApiError> {
+    match value {
+        Value::String(raw) => Uuid::parse_str(raw)
+            .map_err(|_| ApiError::validation(format!("field {field} must be a UUID string"))),
+        _ => Err(ApiError::validation(format!(
+            "field {field} must be a UUID string"
+        ))),
+    }
+}
+
+fn opt_uuid_field(body: &Value, key: &str) -> Result<Option<Uuid>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => Ok(Some(uuid_field(value, key)?)),
+    }
+}
+
+const ISSUE_STATUSES: [&str; 7] = [
+    "backlog",
+    "todo",
+    "in_progress",
+    "in_review",
+    "done",
+    "blocked",
+    "cancelled",
+];
+
+/// Collect effect target ids (upstream `decisionEffectTargetIssueIds`).
+fn effect_target_ids(effect: &Value) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    let mut push = |raw: Option<&Value>| {
+        if let Some(Value::String(s)) = raw
+            && let Ok(id) = Uuid::parse_str(s)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    };
+    push(effect.get("targetIssueId"));
+    if effect.get("type").and_then(Value::as_str) == Some("create_issue")
+        && let Some(draft) = effect.get("draft")
+    {
+        push(draft.get("parentId"));
+        if let Some(blocked) = draft.get("blockedByIssueIds").and_then(Value::as_array) {
+            for entry in blocked {
+                push(Some(entry));
+            }
+        }
+    }
+    if effect.get("type").and_then(Value::as_str) == Some("resolve_blocker")
+        && let Some(remove) = effect
+            .get("removeBlockedByIssueIds")
+            .and_then(Value::as_array)
+    {
+        for entry in remove {
+            push(Some(entry));
+        }
+    }
+    ids
+}
+
+fn validate_effect(raw: &Value) -> Result<Value, ApiError> {
+    let Some(effect) = raw.as_object() else {
+        return Err(ApiError::validation("decision effect must be an object"));
+    };
+    let ty = match effect.get("type") {
+        Some(Value::String(s)) => s.clone(),
+        _ => return Err(ApiError::validation("field type is required")),
+    };
+    let known = [
+        "comment_on_issue",
+        "create_issue",
+        "update_issue_status",
+        "assign_issue",
+        "cancel_issue_tree",
+        "resolve_blocker",
+    ];
+    if !known.contains(&ty.as_str()) {
+        return Err(ApiError::validation(format!(
+            "unknown decision effect type: {ty}"
+        )));
+    }
+    let target = uuid_field(
+        effect
+            .get("targetIssueId")
+            .ok_or_else(|| ApiError::validation("field targetIssueId is required"))?,
+        "targetIssueId",
+    )?;
+    let staleness = match effect.get("staleness") {
+        Some(Value::String(s)) if s == "strict" || s == "lenient" => s.clone(),
+        _ => {
+            return Err(ApiError::validation(
+                "field staleness must be one of strict, lenient",
+            ));
+        }
+    };
+    if ty == "cancel_issue_tree" && staleness != "strict" {
+        return Err(ApiError::validation(
+            "field staleness must be strict for cancel_issue_tree",
+        ));
+    }
+    // Unknown nested keys are stripped by upstream zod objects;
+    // the normalized rebuild below is what gets signed + stored.
+    let mut out = Map::new();
+    out.insert("type".to_owned(), json!(ty));
+    out.insert("targetIssueId".to_owned(), json!(target.to_string()));
+    out.insert("staleness".to_owned(), json!(staleness));
+    let comment_field = |out: &mut Map<String, Value>| -> Result<(), ApiError> {
+        match effect.get("comment") {
+            None | Some(Value::Null) => Ok(()),
+            Some(Value::String(raw)) => {
+                let text = raw.trim();
+                if text.is_empty() || text.chars().count() > 20_000 {
+                    return Err(ApiError::validation(
+                        "field comment must be a string of 1 to 20000 characters",
+                    ));
+                }
+                out.insert("comment".to_owned(), json!(text));
+                Ok(())
+            }
+            Some(_) => Err(ApiError::validation("field comment must be a string")),
+        }
+    };
+    match ty.as_str() {
+        "comment_on_issue" => {
+            let text = req_trimmed(raw, "bodyMarkdown", 1, 20_000)?;
+            out.insert("bodyMarkdown".to_owned(), json!(text));
+        }
+        "create_issue" => {
+            let draft_raw = effect
+                .get("draft")
+                .ok_or_else(|| ApiError::validation("field draft is required"))?;
+            let Some(draft) = draft_raw.as_object() else {
+                return Err(ApiError::validation("field draft must be an object"));
+            };
+            let mut normalized = Map::new();
+            normalized.insert(
+                "title".to_owned(),
+                json!(req_trimmed(draft_raw, "title", 1, 500)?),
+            );
+            if let Some(desc) = draft.get("description") {
+                match desc {
+                    Value::Null => {
+                        normalized.insert("description".to_owned(), Value::Null);
+                    }
+                    Value::String(s) if s.chars().count() <= 100_000 => {
+                        normalized.insert("description".to_owned(), json!(s));
+                    }
+                    _ => {
+                        return Err(ApiError::validation(
+                            "field description must be a string of at most 100000 characters",
+                        ));
+                    }
+                }
+            }
+            let agent_assignee = opt_uuid_field(draft_raw, "assigneeAgentId")?;
+            if let Some(id) = agent_assignee {
+                normalized.insert("assigneeAgentId".to_owned(), json!(id.to_string()));
+            }
+            let user_assignee = opt_trimmed_nullable(draft_raw, "assigneeUserId", 1, 10_000)?;
+            if let Some(user_id) = &user_assignee {
+                normalized.insert("assigneeUserId".to_owned(), json!(user_id));
+            }
+            if agent_assignee.is_some() && user_assignee.is_some() {
+                return Err(ApiError::validation("Only one assignee may be set"));
+            }
+            if let Some(parent) = opt_uuid_field(draft_raw, "parentId")? {
+                normalized.insert("parentId".to_owned(), json!(parent.to_string()));
+            }
+            if let Some(project) = opt_uuid_field(draft_raw, "projectId")? {
+                normalized.insert("projectId".to_owned(), json!(project.to_string()));
+            }
+            if let Some(goal) = opt_uuid_field(draft_raw, "goalId")? {
+                normalized.insert("goalId".to_owned(), json!(goal.to_string()));
+            }
+            if let Some(blocked) = draft.get("blockedByIssueIds") {
+                let Some(items) = blocked.as_array() else {
+                    return Err(ApiError::validation(
+                        "field blockedByIssueIds must be an array",
+                    ));
+                };
+                if items.len() > 100 {
+                    return Err(ApiError::validation(
+                        "field blockedByIssueIds must have at most 100 entries",
+                    ));
+                }
+                let mut ids = Vec::new();
+                for item in items {
+                    ids.push(json!(uuid_field(item, "blockedByIssueIds")?.to_string()));
+                }
+                normalized.insert("blockedByIssueIds".to_owned(), Value::Array(ids));
+            }
+            out.insert("draft".to_owned(), Value::Object(normalized));
+        }
+        "update_issue_status" => {
+            match effect.get("status") {
+                Some(Value::String(s)) if ISSUE_STATUSES.contains(&s.as_str()) => {
+                    out.insert("status".to_owned(), json!(s));
+                }
+                _ => {
+                    return Err(ApiError::validation(
+                        "field status must be a valid issue status",
+                    ));
+                }
+            }
+            comment_field(&mut out)?;
+        }
+        "assign_issue" => {
+            let agent_assignee = opt_uuid_field(raw, "assigneeAgentId")?;
+            if let Some(id) = agent_assignee {
+                out.insert("assigneeAgentId".to_owned(), json!(id.to_string()));
+            }
+            let user_assignee = opt_trimmed_nullable(raw, "assigneeUserId", 1, 10_000)?;
+            if let Some(user_id) = &user_assignee {
+                out.insert("assigneeUserId".to_owned(), json!(user_id));
+            }
+            let count =
+                usize::from(agent_assignee.is_some()) + usize::from(user_assignee.is_some());
+            if count != 1 {
+                return Err(ApiError::validation("Exactly one assignee must be set"));
+            }
+            comment_field(&mut out)?;
+        }
+        "cancel_issue_tree" => {
+            let text = req_trimmed(raw, "reasonComment", 1, 20_000)?;
+            out.insert("reasonComment".to_owned(), json!(text));
+        }
+        "resolve_blocker" => {
+            let Some(items) = effect
+                .get("removeBlockedByIssueIds")
+                .and_then(Value::as_array)
+            else {
+                return Err(ApiError::validation(
+                    "field removeBlockedByIssueIds is required",
+                ));
+            };
+            if items.is_empty() || items.len() > 100 {
+                return Err(ApiError::validation(
+                    "field removeBlockedByIssueIds must have 1 to 100 entries",
+                ));
+            }
+            let mut ids = Vec::new();
+            for item in items {
+                ids.push(json!(
+                    uuid_field(item, "removeBlockedByIssueIds")?.to_string()
+                ));
+            }
+            out.insert("removeBlockedByIssueIds".to_owned(), Value::Array(ids));
+        }
+        _ => unreachable!("kind checked above"),
+    }
+    Ok(Value::Object(out))
+}
+
+fn validate_options(raw: &Value) -> Result<(Value, Vec<Uuid>), ApiError> {
+    let Some(options) = raw.as_array() else {
+        return Err(ApiError::validation("field options must be an array"));
+    };
+    if options.is_empty() || options.len() > 8 {
+        return Err(ApiError::validation(
+            "field options must have 1 to 8 entries",
+        ));
+    }
+    let mut normalized = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut targets: Vec<Uuid> = Vec::new();
+    for option in options {
+        let Some(map) = option.as_object() else {
+            return Err(ApiError::validation("decision option must be an object"));
+        };
+        let id = req_trimmed(option, "id", 1, 120)?;
+        if seen.contains(&id) {
+            return Err(ApiError::validation("Decision option ids must be unique"));
+        }
+        seen.push(id.clone());
+        let label = req_trimmed(option, "label", 1, 240)?;
+        let mut out = Map::new();
+        out.insert("id".to_owned(), json!(id));
+        out.insert("label".to_owned(), json!(label));
+        if let Some(desc) = map.get("description") {
+            match desc {
+                Value::Null => {
+                    out.insert("description".to_owned(), Value::Null);
+                }
+                Value::String(s) if s.chars().count() <= 2_000 => {
+                    out.insert("description".to_owned(), json!(s));
+                }
+                _ => {
+                    return Err(ApiError::validation(
+                        "field description must be a string of at most 2000 characters",
+                    ));
+                }
+            }
+        }
+        let style = match map.get("style") {
+            None => None,
+            Some(Value::String(s))
+                if ["default", "primary", "destructive"].contains(&s.as_str()) =>
+            {
+                Some(s.clone())
+            }
+            _ => {
+                return Err(ApiError::validation(
+                    "field style must be one of default, primary, destructive",
+                ));
+            }
+        };
+        if let Some(style) = &style {
+            out.insert("style".to_owned(), json!(style));
+        }
+        let Some(effects) = map.get("effects").and_then(Value::as_array) else {
+            return Err(ApiError::validation("field effects is required"));
+        };
+        if effects.len() > 10 {
+            return Err(ApiError::validation(
+                "field effects must have at most 10 entries",
+            ));
+        }
+        let mut normalized_effects = Vec::new();
+        for effect in effects {
+            let normalized_effect = validate_effect(effect)?;
+            if normalized_effect.get("type").and_then(Value::as_str) == Some("cancel_issue_tree")
+                && style.as_deref() != Some("destructive")
+            {
+                return Err(ApiError::validation(
+                    "Options that cancel an issue tree must use destructive style",
+                ));
+            }
+            for target in effect_target_ids(&normalized_effect) {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+            normalized_effects.push(normalized_effect);
+        }
+        out.insert("effects".to_owned(), Value::Array(normalized_effects));
+        normalized.push(Value::Object(out));
+    }
+    Ok((Value::Array(normalized), targets))
+}
+
+fn validate_inputs(raw: &Value) -> Result<Value, ApiError> {
+    let Some(inputs) = raw.as_array() else {
+        return Err(ApiError::validation("field inputs must be an array"));
+    };
+    if inputs.len() > 4 {
+        return Err(ApiError::validation(
+            "field inputs must have at most 4 entries",
+        ));
+    }
+    let mut normalized = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for input in inputs {
+        let Some(map) = input.as_object() else {
+            return Err(ApiError::validation("decision input must be an object"));
+        };
+        let id = req_trimmed(input, "id", 1, 120)?;
+        if seen.contains(&id) {
+            return Err(ApiError::validation("Decision input ids must be unique"));
+        }
+        seen.push(id.clone());
+        let label = req_trimmed(input, "label", 1, 240)?;
+        let mut out = Map::new();
+        out.insert("id".to_owned(), json!(id));
+        out.insert("label".to_owned(), json!(label));
+        if let Some(placeholder) = map.get("placeholder") {
+            match placeholder {
+                Value::Null => {
+                    out.insert("placeholder".to_owned(), Value::Null);
+                }
+                Value::String(s) if s.chars().count() <= 500 => {
+                    out.insert("placeholder".to_owned(), json!(s));
+                }
+                _ => {
+                    return Err(ApiError::validation(
+                        "field placeholder must be a string of at most 500 characters",
+                    ));
+                }
+            }
+        }
+        if let Some(required) = map.get("required") {
+            match required {
+                Value::Bool(b) => {
+                    out.insert("required".to_owned(), Value::Bool(*b));
+                }
+                _ => {
+                    return Err(ApiError::validation("field required must be a boolean"));
+                }
+            }
+        }
+        if let Some(max_length) = map.get("maxLength") {
+            match max_length.as_i64() {
+                Some(v) if (1..=20_000).contains(&v) => {
+                    out.insert("maxLength".to_owned(), json!(v));
+                }
+                _ => {
+                    return Err(ApiError::validation(
+                        "field maxLength must be a positive integer up to 20000",
+                    ));
+                }
+            }
+        }
+        normalized.push(Value::Object(out));
+    }
+    Ok(Value::Array(normalized))
+}
+
+struct ParsedCreate {
+    title: String,
+    body_text: String,
+    rule_key: Option<String>,
+    options: Value,
+    target_ids: Vec<Uuid>,
+    inputs: Option<Value>,
+    expires_at: Option<OffsetDateTime>,
+    idempotency_key: Option<String>,
+    continuation_policy: String,
+    metadata: Value,
+}
+
+const CREATE_KEYS: [&str; 9] = [
+    "title",
+    "body",
+    "ruleKey",
+    "options",
+    "inputs",
+    "expiresAt",
+    "idempotencyKey",
+    "continuationPolicy",
+    "metadata",
+];
+
+fn parse_create_decision(body: &Value) -> Result<ParsedCreate, ApiError> {
+    body_object(body)?;
+    reject_only_keys(body, &CREATE_KEYS)?;
+    let title = req_trimmed(body, "title", 1, 500)?;
+    let body_text = req_string_max(body, "body", 100_000)?;
+    let rule_key = opt_trimmed_nullable(body, "ruleKey", 0, 240)?;
+    let options_raw = body
+        .get("options")
+        .ok_or_else(|| ApiError::validation("field options is required"))?;
+    let (options, target_ids) = validate_options(options_raw)?;
+    let inputs = match body.get("inputs") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(validate_inputs(value)?),
+    };
+    let expires_at =
+        match body.get("expiresAt") {
+            None => None,
+            Some(Value::String(raw)) => Some(parse_rfc3339_loose(raw).ok_or_else(|| {
+                ApiError::validation("field expiresAt must be an RFC3339 timestamp")
+            })?),
+            Some(_) => {
+                return Err(ApiError::validation(
+                    "field expiresAt must be an RFC3339 timestamp",
+                ));
+            }
+        };
+    let idempotency_key = opt_trimmed_nullable(body, "idempotencyKey", 1, 500)?;
+    let continuation_policy = match body.get("continuationPolicy") {
+        None => "none".to_owned(),
+        Some(Value::String(s)) if s == "none" || s == "wake_origin_agent" => s.clone(),
+        _ => {
+            return Err(ApiError::validation(
+                "field continuationPolicy must be one of none, wake_origin_agent",
+            ));
+        }
+    };
+    let metadata = match body.get("metadata") {
+        None => json!({}),
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(_) => {
+            return Err(ApiError::validation("field metadata must be an object"));
+        }
+    };
+    Ok(ParsedCreate {
+        title,
+        body_text,
+        rule_key,
+        options,
+        target_ids,
+        inputs,
+        expires_at,
+        idempotency_key,
+        continuation_policy,
+        metadata,
+    })
+}
+
+fn open_cap() -> i64 {
+    std::env::var("PAPERCLIP_DECISIONS_OPEN_CAP")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .unwrap_or(50)
+}
+
+fn same_input_values(left: &Value, right: &Value) -> bool {
+    let empty = Map::new();
+    let l = left.as_object().unwrap_or(&empty);
+    let r = right.as_object().unwrap_or(&empty);
+    l.len() == r.len() && l.iter().all(|(k, v)| r.get(k) == Some(v))
+}
+
+// -- create -------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Provenance {
+    origin_issue_id: Uuid,
+    responsible_user_id: Option<String>,
+}
+
+async fn run_provenance(
+    state: &AppState,
+    company_id: Uuid,
+    agent_id: Uuid,
+    run_id: Uuid,
+) -> Result<Provenance, ApiError> {
+    let found = state
+        .store
+        .get_run_provenance(run_id, company_id, agent_id)
+        .await?;
+    let Some((issue_id, responsible_user_id)) = found else {
+        return Err(ApiError::forbidden(
+            "Decision provenance requires the origin run",
+        ));
+    };
+    let Some(origin_issue_id) = issue_id else {
+        return Err(ApiError::validation("Origin run is not issue-scoped"));
+    };
+    Ok(Provenance {
+        origin_issue_id,
+        responsible_user_id,
+    })
+}
+
+async fn create_one(
+    state: &AppState,
+    company_id: Uuid,
+    agent_id: Uuid,
+    run_id: Uuid,
+    bundle_id: Option<Uuid>,
+    parsed: &ParsedCreate,
+) -> Result<Value, ApiError> {
+    // Handler order pinned by contract S2.2: provenance ->
+    // open cap -> expiry window -> target existence/snapshots ->
+    // idempotency equivalence -> sign -> insert.
+    let provenance = run_provenance(state, company_id, agent_id, run_id).await?;
+
+    let open = state
+        .store
+        .count_open_decisions(company_id, agent_id)
+        .await?;
+    if open >= open_cap() {
+        return Err(ApiError::too_many_requests("Open decision cap reached"));
+    }
+
+    let at = now();
+    let expires = parsed
+        .expires_at
+        .unwrap_or_else(|| at + time::Duration::days(7));
+    if expires <= at || expires > at + time::Duration::days(30) {
+        return Err(ApiError::validation("expiresAt must be within 30 days"));
+    }
+
+    let mut snapshots = Map::new();
+    for target_id in &parsed.target_ids {
+        let issue = state
+            .store
+            .get_issue(*target_id)
+            .await
+            .map_err(|err| match err {
+                paperclip_db::StoreError::NotFound(_) => {
+                    ApiError::validation("All referenced issues must exist in the company")
+                }
+                other => ApiError::from(other),
+            })?;
+        if issue.company_id != company_id {
+            return Err(ApiError::validation(
+                "All referenced issues must exist in the company",
+            ));
+        }
+        snapshots.insert(
+            target_id.to_string(),
+            json!({
+                "status": serde_json::to_value(issue.status).unwrap_or(Value::Null),
+                "assigneeAgentId": issue.assignee_agent_id.map(|u| Value::String(u.to_string())),
+                "assigneeUserId": issue.assignee_user_id.clone().map(Value::String),
+                "updatedAt": fmt_rfc3339(issue.updated_at),
+            }),
+        );
+    }
+    let snapshots = Value::Object(snapshots);
+
+    if let Some(key) = &parsed.idempotency_key
+        && let Some(existing) = state
+            .store
+            .get_decision_by_idempotency_key(company_id, key)
+            .await?
+    {
+        let equivalent = existing.get("title").and_then(Value::as_str)
+            == Some(parsed.title.as_str())
+            && existing.get("body").and_then(Value::as_str) == Some(parsed.body_text.as_str())
+            && signing::canonical_json(existing.get("options").unwrap_or(&Value::Null))
+                == signing::canonical_json(&parsed.options)
+            && signing::canonical_json(existing.get("inputs").unwrap_or(&Value::Null))
+                == signing::canonical_json(parsed.inputs.as_ref().unwrap_or(&Value::Null));
+        if !equivalent {
+            return Err(ApiError::conflict(
+                "Decision idempotency key already used with a different payload",
+            ));
+        }
+        return Ok(existing);
+    }
+
+    // The id generated here is signed into the spec and passed
+    // to the store as the row id, so decide-time verification
+    // over the row id recomputes the same signature.
+    let decision_id = paperclip_domain::new_id();
+    let spec = json!({
+        "decisionId": decision_id.to_string(),
+        "options": parsed.options,
+        "targetSnapshots": snapshots,
+    });
+    let signed_spec = signing::sign_decision_spec(signing_secret(state), &spec);
+
+    let created = state
+        .store
+        .create_decision(
+            decision_id,
+            company_id,
+            bundle_id,
+            agent_id,
+            provenance.origin_issue_id,
+            run_id,
+            parsed.rule_key.as_deref(),
+            &parsed.title,
+            &parsed.body_text,
+            &parsed.options,
+            parsed.inputs.as_ref(),
+            &fmt_rfc3339(expires),
+            parsed.idempotency_key.as_deref(),
+            &signed_spec,
+            &snapshots,
+            &parsed.continuation_policy,
+            &parsed.metadata,
+            &parsed.target_ids,
+        )
+        .await?;
+    log_decision_activity(
+        state,
+        company_id,
+        "agent",
+        &agent_id.to_string(),
+        "decision.created",
+        &created,
+        &json!({
+            "originIssueId": provenance.origin_issue_id.to_string(),
+            "originAgentId": agent_id.to_string(),
+            "originResponsibleUserId": provenance.responsible_user_id,
+        }),
+    )
+    .await;
+    Ok(created)
+}
+
+async fn create_decision(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    let (agent_id, run_id) = agent_context(&actor)?;
+    let parsed = parse_create_decision(&body)?;
+    let created = create_one(&state, company_id, agent_id, run_id, None, &parsed).await?;
+    json_response(StatusCode::CREATED, created)
+}
+
+const BUNDLE_KEYS: [&str; 3] = ["title", "summary", "decisions"];
+
+async fn create_bundle(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    let (agent_id, run_id) = agent_context(&actor)?;
+    body_object(&body)?;
+    reject_only_keys(&body, &BUNDLE_KEYS)?;
+    let title = req_trimmed(&body, "title", 1, 500)?;
+    let summary = req_string_max(&body, "summary", 100_000)?;
+    let Some(items) = body.get("decisions").and_then(Value::as_array) else {
+        return Err(ApiError::validation("field decisions is required"));
+    };
+    if items.is_empty() || items.len() > 50 {
+        return Err(ApiError::validation(
+            "field decisions must have 1 to 50 entries",
+        ));
+    }
+    let mut parsed_items = Vec::with_capacity(items.len());
+    for item in items {
+        parsed_items.push(parse_create_decision(item)?);
+    }
+    // Provenance gates the bundle insert (upstream createBundle).
+    // NOTE: no spanning transaction exists in the pinned ops, so
+    // a mid-loop failure leaves the bundle row behind (recorded
+    // divergence from the upstream tx rollback).
+    let provenance = run_provenance(&state, company_id, agent_id, run_id).await?;
+    let bundle = state
+        .store
+        .create_decision_bundle(
+            company_id,
+            agent_id,
+            provenance.origin_issue_id,
+            run_id,
+            &title,
+            &summary,
+        )
+        .await?;
+    let bundle_id = bundle
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| ApiError::internal("bundle row missing id"))?;
+    let mut created = Vec::with_capacity(parsed_items.len());
+    for parsed in &parsed_items {
+        created.push(
+            create_one(
+                &state,
+                company_id,
+                agent_id,
+                run_id,
+                Some(bundle_id),
+                parsed,
+            )
+            .await?,
+        );
+    }
+    let mut out = bundle.as_object().cloned().unwrap_or_default();
+    out.insert("decisions".to_owned(), Value::Array(created));
+    json_response(StatusCode::CREATED, Value::Object(out))
+}
+
+// -- reads --------------------------------------------------------------------------
+
+fn query_uuid(
+    params: &HashMap<String, String>,
+    key: &str,
+    error_message: &str,
+) -> Result<Option<Uuid>, ApiError> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(raw) => Uuid::parse_str(raw)
+            .map(Some)
+            .map_err(|_| ApiError::validation(error_message.to_owned())),
+    }
+}
+
+async fn list_decisions(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    actor.require_board()?;
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    for key in params.keys() {
+        if ![
+            "status",
+            "bundleId",
+            "targetIssueId",
+            "originAgentId",
+            "limit",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(ApiError::validation("Invalid decision filters"));
+        }
+    }
+    let status = match params.get("status").map(String::as_str) {
+        None => None,
+        Some(s @ ("open" | "decided" | "expired" | "cancelled")) => Some(s.to_owned()),
+        Some(_) => return Err(ApiError::validation("Invalid decision filters")),
+    };
+    let bundle_id = query_uuid(&params, "bundleId", "Invalid decision filters")?;
+    let target_issue_id = query_uuid(&params, "targetIssueId", "Invalid decision filters")?;
+    let origin_agent_id = query_uuid(&params, "originAgentId", "Invalid decision filters")?;
+    let limit = match params.get("limit") {
+        None => 50,
+        Some(raw) => {
+            let parsed: i64 = raw
+                .parse()
+                .map_err(|_| ApiError::validation("Invalid decision filters"))?;
+            if !(1..=100).contains(&parsed) {
+                return Err(ApiError::validation("Invalid decision filters"));
+            }
+            parsed
+        }
+    };
+    let rows = state
+        .store
+        .list_decisions(
+            company_id,
+            status.as_deref(),
+            bundle_id,
+            target_issue_id,
+            origin_agent_id,
+            limit,
+        )
+        .await?;
+    // targetChanged for open rows over direct snapshot targets
+    // only (bounded from svc:333-343); no executions enrichment.
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut row = row;
+        let mut changed = Map::new();
+        if row.get("status").and_then(Value::as_str) == Some("open")
+            && let Some(snapshots) = row
+                .get("targetSnapshots")
+                .and_then(Value::as_object)
+                .cloned()
+        {
+            for (key, snapshot) in &snapshots {
+                let Ok(target_id) = Uuid::parse_str(key) else {
+                    continue;
+                };
+                let current = state
+                    .store
+                    .get_issue(target_id)
+                    .await
+                    .ok()
+                    .map(|issue| fmt_rfc3339(issue.updated_at));
+                let snapshot_at = snapshot.get("updatedAt").and_then(Value::as_str);
+                let is_changed = match (&current, snapshot_at) {
+                    (Some(current), Some(snapshot_at)) => current != snapshot_at,
+                    _ => true,
+                };
+                changed.insert(key.clone(), Value::Bool(is_changed));
+            }
+        }
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("targetChanged".to_owned(), Value::Object(changed));
+        }
+        out_rows.push(row);
+    }
+    json_response(StatusCode::OK, Value::Array(out_rows))
+}
+
+async fn decision_stats(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    require_board_or_agent(&actor)?;
+    let company_id = parse_company(&cid)?;
+    actor.require_company(company_id)?;
+    for key in params.keys() {
+        if !["groupBy", "originAgentId", "since"].contains(&key.as_str()) {
+            return Err(ApiError::validation("Invalid decision stats filters"));
+        }
+    }
+    if params.get("groupBy").map(String::as_str) != Some("ruleKey") {
+        return Err(ApiError::validation("Invalid decision stats filters"));
+    }
+    let requested_origin = query_uuid(&params, "originAgentId", "Invalid decision stats filters")?;
+    let since = match params.get("since") {
+        None => None,
+        Some(raw) => {
+            Some(fmt_rfc3339(parse_rfc3339_loose(raw).ok_or_else(|| {
+                ApiError::validation("Invalid decision stats filters")
+            })?))
+        }
+    };
+    let effective_origin = match &actor {
+        Actor::Agent { agent_id, .. } => {
+            if let Some(requested) = requested_origin
+                && requested != *agent_id
+            {
+                return Err(ApiError::forbidden(
+                    "Agents may only read their own decision stats",
+                ));
+            }
+            Some(*agent_id)
+        }
+        _ => requested_origin,
+    };
+    let stats = state
+        .store
+        .decision_stats(company_id, effective_origin, since.as_deref())
+        .await?;
+    json_response(StatusCode::OK, stats)
+}
+
+async fn get_decision(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    require_board_or_agent(&actor)?;
+    let (row, _company_id, origin_agent_id) = load_decision(&state, &actor, &id).await?;
+    if let Actor::Agent { agent_id, .. } = &actor
+        && *agent_id != origin_agent_id
+    {
+        return Err(ApiError::forbidden(
+            "Only the origin agent may read this decision",
+        ));
+    }
+    json_response(StatusCode::OK, outcome(row))
+}
+
+// -- decide / dismiss / cancel ---------------------------------------------------------
+
+struct DecideInput {
+    option_id: String,
+    input_values: Value,
+    idempotency_key: Option<String>,
+}
+
+fn parse_decide_body(body: &Value) -> Result<DecideInput, ApiError> {
+    body_object(body)?;
+    reject_only_keys(body, &["optionId", "inputValues", "idempotencyKey"])?;
+    let option_id = req_trimmed(body, "optionId", 1, 120)?;
+    let input_values = match body.get("inputValues") {
+        None => json!({}),
+        Some(value @ Value::Object(map)) => {
+            for (key, entry) in map {
+                match entry {
+                    Value::String(s) if s.chars().count() <= 20_000 => {}
+                    _ => {
+                        return Err(ApiError::validation(format!(
+                            "field inputValues.{key} must be a string of at most 20000 characters"
+                        )));
+                    }
+                }
+            }
+            value.clone()
+        }
+        Some(_) => {
+            return Err(ApiError::validation(
+                "field inputValues must be an object of strings",
+            ));
+        }
+    };
+    let idempotency_key = opt_trimmed_nullable(body, "idempotencyKey", 1, 500)?;
+    Ok(DecideInput {
+        option_id,
+        input_values,
+        idempotency_key,
+    })
+}
+
+fn verify_row(state: &AppState, row: &Value) -> Result<(), ApiError> {
+    let spec = json!({
+        "decisionId": row.get("id").cloned().unwrap_or(Value::Null),
+        "options": row.get("options").cloned().unwrap_or(Value::Null),
+        "targetSnapshots": row.get("targetSnapshots").cloned().unwrap_or(Value::Null),
+    });
+    let signature = row
+        .get("signedSpec")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if signing::verify_decision_spec(signing_secret(state), &spec, signature) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "Decision signature verification failed",
+        ))
+    }
+}
+
+fn claim_metadata(row: &Value) -> Map<String, Value> {
+    let mut meta = row
+        .get("metadata")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    meta.insert("effectsDeferred".to_owned(), Value::Bool(true));
+    if row.get("continuationPolicy").and_then(Value::as_str) == Some("wake_origin_agent") {
+        meta.insert("continuationDeferred".to_owned(), Value::Bool(true));
+    }
+    meta
+}
+
+async fn decide_inner(
+    state: &AppState,
+    company_id: Uuid,
+    decided_by: &str,
+    row: &Value,
+    input: &DecideInput,
+    dismissed: bool,
+    dismiss_reason: Option<&str>,
+) -> Result<Value, ApiError> {
+    let decision_id = parse_decision_id(row.get("id").and_then(Value::as_str).unwrap_or_default())?;
+    let metadata = row
+        .get("metadata")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    // Replay: same key+user, or same option+values+user.
+    let status = row
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if status == "decided" {
+        let key_replay = input.idempotency_key.is_some()
+            && metadata.get("decideIdempotencyKey").and_then(Value::as_str)
+                == input.idempotency_key.as_deref();
+        let option_replay = row.get("chosenOptionId").and_then(Value::as_str)
+            == Some(input.option_id.as_str())
+            && same_input_values(
+                row.get("inputValues").unwrap_or(&Value::Null),
+                &input.input_values,
+            );
+        if key_replay || option_replay {
+            if row.get("decidedByUserId").and_then(Value::as_str) != Some(decided_by) {
+                return Err(ApiError::forbidden(
+                    "Decision replay belongs to a different user",
+                ));
+            }
+            return Ok(outcome(row.clone()));
+        }
+    }
+    if status != "open" {
+        return Err(ApiError::conflict("decision_already_resolved"));
+    }
+    // Lazy expiry (ttl only bounded; sweep deferred).
+    let expires_at = row
+        .get("expiresAt")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_loose);
+    if expires_at.is_none_or(|at| at <= now()) {
+        let mut meta = metadata.clone();
+        meta.insert("expiredReason".to_owned(), json!("ttl"));
+        let _ = state
+            .store
+            .expire_decision_if_due(decision_id, &fmt_rfc3339(now()), &Value::Object(meta))
+            .await;
+        log_decision_activity(
+            state,
+            company_id,
+            "system",
+            "decision-expiry-sweeper",
+            "decision.expired",
+            row,
+            &json!({ "expiredReason": "ttl" }),
+        )
+        .await;
+        return Err(ApiError::conflict("decision_expired"));
+    }
+    let options = row
+        .get("options")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !options
+        .iter()
+        .any(|o| o.get("id").and_then(Value::as_str) == Some(input.option_id.as_str()))
+    {
+        return Err(ApiError::validation("Unknown optionId"));
+    }
+    let values = input.input_values.as_object().cloned().unwrap_or_default();
+    if let Some(fields) = row.get("inputs").and_then(Value::as_array) {
+        for field in fields {
+            let Some(field_id) = field.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let value = values
+                .get(field_id)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if field.get("required").and_then(Value::as_bool) == Some(true)
+                && value.trim().is_empty()
+            {
+                return Err(ApiError::validation(format!(
+                    "Input {field_id} is required"
+                )));
+            }
+            if let Some(max_length) = field.get("maxLength").and_then(Value::as_i64)
+                && value.chars().count() as i64 > max_length
+            {
+                return Err(ApiError::validation(format!(
+                    "Input {field_id} is too long"
+                )));
+            }
+        }
+    }
+    let meta = Value::Object(claim_metadata(row));
+    let claimed = state
+        .store
+        .claim_decision_decide(
+            decision_id,
+            &input.option_id,
+            &input.input_values,
+            decided_by,
+            input.idempotency_key.as_deref(),
+            dismissed,
+            dismiss_reason,
+            &meta,
+        )
+        .await?;
+    let origin_responsible = state
+        .store
+        .get_run_provenance(
+            claimed
+                .get("originRunId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .unwrap_or(Uuid::nil()),
+            company_id,
+            claimed
+                .get("originAgentId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .unwrap_or(Uuid::nil()),
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|(_, responsible)| responsible);
+    let mut details = json!({
+        "chosenOptionId": input.option_id,
+        "decidedByUserId": decided_by,
+        "originResponsibleUserId": origin_responsible,
+    });
+    if dismissed && let Some(obj) = details.as_object_mut() {
+        obj.insert("dismissed".to_owned(), Value::Bool(true));
+        obj.insert(
+            "dismissReason".to_owned(),
+            dismiss_reason.map_or(Value::Null, |r| json!(r)),
+        );
+    }
+    log_decision_activity(
+        state,
+        company_id,
+        "system",
+        "decision-executor",
+        if dismissed {
+            "decision.dismissed"
+        } else {
+            "decision.decided"
+        },
+        &claimed,
+        &details,
+    )
+    .await;
+    Ok(outcome(claimed))
+}
+
+async fn decide_decision(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let decided_by = board_user_id(&actor)?;
+    let input = parse_decide_body(&body)?;
+    let (row, company_id, _origin) = load_decision(&state, &actor, &id).await?;
+    verify_row(&state, &row)?;
+    let decided = decide_inner(&state, company_id, &decided_by, &row, &input, false, None).await?;
+    json_response(StatusCode::OK, decided)
+}
+
+async fn dismiss_decision(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let decided_by = board_user_id(&actor)?;
+    body_object(&body)?;
+    reject_only_keys(&body, &["reason"])?;
+    let reason = match body.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.chars().count() <= 20_000 => Some(s.clone()),
+        _ => {
+            return Err(ApiError::validation(
+                "field reason must be a string of at most 20000 characters",
+            ));
+        }
+    };
+    let (row, company_id, _origin) = load_decision(&state, &actor, &id).await?;
+    verify_row(&state, &row)?;
+    let empty_option = row
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find(|option| {
+                option
+                    .get("effects")
+                    .and_then(Value::as_array)
+                    .is_some_and(|effects| effects.is_empty())
+            })
+        })
+        .and_then(|option| option.get("id").and_then(Value::as_str).map(str::to_owned));
+    if let Some(option_id) = empty_option {
+        let input = DecideInput {
+            option_id,
+            input_values: json!({}),
+            idempotency_key: None,
+        };
+        let decided = decide_inner(
+            &state,
+            company_id,
+            &decided_by,
+            &row,
+            &input,
+            true,
+            reason.as_deref(),
+        )
+        .await?;
+        return json_response(StatusCode::OK, decided);
+    }
+    let decision_id = parse_decision_id(&id)?;
+    let meta = Value::Object(claim_metadata(&row));
+    let claimed = state
+        .store
+        .claim_decision_dismiss(decision_id, &decided_by, reason.as_deref(), &meta)
+        .await?;
+    log_decision_activity(
+        &state,
+        company_id,
+        "system",
+        "decision-executor",
+        "decision.dismissed",
+        &claimed,
+        &json!({
+            "chosenOptionId": "dismissed",
+            "decidedByUserId": decided_by,
+            "dismissed": true,
+        }),
+    )
+    .await;
+    json_response(StatusCode::OK, outcome(claimed))
+}
+
+async fn cancel_decision(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    require_board_or_agent(&actor)?;
+    let (row, company_id, origin_agent_id) = load_decision(&state, &actor, &id).await?;
+    let (decided_by, actor_type, actor_id, agent_param, run_param) = match &actor {
+        Actor::Board { .. } => {
+            let user = board_user_id(&actor)?;
+            (Some(user.clone()), "user", user, None, None)
+        }
+        Actor::Agent {
+            agent_id, run_id, ..
+        } => {
+            if *agent_id != origin_agent_id {
+                return Err(ApiError::forbidden("Only the origin agent may cancel"));
+            }
+            (
+                None,
+                "agent",
+                agent_id.to_string(),
+                Some(*agent_id),
+                *run_id,
+            )
+        }
+        Actor::None => return Err(ApiError::unauthorized("authentication required")),
+    };
+    let was_cancelled = row.get("status").and_then(Value::as_str) == Some("cancelled");
+    let decision_id = parse_decision_id(&id)?;
+    let metadata = row.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    let claimed = state
+        .store
+        .claim_decision_cancel(decision_id, decided_by.as_deref(), None, &metadata)
+        .await?;
+    if !was_cancelled {
+        let _ = (actor_type, agent_param, run_param);
+        if let Err(err) = state
+            .store
+            .log_activity(
+                company_id,
+                actor_type,
+                &actor_id,
+                "decision.cancelled",
+                "decision",
+                &id,
+                agent_param,
+                run_param,
+                &json!({}),
+            )
+            .await
+        {
+            tracing::warn!(%err, "decision activity log failed");
+        }
+    }
+    json_response(StatusCode::OK, claimed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, SocketAddr};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Method, Request};
+    use paperclip_db::NewIssue;
+    use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
+    use tower::ServiceExt;
+
+    use crate::auth::hash_agent_key;
+    use crate::config::Config;
+
+    const TEST_SECRET: &str = "lane-m-test-signing-secret-0123456789";
+    const RUN_SECRET: &str = "phase8-test-secret-0123456789";
+
+    /// Serializes the env-cap test against the other create tests.
+    /// Async-aware mutex: guards are held across `.await` points
+    /// by design (env mutation), so std Mutex would trip clippy.
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn lock_env() -> tokio::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().await
+    }
+
+    #[allow(dead_code)]
+    struct Seed {
+        company_a: Uuid,
+        company_b: Uuid,
+        agent_a: Uuid,
+        agent_b: Uuid,
+        issue_a: Uuid,
+        issue_b: Uuid,
+        run_a: Uuid,
+        token_a: String,
+    }
+
+    fn peer() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 49152)
+    }
+
+    async fn make_agent(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        name: &str,
+        key: &str,
+    ) -> Uuid {
+        let agent = store
+            .create_agent(
+                company_id,
+                name,
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("agent");
+        store
+            .insert_agent_key(agent.id, company_id, "t", &hash_agent_key(key), "user-1")
+            .await
+            .expect("agent key");
+        agent.id
+    }
+
+    async fn make_issue(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        title: &str,
+        assignee: Option<Uuid>,
+    ) -> Uuid {
+        store
+            .create_issue(
+                company_id,
+                NewIssue {
+                    project_id: None,
+                    goal_id: None,
+                    parent_id: None,
+                    title: title.to_owned(),
+                    description: None,
+                    priority: IssuePriority::Medium,
+                    assignee_agent_id: assignee,
+                    assignee_user_id: None,
+                },
+            )
+            .await
+            .expect("issue")
+            .id
+    }
+
+    async fn make_run(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        agent_id: Uuid,
+        issue_id: Uuid,
+    ) -> Uuid {
+        let id = paperclip_domain::new_id();
+        let stamp = fmt_rfc3339(now());
+        sqlx::query(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, created_at, updated_at) \
+             VALUES (?, ?, ?, 'issue', ?, 'running', ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(store.pool())
+        .await
+        .expect("run row");
+        id
+    }
+
+    async fn mint_agent_token(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        agent_id: Uuid,
+        run_id: Uuid,
+    ) -> String {
+        let token = crate::services::run_token::mint_run_token(
+            RUN_SECRET.as_bytes(),
+            "default",
+            agent_id,
+            company_id,
+            run_id,
+            "user-1",
+        );
+        store
+            .set_run_token(
+                run_id,
+                &crate::auth::sha256_hex(&token),
+                now() + time::Duration::hours(1),
+            )
+            .await
+            .expect("set run token");
+        token
+    }
+
+    async fn setup() -> (Router, paperclip_db::Store, Seed) {
+        let store = paperclip_db::Store::connect_memory()
+            .await
+            .expect("memory store");
+        let company_a = store
+            .create_company("Alpha", "ALA")
+            .await
+            .expect("company a");
+        let company_b = store
+            .create_company("Beta", "BET")
+            .await
+            .expect("company b");
+        let agent_a = make_agent(&store, company_a.id, "Worker", "key-a").await;
+        let agent_b = make_agent(&store, company_a.id, "Peer", "key-b").await;
+        let issue_a = make_issue(&store, company_a.id, "Issue A", Some(agent_a)).await;
+        let issue_b = make_issue(&store, company_b.id, "Issue B", None).await;
+        let run_a = make_run(&store, company_a.id, agent_a, issue_a).await;
+        let token_a = mint_agent_token(&store, company_a.id, agent_a, run_a).await;
+        let config = Config::from_getter(|key| match key {
+            "PAPERCLIP_SIGNING_SECRET" => Some(RUN_SECRET.to_owned()),
+            _ => None,
+        })
+        .expect("local_trusted config");
+        let mut state = AppState::new(store.clone(), config);
+        state.decision_signing_secret = TEST_SECRET.to_owned();
+        let router = Router::new().merge(routes()).with_state(state);
+        (
+            router,
+            store,
+            Seed {
+                company_a: company_a.id,
+                company_b: company_b.id,
+                agent_a,
+                agent_b,
+                issue_a,
+                issue_b,
+                run_a,
+                token_a,
+            },
+        )
+    }
+
+    fn board_request(method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(value) => Body::from(value.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request");
+        req.extensions_mut().insert(ConnectInfo(peer()));
+        req
+    }
+
+    fn run_request(
+        method: Method,
+        uri: &str,
+        token: &str,
+        run_id: Uuid,
+        body: Option<Value>,
+    ) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-paperclip-run-id", run_id.to_string())
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(value) => Body::from(value.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request")
+    }
+
+    fn key_request(method: Method, uri: &str, key: &str, body: Option<Value>) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(value) => Body::from(value.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request")
+    }
+
+    async fn send(router: Router, req: Request<Body>) -> (StatusCode, Value) {
+        let response = router.oneshot(req).await.expect("oneshot");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    fn create_uri(cid: Uuid) -> String {
+        format!("/api/companies/{cid}/decisions")
+    }
+
+    fn decision_uri(id: &str) -> String {
+        format!("/api/decisions/{id}")
+    }
+
+    fn valid_options(issue: Uuid) -> Value {
+        json!([
+            {
+                "id": "go", "label": "Go",
+                "effects": [{
+                    "type": "comment_on_issue",
+                    "targetIssueId": issue.to_string(),
+                    "staleness": "strict",
+                    "bodyMarkdown": "Proceeding.",
+                }],
+            },
+            { "id": "wait", "label": "Wait", "effects": [] },
+        ])
+    }
+
+    fn create_payload(issue: Uuid) -> Value {
+        json!({
+            "title": "Ship it?",
+            "body": "Ready to ship.",
+            "options": valid_options(issue),
+        })
+    }
+
+    /// Seed a decision row whose signed spec verifies (direct
+    /// insert with a known id, mirroring the HTTP create path).
+    async fn seed_decision(
+        store: &paperclip_db::Store,
+        seed: &Seed,
+        options: Value,
+        inputs: Option<Value>,
+        snapshots: Value,
+        expires_at: OffsetDateTime,
+        rule_key: Option<&str>,
+    ) -> Uuid {
+        let id = paperclip_domain::new_id();
+        let spec = json!({
+            "decisionId": id.to_string(),
+            "options": options,
+            "targetSnapshots": snapshots,
+        });
+        let signed = signing::sign_decision_spec(TEST_SECRET, &spec);
+        let stamp = fmt_rfc3339(now());
+        sqlx::query(
+            "INSERT INTO decisions (id, company_id, origin_agent_id, origin_issue_id, origin_run_id, \
+             rule_key, title, body, options_json, inputs_json, status, expires_at, signed_spec, \
+             target_snapshots_json, continuation_policy, metadata_json, \
+             created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 'Seeded', 'Body', ?, ?, 'open', ?, ?, ?, 'none', '{}', ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(seed.company_a.to_string())
+        .bind(seed.agent_a.to_string())
+        .bind(seed.issue_a.to_string())
+        .bind(seed.run_a.to_string())
+        .bind(rule_key)
+        .bind(serde_json::to_string(&options).expect("options json"))
+        .bind(inputs.as_ref().map(|v| serde_json::to_string(v).expect("inputs json")))
+        .bind(fmt_rfc3339(expires_at))
+        .bind(signed)
+        .bind(serde_json::to_string(&snapshots).expect("snapshots json"))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(store.pool())
+        .await
+        .expect("seed decision");
+        id
+    }
+
+    fn snapshots_for(issue: Uuid, updated_at: &str) -> Value {
+        json!({
+            issue.to_string(): {
+                "status": "todo",
+                "assigneeAgentId": null,
+                "assigneeUserId": null,
+                "updatedAt": updated_at,
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn create_requires_run_context_and_provenance_then_happy_path() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+
+        // Board cannot create decisions.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                Some(create_payload(seed.issue_a)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], json!("Agent run context required"));
+
+        // API-key agent without a run cannot create either.
+        let (status, body) = send(
+            router.clone(),
+            key_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                "key-a",
+                Some(create_payload(seed.issue_a)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // The provenance-miss 403 is unreachable through HTTP
+        // (run-token auth already binds claims to the run row);
+        // exercise the helper directly with a nonexistent run.
+        let direct_state = AppState::new(
+            store.clone(),
+            Config::from_getter(|key| match key {
+                "PAPERCLIP_SIGNING_SECRET" => Some(RUN_SECRET.to_owned()),
+                _ => None,
+            })
+            .expect("config"),
+        );
+        let err = run_provenance(&direct_state, seed.company_a, seed.agent_a, Uuid::new_v4())
+            .await
+            .expect_err("provenance miss");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(
+            matches!(&err, ApiError::Forbidden(msg) if msg == "Decision provenance requires the origin run"),
+            "{err:?}"
+        );
+
+        // A company-scoped run (no issue) is not issue-scoped: 422.
+        let company_run_id = paperclip_domain::new_id();
+        let stamp = fmt_rfc3339(now());
+        sqlx::query(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, created_at, updated_at) \
+             VALUES (?, ?, ?, 'company', NULL, 'running', ?, ?)",
+        )
+        .bind(company_run_id.to_string())
+        .bind(seed.company_a.to_string())
+        .bind(seed.agent_a.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(store.pool())
+        .await
+        .expect("company run row");
+        let company_token =
+            mint_agent_token(&store, seed.company_a, seed.agent_a, company_run_id).await;
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &company_token,
+                company_run_id,
+                Some(create_payload(seed.issue_a)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], json!("Origin run is not issue-scoped"));
+
+        // Cross-company target issue: 422 existence rule.
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(create_payload(seed.issue_b)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("All referenced issues must exist in the company")
+        );
+
+        // Unknown effect type and duplicate option ids: 422.
+        let unknown = json!({
+            "title": "T", "body": "B",
+            "options": [{ "id": "x", "label": "X", "effects": [{
+                "type": "teleport_issue", "targetIssueId": seed.issue_a.to_string(),
+                "staleness": "lenient",
+            }] }],
+        });
+        let (status, _) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(unknown),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let dupe = json!({
+            "title": "T", "body": "B",
+            "options": [
+                { "id": "x", "label": "X", "effects": [] },
+                { "id": "x", "label": "Again", "effects": [] },
+            ],
+        });
+        let (status, _) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(dupe),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // cancel_issue_tree without destructive style: 422.
+        let cancel = json!({
+            "title": "T", "body": "B",
+            "options": [{ "id": "kill", "label": "Kill", "effects": [{
+                "type": "cancel_issue_tree", "targetIssueId": seed.issue_a.to_string(),
+                "staleness": "strict", "reasonComment": "No longer needed.",
+            }] }],
+        });
+        let (status, _) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(cancel),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Happy path.
+        let (status, created) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(create_payload(seed.issue_a)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["status"], json!("open"));
+        assert!(
+            created["signedSpec"]
+                .as_str()
+                .expect("signedSpec")
+                .starts_with("decision-spec-v1."),
+            "{created}"
+        );
+        assert_eq!(created["originIssueId"], json!(seed.issue_a.to_string()));
+        // Effects never run bounded: no execution state is faked.
+        assert!(created.get("executionStatus").is_none_or(Value::is_null));
+    }
+
+    /// Regression (Phase 10 gap-fix BLOCKER): an HTTP-created
+    /// decision must verify at decide/dismiss time. The handler
+    /// signs the spec over the id it passes to the store as the
+    /// row id; before the fix the store minted a second id and
+    /// every board decide/dismiss on a real row answered 403.
+    #[tokio::test]
+    async fn http_created_decision_verifies_on_decide_and_dismiss() {
+        let _guard = lock_env().await;
+        let (router, _store, seed) = setup().await;
+
+        let (status, created) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(create_payload(seed.issue_a)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["status"], json!("open"));
+        let id = created["id"].as_str().expect("decision id").to_owned();
+
+        let (status, decided) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/decide", decision_uri(&id)),
+                Some(json!({ "optionId": "go" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["status"], json!("decided"));
+        assert_eq!(decided["chosenOptionId"], json!("go"));
+
+        // A second HTTP-created row verifies on dismiss too.
+        let (status, created) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(create_payload(seed.issue_a)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().expect("decision id").to_owned();
+        let (status, dismissed) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/dismiss", decision_uri(&id)),
+                Some(json!({ "reason": "Later" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{dismissed}");
+        assert_eq!(dismissed["chosenOptionId"], json!("wait"));
+        assert_eq!(dismissed["metadata"]["dismissed"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn create_idempotency_replay_and_conflict() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+        let mut payload = create_payload(seed.issue_a);
+        payload["idempotencyKey"] = json!("key-1");
+
+        let (status, first) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(payload.clone()),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let (status, replay) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(payload),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{replay}");
+        assert_eq!(replay["id"], first["id"]);
+
+        let mut conflict = create_payload(seed.issue_a);
+        conflict["idempotencyKey"] = json!("key-1");
+        conflict["title"] = json!("Different");
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(conflict),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Decision idempotency key already used with a different payload")
+        );
+        assert_eq!(
+            store
+                .count_open_decisions(seed.company_a, seed.agent_a)
+                .await
+                .expect("count"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn create_open_cap_env_429_and_expiry_window() {
+        let _guard = lock_env().await;
+        let (router, _store, seed) = setup().await;
+
+        unsafe { std::env::set_var("PAPERCLIP_DECISIONS_OPEN_CAP", "1") };
+        let (status, first) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(create_payload(seed.issue_a)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let mut second = create_payload(seed.issue_a);
+        second["title"] = json!("Second");
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(second),
+            ),
+        )
+        .await;
+        unsafe { std::env::remove_var("PAPERCLIP_DECISIONS_OPEN_CAP") };
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["error"], json!("Open decision cap reached"));
+
+        // Expiry window: past and >30d both 422.
+        let far_future = fmt_rfc3339(now() + time::Duration::days(31));
+        for expires in ["2000-01-01T00:00:00Z".to_owned(), far_future] {
+            let mut payload = create_payload(seed.issue_a);
+            payload["expiresAt"] = json!(expires);
+            let (status, body) = send(
+                router.clone(),
+                run_request(
+                    Method::POST,
+                    &create_uri(seed.company_a),
+                    &seed.token_a,
+                    seed.run_a,
+                    Some(payload),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["error"], json!("expiresAt must be within 30 days"));
+        }
+    }
+
+    #[tokio::test]
+    async fn bundle_create_returns_bundle_with_decisions() {
+        let _guard = lock_env().await;
+        let (router, _store, seed) = setup().await;
+        let payload = json!({
+            "title": "Bundle",
+            "summary": "Two calls.",
+            "decisions": [
+                create_payload(seed.issue_a),
+                { "title": "Second", "body": "B2", "options": valid_options(seed.issue_a) },
+            ],
+        });
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &format!("/api/companies/{}/decision-bundles", seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                Some(payload),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let bundle_id = body["id"].as_str().expect("bundle id").to_owned();
+        let decisions = body["decisions"].as_array().expect("decisions");
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0]["bundleId"], json!(bundle_id));
+        assert_eq!(decisions[1]["bundleId"], json!(bundle_id));
+    }
+
+    #[tokio::test]
+    async fn decide_verify_replay_and_conflicts() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+        let snapshots = snapshots_for(seed.issue_a, &fmt_rfc3339(now()));
+        let id = seed_decision(
+            &store,
+            &seed,
+            valid_options(seed.issue_a),
+            None,
+            snapshots.clone(),
+            now() + time::Duration::days(7),
+            Some("ship"),
+        )
+        .await;
+        let uri = format!("{}/decide", decision_uri(&id.to_string()));
+
+        // Agents cannot decide.
+        let (status, _) = send(
+            router.clone(),
+            run_request(
+                Method::POST,
+                &uri,
+                &seed.token_a,
+                seed.run_a,
+                Some(json!({ "optionId": "go" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Unknown option: 422.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, Some(json!({ "optionId": "nope" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Happy decide: honest deferred execution bookkeeping.
+        let (status, decided) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, Some(json!({ "optionId": "go" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["status"], json!("decided"));
+        assert_eq!(decided["chosenOptionId"], json!("go"));
+        assert_eq!(decided["decidedByUserId"], json!("local-implicit-board"));
+        assert_eq!(decided["executions"], json!([]));
+        assert_eq!(decided["metadata"]["effectsDeferred"], json!(true));
+        let decided_at = decided["decidedAt"].clone();
+
+        // Same option+values replay returns the row unchanged.
+        let (status, replay) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, Some(json!({ "optionId": "go" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["decidedAt"], decided_at);
+
+        // Different option after decide: 409.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, Some(json!({ "optionId": "wait" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], json!("decision_already_resolved"));
+
+        // Required inputs gate the decide.
+        let with_inputs = seed_decision(
+            &store,
+            &seed,
+            valid_options(seed.issue_a),
+            Some(json!([{ "id": "note", "label": "Note", "required": true }])),
+            snapshots.clone(),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let uri2 = format!("{}/decide", decision_uri(&with_inputs.to_string()));
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &uri2, Some(json!({ "optionId": "go" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], json!("Input note is required"));
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri2,
+                Some(json!({
+                    "optionId": "go",
+                    "inputValues": { "note": "ok" },
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Tampered signature: 403.
+        let tampered = seed_decision(
+            &store,
+            &seed,
+            valid_options(seed.issue_a),
+            None,
+            snapshots,
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        sqlx::query("UPDATE decisions SET signed_spec = ? WHERE id = ?")
+            .bind(format!("decision-spec-v1.{}", "0".repeat(64)))
+            .bind(tampered.to_string())
+            .execute(store.pool())
+            .await
+            .expect("tamper");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/decide", decision_uri(&tampered.to_string())),
+                Some(json!({ "optionId": "go" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Decision signature verification failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn dismiss_empty_option_and_claim_paths() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+        let snapshots = snapshots_for(seed.issue_a, &fmt_rfc3339(now()));
+
+        // Empty-effect option exists: dismiss decides it.
+        let id = seed_decision(
+            &store,
+            &seed,
+            valid_options(seed.issue_a),
+            None,
+            snapshots.clone(),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/dismiss", decision_uri(&id.to_string())),
+                Some(json!({ "reason": "Later" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["chosenOptionId"], json!("wait"));
+        assert_eq!(body["metadata"]["dismissed"], json!(true));
+        assert_eq!(body["metadata"]["dismissReason"], json!("Later"));
+
+        // No empty-effect option: the dismissed claim.
+        let no_empty = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "comment_on_issue",
+                "targetIssueId": seed.issue_a.to_string(),
+                "staleness": "lenient",
+                "bodyMarkdown": "Go.",
+            }],
+        }]);
+        let id2 = seed_decision(
+            &store,
+            &seed,
+            no_empty,
+            None,
+            snapshots.clone(),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/dismiss", decision_uri(&id2.to_string())),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["chosenOptionId"], json!("dismissed"));
+        assert_eq!(body["metadata"]["effectsDeferred"], json!(true));
+
+        // Second dismiss on the claimed row: 409.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/dismiss", decision_uri(&id2.to_string())),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], json!("decision_already_resolved"));
+    }
+
+    #[tokio::test]
+    async fn cancel_origin_only_and_idempotent() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+        let snapshots = snapshots_for(seed.issue_a, &fmt_rfc3339(now()));
+        let id = seed_decision(
+            &store,
+            &seed,
+            valid_options(seed.issue_a),
+            None,
+            snapshots.clone(),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let uri = format!("{}/cancel", decision_uri(&id.to_string()));
+
+        // Non-origin agent (peer, API key): 403.
+        let (status, body) = send(
+            router.clone(),
+            key_request(Method::POST, &uri, "key-b", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], json!("Only the origin agent may cancel"));
+
+        // Origin agent cancels; a second cancel is idempotent.
+        let (status, body) = send(
+            router.clone(),
+            run_request(Method::POST, &uri, &seed.token_a, seed.run_a, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("cancelled"));
+        assert_eq!(body["decidedByUserId"], Value::Null);
+        let (status, again) = send(
+            router.clone(),
+            run_request(Method::POST, &uri, &seed.token_a, seed.run_a, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["id"], body["id"]);
+
+        // Board cancel stamps the local-implicit identity.
+        let id2 = seed_decision(
+            &store,
+            &seed,
+            valid_options(seed.issue_a),
+            None,
+            snapshots,
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/cancel", decision_uri(&id2.to_string())),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["decidedByUserId"], json!("local-implicit-board"));
+    }
+
+    #[tokio::test]
+    async fn list_get_stats_and_lazy_expiry() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+        // Stale snapshot timestamp -> targetChanged true.
+        let stale = snapshots_for(seed.issue_a, "2000-01-01T00:00:00Z");
+        let open_id = seed_decision(
+            &store,
+            &seed,
+            valid_options(seed.issue_a),
+            None,
+            stale,
+            now() + time::Duration::days(7),
+            Some("ship"),
+        )
+        .await;
+
+        // List is board-only.
+        let (status, _) = send(
+            router.clone(),
+            run_request(
+                Method::GET,
+                &create_uri(seed.company_a),
+                &seed.token_a,
+                seed.run_a,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{}?status=open", create_uri(seed.company_a)),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows = body.as_array().expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["targetChanged"][seed.issue_a.to_string()],
+            json!(true)
+        );
+
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("{}?bogus=1", create_uri(seed.company_a)),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Get: origin agent ok (outcome shape), peer agent 403.
+        let (status, body) = send(
+            router.clone(),
+            run_request(
+                Method::GET,
+                &decision_uri(&open_id.to_string()),
+                &seed.token_a,
+                seed.run_a,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["executions"], json!([]));
+        let (status, body) = send(
+            router.clone(),
+            key_request(
+                Method::GET,
+                &decision_uri(&open_id.to_string()),
+                "key-b",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Only the origin agent may read this decision")
+        );
+
+        // Cross-company get: 404 (agent B of company B has no seed here;
+        // use a random company-scoped principal via board on company B).
+        let (status, _) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &decision_uri(&Uuid::new_v4().to_string()),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Stats: board sees the ship group; peer agent asking for
+        // another origin is 403.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!(
+                    "/api/companies/{}/decisions/stats?groupBy=ruleKey",
+                    seed.company_a
+                ),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totals"]["proposed"], json!(1), "{body}");
+        assert_eq!(body["groups"][0]["ruleKey"], json!("ship"), "{body}");
+        let (status, body) = send(
+            router.clone(),
+            key_request(
+                Method::GET,
+                &format!(
+                    "/api/companies/{}/decisions/stats?groupBy=ruleKey&originAgentId={}",
+                    seed.company_a, seed.agent_a
+                ),
+                "key-b",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // Lazy expiry on decide: 409 and the row flips to expired.
+        let expired_id = seed_decision(
+            &store,
+            &seed,
+            valid_options(seed.issue_a),
+            None,
+            snapshots_for(seed.issue_a, &fmt_rfc3339(now())),
+            now() - time::Duration::days(1),
+            None,
+        )
+        .await;
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/decide", decision_uri(&expired_id.to_string())),
+                Some(json!({ "optionId": "wait" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], json!("decision_expired"));
+        let row = store.get_decision(expired_id).await.expect("row");
+        assert_eq!(row["status"], json!("expired"));
+    }
+}

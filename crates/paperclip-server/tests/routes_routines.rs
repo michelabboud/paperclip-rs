@@ -341,6 +341,74 @@ async fn malformed_routine_path_is_404_not_400() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Gap-fix (D1 unanswered, contract section 12): `none`
+/// webhook creation stays 422 for every actor — the routine's
+/// assignee agent and the board alike (pre-Phase-10 behavior;
+/// the S8.2 board-only design ships only on recorded owner
+/// approval).
+#[tokio::test]
+async fn none_webhook_create_is_rejected_for_agent_and_board() {
+    use paperclip_server::auth::hash_agent_key;
+    let (state, store, company_id, agent_id) = seeded().await;
+    let app_router = router(state.clone());
+
+    let (status, created) = send_json(
+        app_router.clone(),
+        "POST",
+        &format!("/api/companies/{company_id}/routines"),
+        json!({ "title": "Nightly", "assigneeAgentId": agent_id.to_string() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let routine_id = created["id"].as_str().expect("routine id").to_owned();
+    store
+        .insert_agent_key(
+            agent_id,
+            company_id,
+            "t",
+            &hash_agent_key("assignee-key"),
+            "user-1",
+        )
+        .await
+        .expect("assignee key");
+
+    // Assignee agent creating `none` → 422 (D1 unanswered).
+    let (status, body) = send(
+        app_router.clone(),
+        request("POST", &format!("/api/routines/{routine_id}/triggers"))
+            .header("authorization", "Bearer assignee-key")
+            .body(Body::from(
+                json!({ "kind": "webhook", "signingMode": "none" }).to_string(),
+            ))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("signingMode none not supported")),
+        "{body}"
+    );
+
+    // Board creating `none` → also 422 while D1 is unanswered.
+    let (status, body) = send_json(
+        app_router,
+        "POST",
+        &format!("/api/routines/{routine_id}/triggers"),
+        json!({ "kind": "webhook", "signingMode": "none" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("signingMode none not supported")),
+        "{body}"
+    );
+    assert!(body.get("publicId").is_none(), "{body}");
+}
+
 #[tokio::test]
 async fn unauthenticated_read_is_rejected() {
     let (state, _store, company_id, _agent_id) = seeded().await;

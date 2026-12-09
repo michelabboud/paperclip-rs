@@ -39,8 +39,9 @@
 //!     `GET|PATCH /api/instance/settings` (read gate / instance
 //!     admin; strict `defaultEnvironmentId` only, upstream
 //!     422 messages) and `GET|PATCH
-//!     /api/instance/settings/experimental` (strict single-key
-//!     `enableManagedSandboxOnly` bool).
+//!     /api/instance/settings/experimental` (strict bool keys;
+//!     Phase 10 widening: `enableManagedSandboxOnly` +
+//!     `enableResponsibilities` + `enableCases`, at least one).
 //!
 //! The stored row is never mutated by presentation. A non-UUID
 //! `{cid}` answers 400; a non-UUID `{id}` answers 404 (crate
@@ -784,10 +785,11 @@ async fn get_environment_blast_radius(
 // `{defaultEnvironmentId, general, experimental}` verbatim from
 // the store (no fabricated id/timestamps). PATCH settings
 // accepts ONLY `defaultEnvironmentId` (GUID string | null |
-// absent); PATCH experimental accepts ONLY
-// `{enableManagedSandboxOnly: bool}` (bounded single-key slice;
-// the ~50-key upstream partial and the agents-ready 409 stay
-// deferred per contract sections 6.1/10).
+// absent); PATCH experimental accepts only
+// `{enableManagedSandboxOnly?, enableResponsibilities?,
+// enableCases?}` bools (Phase 9 single key, Phase 10 widening
+// to three keys, at least one present; the ~50-key upstream
+// partial and the agents-ready 409 stay deferred).
 
 fn reject_only_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
     if let Some(object) = body.as_object() {
@@ -879,18 +881,38 @@ async fn patch_instance_experimental(
 ) -> HandlerResult {
     require_instance_admin(&actor)?;
     object(&body)?;
-    reject_only_keys(&body, &["enableManagedSandboxOnly"])?;
-    let enabled = match body.get("enableManagedSandboxOnly") {
-        Some(Value::Bool(value)) => *value,
-        _ => {
-            return Err(ApiError::validation(
-                "field enableManagedSandboxOnly must be a boolean",
-            ));
+    // Phase 10 contract section 2.3 (S1 lane): the bounded
+    // multi-key widening. Each key is a bool when present, at
+    // least one key must be present, unknown keys stay 422.
+    // `set_instance_experimental` merges supplied keys only.
+    const ALLOWED: [&str; 3] = [
+        "enableManagedSandboxOnly",
+        "enableResponsibilities",
+        "enableCases",
+    ];
+    reject_only_keys(&body, &ALLOWED)?;
+    let mut patch = serde_json::Map::new();
+    for key in ALLOWED {
+        match body.get(key) {
+            None => {}
+            Some(Value::Bool(value)) => {
+                patch.insert(key.to_owned(), Value::Bool(*value));
+            }
+            Some(_) => {
+                return Err(ApiError::validation(format!(
+                    "field {key} must be a boolean"
+                )));
+            }
         }
-    };
+    }
+    if patch.is_empty() {
+        return Err(ApiError::validation(
+            "at least one field is required: enableManagedSandboxOnly, enableResponsibilities or enableCases",
+        ));
+    }
     let merged = state
         .store
-        .set_instance_experimental(&json!({ "enableManagedSandboxOnly": enabled }))
+        .set_instance_experimental(&Value::Object(patch))
         .await?;
     json_response(StatusCode::OK, merged)
 }

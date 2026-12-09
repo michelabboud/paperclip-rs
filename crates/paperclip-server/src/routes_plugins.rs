@@ -81,6 +81,8 @@ async fn list_plugins(
             "apiVersion": manifest.api_version,
             "capabilities": manifest.capabilities,
             "apiRoutes": manifest.api_routes,
+            "declaredTools": crate::plugin_host::manifest_declared_tool_names(&manifest),
+            "declaredJobs": crate::plugin_host::manifest_declared_job_keys(&manifest),
             "state": worker_state.map(|s| s.as_str()),
         }));
     }
@@ -202,9 +204,10 @@ async fn set_plugin_config(
 ) -> Result<Json<Value>, ApiError> {
     actor.require_board()?;
     let manifests = state.plugins.discover().await.map_err(plugin_error)?;
-    if !manifests.iter().any(|manifest| manifest.id == id) {
+    let Some(manifest) = manifests.iter().find(|manifest| manifest.id == id) else {
         return Err(ApiError::not_found(format!("plugin {id} not found")));
-    }
+    };
+    let manifest = manifest.clone();
     if !body.is_object() {
         return Err(ApiError::validation("request body must be a JSON object"));
     }
@@ -218,10 +221,41 @@ async fn set_plugin_config(
         .cloned()
         .ok_or_else(|| ApiError::validation("config is required"))?;
     actor.require_company(company_id)?;
+    // Phase 10 S5.2: extract secret bindings BEFORE persist and
+    // validate every distinct secret against this company;
+    // missing/cross-company refuses the whole PUT (config not
+    // persisted, bindings unchanged). One atomic sync replaces
+    // the plain upsert; the spawn/notify branch below is
+    // unchanged.
+    let bindings = crate::plugin_host::plugin_secrets::extract_secret_ref_bindings(
+        &config,
+        manifest.instance_config_schema.as_ref(),
+    )
+    .map_err(ApiError::validation)?;
+    {
+        let mut seen: Vec<uuid::Uuid> = Vec::new();
+        for binding in &bindings {
+            if seen.contains(&binding.secret_id) {
+                continue;
+            }
+            seen.push(binding.secret_id);
+            let owned = state
+                .store
+                .get_secret(binding.secret_id)
+                .await
+                .map_err(ApiError::from)?;
+            if !owned.is_some_and(|row| row.company_id == company_id) {
+                return Err(ApiError::validation(
+                    "Plugin config references a secret outside the selected company",
+                ));
+            }
+        }
+    }
+    let ref_values: Vec<Value> = bindings.iter().map(|binding| binding.to_value()).collect();
     state
         .plugins
         .host
-        .set_plugin_config(&id, company_id, &config)
+        .sync_and_set_plugin_config(&id, company_id, &config, &ref_values)
         .await
         .map_err(ApiError::internal)?;
     // Phase 9 section 3.1: with the row persisted, a company
@@ -1009,6 +1043,176 @@ for line in sys.stdin:
                 .await,
             None
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 10 S5.2 PUT integration: secret_ref extraction +
+    /// company validation before persist, atomic binding sync,
+    /// stale-drop on re-PUT, and S5.3 declared tools/jobs on the
+    /// list route. Fake worker never needs to run: PUT spawn
+    /// failure for a newly configured company is logged, not
+    /// fatal (Phase 9 branch), and assertions read the store.
+    #[tokio::test]
+    async fn config_put_syncs_secret_bindings_atomically() {
+        let dir = temp_plugins_dir("secrets-put");
+        // Plugin dir with schema-declared secret path + declared
+        // tools/jobs (manifest widening S5.2/S5.3). Reuse the fake
+        // worker script body via write_plugin, then rewrite the
+        // manifest with the extra fields.
+        let root = write_plugin(&dir, "good", "acme.good", "normal");
+        let manifest = json!({
+            "id": "acme.good",
+            "apiVersion": 1,
+            "capabilities": ["secrets.read-ref"],
+            "entrypoints": { "worker": "worker.py" },
+            "apiRoutes": true,
+            "instanceConfigSchema": {
+                "properties": { "apiKey": { "format": "secret-ref" } }
+            },
+            "tools": [{ "name": "echo.tool" }, { "noName": true }],
+            "jobs": [{ "jobKey": "nightly.job" }],
+        });
+        std::fs::write(
+            root.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("manifest json"),
+        )
+        .expect("manifest rewrite");
+
+        let (state, store) = test_state(&dir).await;
+        let company = store
+            .create_company("Sec Co", "SCC")
+            .await
+            .expect("company");
+        let other = store
+            .create_company("Other Co", "OCC")
+            .await
+            .expect("other company");
+        let secret_id = store
+            .create_secret(company.id, "api-key", "company", "cipher", Some("user-1"))
+            .await
+            .expect("secret");
+        let foreign_secret = store
+            .create_secret(other.id, "api-key", "company", "cipher", Some("user-1"))
+            .await
+            .expect("foreign secret");
+        let router = routes().with_state(state.clone());
+        let put_config = |config: Value| {
+            peered(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/plugins/acme.good/config")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "companyId": company.id.to_string(), "config": config })
+                            .to_string(),
+                    ))
+                    .expect("request"),
+            )
+        };
+        let ref_of =
+            |secret: uuid::Uuid| json!({ "type": "secret_ref", "secretId": secret.to_string() });
+
+        // Same-company ref: persists + syncs one binding.
+        let (status, body) = send(
+            router.clone(),
+            put_config(json!({ "apiKey": ref_of(secret_id) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bindings = store
+            .list_plugin_secret_bindings(company.id, "acme.good", secret_id, None)
+            .await
+            .expect("bindings");
+        assert_eq!(bindings.len(), 1, "{bindings:?}");
+        assert_eq!(bindings[0]["configPath"], json!("apiKey"), "{bindings:?}");
+
+        // Cross-company ref: 422 pinned message, config and
+        // bindings unchanged.
+        let (status, body) = send(
+            router.clone(),
+            put_config(json!({ "apiKey": ref_of(foreign_secret) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m
+                    .contains("Plugin config references a secret outside the selected company")),
+            "{body}"
+        );
+        let persisted = store
+            .get_plugin_config("acme.good", company.id)
+            .await
+            .expect("config row")
+            .expect("config persisted");
+        assert_eq!(
+            persisted["apiKey"]["secretId"],
+            json!(secret_id.to_string())
+        );
+        let bindings = store
+            .list_plugin_secret_bindings(company.id, "acme.good", secret_id, None)
+            .await
+            .expect("bindings unchanged");
+        assert_eq!(bindings.len(), 1, "{bindings:?}");
+
+        // Legacy bare UUID at the schema path → 422, no persist.
+        let (status, body) = send(
+            router.clone(),
+            put_config(json!({ "apiKey": secret_id.to_string() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Nested malformed secret_ref → 422.
+        let (status, body) = send(
+            router.clone(),
+            put_config(json!({
+                "deep": { "bad": { "type": "secret_ref", "secretId": "x" } }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Re-PUT without refs: replaceAll drops the stale binding.
+        let (status, body) = send(router.clone(), put_config(json!({ "theme": "dark" }))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bindings = store
+            .list_plugin_secret_bindings(company.id, "acme.good", secret_id, None)
+            .await
+            .expect("bindings dropped");
+        assert!(bindings.is_empty(), "{bindings:?}");
+
+        // List route carries S5.3 declared tools/jobs (names/keys
+        // only; malformed tool entries skipped).
+        let (status, body) = send(
+            router,
+            peered(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/plugins")
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entry = body
+            .as_array()
+            .expect("plugins array")
+            .iter()
+            .find(|entry| entry["id"] == json!("acme.good"))
+            .expect("acme.good entry");
+        assert_eq!(entry["declaredTools"], json!(["echo.tool"]), "{entry}");
+        assert_eq!(entry["declaredJobs"], json!(["nightly.job"]), "{entry}");
+
+        // Stop any spawned incarnation so temp cleanup is quiet.
+        let _ = state
+            .plugins
+            .stop_for_company("acme.good", company.id)
+            .await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

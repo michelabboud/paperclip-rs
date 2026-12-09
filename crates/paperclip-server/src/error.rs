@@ -24,6 +24,9 @@ pub enum ApiError {
     /// Server-side detail is kept for logs only; the body is generic.
     #[error("internal error: {0}")]
     Internal(String),
+    /// Rate-limited (Phase 10 S8.2 webhook `none` fire cap).
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
 }
 
 impl ApiError {
@@ -51,6 +54,10 @@ impl ApiError {
         Self::Internal(message.into())
     }
 
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self::TooManyRequests(message.into())
+    }
+
     pub fn status(&self) -> StatusCode {
         match self {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
@@ -59,6 +66,7 @@ impl ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
         }
     }
 }
@@ -87,6 +95,7 @@ impl IntoResponse for ApiError {
             | Self::Conflict(msg)
             | Self::Unauthorized(msg)
             | Self::Forbidden(msg)
+            | Self::TooManyRequests(msg)
             | Self::Validation(msg) => msg.clone(),
         };
         (status, Json(json!({ "error": message }))).into_response()

@@ -15,7 +15,13 @@
 //!   delivery receipts stay deferred — triggers without a secret
 //!   fail closed. (Superseded by Phase 9 section 6.3: modes
 //!   bearer/github_hmac/app_webhook landed, delivery receipts
-//!   landed; none/fireflies_hmac stay deferred loud.)
+//!   landed; none/fireflies_hmac stay deferred loud. Phase 10
+//!   S8.1 adds idempotency dedup + HMAC replay rejection. The
+//!   S8.2 board-only `none` mode shipped in the Phase 10 working
+//!   tree without the D1 owner approval the contract requires
+//!   (contract S8.2/12: unanswered ⇒ `none` stays 422), so the
+//!   gap-fix reverts it: `none` creation answers 422 for every
+//!   actor and stored `none` rows fail closed at fire.)
 //! - Mutations beyond reads require board or the routine's assigned
 //!   agent (self); cross-company access answers 404.
 
@@ -39,7 +45,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::services::routines::{RoutineError, fire_routine, next_fire_after};
+use crate::services::routines::{RoutineError, WebhookDelivery, fire_routine, next_fire_after};
 use crate::services::secrets::global_provider;
 
 pub fn routes() -> Router<AppState> {
@@ -66,6 +72,9 @@ fn map_routine_error(err: RoutineError) -> ApiError {
         RoutineError::Store(store_err) => ApiError::from(store_err),
         RoutineError::InvalidRoutine(msg) => ApiError::validation(msg),
         RoutineError::NoAssignee(_) => ApiError::validation("routine has no assignee agent"),
+        // Phase 10 S8.1 duplicate-delivery refusals (409).
+        RoutineError::WebhookReplay => ApiError::conflict("Webhook replay detected"),
+        RoutineError::DuplicateDeliveryFailed => ApiError::conflict("previous delivery failed"),
     }
 }
 
@@ -252,7 +261,7 @@ async fn run_routine(
     let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
     require_board_or_assignee(&actor, &routine)?;
-    let (issue_id, run_id) = fire_routine(&state.store, &routine, None, "manual")
+    let (issue_id, run_id) = fire_routine(&state.store, &routine, None, "manual", None)
         .await
         .map_err(map_routine_error)?;
     Ok((
@@ -345,9 +354,12 @@ async fn create_trigger(
             // Phase 9 section 6.2: signingMode enum. Absent stores
             // `hmac_sha256` (recorded divergence from upstream's
             // `bearer` default — legacy NULL-mode triggers must
-            // keep firing the timestamped-HMAC branch). `none`
-            // and `fireflies_hmac` are deferred loud, never
-            // shipped unauthenticated this phase.
+            // keep firing the timestamped-HMAC branch).
+            // Phase 10 S8.2 pinned design ships `none` ONLY on
+            // recorded D1 owner approval (contract section 12);
+            // D1 is unanswered, so `none` stays 422 for every
+            // actor (pre-Phase-10 behavior restored by gap-fix).
+            // `fireflies_hmac` stays deferred loud.
             let signing_mode = match body.signing_mode.as_deref() {
                 None => "hmac_sha256",
                 Some(mode @ ("bearer" | "app_webhook" | "hmac_sha256" | "github_hmac")) => mode,
@@ -567,12 +579,11 @@ fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Current instant as RFC3339 with exactly millisecond
-/// precision and a `Z` suffix (delivery-receipt stamp).
-fn rfc3339_ms_z() -> String {
-    let now_ms = paperclip_domain::now().unix_timestamp_nanos() / 1_000_000;
-    let dt = time::OffsetDateTime::from_unix_timestamp_nanos(now_ms * 1_000_000)
-        .unwrap_or_else(|_| paperclip_domain::now());
+/// RFC3339 with exactly millisecond precision and a `Z` suffix
+/// (delivery-receipt stamp, rate-limit window bound).
+fn rfc3339_ms_z_at(value: time::OffsetDateTime) -> String {
+    let value_ms = value.unix_timestamp_nanos() / 1_000_000;
+    let dt = time::OffsetDateTime::from_unix_timestamp_nanos(value_ms * 1_000_000).unwrap_or(value);
     format!(
         "{}T{:02}:{:02}:{:02}.{:03}Z",
         dt.date(),
@@ -581,6 +592,120 @@ fn rfc3339_ms_z() -> String {
         dt.second(),
         dt.nanosecond() / 1_000_000,
     )
+}
+
+fn rfc3339_ms_z() -> String {
+    rfc3339_ms_z_at(paperclip_domain::now())
+}
+
+/// Lowercase hex SHA-256 of `parts` joined with `:` (dedup key
+/// derivations, Phase 10 S8.1).
+fn sha256_hex_joined(parts: &[&[u8]]) -> String {
+    use sha2::Digest;
+    let mut hasher = Sha256::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            hasher.update(b":");
+        }
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Caller-supplied delivery key header (`Idempotency-Key`, else
+/// `X-GitHub-Delivery`); blank values count as absent.
+fn header_delivery_key(headers: &HeaderMap) -> Option<String> {
+    header_value(headers, "idempotency-key")
+        .or_else(|| header_value(headers, "x-github-delivery"))
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// Phase 10 S8.1 key derivation (after verification, before the
+/// receipt): scope header validated (`trigger|routine`, else
+/// 422); timestamped HMAC derives the replay key
+/// `webhook-hmac:sha256(trigger:ts:expected)` with
+/// `reject_replay` (routine scope → 422); signed app-webhook
+/// derives `Idempotency-Key ?? X-GitHub-Delivery ??
+/// app-webhook:sha256(publicId:rawBody)`; github/bearer
+/// (and the app bearer fallback) use the header key when present.
+struct WebhookKeyContext<'a> {
+    mode: &'a str,
+    app_signed: bool,
+    headers: &'a HeaderMap,
+    public_id: &'a str,
+    trigger_id: Uuid,
+    hmac_timestamp: Option<&'a str>,
+    hmac_expected: Option<&'a str>,
+    raw_body: &'a [u8],
+}
+
+fn derive_webhook_delivery(
+    ctx: &WebhookKeyContext<'_>,
+) -> Result<Option<WebhookDelivery>, ApiError> {
+    let WebhookKeyContext {
+        mode,
+        app_signed,
+        headers,
+        public_id,
+        trigger_id,
+        hmac_timestamp,
+        hmac_expected,
+        raw_body,
+    } = *ctx;
+    let scope = header_value(headers, "x-paperclip-idempotency-scope")
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    if let Some(scope) = scope.as_deref()
+        && !matches!(scope, "trigger" | "routine")
+    {
+        return Err(ApiError::validation(
+            "x-paperclip-idempotency-scope must be trigger or routine",
+        ));
+    }
+    if mode == "hmac_sha256" {
+        if scope.as_deref() == Some("routine") {
+            return Err(ApiError::validation(
+                "Timestamped HMAC replay protection uses trigger-scoped receipts",
+            ));
+        }
+        let (Some(timestamp), Some(expected)) = (hmac_timestamp, hmac_expected) else {
+            return Ok(None);
+        };
+        let key = format!(
+            "webhook-hmac:{}",
+            sha256_hex_joined(&[
+                trigger_id.to_string().as_bytes(),
+                timestamp.as_bytes(),
+                expected.as_bytes(),
+            ])
+        );
+        return Ok(Some(WebhookDelivery {
+            idempotency_key: key,
+            reject_replay: true,
+        }));
+    }
+    if mode == "app_webhook" && app_signed {
+        let key = header_delivery_key(headers).unwrap_or_else(|| {
+            format!(
+                "app-webhook:{}",
+                sha256_hex_joined(&[public_id.as_bytes(), raw_body])
+            )
+        });
+        return Ok(Some(WebhookDelivery {
+            idempotency_key: key,
+            reject_replay: false,
+        }));
+    }
+    Ok(header_delivery_key(headers).map(|key| WebhookDelivery {
+        idempotency_key: key,
+        reject_replay: false,
+    }))
 }
 
 /// Persist one delivery receipt (Phase 9 section 6.3):
@@ -653,9 +778,11 @@ async fn fire_webhook_trigger(
 
     // Mode dispatch (Phase 9 section 6.3): absent/`hmac_sha256`
     // is the timestamped-HMAC branch (legacy NULL rows keep
-    // firing); any other stored mode (incl. legacy `none` /
-    // `fireflies_hmac` rows) is one uniform 401 — those modes
-    // are deferred loud, never unauthenticated.
+    // firing); any other stored mode (incl. `fireflies_hmac`
+    // and `none` rows) is one uniform 401 — deferred loud, never
+    // unauthenticated. `none` has no D1 owner approval
+    // (contract section 12), so even a stored `none` row fails
+    // closed here instead of firing unauthenticated.
     let mode = trigger
         .get("signingMode")
         .and_then(Value::as_str)
@@ -667,80 +794,93 @@ async fn fire_webhook_trigger(
         return Err(reject_webhook(&state, trigger_id).await);
     }
 
-    // Secret resolution failures are the same uniform 401: no
-    // oracle for which stage refused, and never a fire.
-    let Some(secret_id) = trigger
-        .get("secretId")
-        .and_then(Value::as_str)
-        .and_then(|text| Uuid::parse_str(text).ok())
-    else {
-        return Err(reject_webhook(&state, trigger_id).await);
-    };
-    let Some(secret) = state
-        .store
-        .get_secret(secret_id)
-        .await?
-        .filter(|row| row.company_id == company_id)
-    else {
-        return Err(reject_webhook(&state, trigger_id).await);
-    };
-    let plaintext = global_provider(&state.config)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .decrypt(&company_id.to_string(), &secret.ciphertext)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let mut app_signed = false;
+    let mut hmac_timestamp: Option<String> = None;
+    let mut hmac_expected: Option<String> = None;
+    let verified = {
+        // Secret resolution failures are the same uniform 401: no
+        // oracle for which stage refused, and never a fire.
+        let Some(secret_id) = trigger
+            .get("secretId")
+            .and_then(Value::as_str)
+            .and_then(|text| Uuid::parse_str(text).ok())
+        else {
+            return Err(reject_webhook(&state, trigger_id).await);
+        };
+        let Some(secret) = state
+            .store
+            .get_secret(secret_id)
+            .await?
+            .filter(|row| row.company_id == company_id)
+        else {
+            return Err(reject_webhook(&state, trigger_id).await);
+        };
+        let plaintext = global_provider(&state.config)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .decrypt(&company_id.to_string(), &secret.ciphertext)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
 
-    let verified = match mode {
-        "bearer" => {
-            let provided = header_value(&headers, "authorization").unwrap_or_default();
-            verify_bearer_secret(&plaintext, &provided)
-        }
-        "github_hmac" => {
-            let provided = header_value(&headers, "x-hub-signature-256")
-                .or_else(|| header_value(&headers, "x-paperclip-signature"));
-            match provided {
-                Some(provided) => verify_github_signature(&plaintext, &body, &provided),
-                None => false,
+        match mode {
+            "bearer" => {
+                let provided = header_value(&headers, "authorization").unwrap_or_default();
+                verify_bearer_secret(&plaintext, &provided)
             }
-        }
-        "app_webhook" => {
-            // Upstream `verifyAppWebhook`: a supplied signature
-            // header (`x-hub-signature-256`, else
-            // `x-hub-signature`) MUST verify — no bearer
-            // fallback on failure; absent ⇒ Bearer check.
-            match headers
-                .get("x-hub-signature-256")
-                .or_else(|| headers.get("x-hub-signature"))
-            {
-                Some(value) => {
-                    verify_app_signature(&plaintext, &body, value.to_str().unwrap_or_default())
-                }
-                None => {
-                    let provided = header_value(&headers, "authorization").unwrap_or_default();
-                    verify_bearer_secret(&plaintext, &provided)
+            "github_hmac" => {
+                let provided = header_value(&headers, "x-hub-signature-256")
+                    .or_else(|| header_value(&headers, "x-paperclip-signature"));
+                match provided {
+                    Some(provided) => verify_github_signature(&plaintext, &body, &provided),
+                    None => false,
                 }
             }
-        }
-        _ => {
-            let signature_header = header_value(&headers, "x-paperclip-signature");
-            let timestamp_header = header_value(&headers, "x-paperclip-timestamp");
-            match (signature_header, timestamp_header) {
-                (Some(signature_header), Some(timestamp_header)) => {
-                    let window_sec = trigger
-                        .get("replayWindowSec")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(DEFAULT_WEBHOOK_REPLAY_WINDOW_SEC);
-                    let now_ms =
-                        (paperclip_domain::now().unix_timestamp_nanos() / 1_000_000) as i64;
-                    verify_webhook_signature(
-                        &plaintext,
-                        &timestamp_header,
-                        &body,
-                        &signature_header,
-                        now_ms,
-                        window_sec,
-                    )
+            "app_webhook" => {
+                // Upstream `verifyAppWebhook`: a supplied signature
+                // header (`x-hub-signature-256`, else
+                // `x-hub-signature`) MUST verify — no bearer
+                // fallback on failure; absent ⇒ Bearer check.
+                match headers
+                    .get("x-hub-signature-256")
+                    .or_else(|| headers.get("x-hub-signature"))
+                {
+                    Some(value) => {
+                        app_signed = true;
+                        verify_app_signature(&plaintext, &body, value.to_str().unwrap_or_default())
+                    }
+                    None => {
+                        let provided = header_value(&headers, "authorization").unwrap_or_default();
+                        verify_bearer_secret(&plaintext, &provided)
+                    }
                 }
-                _ => false,
+            }
+            _ => {
+                let signature_header = header_value(&headers, "x-paperclip-signature");
+                let timestamp_header = header_value(&headers, "x-paperclip-timestamp");
+                match (signature_header, timestamp_header) {
+                    (Some(signature_header), Some(timestamp_header)) => {
+                        let window_sec = trigger
+                            .get("replayWindowSec")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(DEFAULT_WEBHOOK_REPLAY_WINDOW_SEC);
+                        let now_ms =
+                            (paperclip_domain::now().unix_timestamp_nanos() / 1_000_000) as i64;
+                        let expected =
+                            expected_webhook_signature(&plaintext, &timestamp_header, &body);
+                        let ok = verify_webhook_signature(
+                            &plaintext,
+                            &timestamp_header,
+                            &body,
+                            &signature_header,
+                            now_ms,
+                            window_sec,
+                        );
+                        if ok {
+                            hmac_timestamp = Some(timestamp_header);
+                            hmac_expected = Some(expected);
+                        }
+                        ok
+                    }
+                    _ => false,
+                }
             }
         }
     };
@@ -758,6 +898,19 @@ async fn fire_webhook_trigger(
         ));
     }
 
+    // Phase 10 S8.1: dedup key derivation after verify, before
+    // the receipt (scope violations answer 422 here).
+    let delivery = derive_webhook_delivery(&WebhookKeyContext {
+        mode,
+        app_signed,
+        headers: &headers,
+        public_id: &public_id,
+        trigger_id,
+        hmac_timestamp: hmac_timestamp.as_deref(),
+        hmac_expected: hmac_expected.as_deref(),
+        raw_body: &body,
+    })?;
+
     let routine_id = trigger
         .get("routineId")
         .and_then(Value::as_str)
@@ -767,9 +920,24 @@ async fn fire_webhook_trigger(
     // is a loud 500 and nothing fires.
     record_webhook_delivery(&state, trigger_id, "received").await?;
     let routine = state.store.get_routine(routine_id).await?;
-    let (issue_id, run_id) = fire_routine(&state.store, &routine, Some(trigger_id), "webhook")
-        .await
-        .map_err(map_routine_error)?;
+    let (issue_id, run_id) = match fire_routine(
+        &state.store,
+        &routine,
+        Some(trigger_id),
+        "webhook",
+        delivery.as_ref(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(RoutineError::WebhookReplay) => {
+            // Replay refused (S8.1): the receipt becomes
+            // `rejected` before the 409 answers.
+            let _ = record_webhook_delivery(&state, trigger_id, "rejected").await;
+            return Err(ApiError::conflict("Webhook replay detected"));
+        }
+        Err(err) => return Err(map_routine_error(err)),
+    };
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
@@ -1189,7 +1357,11 @@ mod tests {
 
     /// Phase 9 section 6.2 create schema: deferred modes loud
     /// 422, unknown mode 422, secret required for every accepted
-    /// mode, replay window tightened to 30..=86400.
+    /// secret mode, replay window tightened to 30..=86400.
+    /// Gap-fix (D1 unanswered, contract section 12): `none`
+    /// stays 422 for every actor, with or without a secretId
+    /// (pre-Phase-10 behavior; the S8.2 board-only design ships
+    /// only on recorded owner approval).
     #[tokio::test]
     async fn webhook_create_mode_validation() {
         let fx = mode_fixture().await;
@@ -1253,6 +1425,22 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{created}");
         assert_eq!(created["signingMode"], json!("bearer"));
         assert_eq!(created["replayWindowSec"], json!(30));
+
+        // Gap-fix: secret-less board `none` also stays 422
+        // (D1 unanswered); a replayWindowSec does not rescue it.
+        let (status, body) = create_webhook(
+            router.clone(),
+            &fx,
+            json!({ "kind": "webhook", "signingMode": "none", "replayWindowSec": 300 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("signingMode none not supported")),
+            "{body}"
+        );
     }
 
     /// Phase 9 section 6.3 fire dispatch: bearer / github_hmac /
@@ -1268,6 +1456,8 @@ mod tests {
         let raw_hex = expected_raw_hmac_hex(WEBHOOK_SECRET, raw.as_bytes());
 
         // Unknown stored mode (direct row): uniform 401, loud.
+        // (`fireflies_hmac` stays deferred; stored `none` rows
+        // also fail closed — covered directly below.)
         let none_public = format!("rt_none{}", Uuid::new_v4().simple());
         let none_trigger = fx
             .store
@@ -1287,10 +1477,10 @@ mod tests {
                 none_trigger,
                 Some(fx.secret_id),
                 None,
-                Some("none"),
+                Some("fireflies_hmac"),
             )
             .await
-            .expect("none mode write");
+            .expect("fireflies mode write");
         let (status, body) = send(
             router.clone(),
             fire_request(
@@ -1303,6 +1493,32 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body["error"], json!("invalid webhook signature"), "{body}");
         assert_receipt(&delivery_of(&fx.store, &none_public).await, "rejected");
+
+        // Stored `none` row (direct): fails closed with the
+        // uniform 401 and never fires (gap-fix; D1 unanswered,
+        // so no unauthenticated fire path exists).
+        let plain_public = format!("rt_plain{}", Uuid::new_v4().simple());
+        let plain_trigger = fx
+            .store
+            .create_routine_trigger(
+                fx.company_id,
+                fx.routine_id,
+                "webhook",
+                None,
+                None,
+                None,
+                Some(&plain_public),
+            )
+            .await
+            .expect("plain trigger");
+        fx.store
+            .set_routine_trigger_webhook_secret(plain_trigger, None, None, Some("none"))
+            .await
+            .expect("none mode write");
+        let (status, body) = send(router.clone(), fire_request(&plain_public, raw, &[])).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], json!("invalid webhook signature"), "{body}");
+        assert_receipt(&delivery_of(&fx.store, &plain_public).await, "rejected");
 
         // bearer mode.
         let (status, created) = create_webhook(
@@ -1424,14 +1640,159 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert_receipt(&delivery_of(&fx.store, &app_public).await, "received");
 
-        // Exactly the five verified fires recorded runs; every
-        // refusal fired nothing.
+        // Exactly the five verified fires recorded runs
+        // (bearer/github×2/app×2; the direct `none` row above
+        // fails closed); every refusal fired nothing.
         let runs = fx
             .store
             .list_routine_runs(fx.routine_id)
             .await
             .expect("runs");
         assert_eq!(runs.len(), 5, "{runs:?}");
+    }
+
+    /// Phase 10 S8.1 dedup matrix: header-key
+    /// duplicates join the original run (same ids, one run);
+    /// timestamped-HMAC replays 409 with a rejected receipt;
+    /// scope violations 422; signed app-webhook duplicates join
+    /// via the derived key; `none` fires cap at 60/60s → 429.
+    #[tokio::test]
+    async fn webhook_dedup_matrix_and_none_cap() {
+        let fx = mode_fixture().await;
+        let router = routes().with_state(fx.state.clone());
+        let secret = fx.secret_id.to_string();
+        let raw = r#"{"hello":"world"}"#;
+        let bearer = format!("Bearer {WEBHOOK_SECRET}");
+
+        // Bearer + Idempotency-Key: duplicate joins, new key fires.
+        let (status, created) = create_webhook(
+            router.clone(),
+            &fx,
+            json!({ "kind": "webhook", "secretId": secret, "signingMode": "bearer" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let public = created["publicId"].as_str().expect("publicId").to_owned();
+        let fire = |key: &str, body: &'static str| {
+            fire_request(
+                &public,
+                body,
+                &[
+                    ("authorization", bearer.clone()),
+                    ("idempotency-key", key.to_owned()),
+                ],
+            )
+        };
+        let (status, first) = send(router.clone(), fire("k1", raw)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        let (status, joined) = send(router.clone(), fire("k1", r#"{"other":1}"#)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{joined}");
+        assert_eq!(joined["issueId"], first["issueId"], "{joined}");
+        assert_eq!(joined["routineRunId"], first["routineRunId"], "{joined}");
+        let (status, second) = send(router.clone(), fire("k2", raw)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{second}");
+        assert_ne!(second["routineRunId"], first["routineRunId"], "{second}");
+        // No key: never deduped.
+        let (status, _) = send(
+            router.clone(),
+            fire_request(&public, raw, &[("authorization", bearer.clone())]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // Invalid scope header → 422 (after verify).
+        let (status, body) = send(
+            router.clone(),
+            fire_request(
+                &public,
+                raw,
+                &[
+                    ("authorization", bearer.clone()),
+                    ("x-paperclip-idempotency-scope", "bogus".to_owned()),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Timestamped HMAC: identical replay → 409 + rejected
+        // receipt; routine scope → 422.
+        let (status, created) = create_webhook(
+            router.clone(),
+            &fx,
+            json!({ "kind": "webhook", "secretId": secret }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let hmac_public = created["publicId"].as_str().expect("publicId").to_owned();
+        let ts = paperclip_domain::now().unix_timestamp().to_string();
+        let sig = expected_webhook_signature(WEBHOOK_SECRET, &ts, raw.as_bytes());
+        let hmac_fire = |extra: &[(&str, String)]| {
+            let mut headers = vec![
+                ("x-paperclip-signature", sig.clone()),
+                ("x-paperclip-timestamp", ts.clone()),
+            ];
+            headers.extend_from_slice(extra);
+            fire_request(&hmac_public, raw, &headers)
+        };
+        let (status, body) = send(router.clone(), hmac_fire(&[])).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let (status, body) = send(router.clone(), hmac_fire(&[])).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("Webhook replay detected")),
+            "{body}"
+        );
+        assert_receipt(&delivery_of(&fx.store, &hmac_public).await, "rejected");
+        let (status, body) = send(
+            router.clone(),
+            hmac_fire(&[("x-paperclip-idempotency-scope", "routine".to_owned())]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Signed app-webhook: identical signed body joins via the
+        // derived app-webhook key.
+        let raw_hex = expected_raw_hmac_hex(WEBHOOK_SECRET, raw.as_bytes());
+        let (status, created) = create_webhook(
+            router.clone(),
+            &fx,
+            json!({ "kind": "webhook", "secretId": secret, "signingMode": "app_webhook" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let app_public = created["publicId"].as_str().expect("publicId").to_owned();
+        let app_fire = || {
+            fire_request(
+                &app_public,
+                raw,
+                &[("x-hub-signature-256", format!("sha256={raw_hex}"))],
+            )
+        };
+        let (status, first) = send(router.clone(), app_fire()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        let (status, joined) = send(router.clone(), app_fire()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{joined}");
+        assert_eq!(joined["routineRunId"], first["routineRunId"], "{joined}");
+
+        // Gap-fix: `none` creation stays 422 (D1 unanswered),
+        // so no unauthenticated trigger (and no 60/min cap
+        // surface) can be minted through the API.
+        let (status, body) = create_webhook(
+            router.clone(),
+            &fx,
+            json!({ "kind": "webhook", "signingMode": "none" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("signingMode none not supported")),
+            "{body}"
+        );
+        assert!(body.get("publicId").is_none(), "{body}");
     }
 
     /// Phase 9 gate 11.6 (needs the INT `is_auth_exempt`

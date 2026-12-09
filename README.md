@@ -156,6 +156,12 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   Budget B1 breakdowns. Still deferred: responsibilities,
   decisions, cases, import/export, finance tier B2, plugin
   secrets.resolve bindings, paperclip_runner (NO-GO).
+- **Phase 10 (done):** responsibilities core, decisions
+  bounded core, cases bounded core, portability export/preview,
+  plugin secrets.resolve, finance B2, skills subset + teams
+  preview, webhook dedup, runner spike (fake-only PASS).
+  sourceTrust remains inert columns (fused slice next); webhook
+  `none` mode and teams install await owner decisions.
 - **Later:** full UI parity and the deferred slices above.
 
 ## Credits and license
