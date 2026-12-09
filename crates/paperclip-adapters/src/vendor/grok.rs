@@ -21,6 +21,7 @@ use crate::{
     merged_config, resolve_binary,
 };
 
+use super::acp_engine::parse_engine;
 use super::cli_common::{
     ChildRunSpec, LineParser, ParseOutcome, UsageFields, check_bypass_denylist, contains_token,
     get_bool, get_string_array, get_trimmed_string, meta_value, output_session_id, run_child,
@@ -72,6 +73,10 @@ struct GrokConfig {
 impl GrokConfig {
     fn parse(config: &Value) -> Result<Self, AdapterError> {
         let obj = as_object(config, "grok")?;
+        // No ACP spawn-table entry exists for this type (Phase 5
+        // contract section 5.4): `engine: "acp"` (and any invalid
+        // value) is a loud Config error, never silent CLI execution.
+        let _ = parse_engine(&obj, TYPE_ID, false)?;
         let command = match obj.get("command") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.trim().to_owned()),

@@ -1,8 +1,11 @@
 //! Kimi CLI adapter (`kimi_local`, Phase 3 contract section 8).
 //!
-//! CLI lane only: upstream defaults to its ACP engine, which this
-//! adapter never runs — config `engine: "acp"` (or any value other
-//! than `cli`) is a `Config` error at parse time. Spawns the Kimi
+//! The CLI lane below is the default; config `engine: "acp"`
+//! instead runs the shared ACP engine (`kimi acp` spawn, Phase 5
+//! contract section 5) with deny-all permissions —
+//! `dangerouslySkipPermissions` keeps its CLI meaning only and
+//! never auto-approves ACP permission requests. Any other engine
+//! value is a `Config` error at parse time. Spawns the Kimi
 //! CLI with stream-json output and parses its role-based JSONL
 //! stream for the resume hint and unpriced usage through the shared
 //! [`super::cli_common`] runner. This is an argv-prompt vendor
@@ -24,6 +27,10 @@ use crate::{
     merged_config, resolve_binary,
 };
 
+use super::acp_engine::{
+    Engine, parse_acp_cancel_grace, parse_acp_command, parse_engine, resolve_builtin,
+    split_custom_command,
+};
 use super::cli_common::{
     ChildRunSpec, LineParser, ParseOutcome, UsageFields, check_bypass_denylist, get_bool,
     get_string_array, get_trimmed_string, meta_value, output_session_id, run_child, truncate_error,
@@ -63,6 +70,9 @@ struct KimiConfig {
     effort: Option<String>,
     dangerously_skip_permissions: bool,
     session_id: Option<String>,
+    engine: Engine,
+    acp_command: Option<String>,
+    acp_cancel_grace_sec: Option<f64>,
 }
 
 impl KimiConfig {
@@ -75,24 +85,13 @@ impl KimiConfig {
                 return Err(AdapterError::Config("command must be a string".into()));
             }
         };
-        // CLI lane only (contract section 8): absent/empty/`cli`
-        // runs the CLI; `acp` and every other non-empty value are
-        // rejected so an ACP-intended agent never silently runs CLI.
-        match get_trimmed_string(&obj, "engine")?.as_deref() {
-            None => {}
-            Some(e) if e.eq_ignore_ascii_case("cli") => {}
-            Some(e) if e.eq_ignore_ascii_case("acp") => {
-                return Err(AdapterError::Config(
-                    "kimi_local engine \"acp\" is not supported; set engine \"cli\" or remove it"
-                        .into(),
-                ));
-            }
-            Some(_) => {
-                return Err(AdapterError::Config(
-                    "kimi_local engine has invalid value; set engine \"cli\" or remove it".into(),
-                ));
-            }
-        }
+        // Engine selection (Phase 5 contract section 5.4):
+        // absent/empty/`cli` runs the CLI lane below; `acp` runs the
+        // ACP engine; any other value is a Config error so an
+        // ACP-intended agent never silently runs the wrong engine.
+        let engine = parse_engine(&obj, TYPE_ID, true)?;
+        let acp_command = parse_acp_command(&obj)?;
+        let acp_cancel_grace_sec = parse_acp_cancel_grace(&obj)?;
         let model = match get_trimmed_string(&obj, "model")? {
             None => None,
             Some(m) => {
@@ -121,6 +120,9 @@ impl KimiConfig {
             model,
             effort,
             dangerously_skip_permissions: get_bool(&obj, "dangerouslySkipPermissions", false)?,
+            engine,
+            acp_command,
+            acp_cancel_grace_sec,
             session_id,
         })
     }
@@ -261,6 +263,16 @@ impl Adapter for KimiAdapter {
     }
 
     async fn probe(&self, ctx: &ExecCtx) -> Result<ProbeOk, AdapterError> {
+        let cfg = KimiConfig::parse(&merged_config(&self.config, &ctx.config))?;
+        if matches!(cfg.engine, Engine::Acp) {
+            if let Some(custom) = &cfg.acp_command {
+                split_custom_command(custom)?;
+            }
+            return Ok(ProbeOk::with_details(
+                "acp command configured".to_owned(),
+                json!({"adapterType": TYPE_ID, "engine": "acp"}),
+            ));
+        }
         let (_, command, _) = self.resolved(ctx)?;
         let path_env = ctx.env.get("PATH").map(String::as_str);
         match resolve_binary(&command, path_env) {
@@ -283,6 +295,18 @@ impl Adapter for KimiAdapter {
         ctx: &ExecCtx,
         events: mpsc::Sender<AdapterEvent>,
     ) -> Result<crate::ExecResult, AdapterError> {
+        let merged = merged_config(&self.config, &ctx.config);
+        let cfg = KimiConfig::parse(&merged)?;
+        if matches!(cfg.engine, Engine::Acp) {
+            let spec = resolve_builtin(TYPE_ID, &ctx.cwd, cfg.acp_command.as_deref()).await?;
+            // The ACP engine reads sessionId/timeoutSec/
+            // acpCancelGraceSec from `ctx.config`; pass the merged
+            // config so adapter-level values take effect exactly as
+            // they do on the CLI lane.
+            let mut acp_ctx = ctx.clone();
+            acp_ctx.config = merged;
+            return super::acp_engine::execute(&acp_ctx, &spec, events).await;
+        }
         let (cfg, command, cwd) = self.resolved(ctx)?;
         let timeout = ctx.effective_timeout(cfg.timeout_sec);
         let grace = cfg.grace();
@@ -566,22 +590,26 @@ mod tests {
     // --- config validation ---
 
     #[test]
-    fn engine_acp_rejected_cli_and_absent_allowed() {
+    fn engine_acp_accepted_cli_and_absent_allowed() {
         assert!(KimiConfig::parse(&json!({})).is_ok());
         assert!(KimiConfig::parse(&json!({ "engine": "" })).is_ok());
         assert!(KimiConfig::parse(&json!({ "engine": "cli" })).is_ok());
         assert!(KimiConfig::parse(&json!({ "engine": " cli " })).is_ok());
-        match KimiConfig::parse(&json!({ "engine": "acp" })) {
+        // Phase 5 section 5.4: `acp` now selects the ACP engine
+        // branch instead of the Phase 3/4 loud rejection. The live
+        // fake-agent run is in `tests/acp_client.rs`.
+        let acp = KimiConfig::parse(&json!({ "engine": "acp" })).expect("acp parses");
+        assert_eq!(acp.engine, Engine::Acp);
+        match KimiConfig::parse(&json!({ "engine": "ACP" })) {
             Err(AdapterError::Config(m)) => assert_eq!(
                 m,
-                "kimi_local engine \"acp\" is not supported; set engine \"cli\" or remove it"
+                "kimi_local engine has invalid value; set engine \"cli\" or \"acp\" or remove it"
             ),
             other => panic!("expected Config error, got {other:?}"),
         }
-        assert!(KimiConfig::parse(&json!({ "engine": "ACP" })).is_err());
         assert!(KimiConfig::parse(&json!({ "engine": "turbo" })).is_err());
         assert!(KimiConfig::parse(&json!({ "engine": 3 })).is_err());
-        assert!(KimiAdapter::new(json!({ "engine": "acp" })).is_err());
+        assert!(KimiAdapter::new(json!({ "engine": "acp" })).is_ok());
     }
 
     #[test]

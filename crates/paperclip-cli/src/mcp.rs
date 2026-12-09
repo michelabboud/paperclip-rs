@@ -23,15 +23,22 @@
 //! common no-`/api`-suffix env value, and the divergence for an
 //! env value already ending in `/api` is documented here.
 //!
-//! Tranche 1 (contract 4.5) is exactly 14 tools: 13 reads + `paperclipCreateIssue`.
+//! Tranches 1+2 (Phase 4 contract 4.5, Phase 5 contract section 4) are
+//! exactly 21 tools: the 14 tranche-1 tools plus `paperclipInboxLite`,
+//! `paperclipCreateApproval`, `paperclipApprovalDecision`,
+//! `paperclipCheckoutIssue`, `paperclipReleaseIssue`,
+//! `paperclipAddComment`, and `paperclipUpdateIssue`.
 //! Parameter names, optionality, and REST paths mirror the upstream
 //! handlers (`packages/mcp-server/src/tools.ts`) and forwarding rules
 //! (`packages/mcp-server/src/client.ts`). Deviations from upstream, all
 //! recorded per contract 4.5: upstream zod schema validation (including
 //! guid checks) is not ported — params are serde/schemars typed and the
-//! server validates; `paperclipCreateIssue` accepts a free-form JSON
-//! object, extracts `companyId`, and POSTs the remainder verbatim, which
-//! is exactly the upstream handler shape allowed for any draft payload.
+//! server validates; the free-form tools (`paperclipCreateIssue`,
+//! `paperclipCreateApproval`, `paperclipAddComment`,
+//! `paperclipUpdateIssue`) accept a free-form JSON object, extract
+//! `companyId` or `issueId`, and POST/PATCH the remainder verbatim,
+//! which is exactly the upstream handler shape allowed for any draft
+//! payload.
 
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -53,9 +60,8 @@ use crate::client::{Client, ClientError};
 pub struct PaperclipMcpServer {
     pub client: Client,
     pub default_company: Option<String>,
-    /// Carried from `PAPERCLIP_AGENT_ID` for tranche-2 tools; no
-    /// tranche-1 tool requires it (contract 4.4).
-    #[allow(dead_code)]
+    /// Carried from `PAPERCLIP_AGENT_ID`; `paperclipCheckoutIssue`
+    /// falls back to it when the caller passes no `agentId`.
     pub agent_id: Option<String>,
     tool_router: ToolRouter<Self>,
 }
@@ -94,6 +100,42 @@ impl PaperclipMcpServer {
             Ok(value) => Ok(success(value)),
             Err(err) => Ok(tool_error(&err, method, &path)),
         }
+    }
+
+    async fn forward_post(
+        &self,
+        method: &str,
+        path: String,
+        body: Value,
+    ) -> Result<CallToolResult, McpError> {
+        match self.client.post_json(&path, body).await {
+            Ok(value) => Ok(success(value)),
+            Err(err) => Ok(tool_error(&err, method, &path)),
+        }
+    }
+
+    async fn forward_patch(
+        &self,
+        method: &str,
+        path: String,
+        body: Value,
+    ) -> Result<CallToolResult, McpError> {
+        match self.client.patch_json(&path, body).await {
+            Ok(value) => Ok(success(value)),
+            Err(err) => Ok(tool_error(&err, method, &path)),
+        }
+    }
+
+    /// Explicit non-blank `agentId` wins, then server-state
+    /// `PAPERCLIP_AGENT_ID` (upstream `resolveAgentId` order).
+    fn resolve_agent(&self, explicit: Option<String>) -> Result<String, String> {
+        for value in [explicit, self.agent_id.clone()].into_iter().flatten() {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_owned());
+            }
+        }
+        Err("agentId is required because PAPERCLIP_AGENT_ID is not set".to_owned())
     }
 }
 
@@ -160,8 +202,23 @@ fn tool_error(err: &ClientError, method: &str, path: &str) -> CallToolResult {
 }
 
 fn company_required(message: String) -> CallToolResult {
+    message_error(message)
+}
+
+/// Tool error for a pre-request guard failure (no HTTP call was made).
+fn message_error(message: String) -> CallToolResult {
     let text = serde_json::to_string_pretty(&json!({ "error": message })).unwrap_or(message);
     CallToolResult::error(vec![ContentBlock::text(text)])
+}
+
+/// Remove `key` from a free-form argument object when it is a
+/// non-blank string; blank or non-string values count as absent.
+fn remove_nonblank(object: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    object.remove(key).and_then(|v| {
+        v.as_str()
+            .map(str::to_owned)
+            .filter(|s| !s.trim().is_empty())
+    })
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -473,6 +530,155 @@ impl PaperclipMcpServer {
             Err(err) => Ok(tool_error(&err, "POST", &path)),
         }
     }
+
+    #[tool(
+        name = "paperclipInboxLite",
+        description = "Get the current authenticated agent inbox-lite assignment list"
+    )]
+    async fn paperclip_inbox_lite(&self) -> Result<CallToolResult, McpError> {
+        self.forward_get("GET", "/api/agents/me/inbox-lite".to_owned())
+            .await
+    }
+
+    /// Free-form like `paperclipCreateIssue`: extract `companyId`,
+    /// POST the remaining object verbatim as the approval body.
+    #[tool(
+        name = "paperclipCreateApproval",
+        description = "Create a board approval request, optionally linked to one or more issues"
+    )]
+    async fn paperclip_create_approval(
+        &self,
+        params: Parameters<CreateIssueParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut object = params.0.fields;
+        let company_id = remove_nonblank(&mut object, "companyId");
+        let cid = match self.resolve_company(company_id) {
+            Ok(cid) => cid,
+            Err(message) => return Ok(company_required(message)),
+        };
+        let path = format!("/api/companies/{}/approvals", esc(&cid));
+        self.forward_post("POST", path, Value::Object(object)).await
+    }
+
+    #[tool(
+        name = "paperclipApprovalDecision",
+        description = "Approve, reject, request revision, or resubmit an approval"
+    )]
+    async fn paperclip_approval_decision(
+        &self,
+        params: Parameters<ApprovalDecisionParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let decision_body = |note: Option<String>| match note {
+            Some(note) => json!({ "decisionNote": note }),
+            None => json!({}),
+        };
+        let (suffix, body) = match p.action.as_str() {
+            "approve" => ("approve", decision_body(p.decision_note)),
+            "reject" => ("reject", decision_body(p.decision_note)),
+            "requestRevision" => ("request-revision", decision_body(p.decision_note)),
+            "resubmit" => {
+                let payload = match parse_optional_json(p.payload_json.as_deref()) {
+                    Ok(payload) => payload,
+                    Err(message) => return Ok(message_error(message)),
+                };
+                ("resubmit", json!({ "payload": payload }))
+            }
+            other => {
+                return Ok(message_error(format!(
+                    "action must be approve, reject, requestRevision, or resubmit; got {other:?}"
+                )));
+            }
+        };
+        let path = format!("/api/approvals/{}/{suffix}", esc(&p.approval_id));
+        self.forward_post("POST", path, body).await
+    }
+
+    #[tool(
+        name = "paperclipCheckoutIssue",
+        description = "Checkout an issue for an agent"
+    )]
+    async fn paperclip_checkout_issue(
+        &self,
+        params: Parameters<CheckoutIssueParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let agent_id = match self.resolve_agent(p.agent_id) {
+            Ok(agent_id) => agent_id,
+            Err(message) => return Ok(message_error(message)),
+        };
+        let expected_statuses = p.expected_statuses.unwrap_or_else(|| {
+            vec![
+                "todo".to_owned(),
+                "backlog".to_owned(),
+                "blocked".to_owned(),
+            ]
+        });
+        let path = format!("/api/issues/{}/checkout", esc(&p.issue_id));
+        let body = json!({
+            "agentId": agent_id,
+            "expectedStatuses": expected_statuses,
+        });
+        self.forward_post("POST", path, body).await
+    }
+
+    #[tool(
+        name = "paperclipReleaseIssue",
+        description = "Release an issue checkout"
+    )]
+    async fn paperclip_release_issue(
+        &self,
+        params: Parameters<IssueIdParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let path = format!("/api/issues/{}/release", esc(&params.0.issue_id));
+        self.forward_post("POST", path, json!({})).await
+    }
+
+    /// Free-form: extract `issueId`, POST the remainder verbatim.
+    #[tool(
+        name = "paperclipAddComment",
+        description = "Add a comment to an issue; include resume=true when intentionally requesting follow-up on resumable closed work"
+    )]
+    async fn paperclip_add_comment(
+        &self,
+        params: Parameters<CreateIssueParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut object = params.0.fields;
+        let Some(issue_id) = remove_nonblank(&mut object, "issueId") else {
+            return Ok(message_error("issueId is required".to_owned()));
+        };
+        let path = format!("/api/issues/{}/comments", esc(&issue_id));
+        self.forward_post("POST", path, Value::Object(object)).await
+    }
+
+    /// Free-form: extract `issueId`, PATCH the remainder verbatim.
+    #[tool(
+        name = "paperclipUpdateIssue",
+        description = "Patch an issue, optionally including a comment; include resume=true when intentionally requesting follow-up on resumable closed work"
+    )]
+    async fn paperclip_update_issue(
+        &self,
+        params: Parameters<CreateIssueParam>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut object = params.0.fields;
+        let Some(issue_id) = remove_nonblank(&mut object, "issueId") else {
+            return Ok(message_error("issueId is required".to_owned()));
+        };
+        let path = format!("/api/issues/{}", esc(&issue_id));
+        self.forward_patch("PATCH", path, Value::Object(object))
+            .await
+    }
+}
+
+/// Upstream `parseOptionalJson` (`tools.ts`): absent or blank input is
+/// `{}`; anything else must parse as JSON before a request is sent.
+fn parse_optional_json(raw: Option<&str>) -> Result<Value, String> {
+    match raw {
+        None => Ok(json!({})),
+        Some(text) if text.trim().is_empty() => Ok(json!({})),
+        Some(text) => serde_json::from_str(text)
+            .map_err(|err| format!("payloadJson is not valid JSON: {err}")),
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -494,9 +700,12 @@ struct GoalIdParam {
     goal_id: String,
 }
 
-/// Free-form create-issue arguments: every field except `companyId`
-/// is POSTed verbatim. Flattened so the advertised schema is a root
-/// `object` (rmcp rejects a bare `Value` parameter schema).
+/// Free-form arguments shared by `paperclipCreateIssue`,
+/// `paperclipCreateApproval`, `paperclipAddComment`, and
+/// `paperclipUpdateIssue`: the id field (`companyId` or `issueId`) is
+/// extracted and every other field is forwarded verbatim. Flattened so
+/// the advertised schema is a root `object` (rmcp rejects a bare
+/// `Value` parameter schema).
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CreateIssueParam {
     #[serde(flatten)]
@@ -507,6 +716,27 @@ struct CreateIssueParam {
 #[serde(rename_all = "camelCase")]
 struct ApprovalIdParam {
     approval_id: String,
+}
+
+/// Mirrors upstream `approvalDecisionSchema` (`tools.ts`): `action` is
+/// one of `approve|reject|requestRevision|resubmit`; validated before
+/// any request is sent.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalDecisionParam {
+    approval_id: String,
+    action: String,
+    decision_note: Option<String>,
+    payload_json: Option<String>,
+}
+
+/// Mirrors upstream `checkoutIssueToolSchema` (`tools.ts`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct CheckoutIssueParam {
+    issue_id: String,
+    agent_id: Option<String>,
+    expected_statuses: Option<Vec<String>>,
 }
 
 /// Run the stdio MCP server until stdin closes. All diagnostics go to

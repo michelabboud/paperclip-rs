@@ -20,6 +20,10 @@ use crate::{
     merged_config, resolve_binary,
 };
 
+use super::acp_engine::{
+    Engine, parse_acp_cancel_grace, parse_acp_command, parse_engine, resolve_builtin,
+    split_custom_command,
+};
 use super::cli_common::{
     ChildRunSpec, LineParser, ParseOutcome, RunOutcome, UsageFields, check_bypass_denylist,
     contains_token, get_bool, get_string_array, get_trimmed_string, meta_value, output_session_id,
@@ -59,6 +63,9 @@ struct CodexConfig {
     network_access: bool,
     gate: bool,
     session_id: Option<String>,
+    engine: Engine,
+    acp_command: Option<String>,
+    acp_cancel_grace_sec: Option<f64>,
 }
 
 fn normalize_model(raw: &str) -> String {
@@ -159,6 +166,9 @@ fn has_explicit_sandbox(args: &[String], extra_args: &[String]) -> bool {
 impl CodexConfig {
     fn parse(config: &Value) -> Result<Self, AdapterError> {
         let obj = as_object(config, "codex")?;
+        let engine = parse_engine(&obj, TYPE_ID, true)?;
+        let acp_command = parse_acp_command(&obj)?;
+        let acp_cancel_grace_sec = parse_acp_cancel_grace(&obj)?;
         let command = match obj.get("command") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.trim().to_owned()),
@@ -195,6 +205,9 @@ impl CodexConfig {
             skip_git_repo_check: get_bool(&obj, "skipGitRepoCheck", false)?,
             network_access: get_bool(&obj, "networkAccess", true)?,
             gate: gate_value(&obj)?,
+            engine,
+            acp_command,
+            acp_cancel_grace_sec,
             session_id,
         })
     }
@@ -393,6 +406,16 @@ impl Adapter for CodexAdapter {
     }
 
     async fn probe(&self, ctx: &ExecCtx) -> Result<ProbeOk, AdapterError> {
+        let cfg = CodexConfig::parse(&merged_config(&self.config, &ctx.config))?;
+        if matches!(cfg.engine, Engine::Acp) {
+            if let Some(custom) = &cfg.acp_command {
+                split_custom_command(custom)?;
+            }
+            return Ok(ProbeOk::with_details(
+                "acp command configured".to_owned(),
+                json!({"adapterType": TYPE_ID, "engine": "acp"}),
+            ));
+        }
         let (_, command, _) = self.resolved(ctx)?;
         let path_env = ctx.env.get("PATH").map(String::as_str);
         match resolve_binary(&command, path_env) {
@@ -415,6 +438,18 @@ impl Adapter for CodexAdapter {
         ctx: &ExecCtx,
         events: mpsc::Sender<AdapterEvent>,
     ) -> Result<crate::ExecResult, AdapterError> {
+        let merged = merged_config(&self.config, &ctx.config);
+        let cfg = CodexConfig::parse(&merged)?;
+        if matches!(cfg.engine, Engine::Acp) {
+            let spec = resolve_builtin(TYPE_ID, &ctx.cwd, cfg.acp_command.as_deref()).await?;
+            // The ACP engine reads sessionId/timeoutSec/
+            // acpCancelGraceSec from `ctx.config`; pass the merged
+            // config so adapter-level values take effect exactly as
+            // they do on the CLI lane.
+            let mut acp_ctx = ctx.clone();
+            acp_ctx.config = merged;
+            return super::acp_engine::execute(&acp_ctx, &spec, events).await;
+        }
         let (cfg, command, cwd) = self.resolved(ctx)?;
         let timeout = ctx.effective_timeout(cfg.timeout_sec);
         let grace = cfg.grace();

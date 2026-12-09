@@ -161,6 +161,22 @@ fn by_id(messages: &[Value], id: u64) -> &Value {
         .unwrap_or_else(|| panic!("no response for id {id} in {messages:?}"))
 }
 
+fn recorded_req<'a>(requests: &'a [Recorded], method: &str, path: &str) -> &'a Recorded {
+    requests
+        .iter()
+        .find(|r| r.method == method && r.path == path)
+        .unwrap_or_else(|| panic!("stub saw {method} {path}; saw {requests:?}"))
+}
+
+fn recorded_body(req: &Recorded) -> Value {
+    serde_json::from_str(&req.body).unwrap_or_else(|e| panic!("body is JSON: {e}: {}", req.body))
+}
+
+fn assert_auth_and_run(req: &Recorded) {
+    assert_eq!(req.authorization, Some(format!("Bearer {TEST_KEY}")));
+    assert_eq!(req.run_id.as_deref(), Some(TEST_RUN_ID));
+}
+
 fn content_text(result: &Value) -> String {
     result["content"][0]["text"]
         .as_str()
@@ -210,6 +226,84 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "paperclipListComments",
         json!({"issueId": "issue-9", "order": "asc", "limit": 25}),
     ));
+    // Tranche 2 (Phase 5 contract section 4). This session has no
+    // PAPERCLIP_AGENT_ID, so id 20 must fail before any request.
+    input.push_str(&tool_call(9, "paperclipInboxLite", json!({})));
+    input.push_str(&tool_call(
+        10,
+        "paperclipCreateApproval",
+        json!({"companyId": "company-call2", "type": "request_board_approval", "payload": {"reason": "ship"}, "issueIds": ["issue-9"]}),
+    ));
+    input.push_str(&tool_call(
+        11,
+        "paperclipCreateApproval",
+        json!({"type": "request_board_approval", "payload": {}}),
+    ));
+    input.push_str(&tool_call(
+        12,
+        "paperclipApprovalDecision",
+        json!({"approvalId": "appr-1", "action": "approve", "decisionNote": "go ahead"}),
+    ));
+    input.push_str(&tool_call(
+        13,
+        "paperclipApprovalDecision",
+        json!({"approvalId": "appr-2", "action": "reject"}),
+    ));
+    input.push_str(&tool_call(
+        14,
+        "paperclipApprovalDecision",
+        json!({"approvalId": "appr-3", "action": "requestRevision", "decisionNote": "revise please"}),
+    ));
+    input.push_str(&tool_call(
+        15,
+        "paperclipApprovalDecision",
+        json!({"approvalId": "appr-4", "action": "resubmit", "payloadJson": "{\"budget\":42}"}),
+    ));
+    input.push_str(&tool_call(
+        16,
+        "paperclipApprovalDecision",
+        json!({"approvalId": "appr-5", "action": "resubmit", "payloadJson": "  "}),
+    ));
+    input.push_str(&tool_call(
+        17,
+        "paperclipApprovalDecision",
+        json!({"approvalId": "appr-bad", "action": "resubmit", "payloadJson": "{not json"}),
+    ));
+    input.push_str(&tool_call(
+        18,
+        "paperclipCheckoutIssue",
+        json!({"issueId": "issue-co", "agentId": "agent-explicit"}),
+    ));
+    input.push_str(&tool_call(
+        19,
+        "paperclipCheckoutIssue",
+        json!({"issueId": "issue-co2", "agentId": "agent-explicit", "expectedStatuses": ["in_progress"]}),
+    ));
+    input.push_str(&tool_call(
+        20,
+        "paperclipCheckoutIssue",
+        json!({"issueId": "issue-noagent"}),
+    ));
+    input.push_str(&tool_call(
+        21,
+        "paperclipReleaseIssue",
+        json!({"issueId": "issue-rel"}),
+    ));
+    input.push_str(&tool_call(
+        22,
+        "paperclipAddComment",
+        json!({"issueId": "issue-cmt", "body": "hello", "resume": true}),
+    ));
+    input.push_str(&tool_call(
+        23,
+        "paperclipUpdateIssue",
+        json!({"issueId": "issue-upd", "title": "New title", "status": "in_progress"}),
+    ));
+    input.push_str(&tool_call(
+        24,
+        "paperclipUpdateIssue",
+        json!({"issueId": "missing-upd", "title": "Nope"}),
+    ));
 
     let mut child = mcp_command(&home, port)
         .spawn()
@@ -253,7 +347,7 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "initialize must advertise tools capability: {init}"
     );
 
-    // tools/list: exactly the 14 tranche-1 names (contract 4.5).
+    // tools/list: exactly the 21 tranche-1+2 names (Phase 5 contract s4).
     let listed = by_id(&messages, 2);
     let names: BTreeSet<String> = listed["result"]["tools"]
         .as_array()
@@ -276,11 +370,21 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "paperclipListApprovals",
         "paperclipGetApproval",
         "paperclipCreateIssue",
+        "paperclipInboxLite",
+        "paperclipCreateApproval",
+        "paperclipApprovalDecision",
+        "paperclipCheckoutIssue",
+        "paperclipReleaseIssue",
+        "paperclipAddComment",
+        "paperclipUpdateIssue",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    assert_eq!(names, expected, "tools/list must return exactly tranche 1");
+    assert_eq!(
+        names, expected,
+        "tools/list must return exactly tranches 1+2"
+    );
     // Advertised schemas use upstream camelCase parameter names.
     let list_issues_tool = listed["result"]["tools"]
         .as_array()
@@ -382,6 +486,194 @@ fn mcp_stdio_handshake_tools_and_forwarding() {
         "path: {}",
         comments_req.path
     );
+
+    // Tranche-2 pre-request guards: malformed payloadJson (17) and a
+    // checkout with no resolvable agentId (20) are tool errors and the
+    // stub saw nothing for either.
+    for (id, needle) in [(17u64, "payloadJson"), (20u64, "agentId")] {
+        let result = by_id(&messages, id);
+        assert_eq!(
+            result["result"]["isError"],
+            Value::Bool(true),
+            "id {id} must be a tool error: {result}"
+        );
+        let text = content_text(&result["result"]);
+        assert!(
+            text.contains(needle),
+            "id {id} error text must mention {needle}: {text}"
+        );
+    }
+    assert!(
+        !requests.iter().any(|r| r.path.contains("appr-bad")),
+        "malformed payloadJson must send no request: {requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|r| r.path.contains("issue-noagent")),
+        "agentId-less checkout must send no request: {requests:?}"
+    );
+
+    // PATCH 404 surfaces as a tool error with the real method (id 24).
+    let missing_patch = by_id(&messages, 24);
+    assert_eq!(missing_patch["result"]["isError"], Value::Bool(true));
+    let missing_patch_text = content_text(&missing_patch["result"]);
+    assert!(
+        missing_patch_text.contains("PATCH") && missing_patch_text.contains("404"),
+        "PATCH 404 error text: {missing_patch_text}"
+    );
+
+    // paperclipInboxLite -> GET /api/agents/me/inbox-lite (id 9).
+    let inbox_req = recorded_req(&requests, "GET", "/api/agents/me/inbox-lite");
+    assert_auth_and_run(inbox_req);
+
+    // paperclipCreateApproval: companyId stripped, remainder verbatim
+    // (id 10 per-call company, id 11 env-company fallback).
+    let create_appr = recorded_req(&requests, "POST", "/api/companies/company-call2/approvals");
+    assert_auth_and_run(create_appr);
+    assert_eq!(
+        recorded_body(create_appr),
+        json!({"type": "request_board_approval", "payload": {"reason": "ship"}, "issueIds": ["issue-9"]})
+    );
+    let create_appr_env = recorded_req(&requests, "POST", "/api/companies/company-env/approvals");
+    assert_eq!(
+        recorded_body(create_appr_env),
+        json!({"type": "request_board_approval", "payload": {}})
+    );
+
+    // paperclipApprovalDecision mapping, four ways (ids 12-16).
+    let approve = recorded_req(&requests, "POST", "/api/approvals/appr-1/approve");
+    assert_auth_and_run(approve);
+    assert_eq!(recorded_body(approve), json!({"decisionNote": "go ahead"}));
+    let reject = recorded_req(&requests, "POST", "/api/approvals/appr-2/reject");
+    assert_eq!(
+        recorded_body(reject),
+        json!({}),
+        "absent decisionNote omits the key"
+    );
+    let revision = recorded_req(&requests, "POST", "/api/approvals/appr-3/request-revision");
+    assert_eq!(
+        recorded_body(revision),
+        json!({"decisionNote": "revise please"})
+    );
+    let resubmit = recorded_req(&requests, "POST", "/api/approvals/appr-4/resubmit");
+    assert_eq!(recorded_body(resubmit), json!({"payload": {"budget": 42}}));
+    let resubmit_blank = recorded_req(&requests, "POST", "/api/approvals/appr-5/resubmit");
+    assert_eq!(
+        recorded_body(resubmit_blank),
+        json!({"payload": {}}),
+        "blank payloadJson becomes an empty payload object"
+    );
+
+    // paperclipCheckoutIssue: explicit agentId, status defaults (id 18)
+    // and caller-provided statuses verbatim (id 19).
+    let checkout = recorded_req(&requests, "POST", "/api/issues/issue-co/checkout");
+    assert_auth_and_run(checkout);
+    assert_eq!(
+        recorded_body(checkout),
+        json!({"agentId": "agent-explicit", "expectedStatuses": ["todo", "backlog", "blocked"]})
+    );
+    let checkout_statuses = recorded_req(&requests, "POST", "/api/issues/issue-co2/checkout");
+    assert_eq!(
+        recorded_body(checkout_statuses),
+        json!({"agentId": "agent-explicit", "expectedStatuses": ["in_progress"]})
+    );
+
+    // paperclipReleaseIssue posts an empty object (id 21).
+    let release = recorded_req(&requests, "POST", "/api/issues/issue-rel/release");
+    assert_auth_and_run(release);
+    assert_eq!(recorded_body(release), json!({}));
+
+    // paperclipAddComment: issueId stripped, remainder verbatim (id 22).
+    let comment = recorded_req(&requests, "POST", "/api/issues/issue-cmt/comments");
+    assert_auth_and_run(comment);
+    assert_eq!(
+        recorded_body(comment),
+        json!({"body": "hello", "resume": true})
+    );
+
+    // paperclipUpdateIssue sends PATCH with the remainder verbatim
+    // (ids 23-24).
+    let update = recorded_req(&requests, "PATCH", "/api/issues/issue-upd");
+    assert_auth_and_run(update);
+    assert_eq!(
+        recorded_body(update),
+        json!({"title": "New title", "status": "in_progress"})
+    );
+    let _missing_update = recorded_req(&requests, "PATCH", "/api/issues/missing-upd");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn mcp_stdio_checkout_env_agent_fallback() {
+    let (port, recorded) = spawn_stub();
+    let home = temp_home("checkout-env");
+
+    let mut input = String::new();
+    input.push_str(&rpc_line(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-test", "version": "0"}
+        }
+    })));
+    input.push_str(&rpc_line(json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized"
+    })));
+    // No agentId param: PAPERCLIP_AGENT_ID supplies it.
+    input.push_str(&tool_call(
+        2,
+        "paperclipCheckoutIssue",
+        json!({"issueId": "issue-env"}),
+    ));
+    // Blank explicit agentId counts as absent and falls back too.
+    input.push_str(&tool_call(
+        3,
+        "paperclipCheckoutIssue",
+        json!({"issueId": "issue-env2", "agentId": "   "}),
+    ));
+
+    let mut cmd = mcp_command(&home, port);
+    cmd.env("PAPERCLIP_AGENT_ID", "agent-env");
+    let mut child = cmd.spawn().expect("spawn paperclipai mcp");
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(input.as_bytes())
+        .expect("write MCP input");
+    let output = child.wait_with_output().expect("wait for mcp server");
+    assert!(
+        output.status.success(),
+        "mcp server must exit 0 on stdin EOF; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let messages: Vec<Value> = stdout_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("stdout line is JSON-RPC"))
+        .collect();
+    for id in [2u64, 3u64] {
+        let result = by_id(&messages, id);
+        assert_ne!(
+            result["result"]["isError"],
+            Value::Bool(true),
+            "env-agent checkout id {id} must succeed: {result}"
+        );
+    }
+
+    let requests = recorded.lock().expect("record lock").clone();
+    for issue in ["issue-env", "issue-env2"] {
+        let req = recorded_req(&requests, "POST", &format!("/api/issues/{issue}/checkout"));
+        assert_auth_and_run(req);
+        assert_eq!(
+            recorded_body(req),
+            json!({"agentId": "agent-env", "expectedStatuses": ["todo", "backlog", "blocked"]}),
+            "env PAPERCLIP_AGENT_ID fallback for {issue}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&home);
 }

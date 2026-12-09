@@ -955,7 +955,6 @@ async fn config_validation_denylist_and_empty_command_never_spawn() {
         ("gemini_local", json!({ "model": "with space" })),
         ("claude_local", json!({ "effort": "banana" })),
         ("cursor", json!({ "mode": "edit" })),
-        ("kimi_local", json!({ "engine": "acp" })),
         ("grok_local", json!({ "maxTurns": -1 })),
     ] {
         match registry.from_config(type_id, bad.clone()) {
@@ -1667,12 +1666,11 @@ async fn deferred_types_keep_generic_process_fallback() {
     // non-built-in deferred names stay Config errors. Nothing here
     // spawns a process: construction only.
     let registry = Registry::new();
-    for type_id in ["cursor_cloud", "paperclip_runner"] {
-        let adapter = registry
-            .from_config(type_id, json!({ "command": "/bin/true" }))
-            .unwrap_or_else(|e| panic!("{type_id} fallback must build, got: {e:?}"));
-        assert_eq!(adapter.type_id(), type_id, "{type_id} fallback type id");
-    }
+    let type_id = "paperclip_runner";
+    let adapter = registry
+        .from_config(type_id, json!({ "command": "/bin/true" }))
+        .unwrap_or_else(|e| panic!("{type_id} fallback must build, got: {e:?}"));
+    assert_eq!(adapter.type_id(), type_id, "{type_id} fallback type id");
     for type_id in ["headless"] {
         match registry.from_config(type_id, json!({ "command": "/bin/true" })) {
             Ok(_) => panic!("{type_id} must be a Config error"),
@@ -1682,6 +1680,21 @@ async fn deferred_types_keep_generic_process_fallback() {
             ),
         }
     }
+    // `cursor_cloud` (Phase 5 section 7) resolves to its typed
+    // HTTP adapter, never the Process fallback: a non-loopback
+    // http baseUrl is a typed-adapter Config error at construction,
+    // which the generic fallback would have accepted.
+    assert!(matches!(
+        registry.from_config("cursor_cloud", json!({ "baseUrl": "http://example.com" })),
+        Err(AdapterError::Config(_))
+    ));
+    assert_eq!(
+        registry
+            .from_config("cursor_cloud", json!({ "apiKey": "test-key" }))
+            .expect("cursor_cloud typed adapter builds")
+            .type_id(),
+        "cursor_cloud"
+    );
     // The five Phase-3 concrete types and the three Phase-4 types
     // (`hermes_local`, `openclaw_gateway`, `acpx_local` tombstone)
     // resolve to their typed adapters, never the Process fallback.

@@ -89,3 +89,18 @@
   audit exit 0 over 371 deps (1 unmaintained warning: chrono via
   rmcp; zero vulnerabilities), both live smokes PASS. See
   docs/reviews/2026-12-09-phase4-review.md.
+- 2026-12-09 — Phase 5 built via Workflow max fan-out (15 agents):
+  MCP tranche 2 (7 tools → 21 total, additive patch_json; no server
+  edits needed), hand-rolled ACP engine (claude/codex/gemini/kimi,
+  DENY-all permissions, mcpServers=[], fake-agent proven),
+  cursor_cloud via runner-driver HTTP/SSE API (loopback-stub proven),
+  plugin completion (migrations 0006/0007 state+entities with
+  capability gates, board-gated canonical-contained UI serving,
+  node_modules discovery-only). paperclip_runner stays NO-GO
+  (coordinator/PRP-only). Two security-review BLOCKERs fixed
+  in-workflow with mutation-proven tests (gemini --version probe
+  env_clear; plugin worker path canonical containment). Zero new
+  dependencies. 503 workspace tests green, clippy `-D warnings`
+  clean, cargo audit 0 vulnerabilities (1 unmaintained warning:
+  chrono via rmcp), both live smokes PASS. See
+  docs/reviews/2026-12-09-phase5-review.md.

@@ -102,6 +102,10 @@ impl Client {
         self.request(reqwest::Method::POST, path, Some(body)).await
     }
 
+    pub async fn patch_json(&self, path: &str, body: Value) -> ClientResult<Value> {
+        self.request(reqwest::Method::PATCH, path, Some(body)).await
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base, path.trim_start_matches('/'))
     }

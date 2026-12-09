@@ -25,12 +25,13 @@ use crate::error::ApiError;
 
 /// Concrete adapter types the catalog advertises, in the sorted
 /// order `GET /api/adapters` returns (contract section 10.1). A type
-/// with no concrete implementation (`cursor_cloud`, `acpx_local`
-/// tombstone, `paperclip_runner`, ACP lanes) is never listed here.
+/// with no concrete implementation (`acpx_local` tombstone,
+/// `paperclip_runner`) is never listed here.
 const CONCRETE_TYPES: &[&str] = &[
     "claude_local",
     "codex_local",
     "cursor",
+    "cursor_cloud",
     "gemini_local",
     "grok_local",
     "hermes_gateway",
@@ -82,9 +83,15 @@ async fn list_adapters(
 }
 
 /// One implemented-subset catalog element (contract section 10.1):
-/// external/runner/ACP fields are omitted, never faked, and every
-/// capability boolean is `false` in Phase 3.
+/// external/runner fields are omitted, never faked. `supportsAcp`
+/// is `true` exactly for the four spawn-table vendors whose
+/// `engine: "acp"` branch is wired (Phase 5 contract section 5.4);
+/// every other capability boolean stays `false`.
 fn catalog_entry(type_id: &str) -> Value {
+    let supports_acp = matches!(
+        type_id,
+        "claude_local" | "codex_local" | "gemini_local" | "kimi_local"
+    );
     json!({
         "type": type_id,
         "label": type_id,
@@ -98,7 +105,7 @@ fn catalog_entry(type_id: &str) -> Value {
             "supportsSkills": false,
             "supportsLocalAgentJwt": false,
             "requiresMaterializedRuntimeSkills": false,
-            "supportsAcp": false,
+            "supportsAcp": supports_acp,
         },
     })
 }
@@ -334,6 +341,29 @@ fn config_fields(type_id: &str) -> Option<Vec<Value>> {
             fields.push(field("printLogs", "toggle", None, None, false, None));
             fields
         }
+        "cursor_cloud" => vec![
+            // Secret-valued key described by name only: never
+            // defaulted or echoed (Phase 5 contract section 7.4).
+            field("apiKey", "text", None, None, false, None),
+            field(
+                "baseUrl",
+                "text",
+                Some(json!("https://api.cursor.com")),
+                None,
+                false,
+                None,
+            ),
+            field("model", "text", None, None, false, None),
+            field("agentId", "text", None, None, false, None),
+            field(
+                "autoCreatePR",
+                "toggle",
+                Some(json!(false)),
+                None,
+                false,
+                None,
+            ),
+        ],
         "cursor" => {
             let mut fields = common_cli_fields("agent", None);
             fields.push(field(

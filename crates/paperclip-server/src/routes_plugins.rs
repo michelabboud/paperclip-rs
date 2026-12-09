@@ -10,6 +10,7 @@
 //! no auth exemption for these paths.
 
 use std::collections::HashMap;
+use std::time::UNIX_EPOCH;
 
 use axum::Json;
 use axum::Router;
@@ -39,6 +40,7 @@ pub fn routes() -> Router<AppState> {
             "/api/plugins/{id}/api",
             get(proxy_api_root_get).post(proxy_api_root_post),
         )
+        .route("/_plugins/{id}/ui/{*path}", get(serve_plugin_ui))
 }
 
 fn plugin_error(err: PluginError) -> ApiError {
@@ -273,5 +275,86 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
     };
     builder
         .body(Body::from(body_bytes))
+        .map_err(|_| ApiError::internal("failed to build plugin response"))
+}
+
+/// `GET /_plugins/{id}/ui/{*path}` (Phase 5 section 6C): serve a
+/// declared plugin UI asset after per-request canonical containment
+/// inside the canonical ui dir (symlinks included), so any escape
+/// is refused and outside bytes are never served. Board-gated like
+/// every sibling; no auth exemption.
+async fn serve_plugin_ui(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, path)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    actor.require_board()?;
+    let Some(ui_dir) = state.plugins.ui_dir(&id).await.map_err(plugin_error)? else {
+        return Err(ApiError::not_found(format!(
+            "plugin {id} has no UI entrypoint"
+        )));
+    };
+    let canonical = match ui_dir.join(&path).canonicalize() {
+        Ok(candidate) => candidate,
+        Err(_) => {
+            return Err(ApiError::not_found("plugin UI asset not found"));
+        }
+    };
+    if !canonical.starts_with(&ui_dir) {
+        return Err(ApiError::forbidden(
+            "plugin UI path escapes the plugin ui directory",
+        ));
+    }
+    if !canonical.is_file() {
+        return Err(ApiError::not_found("plugin UI asset not found"));
+    }
+    let metadata = tokio::fs::metadata(&canonical)
+        .await
+        .map_err(|_| ApiError::internal("failed to stat plugin UI asset"))?;
+    let mtime_secs = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let etag = format!("\"{:x}-{:x}\"", metadata.len(), mtime_secs);
+    if headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        == Some(etag.as_str())
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(axum::http::header::ETAG, etag)
+            .body(Body::empty())
+            .map_err(|_| ApiError::internal("failed to build plugin response"));
+    }
+    let bytes = tokio::fs::read(&canonical)
+        .await
+        .map_err(|_| ApiError::internal("failed to read plugin UI asset"))?;
+    let extension = canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    let content_type = match extension.as_deref() {
+        Some("js" | "mjs") => "text/javascript",
+        Some("css") => "text/css",
+        Some("json" | "map") => "application/json",
+        Some("html") => "text/html",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .header(axum::http::header::ETAG, etag)
+        .body(Body::from(bytes))
         .map_err(|_| ApiError::internal("failed to build plugin response"))
 }

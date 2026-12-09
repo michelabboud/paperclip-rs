@@ -16,6 +16,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use paperclip_server::config::Config;
+use paperclip_server::plugin_worker::{PluginApiRequest, PluginManager};
 use paperclip_server::{AppState, app};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -356,5 +357,469 @@ async fn unknown_plugin_start_is_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Worker that, during `initialize`, runs a sequential
+/// state.set -> state.get -> entities.upsert -> entities.list
+/// round-trip against the host (values keyed by its own
+/// `PAPERCLIP_PLUGIN_ID`) and echoes every reply via
+/// `handleApiRequest`.
+fn stateful_worker_script() -> &'static str {
+    r#"#!/usr/bin/env python3
+import json, os, sys
+owner = os.environ.get("PAPERCLIP_PLUGIN_ID", "?")
+steps = [
+    ("state.set", {"scopeKind": "instance", "stateKey": "k", "value": {"owner": owner}}),
+    ("state.get", {"scopeKind": "instance", "stateKey": "k"}),
+    ("entities.upsert", {"entityType": "thing", "scopeKind": "instance", "externalId": "shared", "title": owner, "data": {"owner": owner}}),
+    ("entities.list", {"entityType": "thing", "externalId": "shared"}),
+]
+recorded = []
+pending_init = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def send_step(i):
+    send({"jsonrpc": "2.0", "id": 9100 + i, "method": steps[i][0], "params": steps[i][1]})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if "method" in msg:
+        method = msg.get("method")
+        mid = msg.get("id")
+        if method == "initialize":
+            pending_init = mid
+            send_step(0)
+        elif method == "health":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+        elif method == "shutdown":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+            os._exit(0)
+        elif method == "handleApiRequest":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"status": 200, "headers": {}, "body": {"steps": recorded}}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32004, "message": "no such method"}})
+    else:
+        rid = msg.get("id")
+        if isinstance(rid, int) and 9100 <= rid < 9100 + len(steps):
+            i = rid - 9100
+            recorded.append({"method": steps[i][0], "result": msg.get("result"), "error": msg.get("error")})
+            if i + 1 < len(steps):
+                send_step(i + 1)
+            elif pending_init is not None:
+                pid = pending_init
+                pending_init = None
+                send({"jsonrpc": "2.0", "id": pid, "result": {"ok": True, "supportedMethods": ["initialize", "shutdown", "handleApiRequest"]}})
+"#
+}
+
+fn write_stateful_plugin(parent: &Path, id: &str) -> PathBuf {
+    let root = parent.join(id.replace('.', "-"));
+    std::fs::create_dir_all(&root).expect("plugin root");
+    let script = root.join("worker.py");
+    std::fs::write(&script, stateful_worker_script()).expect("worker script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod worker");
+    let manifest = json!({
+        "id": id,
+        "apiVersion": 1,
+        "capabilities": ["plugin.state.read", "plugin.state.write"],
+        "entrypoints": { "worker": "worker.py" },
+        "apiRoutes": true,
+    });
+    std::fs::write(
+        root.join("package.json"),
+        json!({ "name": id, "paperclipPlugin": { "manifest": manifest } }).to_string(),
+    )
+    .expect("package.json");
+    root
+}
+
+#[tokio::test]
+async fn state_and_entities_round_trip_via_ndjson_worker_isolated_per_plugin() {
+    let dir = temp_plugins_dir("stateful");
+    write_stateful_plugin(&dir, "acme.a");
+    write_stateful_plugin(&dir, "acme.b");
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let manager = PluginManager::new_with_store(Some(dir.clone()), Some(store));
+    manager.start("acme.a").await.expect("start a");
+    manager.start("acme.b").await.expect("start b");
+    for id in ["acme.a", "acme.b"] {
+        let response = manager
+            .call_api(
+                id,
+                PluginApiRequest {
+                    method: "GET".to_owned(),
+                    path: "echo".to_owned(),
+                    query: Vec::new(),
+                    body: Value::Null,
+                    headers: Vec::new(),
+                },
+            )
+            .await
+            .expect("call api");
+        let steps = &response.body["steps"];
+        assert_eq!(steps[0]["method"], "state.set", "steps: {steps}");
+        assert_eq!(steps[0]["error"], Value::Null, "steps: {steps}");
+        assert_eq!(steps[1]["result"]["owner"], id, "steps: {steps}");
+        assert_eq!(steps[2]["result"]["title"], id, "steps: {steps}");
+        assert_eq!(
+            steps[3]["result"].as_array().expect("list").len(),
+            1,
+            "steps: {steps}"
+        );
+        assert_eq!(steps[3]["result"][0]["title"], id, "steps: {steps}");
+    }
+    manager.stop("acme.a").await.expect("stop a");
+    manager.stop("acme.b").await.expect("stop b");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn plugin_state_round_trips_through_app_state_wiring() {
+    // Integration (Phase 5 section 6 wiring): `AppState::new` hands
+    // the store to the plugin manager, so workers started through
+    // the HTTP routes get a working state/entities host — not
+    // METHOD_NOT_IMPLEMENTED — and state stays isolated per plugin
+    // end-to-end through the real router.
+    let dir = temp_plugins_dir("appstate");
+    write_stateful_plugin(&dir, "acme.a");
+    write_stateful_plugin(&dir, "acme.b");
+    let router = app_with(config_with_plugin_dir(Some(&dir))).await;
+    for id in ["acme.a", "acme.b"] {
+        let (status, body, _) = send(
+            &router,
+            request("POST", &format!("/api/plugins/{id}/start"), None, true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "start {id}: {body}");
+        let (status, body, _) = send(
+            &router,
+            request("GET", &format!("/api/plugins/{id}/api/echo"), None, true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "echo {id}: {body}");
+        let steps = body["steps"].as_array().expect("steps array");
+        assert_eq!(steps[0]["method"], "state.set", "steps: {steps:?}");
+        assert_eq!(steps[0]["error"], Value::Null, "steps: {steps:?}");
+        assert_eq!(steps[1]["result"]["owner"], id, "steps: {steps:?}");
+        assert_eq!(steps[2]["result"]["title"], id, "steps: {steps:?}");
+        assert_eq!(steps[3]["result"].as_array().expect("list").len(), 1);
+        assert_eq!(steps[3]["result"][0]["title"], id, "steps: {steps:?}");
+        let (status, body, _) = send(
+            &router,
+            request("POST", &format!("/api/plugins/{id}/stop"), None, true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "stop {id}: {body}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn write_plugin_with_ui(parent: &Path, id: &str) -> PathBuf {
+    let root = parent.join(id.replace('.', "-"));
+    let ui = root.join("ui");
+    std::fs::create_dir_all(&ui).expect("ui dir");
+    let script = root.join("worker.py");
+    std::fs::write(&script, fake_worker_script()).expect("worker script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod worker");
+    std::fs::write(ui.join("index.js"), "console.log('hi');\n").expect("index.js");
+    std::fs::write(ui.join("style.css"), "body{}\n").expect("style.css");
+    let manifest = json!({
+        "id": id,
+        "apiVersion": 1,
+        "capabilities": [],
+        "entrypoints": { "worker": "worker.py", "ui": "ui" },
+        "apiRoutes": false,
+    });
+    std::fs::write(
+        root.join("package.json"),
+        json!({ "name": id, "paperclipPlugin": { "manifest": manifest } }).to_string(),
+    )
+    .expect("package.json");
+    root
+}
+
+async fn send_raw(
+    router: &axum::Router,
+    req: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let response = router.clone().oneshot(req).await.expect("oneshot");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes")
+        .to_vec();
+    (status, headers, bytes)
+}
+
+#[tokio::test]
+async fn plugin_ui_serving_contains_traversal_and_symlinks() {
+    let dir = temp_plugins_dir("ui");
+    let root = write_plugin_with_ui(&dir, "acme.ui");
+    write_plugin(&dir, "acme.fake", false);
+    let secret = dir.join("secret.txt");
+    std::fs::write(&secret, "SECRET-OUTSIDE").expect("secret");
+    std::os::unix::fs::symlink(&secret, root.join("ui").join("link.txt")).expect("symlink");
+    let router = app_with(config_with_plugin_dir(Some(&dir))).await;
+
+    let (status, headers, bytes) = send_raw(
+        &router,
+        request("GET", "/_plugins/acme.ui/ui/index.js", None, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/javascript")
+    );
+    assert!(String::from_utf8_lossy(&bytes).contains("console.log"));
+    let etag = headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("etag")
+        .to_owned();
+
+    let mut conditional = request("GET", "/_plugins/acme.ui/ui/index.js", None, true);
+    conditional.headers_mut().insert(
+        header::IF_NONE_MATCH,
+        etag.parse().expect("etag header value"),
+    );
+    let (status, _, bytes) = send_raw(&router, conditional).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(bytes.is_empty());
+
+    for uri in [
+        "/_plugins/acme.ui/ui/../secret.txt",
+        "/_plugins/acme.ui/ui/%2e%2e%2fsecret.txt",
+        "/_plugins/acme.ui/ui//etc/passwd",
+        "/_plugins/acme.ui/ui/link.txt",
+    ] {
+        let (status, _, bytes) = send_raw(&router, request("GET", uri, None, true)).await;
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND,
+            "{uri} served status {status}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("SECRET-OUTSIDE"),
+            "{uri} leaked outside bytes"
+        );
+    }
+
+    let (status, _, _) = send_raw(
+        &router,
+        request("GET", "/_plugins/acme.missing/ui/index.js", None, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send_raw(
+        &router,
+        request("GET", "/_plugins/acme.fake/ui/index.js", None, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no ui entrypoint declared");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn plugin_ui_anonymous_is_401() {
+    let dir = temp_plugins_dir("ui-anon");
+    write_plugin_with_ui(&dir, "acme.ui");
+    let mut vars: HashMap<&str, String> = HashMap::new();
+    vars.insert("PAPERCLIP_DEPLOYMENT_MODE", "authenticated".to_owned());
+    vars.insert("PAPERCLIP_SIGNING_SECRET", TEST_SECRET.to_owned());
+    vars.insert("PAPERCLIP_PLUGIN_DIR", dir.to_string_lossy().into_owned());
+    let config = Config::from_getter(|key| vars.get(key).cloned()).expect("authenticated config");
+    let router = app_with(config).await;
+    let (status, _, _) = send_raw(
+        &router,
+        request("GET", "/_plugins/acme.ui/ui/index.js", None, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn write_nm_plugin(parent: &Path, rel: &str, package_name: &str, manifest_id: &str) -> PathBuf {
+    let root = parent.join(rel);
+    std::fs::create_dir_all(&root).expect("nm plugin root");
+    let script = root.join("worker.py");
+    std::fs::write(&script, fake_worker_script()).expect("worker script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod worker");
+    let manifest = json!({
+        "id": manifest_id,
+        "apiVersion": 1,
+        "capabilities": [],
+        "entrypoints": { "worker": "worker.py" },
+        "apiRoutes": false,
+    });
+    std::fs::write(
+        root.join("package.json"),
+        json!({ "name": package_name, "paperclipPlugin": { "manifest": manifest } }).to_string(),
+    )
+    .expect("package.json");
+    root
+}
+
+#[tokio::test]
+async fn node_modules_discovery_finds_conventional_names_only() {
+    let dir = temp_plugins_dir("discovery");
+    write_plugin(&dir, "acme.local", false);
+    write_nm_plugin(
+        &dir,
+        "node_modules/paperclip-plugin-x",
+        "paperclip-plugin-x",
+        "acme.nmx",
+    );
+    write_nm_plugin(
+        &dir,
+        "node_modules/@acme/plugin-y",
+        "@acme/plugin-y",
+        "acme.nmy",
+    );
+    write_nm_plugin(&dir, "node_modules/random-lib", "random-lib", "acme.random");
+    write_nm_plugin(
+        &dir,
+        "node_modules/paperclip-plugin-dup",
+        "paperclip-plugin-dup",
+        "acme.local",
+    );
+    let empty = dir.join("node_modules/paperclip-plugin-empty");
+    std::fs::create_dir_all(&empty).expect("empty nm dir");
+    std::fs::write(
+        empty.join("package.json"),
+        json!({ "name": "paperclip-plugin-empty" }).to_string(),
+    )
+    .expect("empty package.json");
+
+    let router = app_with(config_with_plugin_dir(Some(&dir))).await;
+    let (status, body, _) = send(&router, request("GET", "/api/plugins", None, true)).await;
+    assert_eq!(status, StatusCode::OK, "list body: {body}");
+    let ids: Vec<&str> = body
+        .as_array()
+        .expect("list array")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids.len(), 3, "ids: {ids:?}");
+    assert!(ids.contains(&"acme.local"), "ids: {ids:?}");
+    assert!(ids.contains(&"acme.nmx"), "ids: {ids:?}");
+    assert!(ids.contains(&"acme.nmy"), "ids: {ids:?}");
+
+    let (status, body, _) = send(
+        &router,
+        request("POST", "/api/plugins/acme.nmx/start", None, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "start body: {body}");
+    assert_eq!(body["state"], "running");
+    let (status, _, _) = send(
+        &router,
+        request("POST", "/api/plugins/acme.nmx/stop", None, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn write_plugin_with_worker_entry(
+    parent: &Path,
+    dir_name: &str,
+    id: &str,
+    worker_entry: &str,
+) -> PathBuf {
+    let root = parent.join(dir_name);
+    std::fs::create_dir_all(&root).expect("plugin root");
+    let manifest = json!({
+        "id": id,
+        "apiVersion": 1,
+        "capabilities": [],
+        "entrypoints": { "worker": worker_entry },
+        "apiRoutes": false,
+    });
+    std::fs::write(
+        root.join("package.json"),
+        json!({ "name": id, "paperclipPlugin": { "manifest": manifest } }).to_string(),
+    )
+    .expect("package.json");
+    root
+}
+
+#[tokio::test]
+async fn worker_entrypoint_escaping_package_root_is_never_executed() {
+    // Regression: `entrypoints.worker` resolved with a plain
+    // join, so `../`, absolute, and symlinked worker paths ran
+    // files outside the package root on board start.
+    let dir = temp_plugins_dir("worker-escape");
+    let marker = dir.join("EXECUTED.marker");
+    let outside = dir.join("outside.py");
+    std::fs::write(
+        &outside,
+        format!(
+            "#!/usr/bin/env python3\nopen({:?}, 'w').write('ran')\n",
+            marker.to_string_lossy()
+        ),
+    )
+    .expect("outside script");
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod outside");
+
+    write_plugin_with_worker_entry(&dir, "evil-rel", "acme.evilrel", "../outside.py");
+    write_plugin_with_worker_entry(&dir, "evil-abs", "acme.evilabs", &outside.to_string_lossy());
+    let evil_link_root =
+        write_plugin_with_worker_entry(&dir, "evil-link", "acme.evillink", "link.py");
+    std::os::unix::fs::symlink(&outside, evil_link_root.join("link.py")).expect("worker symlink");
+    write_plugin(&dir, "acme.good", false);
+
+    let router = app_with(config_with_plugin_dir(Some(&dir))).await;
+    let (status, body, _) = send(&router, request("GET", "/api/plugins", None, true)).await;
+    assert_eq!(status, StatusCode::OK, "list body: {body}");
+    let ids: Vec<&str> = body
+        .as_array()
+        .expect("list array")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, vec!["acme.good"], "ids: {ids:?}");
+
+    for id in ["acme.evilrel", "acme.evilabs", "acme.evillink"] {
+        let (status, _, _) = send(
+            &router,
+            request("POST", &format!("/api/plugins/{id}/start"), None, true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "start {id}");
+    }
+    assert!(!marker.exists(), "outside worker was executed");
+
+    let (status, body, _) = send(
+        &router,
+        request("POST", "/api/plugins/acme.good/start", None, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "start good: {body}");
+    assert_eq!(body["state"], "running");
+    let (status, _, _) = send(
+        &router,
+        request("POST", "/api/plugins/acme.good/stop", None, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -74,8 +74,8 @@ async fn list_contains_implemented_types_sorted() {
         .map(|entry| entry["type"].as_str().expect("type string"))
         .collect();
 
-    // Every concrete Phase 2/3/4 type is advertised; nothing deferred
-    // (`cursor_cloud`, `acpx_local` tombstone, ACP lanes) appears.
+    // Every concrete Phase 2/3/4/5 type is advertised; nothing
+    // deferred (`acpx_local` tombstone, `paperclip_runner`) appears.
     for implemented in [
         "process",
         "http",
@@ -84,6 +84,7 @@ async fn list_contains_implemented_types_sorted() {
         "gemini_local",
         "opencode_local",
         "cursor",
+        "cursor_cloud",
         "grok_local",
         "kimi_local",
         "pi_local",
@@ -93,7 +94,7 @@ async fn list_contains_implemented_types_sorted() {
     ] {
         assert!(types.contains(&implemented), "missing {implemented}");
     }
-    for deferred in ["cursor_cloud", "acpx_local", "paperclip_runner"] {
+    for deferred in ["acpx_local", "paperclip_runner"] {
         assert!(!types.contains(&deferred), "deferred {deferred} listed");
     }
 
@@ -108,7 +109,16 @@ async fn list_contains_implemented_types_sorted() {
         assert_eq!(entry["modelCatalogRefreshable"], false);
         assert_eq!(entry["loaded"], true);
         assert_eq!(entry["disabled"], false);
-        assert_eq!(entry["capabilities"]["supportsAcp"], false);
+        // Phase 5 section 5.4: only the four spawn-table vendors
+        // advertise ACP support.
+        let expected_acp = matches!(
+            entry["type"].as_str(),
+            Some("claude_local" | "codex_local" | "gemini_local" | "kimi_local")
+        );
+        assert_eq!(
+            entry["capabilities"]["supportsAcp"], expected_acp,
+            "supportsAcp for {entry}"
+        );
         assert_eq!(entry["capabilities"]["supportsLocalAgentJwt"], false);
         assert!(entry.get("login").is_none(), "no login object: {entry}");
     }
@@ -178,7 +188,6 @@ async fn unknown_type_config_schema_404() {
         "/api/adapters/nope/config-schema",
         // Built-in but unimplemented: same JSON 404. The acpx_local
         // tombstone is deliberately unlisted (Phase 4 contract s.8).
-        "/api/adapters/cursor_cloud/config-schema",
         "/api/adapters/acpx_local/config-schema",
     ] {
         let (status, body) = send(router.clone(), get(uri)).await;
@@ -227,6 +236,36 @@ async fn phase4_schema_defaults() {
     assert_eq!(by_key["disableDeviceAuth"]["default"], false);
     assert!(by_key["sessionKey"].get("default").is_none());
     assert!(by_key["timeoutSec"].get("default").is_none());
+}
+
+#[tokio::test]
+async fn cursor_cloud_schema_shape() {
+    let router = app_with(config_local()).await;
+    let (status, body) = send(router, get("/api/adapters/cursor_cloud/config-schema")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let fields = body["fields"].as_array().expect("fields array");
+    let keys: Vec<&str> = fields
+        .iter()
+        .map(|field| field["key"].as_str().expect("key"))
+        .collect();
+    // Pinned order (Phase 5 section 7.4); array/object-shaped keys
+    // (`env`, `envVars`, `repos`, `mcpServers`) are never emitted.
+    assert_eq!(
+        keys,
+        ["apiKey", "baseUrl", "model", "agentId", "autoCreatePR"]
+    );
+    let by_key: HashMap<&str, &Value> = fields
+        .iter()
+        .map(|field| (field["key"].as_str().expect("key"), field))
+        .collect();
+    // Secret-valued key described by name only, never defaulted.
+    assert!(by_key["apiKey"].get("default").is_none());
+    assert_eq!(by_key["apiKey"]["type"], "text");
+    assert_eq!(by_key["baseUrl"]["default"], "https://api.cursor.com");
+    assert!(by_key["model"].get("default").is_none());
+    assert!(by_key["agentId"].get("default").is_none());
+    assert_eq!(by_key["autoCreatePR"]["type"], "toggle");
+    assert_eq!(by_key["autoCreatePR"]["default"], false);
 }
 
 #[tokio::test]

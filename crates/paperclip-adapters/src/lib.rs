@@ -27,9 +27,9 @@ use uuid::Uuid;
 pub mod vendor;
 
 pub use vendor::{
-    AcpxLocalAdapter, ClaudeAdapter, CodexAdapter, CursorAdapter, GeminiAdapter, GrokAdapter,
-    HermesGatewayAdapter, HermesLocalAdapter, KimiAdapter, OpenClawGatewayAdapter, OpenCodeAdapter,
-    PiAdapter,
+    AcpxLocalAdapter, ClaudeAdapter, CodexAdapter, CursorAdapter, CursorCloudAdapter,
+    GeminiAdapter, GrokAdapter, HermesGatewayAdapter, HermesLocalAdapter, KimiAdapter,
+    OpenClawGatewayAdapter, OpenCodeAdapter, PiAdapter,
 };
 
 /// Maximum bytes kept in each of `stdout_tail` / `stderr_tail`.
@@ -1357,9 +1357,9 @@ impl Adapter for HttpAdapter {
 /// `process` and `http` map to their concrete adapters. The four Phase-2
 /// vendor CLI types, the five Phase-3 types (`cursor`, `grok_local`,
 /// `kimi_local`, `pi_local`, `hermes_gateway`), and the Phase-4 types
-/// (`hermes_local`, `openclaw_gateway`, and the `acpx_local` tombstone)
-/// map to their typed adapters. Every other built-in type
-/// (`BUILT_IN_ADAPTER_TYPES` — e.g. the deferred `cursor_cloud`,
+/// (`hermes_local`, `openclaw_gateway`, the `acpx_local` tombstone,
+/// and `cursor_cloud`) map to their typed adapters. Every other
+/// built-in type (`BUILT_IN_ADAPTER_TYPES` — e.g. the deferred
 /// `paperclip_runner`) falls back to a [`ProcessAdapter`] built from
 /// the same config, unchanged. Unknown non-built-in types are
 /// an error; register a custom adapter for them instead.
@@ -1372,6 +1372,7 @@ pub fn adapter_from_config(type_id: &str, config: Value) -> Result<Arc<dyn Adapt
         "gemini_local" => Ok(Arc::new(GeminiAdapter::new(config)?)),
         "opencode_local" => Ok(Arc::new(OpenCodeAdapter::new(config)?)),
         "cursor" => Ok(Arc::new(CursorAdapter::new(config)?)),
+        "cursor_cloud" => Ok(Arc::new(CursorCloudAdapter::new(config)?)),
         "grok_local" => Ok(Arc::new(GrokAdapter::new(config)?)),
         "kimi_local" => Ok(Arc::new(KimiAdapter::new(config)?)),
         "pi_local" => Ok(Arc::new(PiAdapter::new(config)?)),

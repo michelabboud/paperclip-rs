@@ -47,8 +47,10 @@ pub struct AppState {
 impl AppState {
     pub fn new(store: paperclip_db::Store, config: Config) -> Self {
         let (tx, _rx) = watch::channel(true);
-        let plugins =
-            std::sync::Arc::new(plugin_worker::PluginManager::new(config.plugin_dir.clone()));
+        let plugins = std::sync::Arc::new(plugin_worker::PluginManager::new_with_store(
+            config.plugin_dir.clone(),
+            Some(store.clone()),
+        ));
         Self {
             store,
             config,
@@ -659,6 +661,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/plugins/{id}/api/{*path}",
         &["get", "post"],
         "Call a plugin scoped API route",
+    ),
+    (
+        "/_plugins/{id}/ui/{*path}",
+        &["get"],
+        "Serve plugin UI asset",
     ),
 ];
 

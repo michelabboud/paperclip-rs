@@ -291,6 +291,36 @@ struct Discovered {
     manifest: PluginManifest,
     root: PathBuf,
     worker_path: PathBuf,
+    package_name: Option<String>,
+}
+
+fn is_plugin_package_name(name: &str) -> bool {
+    name.starts_with("paperclip-plugin-")
+        || (name.starts_with('@')
+            && name
+                .split('/')
+                .nth(1)
+                .map(|segment| segment.starts_with("plugin-"))
+                .unwrap_or(false))
+}
+
+async fn child_dirs(dir: &Path) -> Result<Vec<PathBuf>, PluginError> {
+    let mut read_dir = tokio::fs::read_dir(dir)
+        .await
+        .map_err(|e| PluginError::Io(e.to_string()))?;
+    let mut dirs = Vec::new();
+    while let Some(entry) = read_dir
+        .next_entry()
+        .await
+        .map_err(|e| PluginError::Io(e.to_string()))?
+    {
+        let path = entry.path();
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
 }
 
 /// Clonable supervision core. The crash watcher holds one of these
@@ -312,26 +342,50 @@ impl Supervisor {
         if !dir.exists() {
             return Ok(Vec::new());
         }
-        let mut read_dir = tokio::fs::read_dir(&dir)
-            .await
-            .map_err(|e| PluginError::Io(e.to_string()))?;
-        let mut roots: Vec<PathBuf> = Vec::new();
-        while let Some(entry) = read_dir
-            .next_entry()
-            .await
-            .map_err(|e| PluginError::Io(e.to_string()))?
-        {
-            let path = entry.path();
-            if path.is_dir() {
-                roots.push(path);
+        // Local roots first (sorted, unfiltered), then
+        // `<dir>/node_modules` roots (sorted, name-filtered):
+        // first-wins dedup below therefore prefers a local copy.
+        let mut roots: Vec<(PathBuf, bool)> = child_dirs(&dir)
+            .await?
+            .into_iter()
+            .map(|path| (path, false))
+            .collect();
+        let node_modules = dir.join("node_modules");
+        if node_modules.is_dir() {
+            for child in child_dirs(&node_modules).await? {
+                let scoped = child
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| name.starts_with('@'))
+                    .unwrap_or(false);
+                if scoped {
+                    for grandchild in child_dirs(&child).await? {
+                        roots.push((grandchild, true));
+                    }
+                } else {
+                    roots.push((child, true));
+                }
             }
         }
-        roots.sort();
         let mut found: Vec<Discovered> = Vec::new();
-        for root in roots {
+        for (root, name_filtered) in roots {
             let Some(discovered) = parse_package(&root) else {
                 continue;
             };
+            if name_filtered
+                && !discovered
+                    .package_name
+                    .as_deref()
+                    .map(is_plugin_package_name)
+                    .unwrap_or(false)
+            {
+                tracing::warn!(
+                    root = %root.display(),
+                    package = ?discovered.package_name,
+                    "node_modules package name does not match plugin convention; skipped"
+                );
+                continue;
+            }
             if found
                 .iter()
                 .any(|d| d.manifest.id == discovered.manifest.id)
@@ -677,6 +731,34 @@ impl Supervisor {
         self.workers.lock().await.get(plugin_id).map(|r| r.state)
     }
 
+    /// Canonical UI dir for a plugin (Phase 5 section 6C): the
+    /// declared `entrypoints.ui` resolved inside the package root,
+    /// else `None` (unknown plugin, no ui entrypoint, or the ui
+    /// path escapes the root / is not a directory).
+    async fn ui_dir(&self, plugin_id: &str) -> Result<Option<PathBuf>, PluginError> {
+        let Some(discovered) = self
+            .discover_full()
+            .await?
+            .into_iter()
+            .find(|d| d.manifest.id == plugin_id)
+        else {
+            return Ok(None);
+        };
+        let Some(ui) = discovered.manifest.entrypoints.ui.clone() else {
+            return Ok(None);
+        };
+        let Ok(root) = discovered.root.canonicalize() else {
+            return Ok(None);
+        };
+        let Ok(candidate) = root.join(&ui).canonicalize() else {
+            return Ok(None);
+        };
+        if !candidate.starts_with(&root) || !candidate.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(candidate))
+    }
+
     async fn kill_session(&self, session: &Arc<Session>) {
         session
             .shared
@@ -835,10 +917,17 @@ pub struct PluginManager {
 
 impl PluginManager {
     pub fn new(dir: Option<PathBuf>) -> Self {
+        Self::new_with_store(dir, None)
+    }
+
+    /// Manager whose host carries the plugin-state store (Phase 5
+    /// section 6). Without a store, state/entity worker calls stay
+    /// method-not-implemented behind the capability gate.
+    pub fn new_with_store(dir: Option<PathBuf>, store: Option<paperclip_db::Store>) -> Self {
         Self::with_config(
             dir,
             SupervisorConfig::default(),
-            Arc::new(PluginHost::new(json!({}))),
+            Arc::new(PluginHost::with_store(json!({}), store)),
         )
     }
 
@@ -908,6 +997,10 @@ impl PluginManager {
         self.supervisor().state(plugin_id).await
     }
 
+    pub async fn ui_dir(&self, plugin_id: &str) -> Result<Option<PathBuf>, PluginError> {
+        self.supervisor().ui_dir(plugin_id).await
+    }
+
     /// `handleApiRequest` RPC to a running worker (section 7.4).
     pub async fn call_api(
         &self,
@@ -920,11 +1013,16 @@ impl PluginManager {
 
 fn parse_package(root: &Path) -> Option<Discovered> {
     let mut manifest_value: Option<Value> = None;
+    let mut package_name: Option<String> = None;
     let package_json = root.join("package.json");
     if package_json.is_file()
         && let Ok(text) = std::fs::read_to_string(&package_json)
         && let Ok(parsed) = serde_json::from_str::<Value>(&text)
     {
+        package_name = parsed
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         manifest_value = parsed
             .get("paperclipPlugin")
             .and_then(|p| p.get("manifest"))
@@ -971,12 +1069,35 @@ fn parse_package(root: &Path) -> Option<Discovered> {
         tracing::warn!(plugin = %manifest.id, "plugin manifest has no worker entrypoint; skipped");
         return None;
     }
-    let worker_path = root.join(&manifest.entrypoints.worker);
-    if !worker_path.is_file() {
+    // Canonical containment (mirrors `ui_dir`): the declared
+    // worker must resolve inside the package root. A `../`
+    // escape, an absolute path, or a symlink pointing outside
+    // would otherwise execute arbitrary files outside the
+    // package on board start.
+    let Ok(root_canonical) = root.canonicalize() else {
+        tracing::warn!(
+            plugin = %manifest.id,
+            root = %root.display(),
+            "plugin package root cannot be canonicalized; skipped"
+        );
+        return None;
+    };
+    let Ok(worker_path) = root_canonical
+        .join(&manifest.entrypoints.worker)
+        .canonicalize()
+    else {
+        tracing::warn!(
+            plugin = %manifest.id,
+            worker = %manifest.entrypoints.worker,
+            "plugin worker entrypoint does not exist; skipped"
+        );
+        return None;
+    };
+    if !worker_path.starts_with(&root_canonical) || !worker_path.is_file() {
         tracing::warn!(
             plugin = %manifest.id,
             worker = %worker_path.display(),
-            "plugin worker entrypoint does not exist; skipped"
+            "plugin worker entrypoint escapes the package root; skipped"
         );
         return None;
     }
@@ -984,6 +1105,7 @@ fn parse_package(root: &Path) -> Option<Discovered> {
         manifest,
         root: root.to_path_buf(),
         worker_path,
+        package_name,
     })
 }
 

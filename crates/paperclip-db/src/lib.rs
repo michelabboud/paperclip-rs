@@ -45,6 +45,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0005_auth_hardening",
         include_str!("../migrations/0005_auth_hardening.sql"),
     ),
+    (
+        "0006_plugin_state",
+        include_str!("../migrations/0006_plugin_state.sql"),
+    ),
+    (
+        "0007_plugin_entities",
+        include_str!("../migrations/0007_plugin_entities.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -3162,6 +3170,275 @@ impl Store {
             None => Ok(None),
         }
     }
+
+    // -- plugin state (Phase 5 contract section 6A) ---------------------------
+
+    pub async fn get_plugin_state(
+        &self,
+        plugin_id: &str,
+        scope_kind: &str,
+        scope_id: Option<&str>,
+        namespace: &str,
+        state_key: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT value_json FROM plugin_state \
+             WHERE plugin_id = ? AND scope_kind = ? \
+               AND coalesce(scope_id, '') = coalesce(?, '') \
+               AND namespace = ? AND state_key = ?",
+        )
+        .bind(plugin_id)
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(namespace)
+        .bind(state_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(json_text(&row, "value_json")?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn set_plugin_state(
+        &self,
+        plugin_id: &str,
+        scope_kind: &str,
+        scope_id: Option<&str>,
+        namespace: &str,
+        state_key: &str,
+        value: &Value,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let encoded = serde_json::to_string(value)
+            .map_err(|e| StoreError::InvalidData("value".to_owned(), e.to_string()))?;
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM plugin_state \
+             WHERE plugin_id = ? AND scope_kind = ? \
+               AND coalesce(scope_id, '') = coalesce(?, '') \
+               AND namespace = ? AND state_key = ?",
+        )
+        .bind(plugin_id)
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(namespace)
+        .bind(state_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if existing.is_some() {
+            sqlx::query(
+                "UPDATE plugin_state SET value_json = ?, updated_at = ? \
+                 WHERE plugin_id = ? AND scope_kind = ? \
+                   AND coalesce(scope_id, '') = coalesce(?, '') \
+                   AND namespace = ? AND state_key = ?",
+            )
+            .bind(&encoded)
+            .bind(&stamp)
+            .bind(plugin_id)
+            .bind(scope_kind)
+            .bind(scope_id)
+            .bind(namespace)
+            .bind(state_key)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO plugin_state (plugin_id, scope_kind, scope_id, namespace, state_key, value_json, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(plugin_id)
+            .bind(scope_kind)
+            .bind(scope_id)
+            .bind(namespace)
+            .bind(state_key)
+            .bind(&encoded)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn delete_plugin_state(
+        &self,
+        plugin_id: &str,
+        scope_kind: &str,
+        scope_id: Option<&str>,
+        namespace: &str,
+        state_key: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "DELETE FROM plugin_state \
+             WHERE plugin_id = ? AND scope_kind = ? \
+               AND coalesce(scope_id, '') = coalesce(?, '') \
+               AND namespace = ? AND state_key = ?",
+        )
+        .bind(plugin_id)
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(namespace)
+        .bind(state_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // -- plugin entities (Phase 5 contract section 6B) ------------------------
+
+    pub async fn upsert_plugin_entity(
+        &self,
+        plugin_id: &str,
+        company_id: Option<Uuid>,
+        entity_type: &str,
+        scope_kind: &str,
+        scope_id: Option<&str>,
+        external_id: Option<&str>,
+        title: Option<&str>,
+        status: Option<&str>,
+        data: &Value,
+    ) -> StoreResult<PluginEntityRow> {
+        let stamp = fmt_time(now());
+        let encoded = serde_json::to_string(data)
+            .map_err(|e| StoreError::InvalidData("data".to_owned(), e.to_string()))?;
+        let company_text = company_id.map(|id| id.to_string());
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            "SELECT * FROM plugin_entities \
+             WHERE coalesce(company_id, '') = coalesce(?, '') \
+               AND plugin_id = ? AND entity_type = ? \
+               AND coalesce(external_id, '') = coalesce(?, '')",
+        )
+        .bind(company_text.as_deref())
+        .bind(plugin_id)
+        .bind(entity_type)
+        .bind(external_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let id = match existing {
+            Some(row) => {
+                let existing_id = text(&row, "id")?;
+                sqlx::query(
+                    "UPDATE plugin_entities \
+                     SET scope_kind = ?, scope_id = ?, title = ?, status = ?, \
+                         data_json = ?, updated_at = ? \
+                     WHERE id = ?",
+                )
+                .bind(scope_kind)
+                .bind(scope_id)
+                .bind(title)
+                .bind(status)
+                .bind(&encoded)
+                .bind(&stamp)
+                .bind(&existing_id)
+                .execute(&mut *tx)
+                .await?;
+                existing_id
+            }
+            None => {
+                let id = new_id().to_string();
+                sqlx::query(
+                    "INSERT INTO plugin_entities (id, plugin_id, company_id, entity_type, scope_kind, scope_id, external_id, title, status, data_json, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(plugin_id)
+                .bind(company_text.as_deref())
+                .bind(entity_type)
+                .bind(scope_kind)
+                .bind(scope_id)
+                .bind(external_id)
+                .bind(title)
+                .bind(status)
+                .bind(&encoded)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+                id
+            }
+        };
+        let row = sqlx::query("SELECT * FROM plugin_entities WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let entity = plugin_entity_from(&row)?;
+        tx.commit().await?;
+        Ok(entity)
+    }
+
+    pub async fn list_plugin_entities(
+        &self,
+        plugin_id: &str,
+        scope_kind: Option<&str>,
+        scope_id: Option<&str>,
+        entity_type: Option<&str>,
+        external_id: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<Vec<PluginEntityRow>> {
+        let rows = sqlx::query(
+            "SELECT * FROM plugin_entities \
+             WHERE plugin_id = ? \
+               AND (? IS NULL OR scope_kind = ?) \
+               AND (? IS NULL OR scope_id = ?) \
+               AND (? IS NULL OR entity_type = ?) \
+               AND (? IS NULL OR external_id = ?) \
+             ORDER BY created_at, id \
+             LIMIT ? OFFSET ?",
+        )
+        .bind(plugin_id)
+        .bind(scope_kind)
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(scope_id)
+        .bind(entity_type)
+        .bind(entity_type)
+        .bind(external_id)
+        .bind(external_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(plugin_entity_from).collect()
+    }
+}
+
+/// One plugin-entity registry row (Phase 5 contract section 6B).
+/// Timestamps are the store's canonical RFC3339 TEXT stamps.
+#[derive(Debug, Clone)]
+pub struct PluginEntityRow {
+    pub id: Uuid,
+    pub plugin_id: String,
+    pub company_id: Option<Uuid>,
+    pub entity_type: String,
+    pub scope_kind: String,
+    pub scope_id: Option<String>,
+    pub external_id: Option<String>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub data: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn plugin_entity_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginEntityRow> {
+    Ok(PluginEntityRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        plugin_id: text(row, "plugin_id")?,
+        company_id: opt_uuid(row, "company_id")?,
+        entity_type: text(row, "entity_type")?,
+        scope_kind: text(row, "scope_kind")?,
+        scope_id: opt_text(row, "scope_id")?,
+        external_id: opt_text(row, "external_id")?,
+        title: opt_text(row, "title")?,
+        status: opt_text(row, "status")?,
+        data: json_text(row, "data_json")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
 }
 
 fn run_from(row: &sqlx::any::AnyRow) -> StoreResult<HeartbeatRun> {

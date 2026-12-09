@@ -107,10 +107,18 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
 - **Phase 4 (done):** MCP stdio server (`paperclipai mcp`, rmcp,
   14 tools), plugin subprocess host (bounded NDJSON slice,
   discovery off by default), hermes_local and openclaw_gateway
-  adapters, acpx_local retired-tombstone parity. Still deferred
-  by contract: ACP engine lanes, cursor_cloud, paperclip_runner,
-  remaining MCP tools, full plugin surfaces. See the phased plan.
-- **Later:** full UI parity and the deferred protocol slices above.
+  adapters, acpx_local retired-tombstone parity. See the phased
+  plan.
+- **Phase 5 (done):** MCP tranche 2 (7 more tools, 21 total),
+  ACP engine for claude/codex/gemini/kimi (hand-rolled JSON-RPC
+  over stdio; permissions always denied, no MCP injection),
+  cursor_cloud over its HTTP/SSE API, and plugin completion
+  (DB-backed state + entities, board-gated UI serving,
+  node_modules discovery). Still deferred by contract:
+  paperclip_runner (coordinator/PRP-only), real-agent ACP/Cursor
+  interoperability (fake-harness proven only), remaining MCP
+  tools, plugin http.fetch/events/tools/jobs surface.
+- **Later:** full UI parity and the deferred slices above.
 
 ## Credits and license
 

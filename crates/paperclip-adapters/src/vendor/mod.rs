@@ -9,11 +9,13 @@
 //! `cli_common` (shared child runner, line reader, config helpers,
 //! usage/meta builders) and this file are owned by the core lane.
 
+pub mod acp_engine;
 pub mod acpx_local;
 pub mod claude;
 mod cli_common;
 pub mod codex;
 pub mod cursor;
+pub mod cursor_cloud;
 pub mod gemini;
 pub mod grok;
 pub mod hermes_gateway;
@@ -28,6 +30,7 @@ pub use acpx_local::AcpxLocalAdapter;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
 pub use cursor::CursorAdapter;
+pub use cursor_cloud::CursorCloudAdapter;
 pub use gemini::GeminiAdapter;
 pub use grok::GrokAdapter;
 pub use hermes_gateway::HermesGatewayAdapter;

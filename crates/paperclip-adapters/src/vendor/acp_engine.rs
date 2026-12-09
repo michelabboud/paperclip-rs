@@ -1,0 +1,1701 @@
+//! Bounded ACP (Agent Client Protocol) stdio engine, Phase 5
+//! contract section 5: spawn per the vendor table, `initialize`
+//! with a handshake timeout, `session/new`/`session/load`,
+//! `session/prompt` streamed to [`AdapterEvent`]s, usage checkpoints
+//! to `Usage`, and cancel/kill settlement. Hand-rolled NDJSON
+//! JSON-RPC 2.0 over `serde_json` only; no new dependency.
+//!
+//! Permission requests are DENIED by default and always: a
+//! `session/request_permission` request is answered immediately
+//! with outcome `cancelled`, never approved, and no config key
+//! (including any dangerously-skip flag, whose CLI meaning is
+//! unchanged) auto-approves it. The upstream approve-all default
+//! is deliberately not copied. Other server-to-client requests get
+//! a protocol-correct `-32601` error response. `mcpServers` is
+//! always empty; there is no auth flow, no fs/terminal client
+//! capability, and no prompt templating in this slice.
+
+// Entry points are exercised by this module's tests until the
+// vendor `engine = "acp"` dispatch is wired in (integration lane).
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::{Mutex, mpsc};
+
+use crate::{
+    AdapterError, AdapterEvent, ExecCtx, ExecResult, append_tail_async, as_object, get_secs,
+    redact_secrets, sort_secrets, stream_reader, terminate_group,
+};
+
+use super::cli_common::{
+    UsageFields, get_trimmed_string, token_count, usage_value, validate_session_id,
+};
+
+/// ACP wire protocol version this client speaks (contract 5.2).
+const ACP_PROTOCOL_VERSION: u64 = 1;
+/// `initialize` must answer within this long (upstream
+/// `ACPX_HANDSHAKE_TIMEOUT_MS`, `constants.ts:13`).
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Cooperative cancel grace before the process group is terminated
+/// when config omits `acpCancelGraceSec`.
+const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(10);
+/// Upper bound accepted for `acpCancelGraceSec` (contract 5.5).
+const MAX_CANCEL_GRACE_SECS: f64 = 120.0;
+/// Time allowed for the `gemini --version` probe at spawn resolution.
+const GEMINI_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a settled child may linger on open stdio before the
+/// shutdown path terminates its process group.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Which execution engine a vendor config selects. Parsed inside
+/// each vendor's `Config::parse` (integration wiring); this module
+/// only owns the shared rule so every vendor agrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Engine {
+    Cli,
+    Acp,
+}
+
+/// Parse the `engine` config key (contract 5.4): absent, empty, or
+/// `"cli"` selects the CLI; `"acp"` selects ACP where the vendor
+/// has a spawn-table entry (`acp_supported`) and is a loud
+/// `Config` error elsewhere; any other value (including `"ACP"`)
+/// is a `Config` error. Matching is exact-case on purpose.
+pub(crate) fn parse_engine(
+    obj: &Map<String, Value>,
+    type_id: &str,
+    acp_supported: bool,
+) -> Result<Engine, AdapterError> {
+    match get_trimmed_string(obj, "engine")?.as_deref() {
+        None | Some("cli") => Ok(Engine::Cli),
+        Some("acp") if acp_supported => Ok(Engine::Acp),
+        Some("acp") => Err(AdapterError::Config(format!(
+            "{type_id} engine \"acp\" is not supported; set engine \"cli\" or remove it"
+        ))),
+        Some(_) => Err(AdapterError::Config(format!(
+            "{type_id} engine has invalid value; set engine \"cli\" or \"acp\" or remove it"
+        ))),
+    }
+}
+
+/// Parse the custom `acpCommand` override (contract 5.1/5.5):
+/// absent/null yields `None`; a present empty-after-trim string is
+/// a `Config` error (never a silent builtin fallback); a non-string
+/// is a `Config` error. Metacharacter rejection lives in
+/// [`split_custom_command`] at resolution time.
+pub(crate) fn parse_acp_command(obj: &Map<String, Value>) -> Result<Option<String>, AdapterError> {
+    match obj.get("acpCommand") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err(AdapterError::Config(
+                    "acpCommand must not be empty".to_owned(),
+                ))
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Some(_) => Err(AdapterError::Config(
+            "acpCommand must be a string".to_owned(),
+        )),
+    }
+}
+
+/// Parse `acpCancelGraceSec` (contract 5.5): absent/null yields
+/// `None`; a number outside 0..=120 (or a non-number) is a `Config`
+/// error at parse time, mirroring the execute-time validation in
+/// [`execute_with_options`].
+pub(crate) fn parse_acp_cancel_grace(
+    obj: &Map<String, Value>,
+) -> Result<Option<f64>, AdapterError> {
+    match obj.get("acpCancelGraceSec") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let secs = v.as_f64().ok_or_else(|| {
+                AdapterError::Config(
+                    "acpCancelGraceSec must be a number between 0 and 120".to_owned(),
+                )
+            })?;
+            if !secs.is_finite() || !(0.0..=MAX_CANCEL_GRACE_SECS).contains(&secs) {
+                return Err(AdapterError::Config(
+                    "acpCancelGraceSec must be a number between 0 and 120".to_owned(),
+                ));
+            }
+            Ok(Some(secs))
+        }
+    }
+}
+
+/// One resolved ACP agent spawn: program plus argv, and the vendor
+/// `type_id` that names the provider on `Usage` events and in
+/// result errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpawnSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub vendor: String,
+}
+
+/// Test/programmatic overrides for [`execute_with_options`]. Both
+/// fields are `None` in production wiring; the handshake timeout
+/// is never a config key (contract 5.6 gate (e)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AcpOptions {
+    pub handshake_timeout: Option<Duration>,
+    pub cancel_grace: Option<Duration>,
+}
+
+/// Split a custom `acpCommand` string (contract 5.1): whitespace
+/// tokenisation only, never a shell. Any token containing a quote,
+/// backslash, backtick, `$`, `|`, `&`, `;`, `<`, `>`, or a control
+/// character is a `Config` error, as is an empty command.
+pub(crate) fn split_custom_command(custom: &str) -> Result<(PathBuf, Vec<String>), AdapterError> {
+    fn forbidden(token: &str) -> bool {
+        token.chars().any(|c| {
+            matches!(
+                c,
+                '\'' | '"' | '\\' | '`' | '$' | '|' | '&' | ';' | '<' | '>'
+            ) || c.is_control()
+        })
+    }
+    let mut tokens = custom.split_whitespace();
+    let first = tokens
+        .next()
+        .ok_or_else(|| AdapterError::Config("acpCommand must not be empty".to_owned()))?;
+    if forbidden(first) {
+        return Err(AdapterError::Config(
+            "acpCommand contains a forbidden character".to_owned(),
+        ));
+    }
+    let mut args = Vec::new();
+    for token in tokens {
+        if forbidden(token) {
+            return Err(AdapterError::Config(
+                "acpCommand contains a forbidden character".to_owned(),
+            ));
+        }
+        args.push(token.to_owned());
+    }
+    Ok((PathBuf::from(first), args))
+}
+
+/// First `node_modules/.bin/<name>` found walking `cwd` upward.
+fn ancestor_bin(cwd: &Path, name: &str) -> Option<PathBuf> {
+    for ancestor in cwd.ancestors() {
+        let candidate = ancestor.join("node_modules/.bin").join(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn ancestor_or_bare(cwd: &Path, name: &str) -> PathBuf {
+    ancestor_bin(cwd, name).unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// First `x.y.z` version triple in `text`, if any.
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut nums: Vec<u32> = Vec::with_capacity(3);
+            let mut j = i;
+            let mut ok = true;
+            for part in 0..3 {
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if start == j {
+                    ok = false;
+                    break;
+                }
+                match text[start..j].parse::<u32>() {
+                    Ok(n) => nums.push(n),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+                if part < 2 {
+                    if j < bytes.len() && bytes[j] == b'.' {
+                        j += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && nums.len() == 3 {
+                return Some((nums[0], nums[1], nums[2]));
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// `gemini --acp`, rewritten to `--experimental-acp` below 0.33.0
+/// (contract 5.1). The version probe runs `<gemini> --version`
+/// with a 2s timeout; unparseable output, a probe timeout, or a
+/// missing binary keeps the native `--acp` flag. Like every other
+/// spawn in this crate the probe never inherits the server env:
+/// `env_clear()` plus PATH only (the shim's `#!/usr/bin/env`
+/// shebang still resolves), so DB/secret credentials stay out.
+async fn gemini_acp_args(cwd: &Path) -> Vec<String> {
+    let candidate = ancestor_or_bare(cwd, "gemini");
+    let mut probe_cmd = tokio::process::Command::new(&candidate);
+    probe_cmd.arg("--version").kill_on_drop(true).env_clear();
+    if let Ok(path) = std::env::var("PATH") {
+        probe_cmd.env("PATH", path);
+    }
+    let probe = probe_cmd.output();
+    let version = match tokio::time::timeout(GEMINI_VERSION_PROBE_TIMEOUT, probe).await {
+        Ok(Ok(output)) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            parse_version(&text)
+        }
+        _ => None,
+    };
+    match version {
+        Some(v) if v < (0, 33, 0) => vec!["--experimental-acp".to_owned()],
+        _ => vec!["--acp".to_owned()],
+    }
+}
+
+/// Resolve the spawn for one of the four spawn-table vendors
+/// (`claude_local`, `codex_local`, `gemini_local`, `kimi_local`;
+/// bare names also accepted). A custom `acpCommand` wins for any
+/// vendor and skips the ancestor walk (contract 5.1). Resolution
+/// never spawns the agent itself; the Gemini version probe is the
+/// only process run here, and only inside this resolution.
+pub(crate) async fn resolve_builtin(
+    vendor: &str,
+    cwd: &Path,
+    custom: Option<&str>,
+) -> Result<SpawnSpec, AdapterError> {
+    let owned_vendor = vendor.to_owned();
+    if let Some(custom) = custom {
+        let (program, args) = split_custom_command(custom)?;
+        return Ok(SpawnSpec {
+            program,
+            args,
+            vendor: owned_vendor,
+        });
+    }
+    let key = vendor.strip_suffix("_local").unwrap_or(vendor);
+    match key {
+        "claude" => Ok(SpawnSpec {
+            program: ancestor_or_bare(cwd, "claude-agent-acp"),
+            args: Vec::new(),
+            vendor: owned_vendor,
+        }),
+        "codex" => Ok(SpawnSpec {
+            program: ancestor_or_bare(cwd, "codex-acp"),
+            args: Vec::new(),
+            vendor: owned_vendor,
+        }),
+        "gemini" => Ok(SpawnSpec {
+            program: ancestor_or_bare(cwd, "gemini"),
+            args: gemini_acp_args(cwd).await,
+            vendor: owned_vendor,
+        }),
+        "kimi" => Ok(SpawnSpec {
+            program: PathBuf::from("kimi"),
+            args: vec!["acp".to_owned()],
+            vendor: owned_vendor,
+        }),
+        _ => Err(AdapterError::Config(format!(
+            "unsupported ACP vendor {vendor:?}"
+        ))),
+    }
+}
+
+/// Outcome of waiting for one client-request response. Handshake
+/// and overall timeouts are distinguished because they settle with
+/// different errors (contract 5.2 step 1 vs 5.3).
+enum AwaitOutcome {
+    Result(Value),
+    RpcError(String),
+    Cancelled,
+    HandshakeTimeout,
+    OverallTimeout,
+    ChildExited(std::io::Result<std::process::ExitStatus>),
+    Eof,
+}
+
+/// Live ACP session state: the writer half of stdin, the raw-line
+/// inbound channel fed by the stdout reader task, and the streaming
+/// accumulators (last usage checkpoint, coalesced placeholder tool
+/// calls). One request is outstanding at a time; responses are
+/// matched by numeric id, notifications and server-to-client
+/// requests are handled inline while awaiting.
+struct Session {
+    stdin: ChildStdin,
+    inbound: mpsc::UnboundedReceiver<String>,
+    events: mpsc::Sender<AdapterEvent>,
+    secrets: Vec<String>,
+    vendor: String,
+    last_usage: Option<Value>,
+    pending_tools: HashMap<String, Value>,
+    next_id: u64,
+}
+
+fn content_text(update: &Value) -> String {
+    if let Some(text) = update
+        .get("content")
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+    {
+        return text.to_owned();
+    }
+    if let Some(text) = update.get("content").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    update
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+impl Session {
+    async fn send_value(&mut self, value: &Value) -> Result<(), String> {
+        let line = format!("{value}\n");
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.stdin.flush().await.map_err(|e| e.to_string())
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        let _ = self
+            .send_value(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await;
+        id
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        let _ = self
+            .send_value(&json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+            }))
+            .await;
+    }
+
+    fn usage_event(&self, complete: bool) -> Value {
+        let last = self.last_usage.clone().unwrap_or_else(|| json!({}));
+        json!({
+            "provider": self.vendor,
+            "used": last.get("used").cloned().unwrap_or(Value::Null),
+            "size": last.get("size").cloned().unwrap_or(Value::Null),
+            "cost": last.get("cost").cloned().unwrap_or(Value::Null),
+            "breakdown": last.get("breakdown").cloned().unwrap_or(Value::Null),
+            "complete": complete,
+        })
+    }
+
+    async fn emit_log(&mut self, stream: &'static str, chunk: String) {
+        let chunk = redact_secrets(&chunk, &self.secrets);
+        let _ = self.events.send(AdapterEvent::Log { stream, chunk }).await;
+    }
+
+    async fn flush_pending_tools(&mut self) {
+        let mut ids: Vec<String> = self.pending_tools.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            if let Some(shape) = self.pending_tools.remove(&id) {
+                self.emit_log("stdout", shape.to_string()).await;
+            }
+        }
+    }
+
+    async fn handle_notification(&mut self, method: &str, params: Value) {
+        if method != "session/update" {
+            return;
+        }
+        let Some(update) = params.get("update").cloned() else {
+            return;
+        };
+        let kind = update
+            .get("sessionUpdate")
+            .or_else(|| update.get("type"))
+            .or_else(|| update.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        match kind.as_str() {
+            "agent_message_chunk" => {
+                let text = content_text(&update);
+                self.emit_log("stdout", text).await;
+            }
+            "agent_thought_chunk" => {
+                let text = content_text(&update);
+                self.emit_log("thought", text).await;
+            }
+            "tool_call" | "tool_call_update" => {
+                let tool_id = update
+                    .get("toolCallId")
+                    .or_else(|| update.get("tool_call_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let title = update.get("title").and_then(Value::as_str);
+                let placeholder = title.is_none_or(|t| t.is_empty() || t == "tool call");
+                let shape = json!({
+                    "type": "acp.tool_call",
+                    "toolCallId": tool_id,
+                    "title": update.get("title").cloned().unwrap_or(Value::Null),
+                    "status": update.get("status").cloned().unwrap_or(Value::Null),
+                    "text": content_text(&update),
+                });
+                if placeholder {
+                    // Buffer the latest placeholder per id; it is
+                    // flushed only when a real title arrives or at
+                    // turn end (contract 5.2 step 4).
+                    self.pending_tools.insert(tool_id, shape);
+                } else {
+                    self.pending_tools.remove(&tool_id);
+                    self.emit_log("stdout", shape.to_string()).await;
+                }
+            }
+            "usage_update" => {
+                let checkpoint = json!({
+                    "used": update.get("used").cloned().unwrap_or(Value::Null),
+                    "size": update.get("size").cloned().unwrap_or(Value::Null),
+                    "cost": update.get("cost").cloned().unwrap_or(Value::Null),
+                    "breakdown": update.get("breakdown").cloned().unwrap_or(Value::Null),
+                });
+                let mut log_line = json!({ "type": "acp.usage_update" });
+                if let Some(obj) = log_line.as_object_mut()
+                    && let Some(fields) = checkpoint.as_object()
+                {
+                    for (k, v) in fields {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                self.last_usage = Some(checkpoint);
+                let usage = self.usage_event(false);
+                self.emit_log("stdout", log_line.to_string()).await;
+                let _ = self.events.send(AdapterEvent::Usage(usage)).await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_server_request(&mut self, id: Value, method: &str) {
+        // Deny-all permissions: reply immediately with the
+        // protocol-correct cancelled outcome, never wait, never
+        // approve (contract 5.2 step 5).
+        let value = if method == "session/request_permission" {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "outcome": { "outcome": "cancelled" } },
+            })
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": "method not supported by paperclip-rs client",
+                },
+            })
+        };
+        let _ = self.send_value(&value).await;
+    }
+
+    async fn await_response(
+        &mut self,
+        ctx: &ExecCtx,
+        child: &mut Child,
+        id: u64,
+        handshake_deadline: Option<Instant>,
+        overall_deadline: Option<Instant>,
+    ) -> AwaitOutcome {
+        loop {
+            let (deadline, is_handshake) = match (handshake_deadline, overall_deadline) {
+                (Some(h), Some(o)) => {
+                    if h <= o {
+                        (Some(h), true)
+                    } else {
+                        (Some(o), false)
+                    }
+                }
+                (Some(h), None) => (Some(h), true),
+                (None, Some(o)) => (Some(o), false),
+                (None, None) => (None, false),
+            };
+            let wake_at = deadline
+                .map(tokio::time::Instant::from_std)
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(24 * 3600));
+            tokio::select! {
+                biased;
+                _ = ctx.cancellation.cancelled() => return AwaitOutcome::Cancelled,
+                _ = tokio::time::sleep_until(wake_at), if deadline.is_some() => {
+                    return if is_handshake {
+                        AwaitOutcome::HandshakeTimeout
+                    } else {
+                        AwaitOutcome::OverallTimeout
+                    };
+                }
+                status = child.wait() => return AwaitOutcome::ChildExited(status),
+                line = self.inbound.recv() => {
+                    let Some(line) = line else { return AwaitOutcome::Eof };
+                    let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let Some(obj) = value.as_object() else { continue };
+                    let method = obj.get("method").and_then(Value::as_str);
+                    match (obj.get("id"), method) {
+                        (Some(id_value), Some(m)) => {
+                            let m = m.to_owned();
+                            let id_value = id_value.clone();
+                            self.handle_server_request(id_value, &m).await;
+                        }
+                        (None, Some(m)) => {
+                            let m = m.to_owned();
+                            let params = obj.get("params").cloned().unwrap_or(Value::Null);
+                            self.handle_notification(&m, params).await;
+                        }
+                        (Some(_), None) => {
+                            if obj.get("id").and_then(Value::as_u64) != Some(id) {
+                                continue;
+                            }
+                            if let Some(error) = obj.get("error") {
+                                let message = error
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("acp rpc error")
+                                    .to_owned();
+                                return AwaitOutcome::RpcError(message);
+                            }
+                            return AwaitOutcome::Result(
+                                obj.get("result").cloned().unwrap_or(Value::Null)
+                            );
+                        }
+                        (None, None) => continue,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cooperative grace, then terminate the child's process group
+/// (TERM, grace, KILL via [`terminate_group`]). Callers that hold
+/// a session send `session/cancel` first.
+async fn terminate_and_wait(child: &mut Child, grace: Duration) {
+    tokio::select! {
+        status = child.wait() => {
+            let _ = status;
+        }
+        _ = tokio::time::sleep(grace) => {
+            let _ = terminate_group(child, Duration::from_secs(2)).await;
+        }
+    }
+}
+
+async fn stderr_excerpt(tail: &Arc<Mutex<String>>, secrets: &[String], fallback: &str) -> String {
+    let text = redact_secrets(&tail.lock().await.clone(), secrets);
+    let trimmed = text.trim_end().to_owned();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    let tail500: String = trimmed
+        .chars()
+        .rev()
+        .take(500)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    tail500.trim().to_owned()
+}
+
+/// Run one ACP turn against `spec`. See
+/// [`execute_with_options`] for the settlement rules.
+pub(crate) async fn execute(
+    ctx: &ExecCtx,
+    spec: &SpawnSpec,
+    events: mpsc::Sender<AdapterEvent>,
+) -> Result<ExecResult, AdapterError> {
+    execute_with_options(ctx, spec, events, AcpOptions::default()).await
+}
+
+/// Spawn the agent, handshake, open or load the configured
+/// session, and send the prompt verbatim. Streaming notifications
+/// become `Log` events, `usage_update` becomes a provisional
+/// `Usage` and the terminal prompt response a completing `Usage`
+/// when usage was reported. Cancellation (`ctx.cancellation`) and
+/// the effective timeout both send `session/cancel`, wait the
+/// cancel grace, then terminate the process group, so a hung
+/// agent can never block settlement. Returns `Err` only when the
+/// spawn itself or the config validation fails; every post-spawn
+/// failure settles as an `ExecResult` with `exit_code 1`.
+pub(crate) async fn execute_with_options(
+    ctx: &ExecCtx,
+    spec: &SpawnSpec,
+    events: mpsc::Sender<AdapterEvent>,
+    options: AcpOptions,
+) -> Result<ExecResult, AdapterError> {
+    let obj = as_object(&ctx.config, "acp")?;
+    let configured_session = get_trimmed_string(&obj, "sessionId")?;
+    if let Some(session_id) = &configured_session {
+        validate_session_id(session_id)?;
+    }
+    let timeout_sec = get_secs(&obj, "timeoutSec");
+    let cancel_grace = match get_secs(&obj, "acpCancelGraceSec") {
+        Some(secs) if secs.is_nan() || !(0.0..=MAX_CANCEL_GRACE_SECS).contains(&secs) => {
+            return Err(AdapterError::Config(
+                "acpCancelGraceSec must be a number between 0 and 120".to_owned(),
+            ));
+        }
+        Some(secs) => Duration::try_from_secs_f64(secs).unwrap_or(DEFAULT_CANCEL_GRACE),
+        None => DEFAULT_CANCEL_GRACE,
+    };
+    let cancel_grace = options.cancel_grace.unwrap_or(cancel_grace);
+    let overall_deadline = ctx
+        .effective_timeout(timeout_sec)
+        .and_then(|d| Instant::now().checked_add(d));
+
+    let mut secrets = ctx.secret_values();
+    if ctx.prompt.len() >= 4 {
+        secrets.push(ctx.prompt.clone());
+    }
+    sort_secrets(&mut secrets);
+
+    let mut cmd = tokio::process::Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    if !ctx.cwd.as_os_str().is_empty() {
+        cmd.current_dir(&ctx.cwd);
+    }
+    cmd.env_clear();
+    match ctx.env.get("PATH") {
+        Some(path) => {
+            cmd.env("PATH", path);
+        }
+        None => {
+            if let Ok(path) = std::env::var("PATH") {
+                cmd.env("PATH", path);
+            }
+        }
+    }
+    for (k, v) in &ctx.env {
+        cmd.env(k, v);
+    }
+    cmd.env("PAPERCLIP_RUN_ID", ctx.run_id.to_string())
+        .env("PAPERCLIP_AGENT_ID", ctx.agent_id.to_string())
+        .env("PAPERCLIP_COMPANY_ID", ctx.company_id.to_string());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        AdapterError::Spawn(format!(
+            "failed to spawn {:?} for {}: {e}",
+            spec.program, spec.vendor
+        ))
+    })?;
+    if let Some(pid) = child.id() {
+        let _ = events.send(AdapterEvent::Spawn { pid }).await;
+    }
+
+    let stdout_tail = Arc::new(Mutex::new(String::new()));
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let (line_tx, line_rx) = mpsc::unbounded_channel::<String>();
+    let stdout_reader = child.stdout.take().map(|stdout| {
+        let tail = Arc::clone(&stdout_tail);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                append_tail_async(&tail, &line).await;
+                append_tail_async(&tail, "\n").await;
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|stderr| {
+        tokio::spawn(stream_reader(
+            stderr,
+            "stderr",
+            events.clone(),
+            Arc::clone(&stderr_tail),
+            secrets.clone(),
+        ))
+    });
+    let stdin = child.stdin.take().ok_or_else(|| {
+        AdapterError::Spawn(format!(
+            "failed to spawn {:?} for {}: no stdin pipe",
+            spec.program, spec.vendor
+        ))
+    })?;
+    let mut session = Session {
+        stdin,
+        inbound: line_rx,
+        events,
+        secrets: secrets.clone(),
+        vendor: spec.vendor.clone(),
+        last_usage: None,
+        pending_tools: HashMap::new(),
+        next_id: 0,
+    };
+
+    let cwd_text = if ctx.cwd.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        ctx.cwd.to_string_lossy().into_owned()
+    };
+    let kill_on_failure_grace = Duration::from_secs(1);
+
+    let (exit_code, timed_out, error): (i32, bool, Option<String>) = 'run: {
+        // 1. initialize, bounded by the handshake timeout.
+        let handshake_deadline = Instant::now().checked_add(
+            options
+                .handshake_timeout
+                .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT),
+        );
+        let init_id = session
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false,
+                    },
+                    "clientInfo": {
+                        "name": "paperclip-rs",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            )
+            .await;
+        match session
+            .await_response(
+                ctx,
+                &mut child,
+                init_id,
+                handshake_deadline,
+                overall_deadline,
+            )
+            .await
+        {
+            AwaitOutcome::Result(result) => {
+                if result.get("protocolVersion").and_then(Value::as_u64)
+                    != Some(ACP_PROTOCOL_VERSION)
+                {
+                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                    break 'run (1, false, Some("unsupported ACP protocolVersion".to_owned()));
+                }
+            }
+            AwaitOutcome::HandshakeTimeout => {
+                terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                break 'run (1, false, Some("acp handshake timeout".to_owned()));
+            }
+            AwaitOutcome::Cancelled => {
+                terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                break 'run (1, false, Some("cancelled".to_owned()));
+            }
+            AwaitOutcome::OverallTimeout => {
+                terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                break 'run (1, true, Some("timed out".to_owned()));
+            }
+            AwaitOutcome::RpcError(message) => {
+                terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                break 'run (1, false, Some(message));
+            }
+            AwaitOutcome::ChildExited(_) => {
+                break 'run (
+                    1,
+                    false,
+                    Some(
+                        stderr_excerpt(
+                            &stderr_tail,
+                            &secrets,
+                            "acp child exited before initialize response",
+                        )
+                        .await,
+                    ),
+                );
+            }
+            AwaitOutcome::Eof => {
+                terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                break 'run (
+                    1,
+                    false,
+                    Some(
+                        stderr_excerpt(
+                            &stderr_tail,
+                            &secrets,
+                            "acp child exited before initialize response",
+                        )
+                        .await,
+                    ),
+                );
+            }
+        }
+
+        // 2. session/load when a validated sessionId is configured
+        // (one retry with session/new on RPC error), else session/new.
+        let session_id: String = 'sess: {
+            if let Some(wanted) = configured_session.clone() {
+                let load_id = session
+                    .request(
+                        "session/load",
+                        json!({
+                            "sessionId": wanted,
+                            "cwd": cwd_text,
+                            "mcpServers": [],
+                        }),
+                    )
+                    .await;
+                match session
+                    .await_response(ctx, &mut child, load_id, None, overall_deadline)
+                    .await
+                {
+                    AwaitOutcome::Result(result) => {
+                        match result.get("sessionId").and_then(Value::as_str) {
+                            Some(s) => break 'sess s.to_owned(),
+                            None => {
+                                terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                                break 'run (
+                                    1,
+                                    false,
+                                    Some("acp session response missing sessionId".to_owned()),
+                                );
+                            }
+                        }
+                    }
+                    AwaitOutcome::RpcError(_) => {
+                        // Fall through to exactly one session/new.
+                    }
+                    AwaitOutcome::Cancelled => {
+                        terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                        break 'run (1, false, Some("cancelled".to_owned()));
+                    }
+                    AwaitOutcome::OverallTimeout | AwaitOutcome::HandshakeTimeout => {
+                        terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                        break 'run (1, true, Some("timed out".to_owned()));
+                    }
+                    AwaitOutcome::ChildExited(_) => {
+                        break 'run (
+                            1,
+                            false,
+                            Some(
+                                stderr_excerpt(
+                                    &stderr_tail,
+                                    &secrets,
+                                    "acp child exited before session response",
+                                )
+                                .await,
+                            ),
+                        );
+                    }
+                    AwaitOutcome::Eof => {
+                        terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                        break 'run (
+                            1,
+                            false,
+                            Some(
+                                stderr_excerpt(
+                                    &stderr_tail,
+                                    &secrets,
+                                    "acp child exited before session response",
+                                )
+                                .await,
+                            ),
+                        );
+                    }
+                }
+            }
+            let new_id = session
+                .request("session/new", json!({ "cwd": cwd_text, "mcpServers": [] }))
+                .await;
+            match session
+                .await_response(ctx, &mut child, new_id, None, overall_deadline)
+                .await
+            {
+                AwaitOutcome::Result(result) => {
+                    match result.get("sessionId").and_then(Value::as_str) {
+                        Some(s) => break 'sess s.to_owned(),
+                        None => {
+                            terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                            break 'run (
+                                1,
+                                false,
+                                Some("acp session response missing sessionId".to_owned()),
+                            );
+                        }
+                    }
+                }
+                AwaitOutcome::RpcError(message) => {
+                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                    break 'run (1, false, Some(message));
+                }
+                AwaitOutcome::Cancelled => {
+                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                    break 'run (1, false, Some("cancelled".to_owned()));
+                }
+                AwaitOutcome::OverallTimeout | AwaitOutcome::HandshakeTimeout => {
+                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                    break 'run (1, true, Some("timed out".to_owned()));
+                }
+                AwaitOutcome::ChildExited(_) => {
+                    break 'run (
+                        1,
+                        false,
+                        Some(
+                            stderr_excerpt(
+                                &stderr_tail,
+                                &secrets,
+                                "acp child exited before session response",
+                            )
+                            .await,
+                        ),
+                    );
+                }
+                AwaitOutcome::Eof => {
+                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                    break 'run (
+                        1,
+                        false,
+                        Some(
+                            stderr_excerpt(
+                                &stderr_tail,
+                                &secrets,
+                                "acp child exited before session response",
+                            )
+                            .await,
+                        ),
+                    );
+                }
+            }
+        };
+        let _ = session
+            .events
+            .send(AdapterEvent::Meta(json!({
+                "adapterType": spec.vendor,
+                "acpSessionId": session_id,
+            })))
+            .await;
+        let _ = session.events.send(AdapterEvent::Dispatched).await;
+
+        // 3. session/prompt, prompt verbatim, streamed to events.
+        let prompt_id = session
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": ctx.prompt }],
+                }),
+            )
+            .await;
+        match session
+            .await_response(ctx, &mut child, prompt_id, None, overall_deadline)
+            .await
+        {
+            AwaitOutcome::Result(result) => {
+                session.flush_pending_tools().await;
+                let response_usage = result
+                    .get("usage")
+                    .filter(|u| u.get("inputTokens").is_some() || u.get("outputTokens").is_some());
+                if let Some(usage) = response_usage {
+                    let value = usage_value(&UsageFields {
+                        provider: spec.vendor.clone(),
+                        input_tokens: usage.get("inputTokens").and_then(token_count),
+                        output_tokens: usage.get("outputTokens").and_then(token_count),
+                        complete: true,
+                        ..Default::default()
+                    });
+                    let _ = session.events.send(AdapterEvent::Usage(value)).await;
+                } else if session.last_usage.is_some() {
+                    let value = session.usage_event(true);
+                    let _ = session.events.send(AdapterEvent::Usage(value)).await;
+                }
+                match result.get("stopReason").and_then(Value::as_str) {
+                    Some("end_turn") => (0, false, None),
+                    Some("cancelled") => (1, false, Some("cancelled".to_owned())),
+                    Some(other) => (1, false, Some(other.to_owned())),
+                    None => (
+                        1,
+                        false,
+                        Some("acp turn ended without stopReason".to_owned()),
+                    ),
+                }
+            }
+            AwaitOutcome::RpcError(message) => {
+                session.flush_pending_tools().await;
+                (1, false, Some(message))
+            }
+            AwaitOutcome::Cancelled => {
+                session
+                    .notify("session/cancel", json!({ "sessionId": session_id }))
+                    .await;
+                terminate_and_wait(&mut child, cancel_grace).await;
+                (1, false, Some("cancelled".to_owned()))
+            }
+            AwaitOutcome::OverallTimeout | AwaitOutcome::HandshakeTimeout => {
+                session
+                    .notify("session/cancel", json!({ "sessionId": session_id }))
+                    .await;
+                terminate_and_wait(&mut child, cancel_grace).await;
+                (1, true, Some("timed out".to_owned()))
+            }
+            AwaitOutcome::ChildExited(_) => {
+                session.flush_pending_tools().await;
+                (
+                    1,
+                    false,
+                    Some(
+                        stderr_excerpt(
+                            &stderr_tail,
+                            &secrets,
+                            "acp child exited before prompt response",
+                        )
+                        .await,
+                    ),
+                )
+            }
+            AwaitOutcome::Eof => {
+                terminate_and_wait(&mut child, kill_on_failure_grace).await;
+                session.flush_pending_tools().await;
+                (
+                    1,
+                    false,
+                    Some(
+                        stderr_excerpt(
+                            &stderr_tail,
+                            &secrets,
+                            "acp child exited before prompt response",
+                        )
+                        .await,
+                    ),
+                )
+            }
+        }
+    };
+
+    // Close stdin, then give the child a bounded moment to exit
+    // before terminating its group; already-reaped children return
+    // their cached status immediately.
+    drop(session);
+    tokio::select! {
+        status = child.wait() => {
+            let _ = status;
+        }
+        _ = tokio::time::sleep(SHUTDOWN_GRACE) => {
+            let _ = terminate_group(&mut child, Duration::from_secs(1)).await;
+        }
+    }
+    if let Some(reader) = stdout_reader {
+        reader.abort();
+    }
+    if let Some(reader) = stderr_reader {
+        reader.abort();
+    }
+
+    Ok(ExecResult {
+        exit_code: Some(exit_code),
+        signal: None,
+        timed_out,
+        error,
+        stdout_tail: redact_secrets(&stdout_tail.lock().await.clone(), &secrets),
+        stderr_tail: redact_secrets(&stderr_tail.lock().await.clone(), &secrets),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("paperclip-acp-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn make_executable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write script");
+        make_executable(&path);
+        path
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn test_ctx(dir: &Path, config: Value, prompt: &str) -> ExecCtx {
+        let mut ctx = ExecCtx::new(
+            uuid::Uuid::nil(),
+            uuid::Uuid::nil(),
+            uuid::Uuid::nil(),
+            config,
+            dir.to_path_buf(),
+        );
+        ctx.prompt = prompt.to_owned();
+        if let Ok(path) = std::env::var("PATH") {
+            ctx.env.insert("PATH".to_owned(), path);
+        }
+        ctx
+    }
+
+    fn log_chunks(events: &[AdapterEvent], stream: &str) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AdapterEvent::Log { stream: s, chunk } if *s == stream => Some(chunk.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn usage_values(events: &[AdapterEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AdapterEvent::Usage(v) => Some(v.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn spawn_pid(events: &[AdapterEvent]) -> u32 {
+        events
+            .iter()
+            .find_map(|e| match e {
+                AdapterEvent::Spawn { pid } => Some(*pid),
+                _ => None,
+            })
+            .expect("spawn event")
+    }
+
+    fn capture_values(path: &Path) -> Vec<Value> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    }
+
+    fn capture_methods(lines: &[Value]) -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|l| l.get("method").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    }
+
+    // -- pure unit tests ------------------------------------------------
+
+    #[test]
+    fn parse_version_rows() {
+        assert_eq!(parse_version("0.32.1"), Some((0, 32, 1)));
+        assert_eq!(parse_version("gemini 0.33.0 (build 7)"), Some((0, 33, 0)));
+        assert_eq!(parse_version("v1.2.3-nightly"), Some((1, 2, 3)));
+        assert_eq!(parse_version("no version here"), None);
+        assert_eq!(parse_version("10.2"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn split_custom_command_rows() {
+        let (program, args) =
+            split_custom_command("/tmp/fake --acp --flag=value").expect("clean split");
+        assert_eq!(program, PathBuf::from("/tmp/fake"));
+        assert_eq!(args, vec!["--acp", "--flag=value"]);
+        for bad in [
+            "",
+            "   ",
+            "fake;rm -rf /",
+            "fake|cat",
+            "fake $(id)",
+            "fake 'quoted'",
+            "fake \"quoted\"",
+            "fake `tick`",
+            "fake a&b",
+            "fake a>b",
+            "fake a\\b",
+        ] {
+            assert!(split_custom_command(bad).is_err(), "rejected: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_engine_matrix() {
+        let obj = |v: Value| {
+            let mut m = Map::new();
+            if !v.is_null() {
+                m.insert("engine".to_owned(), v);
+            }
+            m
+        };
+        assert_eq!(
+            parse_engine(&obj(Value::Null), "claude_local", true).unwrap(),
+            Engine::Cli
+        );
+        assert_eq!(
+            parse_engine(&obj(json!("cli")), "claude_local", true).unwrap(),
+            Engine::Cli
+        );
+        assert_eq!(
+            parse_engine(&obj(json!("acp")), "claude_local", true).unwrap(),
+            Engine::Acp
+        );
+        assert!(parse_engine(&obj(json!("acp")), "grok_local", false).is_err());
+        assert!(parse_engine(&obj(json!("ACP")), "claude_local", true).is_err());
+        assert!(parse_engine(&obj(json!("turbo")), "claude_local", true).is_err());
+        assert!(parse_engine(&obj(json!(3)), "claude_local", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_builtin_spawn_table() {
+        let dir = temp_dir("resolve");
+        let claude = resolve_builtin("claude_local", &dir, None).await.unwrap();
+        assert_eq!(claude.program, PathBuf::from("claude-agent-acp"));
+        assert!(claude.args.is_empty());
+        let codex = resolve_builtin("codex_local", &dir, None).await.unwrap();
+        assert_eq!(codex.program, PathBuf::from("codex-acp"));
+        let kimi = resolve_builtin("kimi_local", &dir, None).await.unwrap();
+        assert_eq!(kimi.program, PathBuf::from("kimi"));
+        assert_eq!(kimi.args, vec!["acp"]);
+        assert!(resolve_builtin("grok_local", &dir, None).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gemini_version_rewrite_rows() {
+        for (version, expected) in [
+            ("0.32.9", "--experimental-acp"),
+            ("0.33.0", "--acp"),
+            ("not a version", "--acp"),
+        ] {
+            let dir = temp_dir("gemini");
+            let bin_dir = dir.join("node_modules/.bin");
+            std::fs::create_dir_all(&bin_dir).expect("bin dir");
+            let quoted = format!("{version:?}");
+            let body = format!("#!/usr/bin/env python3\nimport sys\nprint({quoted})\n");
+            write_script(&bin_dir, "gemini", &body);
+            let spec = resolve_builtin("gemini_local", &dir, None).await.unwrap();
+            assert_eq!(spec.args, vec![expected], "version {version}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_version_probe_env_cleared() {
+        let dir = temp_dir("gemini-env");
+        let bin_dir = dir.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let capture = dir.join("probe-env.txt");
+        let body = format!(
+            "#!/usr/bin/env python3\nimport os\nwith open({:?}, \"w\") as f:\n    f.write(''.join(k + '=' + v + '\\n' for k, v in sorted(os.environ.items())))\nprint('0.33.0')\n",
+            capture.to_string_lossy().into_owned()
+        );
+        write_script(&bin_dir, "gemini", &body);
+        // SAFETY: unique key read by no other test; removed before asserts.
+        unsafe {
+            std::env::set_var("PL_TEST_PROBE_SECRET", "probe-secret-value");
+        }
+        let spec = resolve_builtin("gemini_local", &dir, None).await.unwrap();
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var("PL_TEST_PROBE_SECRET");
+        }
+        assert_eq!(spec.args, vec!["--acp"]);
+        let dumped = std::fs::read_to_string(&capture).expect("probe env capture");
+        assert!(
+            !dumped.contains("PL_TEST_PROBE_SECRET"),
+            "secret name leaked to probe: {dumped}"
+        );
+        assert!(
+            !dumped.contains("probe-secret-value"),
+            "secret value leaked to probe: {dumped}"
+        );
+        if let Ok(path) = std::env::var("PATH") {
+            assert!(
+                dumped.contains(&format!("PATH={path}")),
+                "PATH passthrough missing: {dumped}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- fake ACP agent + live-protocol tests ---------------------------
+
+    const FAKE_AGENT: &str = r#"#!/usr/bin/env python3
+import sys, json, time
+
+capture_path = sys.argv[1]
+mode = sys.argv[2] if len(sys.argv) > 2 else "happy"
+cap = open(capture_path, "a", buffering=1)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def send_raw(text):
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+def notif(update):
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": "sess-1", "update": update}})
+
+def read_msg():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    cap.write(line.rstrip("\n") + "\n")
+    try:
+        return json.loads(line)
+    except Exception:
+        return {}
+
+def result(mid, value):
+    send({"jsonrpc": "2.0", "id": mid, "result": value})
+
+def error(mid, code, message):
+    send({"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}})
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        if mode == "hang_init":
+            time.sleep(30)
+        result(mid, {"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/load":
+        if mode == "loadfail":
+            error(mid, -32000, "session not found")
+        else:
+            result(mid, {"sessionId": params.get("sessionId", "sess-1")})
+    elif method == "session/new":
+        result(mid, {"sessionId": "sess-new" if mode == "loadfail" else "sess-1"})
+    elif method == "session/prompt":
+        if mode == "happy":
+            send_raw("this is not json")
+            notif({"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": "Hello "}})
+            notif({"sessionUpdate": "agent_thought_chunk",
+                   "content": {"type": "text", "text": "thinking"}})
+            notif({"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": "world"}})
+            notif({"sessionUpdate": "tool_call", "toolCallId": "t1",
+                   "title": "tool call", "status": "in_progress"})
+            notif({"sessionUpdate": "tool_call_update", "toolCallId": "t1",
+                   "title": "run tests", "status": "completed"})
+            notif({"sessionUpdate": "usage_update", "used": 42, "size": 100,
+                   "cost": 0.5, "breakdown": {"inputTokens": 10}})
+            send({"jsonrpc": "2.0", "id": 9001,
+                  "method": "session/request_permission",
+                  "params": {"sessionId": "sess-1",
+                             "toolCall": {"toolCallId": "t1"}}})
+            read_msg()
+            notif({"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": "done"}})
+            result(mid, {"stopReason": "end_turn"})
+        elif mode == "refused":
+            notif({"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": "no"}})
+            result(mid, {"stopReason": "refused",
+                         "usage": {"inputTokens": 7, "outputTokens": 8}})
+        elif mode == "cancel":
+            notif({"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": "started"}})
+            while True:
+                nxt = read_msg()
+                if nxt is None:
+                    break
+                time.sleep(0.02)
+            break
+        else:
+            result(mid, {"stopReason": "end_turn"})
+    elif method is not None and mid is not None:
+        error(mid, -32601, "unknown method")
+"#;
+
+    struct Harness {
+        dir: PathBuf,
+        spec: SpawnSpec,
+        capture: PathBuf,
+    }
+
+    async fn harness(mode: &str) -> Harness {
+        let dir = temp_dir("fake");
+        let script = write_script(&dir, "fake_acp.py", FAKE_AGENT);
+        let capture = dir.join("capture.jsonl");
+        let custom = format!("{} {} {}", script.display(), capture.display(), mode);
+        let spec = resolve_builtin("claude_local", &dir, Some(&custom))
+            .await
+            .expect("custom spec");
+        Harness { dir, spec, capture }
+    }
+
+    async fn run_case(
+        mode: &str,
+        config: Value,
+        options: AcpOptions,
+    ) -> (ExecResult, Vec<AdapterEvent>, Vec<Value>) {
+        let h = harness(mode).await;
+        let ctx = test_ctx(&h.dir, config, "do the thing verbatim");
+        let (tx, mut rx) = mpsc::channel(256);
+        let result = execute_with_options(&ctx, &h.spec, tx, options)
+            .await
+            .expect("execute settles");
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        let capture = capture_values(&h.capture);
+        let _ = std::fs::remove_dir_all(&h.dir);
+        (result, events, capture)
+    }
+
+    #[tokio::test]
+    async fn happy_streaming_usage_and_permission_deny() {
+        let (result, events, capture) = run_case("happy", json!({}), AcpOptions::default()).await;
+        assert_eq!(result.exit_code, Some(0), "error: {:?}", result.error);
+        assert_eq!(result.error, None);
+
+        let methods = capture_methods(&capture);
+        assert_eq!(
+            methods[..3],
+            ["initialize", "session/new", "session/prompt"]
+        );
+        for line in &capture {
+            if line.get("method").and_then(Value::as_str) == Some("session/new")
+                || line.get("method").and_then(Value::as_str) == Some("session/load")
+            {
+                assert_eq!(
+                    line["params"]["mcpServers"],
+                    json!([]),
+                    "mcpServers always empty"
+                );
+            }
+        }
+        let prompt_line = capture
+            .iter()
+            .find(|l| l.get("method").and_then(Value::as_str) == Some("session/prompt"))
+            .expect("prompt line");
+        assert_eq!(
+            prompt_line["params"]["prompt"][0]["text"],
+            json!("do the thing verbatim")
+        );
+        let init_line = &capture[0];
+        assert_eq!(init_line["params"]["protocolVersion"], json!(1));
+        assert_eq!(
+            init_line["params"]["clientCapabilities"]["terminal"],
+            json!(false)
+        );
+
+        // Permission request answered cancelled, never approved.
+        let reply = capture
+            .iter()
+            .find(|l| l.get("id").and_then(Value::as_u64) == Some(9001))
+            .expect("permission reply captured");
+        assert_eq!(reply["result"]["outcome"]["outcome"], json!("cancelled"));
+        assert!(reply.get("error").is_none());
+
+        let stdout = log_chunks(&events, "stdout");
+        assert!(stdout.iter().any(|c| c == "Hello "), "stdout: {stdout:?}");
+        assert!(stdout.iter().any(|c| c == "world"));
+        assert!(stdout.iter().any(|c| c == "done"));
+        let thought = log_chunks(&events, "thought");
+        assert!(
+            thought.iter().any(|c| c == "thinking"),
+            "thought: {thought:?}"
+        );
+        // Placeholder tool call coalesced: exactly one real-title line.
+        let tool_lines: Vec<&String> = stdout
+            .iter()
+            .filter(|c| c.contains("acp.tool_call"))
+            .collect();
+        assert_eq!(tool_lines.len(), 1, "{tool_lines:?}");
+        assert!(tool_lines[0].contains("run tests"));
+        assert!(stdout.iter().any(|c| c.contains("acp.usage_update")));
+
+        let usage = usage_values(&events);
+        assert_eq!(usage.len(), 2, "provisional + terminal usage: {usage:?}");
+        assert_eq!(usage[0]["complete"], json!(false));
+        assert_eq!(usage[0]["used"], json!(42));
+        assert_eq!(usage[0]["provider"], json!("claude_local"));
+        assert_eq!(usage[1]["complete"], json!(true));
+        assert_eq!(usage[1]["used"], json!(42));
+
+        let meta = events.iter().find_map(|e| match e {
+            AdapterEvent::Meta(v) => Some(v.clone()),
+            _ => None,
+        });
+        assert_eq!(meta.expect("meta")["acpSessionId"], json!("sess-1"));
+        assert!(events.iter().any(|e| matches!(e, AdapterEvent::Dispatched)));
+    }
+
+    #[tokio::test]
+    async fn session_load_failure_retries_session_new() {
+        let (result, events, capture) = run_case(
+            "loadfail",
+            json!({ "sessionId": "sess-old" }),
+            AcpOptions::default(),
+        )
+        .await;
+        assert_eq!(result.exit_code, Some(0), "error: {:?}", result.error);
+        let methods = capture_methods(&capture);
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "session/load",
+                "session/new",
+                "session/prompt"
+            ]
+        );
+        assert_eq!(capture[1]["params"]["sessionId"], json!("sess-old"));
+        let meta = events.iter().find_map(|e| match e {
+            AdapterEvent::Meta(v) => Some(v.clone()),
+            _ => None,
+        });
+        assert_eq!(meta.expect("meta")["acpSessionId"], json!("sess-new"));
+    }
+
+    #[tokio::test]
+    async fn refused_stop_reason_and_response_usage() {
+        let (result, events, _capture) =
+            run_case("refused", json!({}), AcpOptions::default()).await;
+        assert_eq!(result.exit_code, Some(1));
+        assert_eq!(result.error.as_deref(), Some("refused"));
+        let usage = usage_values(&events);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0]["inputTokens"], json!(7));
+        assert_eq!(usage[0]["outputTokens"], json!(8));
+        assert_eq!(usage[0]["complete"], json!(true));
+        assert_eq!(usage[0]["provider"], json!("claude_local"));
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_kills_child() {
+        let started = Instant::now();
+        let (result, events, _capture) = run_case(
+            "hang_init",
+            json!({}),
+            AcpOptions {
+                handshake_timeout: Some(Duration::from_millis(300)),
+                cancel_grace: None,
+            },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(result.exit_code, Some(1));
+        assert_eq!(result.error.as_deref(), Some("acp handshake timeout"));
+        assert!(!pid_alive(spawn_pid(&events)), "child pid must be dead");
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_stream_kills_ignoring_agent() {
+        let h = harness("cancel").await;
+        let ctx = test_ctx(&h.dir, json!({}), "long task");
+        let token = ctx.cancellation.clone();
+        let (tx, mut rx) = mpsc::channel(256);
+        let spec = h.spec.clone();
+        let task = tokio::spawn(async move {
+            execute_with_options(
+                &ctx,
+                &spec,
+                tx,
+                AcpOptions {
+                    handshake_timeout: None,
+                    cancel_grace: Some(Duration::from_millis(200)),
+                },
+            )
+            .await
+        });
+        let mut seen_started = false;
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && !seen_started {
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(event)) => {
+                    if matches!(&event, AdapterEvent::Log { chunk, .. } if chunk == "started") {
+                        seen_started = true;
+                    }
+                    events.push(event);
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        assert!(seen_started, "fake agent chunk observed before cancel");
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("execute settles after cancel")
+            .expect("task join")
+            .expect("execute settles");
+        assert_eq!(result.exit_code, Some(1));
+        assert_eq!(result.error.as_deref(), Some("cancelled"));
+        assert!(!result.timed_out);
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(!pid_alive(spawn_pid(&events)), "cancelled child pid dead");
+        let capture = capture_values(&h.capture);
+        assert!(
+            capture_methods(&capture)
+                .iter()
+                .any(|m| m == "session/cancel"),
+            "session/cancel sent: {}",
+            capture_methods(&capture).join(",")
+        );
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+}
