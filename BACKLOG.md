@@ -16,3 +16,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-09 · Phase 1 · Cron timezone: trigger `timezone` stored, Phase-1 scheduling is UTC-only (translator + ticker). Status: noted.
 - 2026-12-09 · Phase 1.5 · sqlx native-roots TLS variant for private-CA Postgres (`tls-rustls-ring-native-roots`); verify PG migration batch + `CAST(? AS TEXT)` filters on a real Postgres the owner authorizes. Status: planned.
 - 2026-12-09 · Standing rule · Ports via troll only (3100 server claimed, 10000 UI dev; tests bind 0). Databases: never use an existing PG/Redis without owner consent. Status: in force.
+- 2026-12-09 · Phase 1.5 residuals · Postgres advisory lock around migrate() for concurrent first boot; persistent per-account sign-in counters; construct secrets provider in AppState instead of global OnceLock. Source: phase15 review. Status: planned.

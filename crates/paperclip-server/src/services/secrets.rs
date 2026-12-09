@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -57,8 +57,16 @@ pub type SecretResult<T> = Result<T, SecretError>;
 /// Encryption boundary for managed secret values. Implementations store
 /// only opaque ciphertext strings; plaintext exists only transiently.
 pub trait SecretProvider: Send + Sync {
-    fn encrypt(&self, plaintext: &str) -> SecretResult<String>;
-    fn decrypt(&self, stored: &str) -> SecretResult<String>;
+    /// Encrypt under a context bound to the immutable `company_id`:
+    /// ciphertext minted for one company cannot be decrypted under
+    /// another (AES-GCM AAD), even if the ciphertext is transplanted.
+    fn encrypt(&self, company_id: &str, plaintext: &str) -> SecretResult<String>;
+    fn decrypt(&self, company_id: &str, stored: &str) -> SecretResult<String>;
+}
+
+/// Additional authenticated data binding a ciphertext to its company.
+fn aad(company_id: &str) -> String {
+    format!("paperclip-rs/secrets/v1/company:{company_id}")
 }
 
 /// `local_encrypted` provider: AES-256-GCM under an HKDF-derived key.
@@ -90,17 +98,21 @@ impl LocalEncryptedProvider {
 }
 
 impl SecretProvider for LocalEncryptedProvider {
-    fn encrypt(&self, plaintext: &str) -> SecretResult<String> {
+    fn encrypt(&self, company_id: &str, plaintext: &str) -> SecretResult<String> {
         let key = Key::<Aes256Gcm>::try_from(self.key.as_slice())
             .map_err(|_| SecretError::EncryptionFailed)?;
         let cipher = Aes256Gcm::new(&key);
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce_bytes).map_err(|_| SecretError::EncryptionFailed)?;
+        let aad = aad(company_id);
         let ciphertext = cipher
             .encrypt(
                 &Nonce::try_from(nonce_bytes.as_slice())
                     .map_err(|_| SecretError::EncryptionFailed)?,
-                plaintext.as_bytes(),
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: aad.as_bytes(),
+                },
             )
             .map_err(|_| SecretError::EncryptionFailed)?;
         let mut stored = Vec::with_capacity(NONCE_LEN + ciphertext.len());
@@ -109,7 +121,7 @@ impl SecretProvider for LocalEncryptedProvider {
         Ok(B64.encode(stored))
     }
 
-    fn decrypt(&self, stored: &str) -> SecretResult<String> {
+    fn decrypt(&self, company_id: &str, stored: &str) -> SecretResult<String> {
         let raw = B64
             .decode(stored.trim())
             .map_err(|_| SecretError::InvalidCiphertext)?;
@@ -122,8 +134,15 @@ impl SecretProvider for LocalEncryptedProvider {
             .map_err(|_| SecretError::DecryptionFailed)?;
         let cipher = Aes256Gcm::new(&key);
         let nonce = Nonce::try_from(nonce_bytes).map_err(|_| SecretError::InvalidCiphertext)?;
+        let aad = aad(company_id);
         let plaintext = cipher
-            .decrypt(&nonce, ciphertext)
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: aad.as_bytes(),
+                },
+            )
             .map_err(|_| SecretError::DecryptionFailed)?;
         String::from_utf8(plaintext).map_err(|_| SecretError::DecryptionFailed)
     }
@@ -165,7 +184,7 @@ pub fn global_provider(config: &Config) -> SecretResult<Arc<dyn SecretProvider>>
 
 /// Parse master-key material in upstream tier order: 64-char hex,
 /// base64 decoding to exactly 32 bytes, raw 32-byte string.
-fn decode_master_key(raw: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_master_key(raw: &str) -> Option<[u8; 32]> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -191,6 +210,12 @@ fn decode_master_key(raw: &str) -> Option<[u8; 32]> {
         return Some(key);
     }
     None
+}
+
+/// Whether `raw` parses as master-key material in any supported
+/// tier. For config validation by other lanes.
+pub(crate) fn master_key_valid(raw: &str) -> bool {
+    decode_master_key(raw).is_some()
 }
 
 fn key_file_error(context: &str, err: &std::io::Error) -> SecretError {
@@ -317,37 +342,66 @@ mod tests {
         [byte; 32]
     }
 
+    const COMPANY_A: &str = "company-a";
+    const COMPANY_B: &str = "company-b";
+
     #[test]
     fn encrypt_decrypt_roundtrip() {
         let provider = LocalEncryptedProvider::from_master_key(&master(7));
-        let stored = provider.encrypt("s3cret-value").expect("encrypt");
+        let stored = provider
+            .encrypt(COMPANY_A, "s3cret-value")
+            .expect("encrypt");
         assert!(!stored.contains("s3cret-value"));
-        let plain = provider.decrypt(&stored).expect("decrypt");
+        let plain = provider.decrypt(COMPANY_A, &stored).expect("decrypt");
         assert_eq!(plain, "s3cret-value");
         // Random nonce: same plaintext encrypts differently each time.
-        let again = provider.encrypt("s3cret-value").expect("encrypt again");
+        let again = provider
+            .encrypt(COMPANY_A, "s3cret-value")
+            .expect("encrypt again");
         assert_ne!(stored, again);
+    }
+
+    #[test]
+    fn wrong_company_fails() {
+        // AAD binds ciphertext to its company: transplanting company
+        // A's ciphertext under company B must fail even with the
+        // correct master key.
+        let provider = LocalEncryptedProvider::from_master_key(&master(7));
+        let stored = provider
+            .encrypt(COMPANY_A, "s3cret-value")
+            .expect("encrypt");
+        assert_eq!(
+            provider.decrypt(COMPANY_A, &stored).expect("decrypt"),
+            "s3cret-value"
+        );
+        assert!(provider.decrypt(COMPANY_B, &stored).is_err());
     }
 
     #[test]
     fn wrong_key_fails() {
         let provider = LocalEncryptedProvider::from_master_key(&master(7));
         let other = LocalEncryptedProvider::from_master_key(&master(9));
-        let stored = provider.encrypt("s3cret-value").expect("encrypt");
-        assert!(other.decrypt(&stored).is_err());
+        let stored = provider
+            .encrypt(COMPANY_A, "s3cret-value")
+            .expect("encrypt");
+        assert!(other.decrypt(COMPANY_A, &stored).is_err());
     }
 
     #[test]
     fn tampered_ciphertext_fails() {
         let provider = LocalEncryptedProvider::from_master_key(&master(7));
         let mut raw = B64
-            .decode(provider.encrypt("s3cret-value").expect("encrypt"))
+            .decode(
+                provider
+                    .encrypt(COMPANY_A, "s3cret-value")
+                    .expect("encrypt"),
+            )
             .unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0x01;
-        assert!(provider.decrypt(&B64.encode(raw)).is_err());
-        assert!(provider.decrypt("not base64!!").is_err());
-        assert!(provider.decrypt("").is_err());
+        assert!(provider.decrypt(COMPANY_A, &B64.encode(raw)).is_err());
+        assert!(provider.decrypt(COMPANY_A, "not base64!!").is_err());
+        assert!(provider.decrypt(COMPANY_A, "").is_err());
     }
 
     #[test]
@@ -380,6 +434,8 @@ mod tests {
         assert_eq!(decode_master_key(&B64.encode(raw32)), Some(raw32));
         // Anything else is refused.
         assert_eq!(decode_master_key("too-short"), None);
+        assert!(master_key_valid("01234567890123456789012345678901"));
+        assert!(!master_key_valid("too-short"));
         assert_eq!(decode_master_key(&B64.encode([1u8; 16])), None);
     }
 
@@ -404,8 +460,11 @@ mod tests {
         }
         // Second load reads the same key back: ciphertext decrypts.
         let second = LocalEncryptedProvider::load_or_create(&dir, None).expect("reload");
-        let stored = first.encrypt("persisted").expect("encrypt");
-        assert_eq!(second.decrypt(&stored).expect("decrypt"), "persisted");
+        let stored = first.encrypt(COMPANY_A, "persisted").expect("encrypt");
+        assert_eq!(
+            second.decrypt(COMPANY_A, &stored).expect("decrypt"),
+            "persisted"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

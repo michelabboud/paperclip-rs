@@ -81,12 +81,23 @@ impl BoardSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Actor {
     Board {
-        user_id: Option<String>,
+        /// Session/board-key user id; `Uuid::nil()` for the implicit
+        /// local board, which has no DB user.
+        user_id: Uuid,
         source: BoardSource,
         /// `Some(cid)` for a company-scoped board API key: the actor may
         /// only reach that company (anything else answers 404). `None`
         /// is unscoped (session, local implicit, unscoped board key).
         company_scope: Option<Uuid>,
+        /// Instance-admin (session user flag, or local implicit). Being
+        /// a signed-in board user alone no longer reaches every company.
+        instance_admin: bool,
+        /// Companies the session user belongs to (board keys and the
+        /// local implicit board carry none; their scope/admin governs).
+        memberships: Vec<Uuid>,
+        /// Read-only board key (scopes present, none granting write):
+        /// mutating methods are refused at extraction.
+        read_only: bool,
     },
     Agent {
         agent_id: Uuid,
@@ -118,9 +129,12 @@ impl Actor {
         }
     }
 
-    /// Company-scope gate. Unscoped board reaches any company; a
-    /// company-scoped board key reaches only its company (else 404);
-    /// agents only their own company, and cross-tenant answers 404.
+    /// Company-scope gate. A company-scoped board key reaches only its
+    /// company (else 404); an instance admin reaches any company; a
+    /// session board reaches companies it is a member of; an unscoped
+    /// board key (no scope, no memberships minted for keys) reaches any
+    /// company. Everyone else answers 404 (no existence oracle);
+    /// agents only their own company.
     pub fn require_company(&self, company_id: Uuid) -> Result<(), ApiError> {
         match self {
             Self::Board {
@@ -129,7 +143,23 @@ impl Actor {
             } if *scope != company_id => Err(ApiError::not_found(format!(
                 "company {company_id} not found"
             ))),
-            Self::Board { .. } => Ok(()),
+            Self::Board {
+                company_scope: Some(_),
+                ..
+            } => Ok(()),
+            Self::Board {
+                instance_admin: true,
+                ..
+            } => Ok(()),
+            Self::Board { memberships, .. } if memberships.contains(&company_id) => Ok(()),
+            Self::Board {
+                source: BoardSource::BoardKey,
+                company_scope: None,
+                ..
+            } => Ok(()),
+            Self::Board { .. } => Err(ApiError::not_found(format!(
+                "company {company_id} not found"
+            ))),
             Self::Agent {
                 company_id: own, ..
             } if *own == company_id => Ok(()),
@@ -180,21 +210,58 @@ where
             return agent_actor(&app, parts, agent_id, company_id, responsible_user_id).await;
         }
 
-        if let Some((user_id, company_id, _scopes)) = app
+        if let Some((user_id, company_id, scopes)) = app
             .store
             .get_board_key_by_hash(&key_hash)
             .await
             .map_err(ApiError::from)?
         {
+            let scope_list = parse_board_scopes(scopes.as_deref());
+            let read_only = !scope_list.is_empty()
+                && !scope_list
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "write" | "admin" | "*"));
+            if read_only && is_mutating(&parts.method) {
+                return Err(ApiError::forbidden("read-only board key"));
+            }
             return Ok(Self::Board {
-                user_id: Some(user_id.to_string()),
+                user_id,
                 source: BoardSource::BoardKey,
                 company_scope: company_id,
+                instance_admin: false,
+                memberships: Vec::new(),
+                read_only,
             });
         }
 
         Err(ApiError::unauthorized("invalid key"))
     }
+}
+
+fn is_mutating(method: &axum::http::Method) -> bool {
+    !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
+}
+
+/// Board-key scopes column: a JSON array (`["read"]`) in practice, but
+/// tolerate a comma-separated list. Entries are trimmed/lowercased.
+fn parse_board_scopes(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let normalize = |s: &str| s.trim().trim_matches('"').trim().to_ascii_lowercase();
+    if let Ok(values) = serde_json::from_str::<Vec<String>>(raw) {
+        return values
+            .iter()
+            .map(|s| normalize(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    raw.trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(normalize)
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// No `Authorization` header: a valid session cookie wins; otherwise the
@@ -207,10 +274,21 @@ async fn session_or_local_actor(app: &AppState, parts: &Parts) -> Result<Actor, 
             .await
             .map_err(ApiError::from)?;
         if let Some((_session_id, user, _expires_at)) = session_user {
+            // Fail closed: without a membership load we cannot prove
+            // which companies this user may reach, so 500 rather than
+            // widening to every company.
+            let memberships = app
+                .store
+                .list_user_company_ids(user.id)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
             return Ok(Actor::Board {
-                user_id: Some(user.id.to_string()),
+                user_id: user.id,
                 source: BoardSource::Session,
                 company_scope: None,
+                instance_admin: user.is_instance_admin,
+                memberships,
+                read_only: false,
             });
         }
     }
@@ -231,9 +309,12 @@ fn no_credentials_actor(app: &AppState, parts: &Parts) -> Actor {
     // unauthenticated instead of assuming the startup bind check held.
     match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
         Some(ConnectInfo(peer)) if peer.ip().is_loopback() => Actor::Board {
-            user_id: None,
+            user_id: Uuid::nil(),
             source: BoardSource::LocalImplicit,
             company_scope: None,
+            instance_admin: true,
+            memberships: Vec::new(),
+            read_only: false,
         },
         _ => Actor::None,
     }

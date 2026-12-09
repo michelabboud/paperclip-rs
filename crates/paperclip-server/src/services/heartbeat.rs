@@ -229,34 +229,51 @@ async fn context_snapshot_json(store: &Store, run_id: Uuid) -> Option<Value> {
 /// The run's `responsible_user_id` column, read through the pool:
 /// the domain `HeartbeatRun` has no such field (same gap as
 /// [`context_snapshot_json`]). Falls back to `"unknown"` when the
-/// column is NULL or the read fails — the token still names a
-/// responsible party rather than carrying an empty claim.
+/// row is missing or the column is NULL/empty — the token still
+/// names a responsible party rather than carrying an empty claim.
+/// A database error is logged (warn) before falling back.
 async fn responsible_user_id(store: &Store, run_id: Uuid) -> String {
-    let stored: Option<Option<String>> =
+    let stored: Result<Option<Option<String>>, sqlx::Error> =
         sqlx::query_scalar("SELECT responsible_user_id FROM heartbeat_runs WHERE id = ?")
             .bind(run_id.to_string())
             .fetch_optional(store.pool())
-            .await
-            .ok();
+            .await;
     match stored {
-        Some(Some(id)) if !id.is_empty() => id,
-        _ => "unknown".to_owned(),
+        Ok(Some(Some(id))) if !id.is_empty() => id,
+        Ok(_) => "unknown".to_owned(),
+        Err(err) => {
+            tracing::warn!(run_id = %run_id, error = %err, "failed to read responsible_user_id");
+            "unknown".to_owned()
+        }
     }
 }
 
 /// Persist the run-token hash and expiry for `run_id` via
-/// `Store::set_run_token`. Warn-only on failure: a store hiccup here
-/// must never fail the run itself, because the token already in the
-/// child environment remains valid.
+/// `Store::set_run_token`. The caller must inject the plaintext
+/// token into the child environment only when this succeeds.
 async fn persist_run_token_hash(
     store: &Store,
     run_id: Uuid,
     token: &str,
     expires: time::OffsetDateTime,
-) {
+) -> Result<(), StoreError> {
     let hash = run_token::token_hash(token);
-    if let Err(err) = store.set_run_token(run_id, &hash, expires).await {
-        tracing::warn!(run_id = %run_id, error = %err, "failed to persist run token hash");
+    store.set_run_token(run_id, &hash, expires).await
+}
+
+/// A minted token may enter the child environment only when its hash
+/// was persisted and the minted token passed self-verification. On
+/// either failure the run still executes, but without API access:
+/// no token env vars are injected.
+fn resolve_injectable_token(
+    minted: String,
+    persist_ok: bool,
+    self_verified: bool,
+) -> Option<String> {
+    if persist_ok && self_verified {
+        Some(minted)
+    } else {
+        None
     }
 }
 
@@ -292,12 +309,18 @@ fn config_cwd(config: &Value) -> PathBuf {
 /// `adapter_config.env` object, string values only; others are skipped.
 /// Loader-injection keys (`LD_*` / `DYLD_*`) are never folded into the
 /// child environment: a poisoned agent config must not be able to
-/// hijack the dynamic linker of the executed process.
+/// hijack the dynamic linker of the executed process. The run-token
+/// keys are likewise stripped: `PAPERCLIP_RUN_TOKEN` and
+/// `PAPERCLIP_RUN_ID` are only ever set by the minted-token path in
+/// [`run_once`], never by agent config.
 fn config_env(config: &Value) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if let Some(obj) = config.get("env").and_then(Value::as_object) {
         for (k, v) in obj {
             if k.starts_with("LD_") || k.starts_with("DYLD_") {
+                continue;
+            }
+            if k == "PAPERCLIP_RUN_TOKEN" || k == "PAPERCLIP_RUN_ID" {
                 continue;
             }
             if let Some(s) = v.as_str() {
@@ -403,11 +426,13 @@ async fn record_run_cost(store: &Store, run: &HeartbeatRun, usage: Option<&Value
 /// Claim and execute at most one queued run for `agent_id`.
 ///
 /// `run_auth` carries the JWT signing context: when `Some`, a run
-/// token is minted after checkout and injected into the child
-/// environment as `PAPERCLIP_RUN_TOKEN` (plus `PAPERCLIP_RUN_ID`),
-/// and only its SHA-256 hash is persisted on the run row. When
-/// `None` (no signing secret configured), execution is unchanged
-/// and no token env vars are set.
+/// token is minted after checkout, its SHA-256 hash is persisted on
+/// the run row, and only then is the token injected into the child
+/// environment as `PAPERCLIP_RUN_TOKEN` (plus `PAPERCLIP_RUN_ID`).
+/// If persisting the hash fails or the minted token fails
+/// self-verification, the run still executes but no token env vars
+/// are set. When `None` (no signing secret configured), execution
+/// is unchanged and no token env vars are set.
 ///
 /// Returns `Ok(None)` when no run is queued. A claimed run always ends
 /// settled (succeeded/failed/cancelled/timed_out) on every path below
@@ -541,8 +566,10 @@ pub async fn run_once(
     // Mint the run token after checkout, before execute: it binds
     // this run to its agent/company/responsible user. Only the hash
     // is stored; the plaintext goes to the child env below (adapters
-    // redact env values from logs). Minting cannot fail; a hash-store
-    // failure is logged inside persist_run_token_hash, never fatal.
+    // redact env values from logs). Ordering matters: the hash is
+    // persisted first and the token is injected only on success. On
+    // a hash-store failure or a failed self-verify the run still
+    // executes, but without the token env vars (no API access).
     let mut minted_token: Option<String> = None;
     if let Some(auth) = &run_auth {
         let responsible = responsible_user_id(store, run.id).await;
@@ -555,16 +582,36 @@ pub async fn run_once(
             &responsible,
         );
         // Self-verify to learn the exact expiry for the stored row.
-        let expires = match run_token::verify_run_token(&token, &auth.master, &auth.instance_id) {
-            Ok(claims) => time::OffsetDateTime::from_unix_timestamp(claims.exp)
-                .unwrap_or_else(|_| now() + time::Duration::seconds(run_token::TOKEN_TTL_SECS)),
+        let (self_verified, expires) = match run_token::verify_run_token(
+            &token,
+            &auth.master,
+            &auth.instance_id,
+        ) {
+            Ok(claims) => (
+                true,
+                time::OffsetDateTime::from_unix_timestamp(claims.exp)
+                    .unwrap_or_else(|_| now() + time::Duration::seconds(run_token::TOKEN_TTL_SECS)),
+            ),
             Err(err) => {
-                tracing::warn!(run_id = %run.id, error = %err, "minted run token failed self-verify");
-                now() + time::Duration::seconds(run_token::TOKEN_TTL_SECS)
+                tracing::error!(run_id = %run.id, error = %err, "minted run token failed self-verify; token will not be injected");
+                (
+                    false,
+                    now() + time::Duration::seconds(run_token::TOKEN_TTL_SECS),
+                )
             }
         };
-        persist_run_token_hash(store, run.id, &token, expires).await;
-        minted_token = Some(token);
+        let persist_ok = if self_verified {
+            match persist_run_token_hash(store, run.id, &token, expires).await {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!(run_id = %run.id, error = %err, "failed to persist run token hash; token will not be injected");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        minted_token = resolve_injectable_token(token, persist_ok, self_verified);
     }
 
     let snapshot = context_snapshot_json(store, run.id).await;
@@ -867,6 +914,44 @@ mod tests {
     }
 
     #[test]
+    fn config_env_strips_run_token_keys() {
+        let env = config_env(&json!({
+            "env": {
+                "PAPERCLIP_RUN_TOKEN": "spoofed-token",
+                "PAPERCLIP_RUN_ID": "spoofed-run",
+                "KEEP": "1"
+            }
+        }));
+        assert!(!env.contains_key("PAPERCLIP_RUN_TOKEN"));
+        assert!(!env.contains_key("PAPERCLIP_RUN_ID"));
+        assert_eq!(env.get("KEEP").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn resolve_injectable_token_requires_persist_and_verify() {
+        // Store failure inducing is not feasible against the in-memory
+        // store, so the env decision is unit-tested as a pure helper:
+        // the token reaches the child env only when the hash persist
+        // succeeded AND self-verification passed.
+        assert_eq!(
+            resolve_injectable_token("tok".to_owned(), true, true).as_deref(),
+            Some("tok")
+        );
+        assert_eq!(
+            resolve_injectable_token("tok".to_owned(), false, true),
+            None
+        );
+        assert_eq!(
+            resolve_injectable_token("tok".to_owned(), true, false),
+            None
+        );
+        assert_eq!(
+            resolve_injectable_token("tok".to_owned(), false, false),
+            None
+        );
+    }
+
+    #[test]
     fn config_timeout_clamps_and_never_panics() {
         assert_eq!(
             config_timeout(&json!({ "timeoutSec": 999_999 })),
@@ -970,14 +1055,14 @@ mod tests {
         let logged = serde_json::to_string(&events).unwrap();
         assert!(!logged.contains(token), "token leaked into run logs");
 
-        // Hash + expiry persisted on the run row (db-lane seam).
-        let (_company, _agent, _status, stored_hash, stored_expires) = store
-            .get_run_token_row(outcome.run.id)
-            .await
-            .unwrap()
-            .expect("run token row stored");
-        assert_eq!(stored_hash, run_token::token_hash(token));
-        assert!(!stored_expires.is_empty(), "expiry stored alongside hash");
+        // The token hash was persisted before execution (proven by the
+        // live smoke + db settle test) and is cleared at settle, so the
+        // row binding no longer resolves after the run completes.
+        let cleared = store.get_run_token_row(outcome.run.id).await.unwrap();
+        assert!(
+            cleared.is_none(),
+            "run token binding cleared at settle, got {cleared:?}"
+        );
     }
 
     #[tokio::test]

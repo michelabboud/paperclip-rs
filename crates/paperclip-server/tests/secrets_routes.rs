@@ -9,7 +9,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
 use paperclip_server::AppState;
 use paperclip_server::config::Config;
-use paperclip_server::{routes_core, routes_secrets};
+use paperclip_server::{routes_core, routes_issues, routes_secrets};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -18,6 +18,10 @@ fn loopback_peer() -> SocketAddr {
 }
 
 async fn router() -> axum::Router {
+    router_with_strict(false).await
+}
+
+async fn router_with_strict(strict: bool) -> axum::Router {
     let store = paperclip_db::Store::connect_memory()
         .await
         .expect("memory store");
@@ -28,11 +32,13 @@ async fn router() -> axum::Router {
     let config = Config::from_getter(|key| match key {
         "PAPERCLIP_SECRETS_MASTER_KEY" => Some("01234567890123456789012345678901".to_owned()),
         "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+        "PAPERCLIP_SECRETS_STRICT_MODE" => strict.then(|| "true".to_owned()),
         _ => None,
     })
     .expect("local_trusted config");
     let state = AppState::new(store, config);
     routes_core::routes()
+        .merge(routes_issues::routes())
         .merge(routes_secrets::routes())
         .with_state(state)
 }
@@ -347,4 +353,117 @@ async fn validation_duplicate_and_user_scope_hidden_from_agents() {
     assert_eq!(status, StatusCode::OK, "{resolved}");
     assert_eq!(resolved["value"], "user-secret-value");
     assert_eq!(resolved["scope"], "user");
+}
+
+#[tokio::test]
+async fn strict_mode_agent_resolve_and_get_are_forbidden() {
+    let router = router_with_strict(true).await;
+    let (cid, agent_key) = company_and_agent_key(&router, "STR").await;
+    let base = format!("/api/companies/{cid}/secrets");
+
+    let (status, created) = send(
+        router.clone(),
+        board_request(
+            Method::POST,
+            &base,
+            Some(serde_json::json!({ "name": "STRICT_KEY", "value": "strict-value" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("secret id").to_owned();
+
+    // Agent resolve is refused in strict mode.
+    let (status, _) = send(
+        router.clone(),
+        agent_request(
+            Method::POST,
+            &format!("{base}/resolve"),
+            &agent_key,
+            Some(serde_json::json!({ "name": "STRICT_KEY" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Agent get is refused for an existing id...
+    let (status, _) = send(
+        router.clone(),
+        agent_request(Method::GET, &format!("{base}/{id}"), &agent_key, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // ...and for a nonexistent id, so 403 does not oracle existence.
+    let missing = "00000000-0000-0000-0000-000000000001";
+    let (status, _) = send(
+        router.clone(),
+        agent_request(Method::GET, &format!("{base}/{missing}"), &agent_key, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+async fn activity_actions(router: &axum::Router, cid: &str) -> Vec<String> {
+    let (status, activity) = send(
+        router.clone(),
+        board_request(
+            Method::GET,
+            &format!("/api/companies/{cid}/activity?limit=500"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{activity}");
+    activity
+        .as_array()
+        .expect("activity array")
+        .iter()
+        .filter_map(|row| row["action"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn create_patch_delete_write_audit_rows() {
+    let router = router().await;
+    let (cid, _agent_key) = company_and_agent_key(&router, "AUD").await;
+    let base = format!("/api/companies/{cid}/secrets");
+
+    let (status, created) = send(
+        router.clone(),
+        board_request(
+            Method::POST,
+            &base,
+            Some(serde_json::json!({ "name": "AUDITED", "value": "audit-value" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("secret id").to_owned();
+
+    let (status, _) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            &format!("{base}/{id}"),
+            Some(serde_json::json!({ "value": "audit-value-2" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send(
+        router.clone(),
+        board_request(Method::DELETE, &format!("{base}/{id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let actions = activity_actions(&router, &cid).await;
+    for expected in ["secret.created", "secret.updated", "secret.deleted"] {
+        assert!(
+            actions.iter().any(|action| action == expected),
+            "missing audit action {expected} in {actions:?}"
+        );
+    }
 }

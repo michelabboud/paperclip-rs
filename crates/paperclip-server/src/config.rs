@@ -33,6 +33,10 @@ pub enum ConfigError {
     InvalidDeploymentMode(String),
     #[error("invalid SERVE_UI {0:?}: expected true or false")]
     InvalidServeUi(String),
+    #[error("invalid {0}: {1:?} (expected true|false|1|0)")]
+    InvalidBoolEnv(&'static str, String),
+    #[error("invalid PAPERCLIP_INSTANCE_ID {0:?}: expected non-empty [A-Za-z0-9_-]+")]
+    InvalidInstanceId(String),
     #[error("local_trusted deployment requires a loopback bind host, got {0:?}")]
     LocalTrustedRequiresLoopback(String),
     /// Deliberately carries no secret value: errors must never echo the
@@ -41,6 +45,10 @@ pub enum ConfigError {
     InvalidExposure(String),
     #[error("invalid PAPERCLIP_SIGNING_SECRET: {0}")]
     InvalidSigningSecret(&'static str),
+    /// Deliberately carries no key value: errors must never echo the
+    /// configured secrets master key into logs.
+    #[error("invalid PAPERCLIP_SECRETS_MASTER_KEY: {0}")]
+    InvalidSecretsMasterKey(&'static str),
 }
 
 /// The known placeholder from example configs. Refused in every mode: a
@@ -48,6 +56,10 @@ pub enum ConfigError {
 pub const SIGNING_SECRET_PLACEHOLDER: &str = "change-me-local-dev-only";
 /// Minimum signing-secret length in authenticated mode.
 pub const MIN_AUTHENTICATED_SECRET_LEN: usize = 16;
+/// Known upstream placeholder for the secrets master key. Refused:
+/// a master key everyone can read off a README encrypts nothing.
+pub const SECRETS_MASTER_KEY_PLACEHOLDER: &str =
+    "change-me-in-production-paperclip-secrets-master-key";
 
 pub type ConfigResult<T> = Result<T, ConfigError>;
 
@@ -72,6 +84,7 @@ pub struct Config {
     /// local_trusted forces private at startup (config validation).
     pub deployment_exposure: String,
     /// `PAPERCLIP_AUTH_DISABLE_SIGN_UP`: refuse new board sign-ups.
+    /// Default: true in authenticated mode, false in local_trusted.
     pub auth_disable_sign_up: bool,
     /// `PAPERCLIP_INSTANCE_ID`, default `default` (JWT instance binding).
     pub instance_id: String,
@@ -105,7 +118,11 @@ impl Config {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let get = |key: &str| get(key).filter(|v| !v.trim().is_empty());
+        // `get_raw` preserves present-but-empty values: a few keys
+        // (instance id) must error on those instead of treating them
+        // as unset. `get` is the usual empty-means-unset view.
+        let get_raw = get;
+        let get = |key: &str| get_raw(key).filter(|v| !v.trim().is_empty());
 
         let port = match get("PORT") {
             Some(raw) => raw
@@ -150,9 +167,16 @@ impl Config {
                 "the known placeholder value is not a secret; set a real PAPERCLIP_SIGNING_SECRET",
             ));
         }
-        if deployment_mode == DeploymentMode::Authenticated
-            && signing_secret.as_ref().map(|s| s.len()).unwrap_or(0) < MIN_AUTHENTICATED_SECRET_LEN
+        // A present secret must clear the length floor in every mode:
+        // a short secret signs run tokens even in local_trusted mode.
+        if let Some(secret) = &signing_secret
+            && secret.len() < MIN_AUTHENTICATED_SECRET_LEN
         {
+            return Err(ConfigError::InvalidSigningSecret(
+                "PAPERCLIP_SIGNING_SECRET must be at least 16 characters when set",
+            ));
+        }
+        if deployment_mode == DeploymentMode::Authenticated && signing_secret.is_none() {
             return Err(ConfigError::InvalidSigningSecret(
                 "authenticated mode requires PAPERCLIP_SIGNING_SECRET of at least 16 characters",
             ));
@@ -183,27 +207,47 @@ impl Config {
         } else {
             deployment_exposure
         };
-        let auth_disable_sign_up = matches!(
-            get("PAPERCLIP_AUTH_DISABLE_SIGN_UP")
-                .map(|v| v.trim().to_ascii_lowercase()),
-            Some(v) if v == "true" || v == "1" || v == "yes"
-        );
-        let instance_id = get("PAPERCLIP_INSTANCE_ID")
-            .map(|v| v.trim().to_owned())
-            .filter(|v| {
-                !v.is_empty()
-                    && v.chars()
+        // Default: sign-ups closed in authenticated mode (the auth
+        // route still allows bootstrap when zero users exist), open
+        // in local_trusted mode. Explicit values must parse strictly.
+        let auth_disable_sign_up = parse_bool_env(
+            get("PAPERCLIP_AUTH_DISABLE_SIGN_UP"),
+            "PAPERCLIP_AUTH_DISABLE_SIGN_UP",
+        )?
+        .unwrap_or(deployment_mode == DeploymentMode::Authenticated);
+        let instance_id = match get_raw("PAPERCLIP_INSTANCE_ID") {
+            None => "default".to_owned(),
+            Some(raw) => {
+                let value = raw.trim();
+                if value.is_empty()
+                    || !value
+                        .chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            })
-            .unwrap_or_else(|| "default".to_owned());
-        let secrets_master_key = get("PAPERCLIP_SECRETS_MASTER_KEY");
-        let secrets_strict_mode = match get("PAPERCLIP_SECRETS_STRICT_MODE") {
-            Some(raw) => !matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "false" | "0" | "no"
-            ),
-            None => deployment_mode == DeploymentMode::Authenticated,
+                {
+                    return Err(ConfigError::InvalidInstanceId(raw));
+                }
+                value.to_owned()
+            }
         };
+        let secrets_master_key = get("PAPERCLIP_SECRETS_MASTER_KEY");
+        if let Some(value) = &secrets_master_key {
+            let trimmed = value.trim();
+            if trimmed == SECRETS_MASTER_KEY_PLACEHOLDER {
+                return Err(ConfigError::InvalidSecretsMasterKey(
+                    "the known placeholder value is not a secret; set a real PAPERCLIP_SECRETS_MASTER_KEY",
+                ));
+            }
+            if !crate::services::secrets::master_key_valid(trimmed) {
+                return Err(ConfigError::InvalidSecretsMasterKey(
+                    "expected 32-byte base64, 64-char hex, or raw 32-char string",
+                ));
+            }
+        }
+        let secrets_strict_mode = parse_bool_env(
+            get("PAPERCLIP_SECRETS_STRICT_MODE"),
+            "PAPERCLIP_SECRETS_STRICT_MODE",
+        )?
+        .unwrap_or(deployment_mode == DeploymentMode::Authenticated);
 
         let serve_ui = match get("SERVE_UI") {
             Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -262,6 +306,20 @@ impl Config {
     }
 }
 
+/// Strict boolean env parsing: `true`/`false`/`1`/`0`, case-insensitive
+/// and trimmed. Any other present value is a [`ConfigError`], never a
+/// silent default.
+fn parse_bool_env(raw: Option<String>, key: &'static str) -> ConfigResult<Option<bool>> {
+    match raw {
+        None => Ok(None),
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(Some(true)),
+            "false" | "0" => Ok(Some(false)),
+            _ => Err(ConfigError::InvalidBoolEnv(key, value)),
+        },
+    }
+}
+
 /// `~/.paperclip-rs` via the platform home directory (`dirs`), never a
 /// hand-rolled `HOME` lookup. Falls back to a relative `.paperclip-rs`
 /// only when the platform reports no home.
@@ -303,4 +361,143 @@ pub fn is_loopback_host(host: &str) -> bool {
     host.parse::<IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn config_from(vars: &[(&str, &str)]) -> ConfigResult<Config> {
+        let map: HashMap<&str, &str> = vars.iter().copied().collect();
+        Config::from_getter(|key| map.get(key).map(|v| (*v).to_owned()))
+    }
+
+    const AUTHENTICATED: (&str, &str) = ("PAPERCLIP_DEPLOYMENT_MODE", "authenticated");
+    const LONG_SECRET: (&str, &str) = ("PAPERCLIP_SIGNING_SECRET", "test-master-key-0123456789");
+
+    #[test]
+    fn auth_disable_sign_up_defaults_by_mode() {
+        let local = config_from(&[]).expect("local_trusted defaults");
+        assert!(!local.auth_disable_sign_up);
+        let authenticated = config_from(&[AUTHENTICATED, LONG_SECRET]).expect("authenticated");
+        assert!(authenticated.auth_disable_sign_up);
+    }
+
+    #[test]
+    fn bool_envs_parse_strict_spellings() {
+        for (raw, expected) in [
+            ("true", true),
+            ("TRUE", true),
+            (" True ", true),
+            ("1", true),
+            ("false", false),
+            ("FALSE", false),
+            ("0", false),
+        ] {
+            let config = config_from(&[
+                AUTHENTICATED,
+                LONG_SECRET,
+                ("PAPERCLIP_AUTH_DISABLE_SIGN_UP", raw),
+                ("PAPERCLIP_SECRETS_STRICT_MODE", raw),
+            ])
+            .unwrap_or_else(|e| panic!("{raw:?} parses: {e}"));
+            assert_eq!(config.auth_disable_sign_up, expected, "{raw:?}");
+            assert_eq!(config.secrets_strict_mode, expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn bool_envs_reject_unrecognized_values() {
+        for key in [
+            "PAPERCLIP_AUTH_DISABLE_SIGN_UP",
+            "PAPERCLIP_SECRETS_STRICT_MODE",
+        ] {
+            for raw in ["yes", "no", "maybe", "on", "2"] {
+                let result = config_from(&[AUTHENTICATED, LONG_SECRET, (key, raw)]);
+                assert!(result.is_err(), "{key}={raw:?} must error");
+            }
+        }
+        // SERVE_UI already errors on unrecognized values.
+        assert!(config_from(&[("SERVE_UI", "maybe")]).is_err());
+    }
+
+    #[test]
+    fn secrets_strict_mode_defaults_by_mode() {
+        let local = config_from(&[]).expect("local_trusted defaults");
+        assert!(!local.secrets_strict_mode);
+        let authenticated = config_from(&[AUTHENTICATED, LONG_SECRET]).expect("authenticated");
+        assert!(authenticated.secrets_strict_mode);
+    }
+
+    #[test]
+    fn instance_id_unset_defaults_and_valid_values_pass() {
+        assert_eq!(config_from(&[]).expect("unset").instance_id, "default");
+        let config =
+            config_from(&[("PAPERCLIP_INSTANCE_ID", " inst-1_A ")]).expect("trimmed valid id");
+        assert_eq!(config.instance_id, "inst-1_A");
+    }
+
+    #[test]
+    fn instance_id_invalid_values_error_instead_of_defaulting() {
+        for raw in ["", "   ", "bad id!", "a/b", "a.b"] {
+            let result = config_from(&[("PAPERCLIP_INSTANCE_ID", raw)]);
+            assert!(result.is_err(), "{raw:?} must error, not fall back");
+        }
+    }
+
+    #[test]
+    fn short_signing_secret_errors_in_any_mode() {
+        // Present-but-short is refused even in local_trusted mode.
+        assert!(config_from(&[("PAPERCLIP_SIGNING_SECRET", "short")]).is_err());
+        // Absent is fine in local_trusted, refused in authenticated.
+        assert!(config_from(&[]).is_ok());
+        assert!(config_from(&[AUTHENTICATED]).is_err());
+        assert!(config_from(&[AUTHENTICATED, LONG_SECRET]).is_ok());
+        // Placeholder stays refused in every mode.
+        assert!(config_from(&[("PAPERCLIP_SIGNING_SECRET", SIGNING_SECRET_PLACEHOLDER)]).is_err());
+    }
+
+    #[test]
+    fn secrets_master_key_validated_without_echoing_value() {
+        // Raw 32-char tier passes.
+        let valid = config_from(&[(
+            "PAPERCLIP_SECRETS_MASTER_KEY",
+            "01234567890123456789012345678901",
+        )])
+        .expect("raw 32-char master key");
+        assert_eq!(
+            valid.secrets_master_key.as_deref(),
+            Some("01234567890123456789012345678901")
+        );
+        // Unset stays unset (file-backed key).
+        assert!(
+            config_from(&[])
+                .expect("unset")
+                .secrets_master_key
+                .is_none()
+        );
+
+        let invalid = config_from(&[(
+            "PAPERCLIP_SECRETS_MASTER_KEY",
+            "not-a-valid-master-key-value",
+        )])
+        .expect_err("invalid master key refused");
+        assert!(
+            !invalid.to_string().contains("not-a-valid-master-key-value"),
+            "error must never echo the key value: {invalid}"
+        );
+
+        let placeholder = config_from(&[(
+            "PAPERCLIP_SECRETS_MASTER_KEY",
+            SECRETS_MASTER_KEY_PLACEHOLDER,
+        )])
+        .expect_err("placeholder master key refused");
+        assert!(
+            !placeholder
+                .to_string()
+                .contains(SECRETS_MASTER_KEY_PLACEHOLDER),
+            "error must never echo the key value: {placeholder}"
+        );
+    }
 }

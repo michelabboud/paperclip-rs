@@ -37,3 +37,13 @@
   PASS (anonymous Phase 1 flow + authenticated sign-up → secret →
   wake → run-token API access → tamper rejected). Review pending at
   commit time; see docs/reviews/ for the Phase 1.5 review file.
+- 2026-12-09 — Phase 1.5 reviews (security + correctness) against
+  `9309ebe`: crypto paths sound; authorization defects found (open
+  sign-up = board for every registrant, strict mode not gating
+  resolve, board-claim redemption race, email/first-admin Postgres
+  races, migration atomicity). All Critical/High fixed same day
+  (membership-enforced board actors, claim CAS + attempt caps,
+  unique indexes, strict resolve + audit, AAD-bound secrets,
+  read-only board-key enforcement, config validation), residuals
+  documented in docs/reviews/2026-12-09-phase15-review.md. 197
+  workspace tests green, clippy/audit clean, both live smokes PASS.

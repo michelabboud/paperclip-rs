@@ -4,8 +4,9 @@
 //! Passwords are Argon2 PHC hashes; session/board tokens are 32 random
 //! bytes (base64url) with only their SHA-256 hex digest stored. The
 //! `pc_session` cookie is `HttpOnly; Path=/; SameSite=Lax`, 30 days, and
-//! `Secure` under public exposure. Sign-in/sign-up (and claim
-//! redemption) are rate-limited per client IP: 10 attempts per 60s.
+//! `Secure` in authenticated mode or under public exposure. Sign-in/
+//! sign-up (and claim redemption) are rate-limited per client IP and,
+//! for sign-in/sign-up, per normalized email: 10 attempts per 60s.
 //!
 //! The board-claim flow exists for the operator who still runs the
 //! implicit local board: a local-board actor (or any board actor while
@@ -82,19 +83,37 @@ type RateLimitMap = Mutex<HashMap<(String, String), VecDeque<Instant>>>;
 
 static RATE_LIMITS: OnceLock<RateLimitMap> = OnceLock::new();
 
-/// True when this (ip, bucket) already used its 10 attempts in 60s.
-fn rate_limited(ip: &str, bucket: &str) -> bool {
-    let map = RATE_LIMITS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let now = Instant::now();
-    let window = Duration::from_secs(60);
-    let entry = guard.entry((ip.to_owned(), bucket.to_owned())).or_default();
+/// Upper bound on tracked rate-limit keys; past it, empty/stale
+/// deques are swept so the map cannot grow without bound.
+const MAX_RATE_LIMIT_KEYS: usize = 4096;
+
+fn prune_stale(entry: &mut VecDeque<Instant>, now: Instant, window: Duration) {
     while entry
         .front()
         .is_some_and(|at| now.duration_since(*at) > window)
     {
         entry.pop_front();
     }
+}
+
+/// True when this (key, bucket) already used its 10 attempts in 60s.
+/// The key is a client IP for the IP bucket, or `email:<addr>` for the
+/// per-email bucket checked alongside it.
+fn rate_limited(key: &str, bucket: &str) -> bool {
+    let map = RATE_LIMITS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    if guard.len() > MAX_RATE_LIMIT_KEYS {
+        guard.retain(|_k, deque| {
+            prune_stale(deque, now, window);
+            !deque.is_empty()
+        });
+    }
+    let entry = guard
+        .entry((key.to_owned(), bucket.to_owned()))
+        .or_default();
+    prune_stale(entry, now, window);
     if entry.len() >= 10 {
         true
     } else {
@@ -153,6 +172,19 @@ fn verify_password(password: &str, stored: &str) -> bool {
         .is_ok()
 }
 
+/// Dummy PHC hash verified on sign-in paths with no stored hash, so
+/// unknown-email / password-less accounts take the same time as a
+/// real verification (no account-existence timing oracle).
+static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
+
+fn dummy_password_hash() -> &'static str {
+    DUMMY_PASSWORD_HASH.get_or_init(|| {
+        hash_password("dummy-password-for-sign-in-timing").unwrap_or_else(|_| {
+            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG".to_owned()
+        })
+    })
+}
+
 // -- user / session response helpers ----------------------------------------
 
 fn user_json(user: &User) -> Value {
@@ -177,7 +209,9 @@ fn local_board_user() -> Value {
 }
 
 fn session_cookie(token: &str, state: &AppState, max_age_secs: i64) -> String {
-    let secure = if state.config.deployment_exposure == "public" {
+    let secure = if state.config.deployment_mode == crate::config::DeploymentMode::Authenticated
+        || state.config.deployment_exposure == "public"
+    {
         "; Secure"
     } else {
         ""
@@ -246,11 +280,21 @@ async fn create_user_claiming_first(
     Ok(user)
 }
 
+/// Canonical email form used for storage and every lookup: trimmed
+/// and lowercased, so `Ada@Example.COM ` and `ada@example.com` are one
+/// account.
+fn normalize_email(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
 fn validate_signup(name: &str, email: &str, password: &str) -> Result<(), ApiError> {
     if name.trim().is_empty() {
         return Err(ApiError::validation("name is required"));
     }
-    if !email.contains('@') {
+    let (local, domain) = email
+        .split_once('@')
+        .ok_or_else(|| ApiError::validation("a valid email is required"))?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
         return Err(ApiError::validation("a valid email is required"));
     }
     if password.chars().count() < 8 {
@@ -281,23 +325,34 @@ async fn sign_up(
     ClientIp(ip): ClientIp,
     Json(body): Json<SignUpBody>,
 ) -> Result<Response, ApiError> {
-    if rate_limited(&ip, "sign-up") {
+    let email = normalize_email(&body.email);
+    if rate_limited(&ip, "sign-up") || rate_limited(&format!("email:{email}"), "sign-up") {
         return Ok(too_many_attempts());
     }
-    if state.config.auth_disable_sign_up {
+    // Disabled sign-up still allows bootstrap: the first user ever
+    // created may always sign up, so a fresh instance is never locked
+    // out of creating its first admin.
+    if state.config.auth_disable_sign_up
+        && state
+            .store
+            .count_users()
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            > 0
+    {
         return Err(ApiError::forbidden("sign-up is disabled"));
     }
-    validate_signup(&body.name, &body.email, &body.password)?;
+    validate_signup(&body.name, &email, &body.password)?;
     let existing = state
         .store
-        .get_user_by_email(&body.email)
+        .get_user_by_email(&email)
         .await
         .map_err(ApiError::from)?;
     if existing.is_some() {
         return Err(ApiError::conflict("email is already registered"));
     }
     let password_hash = hash_password(&body.password)?;
-    let user = create_user_claiming_first(&state, &body.name, &body.email, &password_hash).await?;
+    let user = create_user_claiming_first(&state, &body.name, &email, &password_hash).await?;
     let token = issue_session(&state, user.id).await?;
     Ok(user_response(
         StatusCode::CREATED,
@@ -312,25 +367,36 @@ async fn sign_in(
     ClientIp(ip): ClientIp,
     Json(body): Json<CredentialsBody>,
 ) -> Result<Response, ApiError> {
-    if rate_limited(&ip, "sign-in") {
+    let email = normalize_email(&body.email);
+    if rate_limited(&ip, "sign-in") || rate_limited(&format!("email:{email}"), "sign-in") {
         return Ok(too_many_attempts());
     }
     let invalid = || ApiError::unauthorized("invalid email or password");
-    let user = state
+    let Some(user) = state
         .store
-        .get_user_by_email(&body.email)
+        .get_user_by_email(&email)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(invalid)?;
+    else {
+        // Unknown email: burn a real verification so timing does not
+        // reveal whether the account exists.
+        let _ = verify_password(&body.password, dummy_password_hash());
+        return Err(invalid());
+    };
     let stored_hash = state
         .store
-        .get_user_password_hash_by_email(&body.email)
+        .get_user_password_hash_by_email(&email)
         .await
-        .map_err(ApiError::from)?
-        .ok_or_else(invalid)?;
+        .map_err(ApiError::from)?;
+    let Some(stored_hash) = stored_hash else {
+        let _ = verify_password(&body.password, dummy_password_hash());
+        return Err(invalid());
+    };
     if !verify_password(&body.password, &stored_hash) {
         return Err(invalid());
     }
+    // Opportunistic housekeeping, best-effort (never fails sign-in).
+    let _ = state.store.delete_expired_sessions().await;
     let token = issue_session(&state, user.id).await?;
     Ok(user_response(StatusCode::OK, &user, Some(&token), &state))
 }
@@ -375,16 +441,13 @@ async fn get_session(
 
 async fn actor_user(state: &AppState, actor: &Actor) -> Result<User, ApiError> {
     actor.require_board()?;
-    let Actor::Board {
-        user_id: Some(user_id),
-        ..
-    } = actor
-    else {
+    let Actor::Board { user_id, .. } = actor else {
         return Err(ApiError::unauthorized("authentication required"));
     };
-    let user_uuid =
-        Uuid::parse_str(user_id).map_err(|_| ApiError::unauthorized("authentication required"))?;
-    match state.store.get_user(user_uuid).await {
+    if *user_id == Uuid::nil() {
+        return Err(ApiError::unauthorized("authentication required"));
+    }
+    match state.store.get_user(*user_id).await {
         Ok(user) => Ok(user),
         Err(StoreError::NotFound(_)) => Err(ApiError::unauthorized("authentication required")),
         Err(other) => Err(ApiError::from(other)),
@@ -396,7 +459,6 @@ async fn get_profile(State(state): State<AppState>, actor: Actor) -> Result<Json
     if matches!(
         actor,
         Actor::Board {
-            user_id: None,
             source: BoardSource::LocalImplicit,
             ..
         }
@@ -407,10 +469,44 @@ async fn get_profile(State(state): State<AppState>, actor: Actor) -> Result<Json
     Ok(Json(json!({ "user": user_json(&user) })))
 }
 
+/// Double-option field: absent = keep current image, explicit `null`
+/// = clear it, a string = set it. Plain `Option<String>` cannot tell
+/// absent from `null`.
+fn de_opt_opt_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptOptVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptOptVisitor {
+        type Value = Option<Option<String>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional string value")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(None))
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(None))
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            String::deserialize(deserializer).map(Some).map(Some)
+        }
+    }
+    deserializer.deserialize_option(OptOptVisitor)
+}
+
 #[derive(Deserialize)]
 struct PatchProfileBody {
     name: Option<String>,
-    image: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_opt_string")]
+    image: Option<Option<String>>,
 }
 
 async fn patch_profile(
@@ -426,24 +522,29 @@ async fn patch_profile(
     }
     // The implicit local board has no DB user to persist to: echo the
     // synthesized profile with the requested fields applied.
-    if matches!(actor, Actor::Board { user_id: None, .. }) {
+    if matches!(
+        actor,
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        }
+    ) {
         let mut user = local_board_user();
         if let Some(name) = body.name.as_deref() {
             user["name"] = json!(name);
         }
-        if let Some(image) = &body.image {
-            user["image"] = json!(image);
+        match &body.image {
+            Some(Some(image)) => user["image"] = json!(image),
+            Some(None) => user["image"] = Value::Null,
+            None => {}
         }
         return Ok(Json(json!({ "user": user })));
     }
     let current = actor_user(&state, &actor).await?;
+    let image_arg = body.image.as_ref().map(|inner| inner.as_deref());
     let updated = state
         .store
-        .update_user_profile(
-            current.id,
-            body.name.as_deref(),
-            body.image.as_deref().map(Some),
-        )
+        .update_user_profile(current.id, body.name.as_deref(), image_arg)
         .await
         .map_err(ApiError::from)?;
     Ok(Json(json!({ "user": user_json(&updated) })))
@@ -469,28 +570,52 @@ fn claim_live(claim: &Value) -> bool {
         && claim_expires(claim).is_some_and(|expires| expires > now())
 }
 
+/// Failed redemption attempts recorded on the claim (0 on rows minted
+/// before the column existed).
+fn claim_attempts(claim: &Value) -> i64 {
+    claim.get("attempts").and_then(Value::as_i64).unwrap_or(0)
+}
+
+const MAX_CLAIM_ATTEMPTS: i64 = 10;
+
 async fn create_board_claim(
     State(state): State<AppState>,
     actor: Actor,
     body: Option<Json<CreateClaimBody>>,
 ) -> Result<Response, ApiError> {
     actor.require_board()?;
-    let is_local = matches!(
-        actor,
+    // Minting a claim creates a future instance admin, so it is gated
+    // tightly: the loopback local board, a session instance admin, or
+    // any unscoped writable board actor while no instance admin exists
+    // yet (bootstrap). Everyone else is refused.
+    let allowed = match &actor {
         Actor::Board {
             source: BoardSource::LocalImplicit,
             ..
+        } => true,
+        Actor::Board {
+            source: BoardSource::Session,
+            instance_admin: true,
+            ..
+        } => true,
+        Actor::Board {
+            read_only,
+            company_scope,
+            ..
+        } => {
+            !*read_only
+                && company_scope.is_none()
+                && state
+                    .store
+                    .count_instance_admins()
+                    .await
+                    .map_err(ApiError::from)?
+                    == 0
         }
-    );
-    if !is_local
-        && state
-            .store
-            .count_instance_admins()
-            .await
-            .map_err(ApiError::from)?
-            > 0
-    {
-        return Err(ApiError::conflict("board claim unavailable"));
+        _ => false,
+    };
+    if !allowed {
+        return Err(ApiError::forbidden("board claim unavailable"));
     }
     let hours = body
         .and_then(|Json(b)| b.expires_hours)
@@ -525,6 +650,7 @@ async fn get_board_claim(
         .await
         .map_err(ApiError::from)?
         .filter(claim_live)
+        .filter(|claim| claim_attempts(claim) < MAX_CLAIM_ATTEMPTS)
         .ok_or_else(|| ApiError::not_found("board claim not found"))?;
     Ok(Json(json!({
         "valid": true,
@@ -576,7 +702,8 @@ async fn claim_board_claim(
     if rate_limited(&ip, "board-claim-claim") {
         return Ok(too_many_attempts());
     }
-    validate_signup(&body.name, &body.email, &body.password)?;
+    let email = normalize_email(&body.email);
+    validate_signup(&body.name, &email, &body.password)?;
     let claim = state
         .store
         .get_board_claim(&sha256_hex(&token))
@@ -584,6 +711,15 @@ async fn claim_board_claim(
         .map_err(ApiError::from)?
         .filter(claim_live)
         .ok_or_else(|| ApiError::not_found("board claim not found"))?;
+    // Exhausted claims are indistinguishable from missing ones.
+    if claim_attempts(&claim) >= MAX_CLAIM_ATTEMPTS {
+        return Err(ApiError::not_found("board claim not found"));
+    }
+    let claim_id = claim
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(|| ApiError::internal("board claim missing id"))?;
     let presented_code_hash = sha256_hex(&body.code);
     let stored_code_hash = claim
         .get("codeHash")
@@ -594,32 +730,37 @@ async fn claim_board_claim(
             .as_bytes()
             .ct_eq(stored_code_hash.as_bytes()),
     ) {
-        return Err(ApiError::unauthorized("invalid claim code"));
+        state
+            .store
+            .bump_board_claim_attempts(claim_id)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        return Err(ApiError::not_found("board claim not found"));
     }
     let existing = state
         .store
-        .get_user_by_email(&body.email)
+        .get_user_by_email(&email)
         .await
         .map_err(ApiError::from)?;
     if existing.is_some() {
         return Err(ApiError::conflict("email is already registered"));
+    }
+    // Atomic one-time consume BEFORE creating the user: a replay or a
+    // racing second redemption loses the CAS and learns nothing.
+    let consumed = state
+        .store
+        .consume_board_claim(claim_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if !consumed {
+        return Err(ApiError::not_found("board claim not found"));
     }
     let password_hash = hash_password(&body.password)?;
     // The claim promotes its user to instance admin when no admin user
     // exists yet (the local-board-only migration path). If another
     // admin already claimed that slot, the user still joins as owner
     // of every company via memberships below.
-    let user = create_user_claiming_first(&state, &body.name, &body.email, &password_hash).await?;
-    let claim_id = claim
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or_else(|| ApiError::internal("board claim missing id"))?;
-    state
-        .store
-        .mark_board_claim_used(claim_id)
-        .await
-        .map_err(ApiError::from)?;
+    let user = create_user_claiming_first(&state, &body.name, &email, &password_hash).await?;
     grant_owner_memberships(&state, user.id).await?;
     let cookie = issue_session(&state, user.id).await?;
     Ok(user_response(

@@ -24,6 +24,9 @@ fn config_authenticated(extra: &[(&str, &str)]) -> Config {
     let mut vars: HashMap<&str, String> = HashMap::new();
     vars.insert("PAPERCLIP_DEPLOYMENT_MODE", "authenticated".to_owned());
     vars.insert("PAPERCLIP_SIGNING_SECRET", TEST_SECRET.to_owned());
+    // Authenticated mode defaults sign-up disabled; most tests exercise
+    // multiple accounts, so opt back in unless overridden below.
+    vars.insert("PAPERCLIP_AUTH_DISABLE_SIGN_UP", "false".to_owned());
     for (key, value) in extra {
         vars.insert(key, (*value).to_owned());
     }
@@ -337,23 +340,58 @@ async fn patch_profile_via_cookie_persists() {
         "cookie",
         &cookie,
     );
-    let (status, body, _headers) = send(router, req).await;
+    let (status, body, _headers) = send(router.clone(), req).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["user"]["name"], "Ada Lovelace");
+
+    // Image: a string sets it, an absent field keeps it, explicit
+    // null clears it.
+    let patch_image = |value: Value| {
+        with_header(
+            json_request("PATCH", "/api/auth/profile", peer(18), &value),
+            "cookie",
+            &cookie,
+        )
+    };
+    let (status, body, _headers) = send(
+        router.clone(),
+        patch_image(json!({ "image": "https://example.com/ada.png" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["image"], "https://example.com/ada.png");
+
+    let (status, body, _headers) = send(router.clone(), patch_image(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["image"], "https://example.com/ada.png");
+
+    let (status, body, _headers) = send(router, patch_image(json!({ "image": null }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["image"], Value::Null);
 }
 
 #[tokio::test]
-async fn sign_up_disabled_is_403() {
+async fn sign_up_disabled_blocks_after_bootstrap_allows_first() {
     let config = config_authenticated(&[("PAPERCLIP_AUTH_DISABLE_SIGN_UP", "true")]);
     let (state, _store) = state_with(config).await;
-    let (status, _body, _headers) = sign_up(
-        router(state),
+    let router = router(state);
+    // Bootstrap: with zero users the first sign-up is always allowed,
+    // even with sign-up disabled, so a fresh instance can create its
+    // first admin.
+    let (status, body, _headers) = sign_up(
+        router.clone(),
         peer(19),
         "Ada",
         "ada@example.com",
         "password-1",
     )
     .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["user"]["isInstanceAdmin"], true);
+
+    // Once a user exists, disabled sign-up refuses further sign-ups.
+    let (status, _body, _headers) =
+        sign_up(router, peer(20), "Bob", "bob@example.com", "password-2").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -400,7 +438,8 @@ async fn board_claim_flow_end_to_end() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Bad codes are indistinguishable from a missing claim (404).
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Correct redemption: first admin, session cookie, owner membership.
     let (status, body, headers) = send(
@@ -428,6 +467,22 @@ async fn board_claim_flow_end_to_end() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "used claim must be gone");
 
+    // Second redemption of the same claim is indistinguishable 404.
+    let (status, _body, _headers) = send(
+        router.clone(),
+        json_request(
+            "POST",
+            &format!("/api/board-claim/{token}/claim"),
+            peer(27),
+            &json!({
+                "name": "Grace Again", "email": "grace-again@example.com",
+                "password": "password-9", "code": code,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "second use must be 404");
+
     let memberships: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM company_memberships WHERE principal_id = ? AND company_id = ?",
     )
@@ -438,8 +493,7 @@ async fn board_claim_flow_end_to_end() {
     .expect("membership count");
     assert_eq!(memberships, 1);
 
-    // A real (non-local) board actor can no longer mint claims once an
-    // instance admin exists.
+    // A session instance admin may mint further claims.
     let req = with_body(
         with_header(
             with_header(
@@ -452,8 +506,157 @@ async fn board_claim_flow_end_to_end() {
         ),
         Body::from("{}"),
     );
+    let (status, body, _headers) = send(router.clone(), req).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // A session user who is not an instance admin may not mint claims
+    // once an instance admin exists.
+    let (status, _body, headers) = sign_up(
+        router.clone(),
+        peer(28),
+        "Henry",
+        "henry@example.com",
+        "password-3",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let henry_cookie = cookie_from(&headers);
+    let req = with_body(
+        with_header(
+            with_header(
+                request("POST", "/api/auth/board-claim", peer(29)),
+                "cookie",
+                &henry_cookie,
+            ),
+            "content-type",
+            "application/json",
+        ),
+        Body::from("{}"),
+    );
     let (status, _body, _headers) = send(router, req).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn second_sign_up_user_is_not_board_over_unrelated_company() {
+    let (state, store) = state_with(config_authenticated(&[])).await;
+    let router = router(state);
+    let company = store.create_company("Acme", "ACM").await.expect("company");
+
+    // First user: instance admin, reaches every company.
+    let (status, _body, headers) = sign_up(
+        router.clone(),
+        peer(61),
+        "Ada",
+        "ada@example.com",
+        "password-1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_cookie = cookie_from(&headers);
+
+    // Second user: plain board session, admin over nothing.
+    let (status, body, headers) = sign_up(
+        router.clone(),
+        peer(62),
+        "Bob",
+        "bob@example.com",
+        "password-2",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["user"]["isInstanceAdmin"], false);
+    let bob_id = body["user"]["id"].as_str().expect("bob id").to_owned();
+    let bob_cookie = cookie_from(&headers);
+
+    let get_company = |cookie: String, octet: u8| {
+        with_header(
+            request(
+                "GET",
+                &format!("/api/companies/{}", company.id),
+                peer(octet),
+            ),
+            "cookie",
+            &cookie,
+        )
+    };
+
+    let (status, _body, _headers) = send(router.clone(), get_company(admin_cookie, 63)).await;
+    assert_eq!(status, StatusCode::OK, "instance admin reaches the company");
+
+    // Open sign-up must not mint a superuser: Bob is not a member, so
+    // the company answers 404 (no existence oracle).
+    let (status, _body, _headers) = send(router.clone(), get_company(bob_cookie.clone(), 64)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Granting Bob a membership makes the same request succeed.
+    sqlx::query(
+        "INSERT INTO company_memberships \
+         (id, company_id, principal_type, principal_id, status, membership_role, created_at, updated_at) \
+         VALUES (?, ?, 'user', ?, 'active', 'member', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(company.id.to_string())
+    .bind(&bob_id)
+    .execute(store.pool())
+    .await
+    .expect("membership row");
+
+    let (status, _body, _headers) = send(router, get_company(bob_cookie, 65)).await;
+    assert_eq!(status, StatusCode::OK, "member reaches the company");
+}
+
+#[tokio::test]
+async fn board_claim_bad_codes_eventually_lock_the_claim() {
+    let (state, _store) = state_with(config_local()).await;
+    let router = router(state);
+
+    let req = json_request(
+        "POST",
+        "/api/auth/board-claim",
+        peer(71),
+        &json!({ "expiresHours": 24 }),
+    );
+    let (status, body, _headers) = send(router.clone(), req).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = body["token"].as_str().expect("claim token").to_owned();
+    let code = body["code"].as_str().expect("claim code").to_owned();
+    let wrong_code = if code == "000000" { "000001" } else { "000000" };
+
+    // Ten bad codes (distinct peers: the per-IP claim limiter would
+    // otherwise trip first). Each is an indistinguishable 404.
+    for octet in 72u8..82 {
+        let (status, _body, _headers) = send(
+            router.clone(),
+            json_request(
+                "POST",
+                &format!("/api/board-claim/{token}/claim"),
+                peer(octet),
+                &json!({
+                    "name": "Mallory", "email": "mallory@example.com",
+                    "password": "password-9", "code": wrong_code,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "bad code {octet}");
+    }
+
+    // Attempts exhausted: even the correct code now answers 404.
+    let (status, _body, _headers) = send(
+        router,
+        json_request(
+            "POST",
+            &format!("/api/board-claim/{token}/claim"),
+            peer(82),
+            &json!({
+                "name": "Mallory", "email": "mallory@example.com",
+                "password": "password-9", "code": code,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -508,11 +711,77 @@ async fn board_key_authenticates_and_company_scope_restricts() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let (status, _body, _headers) =
-        send(router, scoped(&format!("/api/companies/{}", company_b.id))).await;
+    let (status, _body, _headers) = send(
+        router.clone(),
+        scoped(&format!("/api/companies/{}", company_b.id)),
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::NOT_FOUND,
         "scoped key must not reach company B"
+    );
+
+    // A company-scoped board key may not mint board claims.
+    let req = with_body(
+        with_header(
+            with_header(
+                request("POST", "/api/auth/board-claim", peer(33)),
+                "authorization",
+                &auth_header,
+            ),
+            "content-type",
+            "application/json",
+        ),
+        Body::from("{}"),
+    );
+    let (status, _body, _headers) = send(router.clone(), req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A read-only scoped key (scopes ["read"]) may read its company
+    // but mutating methods are refused at extraction.
+    let raw_read_key = "board-key-read-only-test";
+    sqlx::query(
+        "INSERT INTO board_api_keys (id, user_id, company_id, name, key_hash, scopes, created_at) \
+         VALUES (?, ?, ?, 'ro-test', ?, '[\"read\"]', '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&user_id)
+    .bind(company_a.id.to_string())
+    .bind(sha256_hex(raw_read_key))
+    .execute(store.pool())
+    .await
+    .expect("read-only board key row");
+    let ro_header = format!("Bearer {raw_read_key}");
+
+    let (status, body, _headers) = send(
+        router.clone(),
+        with_header(
+            request("GET", &format!("/api/companies/{}", company_a.id), peer(34)),
+            "authorization",
+            &ro_header,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _body, _headers) = send(
+        router,
+        with_header(
+            json_request(
+                "PATCH",
+                "/api/auth/profile",
+                peer(35),
+                &json!({ "name": "Nope" }),
+            ),
+            "authorization",
+            &ro_header,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "read-only key must not mutate"
     );
 }

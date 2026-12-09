@@ -57,10 +57,7 @@ fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
 
 fn board_user_id(actor: &Actor) -> String {
     match actor {
-        Actor::Board {
-            user_id: Some(user),
-            ..
-        } => user.clone(),
+        Actor::Board { user_id, .. } if *user_id != Uuid::nil() => user_id.to_string(),
         _ => "local-board".to_owned(),
     }
 }
@@ -68,6 +65,17 @@ fn board_user_id(actor: &Actor) -> String {
 fn require_company_board(actor: &Actor, company_id: Uuid) -> Result<(), ApiError> {
     actor.require_company(company_id)?;
     actor.require_board()
+}
+
+/// In strict mode agents get nothing secret-adjacent. Callers run
+/// this before any store fetch so the 403 cannot oracle existence.
+fn forbid_strict_agent(actor: &Actor, strict: bool) -> Result<(), ApiError> {
+    if matches!(actor, Actor::Agent { .. }) && strict {
+        return Err(ApiError::forbidden(
+            "secrets are not accessible to agents in strict mode",
+        ));
+    }
+    Ok(())
 }
 
 fn provider(state: &AppState) -> Result<Arc<dyn SecretProvider>, ApiError> {
@@ -242,7 +250,7 @@ async fn create_secret(
     validate_value(value)?;
     let scope = parse_scope(&body)?;
     let ciphertext = provider(&state)?
-        .encrypt(value)
+        .encrypt(&cid.to_string(), value)
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let created_by = board_user_id(&actor);
     let id = state
@@ -250,6 +258,24 @@ async fn create_secret(
         .create_secret(cid, name, &scope, &ciphertext, Some(&created_by))
         .await
         .map_err(ApiError::from)?;
+    let secret = state
+        .store
+        .get_secret(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::internal("created secret not found"))?;
+    // Audit-then-return, mirroring reveal/resolve: the mutation has
+    // happened, but an audit failure withholds the success response
+    // (500) instead of reporting an unaudited change as success.
+    audit(
+        &state,
+        cid,
+        &actor,
+        "secret.created",
+        &secret,
+        json!({ "name": secret.name, "secretId": secret.id.to_string() }),
+    )
+    .await?;
     json_response(
         StatusCode::CREATED,
         json!({ "id": id.to_string(), "name": name, "scope": scope, "version": 1 }),
@@ -265,6 +291,9 @@ async fn get_secret(
     let cid = path_uuid(&cid)?;
     let id = path_uuid(&id)?;
     actor.require_company(cid)?;
+    // Strict-mode agents are refused before the fetch, so 403 does
+    // not depend on whether the id exists or belongs to this company.
+    forbid_strict_agent(&actor, state.config.secrets_strict_mode)?;
     let secret = fetch_secret_in_company(&state, cid, id).await?;
     let reveal = query.get("reveal").is_some_and(|v| v == "true" || v == "1");
     match &actor {
@@ -273,7 +302,7 @@ async fn get_secret(
                 return json_response(StatusCode::OK, metadata(&secret));
             }
             let value = provider(&state)?
-                .decrypt(&secret.ciphertext)
+                .decrypt(&cid.to_string(), &secret.ciphertext)
                 .map_err(|err| ApiError::internal(err.to_string()))?;
             audit(
                 &state,
@@ -289,7 +318,8 @@ async fn get_secret(
             json_response(StatusCode::OK, body)
         }
         Actor::Agent { .. } => {
-            if reveal || state.config.secrets_strict_mode {
+            // Strict mode already refused above, before the fetch.
+            if reveal {
                 return Err(ApiError::forbidden("board access required"));
             }
             json_response(StatusCode::OK, minimal(&secret))
@@ -312,7 +342,7 @@ async fn patch_secret(
     validate_value(value)?;
     let secret = fetch_secret_in_company(&state, cid, id).await?;
     let ciphertext = provider(&state)?
-        .encrypt(value)
+        .encrypt(&cid.to_string(), value)
         .map_err(|err| ApiError::internal(err.to_string()))?;
     state
         .store
@@ -320,6 +350,16 @@ async fn patch_secret(
         .await
         .map_err(ApiError::from)?;
     let rotated = fetch_secret_in_company(&state, cid, id).await?;
+    // Audit-then-return, mirroring reveal/resolve (see create_secret).
+    audit(
+        &state,
+        cid,
+        &actor,
+        "secret.updated",
+        &rotated,
+        json!({ "name": rotated.name, "secretId": rotated.id.to_string() }),
+    )
+    .await?;
     json_response(StatusCode::OK, metadata(&rotated))
 }
 
@@ -337,6 +377,16 @@ async fn delete_secret(
         .delete_secret(secret.id)
         .await
         .map_err(ApiError::from)?;
+    // Audit-then-return, mirroring reveal/resolve (see create_secret).
+    audit(
+        &state,
+        cid,
+        &actor,
+        "secret.deleted",
+        &secret,
+        json!({ "name": secret.name, "secretId": secret.id.to_string() }),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -348,6 +398,8 @@ async fn resolve_secret(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
+    // Strict-mode agents resolve nothing; refuse before any fetch.
+    forbid_strict_agent(&actor, state.config.secrets_strict_mode)?;
     object(&body)?;
     let name = required_str(&body, "name")?;
     validate_name(name)?;
@@ -364,7 +416,7 @@ async fn resolve_secret(
         return Err(ApiError::not_found("secret not found"));
     }
     let value = provider(&state)?
-        .decrypt(&secret.ciphertext)
+        .decrypt(&cid.to_string(), &secret.ciphertext)
         .map_err(|err| ApiError::internal(err.to_string()))?;
     audit(
         &state,

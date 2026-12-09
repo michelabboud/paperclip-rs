@@ -612,9 +612,7 @@ async fn openapi_json() -> Json<Value> {
 async fn auth_me(actor: Actor) -> Result<Json<Value>, ApiError> {
     match actor {
         Actor::Board {
-            user_id,
-            source,
-            company_scope: _,
+            user_id, source, ..
         } => Ok(Json(json!({
             "type": "board",
             "userId": user_id,

@@ -41,6 +41,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0004_run_token",
         include_str!("../migrations/0004_run_token.sql"),
     ),
+    (
+        "0005_auth_hardening",
+        include_str!("../migrations/0005_auth_hardening.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -207,15 +211,18 @@ impl Store {
             if applied.is_some() {
                 continue;
             }
-            // Multi-statement DDL: SQLite accepts a batch; Postgres simple
-            // query accepts a batch outside a transaction block, so run
-            // the batch first, then record the ledger row.
-            self.pool.execute(*sql).await?;
+            // One transaction per migration: the DDL batch and its ledger
+            // row commit together or not at all, so a crash mid-migration
+            // can never leave half-applied schema behind a recorded
+            // version (or applied schema with no ledger row).
+            let mut tx = self.pool.begin().await?;
+            (&mut *tx).execute(*sql).await?;
             sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
                 .bind(version)
                 .bind(fmt_time(now()))
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
         }
         Ok(())
     }
@@ -1438,7 +1445,8 @@ impl Store {
             "UPDATE heartbeat_runs SET status = ?, exit_code = COALESCE(?, exit_code), signal = COALESCE(?, signal), error = COALESCE(?, error), \
              usage_json = COALESCE(?, usage_json), result_json = COALESCE(?, result_json), \
              stdout_excerpt = COALESCE(?, stdout_excerpt), stderr_excerpt = COALESCE(?, stderr_excerpt), \
-             session_id_after = COALESCE(?, session_id_after), finished_at = ?, updated_at = ? \
+             session_id_after = COALESCE(?, session_id_after), run_token_hash = NULL, run_token_expires_at = NULL, \
+             finished_at = ?, updated_at = ? \
              WHERE id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
         )
         .bind(status.as_str())
@@ -1560,7 +1568,12 @@ impl Store {
             // Past the per-run event cap: drop the row, return the seq.
             return Ok(seq);
         }
-        let message = message.map(|m| m.chars().take(8192).collect::<String>());
+        let message = message.map(|m| {
+            paperclip_domain::redaction::redact_text(m)
+                .chars()
+                .take(8192)
+                .collect::<String>()
+        });
         let payload = payload.map(|v| {
             paperclip_domain::redaction::redact_value(v)
                 .to_string()
@@ -2596,9 +2609,9 @@ fn secret_from(row: &sqlx::any::AnyRow) -> StoreResult<SecretRow> {
 impl Store {
     // -- users & instance admin -------------------------------------------
 
-    /// Create a user. Email uniqueness is enforced here (app-level
-    /// exact match — callers normalize case before calling), because
-    /// the 0001 `"user"` table carries no UNIQUE index on email.
+    /// Create a user. The SELECT pre-check gives the common duplicate
+    /// its Conflict fast; the 0005 `lower(email)` unique index is the
+    /// race-safe backstop, mapped to the same Conflict shape below.
     pub async fn create_user(
         &self,
         name: &str,
@@ -2627,7 +2640,13 @@ impl Store {
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                StoreError::Conflict(format!("user with email {email} already exists"))
+            }
+            other => StoreError::Database(other),
+        })?;
         self.get_user(id).await
     }
 
@@ -2678,7 +2697,10 @@ impl Store {
         let cur = self.get_user(id).await?;
         sqlx::query("UPDATE \"user\" SET name = ?, image = ?, updated_at = ? WHERE id = ?")
             .bind(name.unwrap_or(&cur.name))
-            .bind(image.unwrap_or(cur.image.as_deref()))
+            .bind(match image {
+                None => cur.image.clone(),
+                Some(inner) => inner.map(str::to_owned),
+            })
             .bind(fmt_time(now()))
             .bind(id.to_string())
             .execute(&self.pool)
@@ -2706,6 +2728,31 @@ impl Store {
         int(&row, "total")
     }
 
+    /// Every user (`"user"` row) in the instance. Raw `sqlx::Error` by
+    /// contract: callers in the auth lane map it themselves.
+    pub async fn count_users(&self) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) AS total FROM \"user\"")
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    /// Companies where this user holds an active `user` membership
+    /// (the `company_memberships` rows the board-claim grant path
+    /// writes), ordered by `company_id` for a deterministic result.
+    pub async fn list_user_company_ids(&self, user_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT company_id FROM company_memberships \
+             WHERE principal_type = 'user' AND principal_id = ? AND status = 'active' \
+             ORDER BY company_id",
+        )
+        .bind(user_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|s| Uuid::parse_str(s).map_err(|e| sqlx::Error::Decode(Box::new(e))))
+            .collect()
+    }
+
     /// Atomically claim the first-admin slot: succeeds (true) only for
     /// the single user that transitions when no admin exists yet.
     pub async fn claim_first_admin(&self, user_id: Uuid) -> StoreResult<bool> {
@@ -2716,8 +2763,15 @@ impl Store {
         .bind(fmt_time(now()))
         .bind(user_id.to_string())
         .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() == 1)
+        .await;
+        match res {
+            Ok(res) => Ok(res.rows_affected() == 1),
+            // Lost a concurrent claim race against the 0005 partial
+            // unique index: another admin won, so this is a refusal,
+            // not a failure. Every other error propagates.
+            Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     // -- sessions ----------------------------------------------------------
@@ -2828,7 +2882,7 @@ impl Store {
     /// and `usedAt`.
     pub async fn get_board_claim(&self, token_hash: &str) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT id, code_hash, expires_at, used_at, created_at FROM board_claims \
+            "SELECT id, code_hash, expires_at, used_at, created_at, attempts FROM board_claims \
              WHERE token_hash = ?",
         )
         .bind(token_hash)
@@ -2841,6 +2895,7 @@ impl Store {
                 "expiresAt": text(&row, "expires_at")?,
                 "usedAt": opt_text(&row, "used_at")?,
                 "createdAt": text(&row, "created_at")?,
+                "attempts": int(&row, "attempts")?,
             }))),
             None => Ok(None),
         }
@@ -2856,6 +2911,38 @@ impl Store {
             return Err(StoreError::NotFound(format!("board claim {id}")));
         }
         Ok(())
+    }
+
+    /// Atomically consume a board claim: stamps `used_at` only while
+    /// the claim is still unused and unexpired, so exactly one caller
+    /// wins (true) and every later caller loses (false). Raw
+    /// `sqlx::Error` by contract.
+    pub async fn consume_board_claim(&self, id: Uuid) -> Result<bool, sqlx::Error> {
+        let stamp = fmt_time(now());
+        let res = sqlx::query(
+            "UPDATE board_claims SET used_at = ? \
+             WHERE id = ? AND used_at IS NULL AND expires_at > ?",
+        )
+        .bind(&stamp)
+        .bind(id.to_string())
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Add one failed-attempt tick to a board claim and return the new
+    /// count (`RowNotFound` when the claim does not exist). Raw
+    /// `sqlx::Error` by contract.
+    pub async fn bump_board_claim_attempts(&self, id: Uuid) -> Result<i64, sqlx::Error> {
+        let row = sqlx::query(
+            "UPDATE board_claims SET attempts = attempts + 1 WHERE id = ? RETURNING attempts",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+        row.try_get::<i64, _>("attempts")
     }
 
     /// (user_id, company_id, scopes_json) for a live board key hash;

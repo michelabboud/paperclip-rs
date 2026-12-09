@@ -102,7 +102,7 @@ fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
 
 fn board_user_id(actor: &Actor) -> String {
     match actor {
-        Actor::Board { user_id, .. } => user_id.clone().unwrap_or_else(|| "local-board".to_owned()),
+        Actor::Board { user_id, .. } if !user_id.is_nil() => user_id.to_string(),
         _ => "local-board".to_owned(),
     }
 }

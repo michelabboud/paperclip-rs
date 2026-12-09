@@ -5,7 +5,7 @@
 use std::future::Future;
 
 use paperclip_db::{Store, StoreError};
-use paperclip_domain::{AdapterType, AgentRole, now};
+use paperclip_domain::{AdapterType, AgentRole, HeartbeatRunStatus, now};
 use serde_json::json;
 
 fn run<F: Future>(f: F) -> F::Output {
@@ -391,5 +391,291 @@ fn run_token_set_and_get() {
             .set_run_token(paperclip_domain::new_id(), "h", expires)
             .await;
         assert!(matches!(missing, Err(StoreError::NotFound(_))));
+    });
+}
+
+#[test]
+fn duplicate_normalized_email_rejected() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        make_user(&store, "Ada", "Ada@Example.com").await;
+
+        // Same mailbox, different case: the exact-match pre-check misses
+        // it, so the 0005 lower(email) unique index must reject the
+        // INSERT with the same Conflict shape as the pre-check path.
+        let dup = store
+            .create_user("Ada Again", "ada@example.com", None)
+            .await;
+        assert!(
+            matches!(dup, Err(StoreError::Conflict(_))),
+            "case-variant duplicate email must conflict: {dup:?}"
+        );
+        assert_eq!(store.count_users().await.expect("count users"), 1);
+    });
+}
+
+#[test]
+fn second_claim_first_admin_returns_false() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let first = make_user(&store, "First", "first@example.com").await;
+        let second = make_user(&store, "Second", "second@example.com").await;
+
+        assert!(
+            store
+                .claim_first_admin(first.id)
+                .await
+                .expect("first claim")
+        );
+        // The 0005 partial unique index refuses a second admin outright…
+        let raw = sqlx::query("UPDATE \"user\" SET is_instance_admin = 1 WHERE id = ?")
+            .bind(second.id.to_string())
+            .execute(store.pool())
+            .await;
+        assert!(
+            matches!(
+                raw,
+                Err(sqlx::Error::Database(ref d)) if d.is_unique_violation()
+            ),
+            "second admin must violate the partial unique index: {raw:?}"
+        );
+        // …and the store maps that lost race to a plain false.
+        assert!(
+            !store
+                .claim_first_admin(second.id)
+                .await
+                .expect("second claim"),
+            "second claim must lose"
+        );
+        assert_eq!(store.count_instance_admins().await.expect("count"), 1);
+    });
+}
+
+#[test]
+fn consume_board_claim_is_one_time() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let claim_id = store
+            .create_board_claim("live-tok", "code-hash", now() + time::Duration::hours(1))
+            .await
+            .expect("create claim");
+
+        assert!(
+            store
+                .consume_board_claim(claim_id)
+                .await
+                .expect("first consume"),
+            "first consume must win"
+        );
+        assert!(
+            !store
+                .consume_board_claim(claim_id)
+                .await
+                .expect("second consume"),
+            "second consume must lose"
+        );
+        let used = store
+            .get_board_claim("live-tok")
+            .await
+            .expect("claim lookup")
+            .expect("claim exists");
+        assert!(used["usedAt"].is_string(), "usedAt must be stamped: {used}");
+
+        // An expired claim can never be consumed.
+        let expired_id = store
+            .create_board_claim("stale-tok", "code-hash", now() - time::Duration::minutes(1))
+            .await
+            .expect("create expired claim");
+        assert!(
+            !store
+                .consume_board_claim(expired_id)
+                .await
+                .expect("expired consume"),
+            "expired claim must not consume"
+        );
+    });
+}
+
+#[test]
+fn bump_board_claim_attempts_increments() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let claim_id = store
+            .create_board_claim("bump-tok", "code-hash", now() + time::Duration::hours(1))
+            .await
+            .expect("create claim");
+
+        assert_eq!(
+            store
+                .bump_board_claim_attempts(claim_id)
+                .await
+                .expect("bump 1"),
+            1
+        );
+        assert_eq!(
+            store
+                .bump_board_claim_attempts(claim_id)
+                .await
+                .expect("bump 2"),
+            2
+        );
+        let claim = store
+            .get_board_claim("bump-tok")
+            .await
+            .expect("claim lookup")
+            .expect("claim exists");
+        assert_eq!(claim["attempts"], json!(2));
+
+        let missing = store
+            .bump_board_claim_attempts(paperclip_domain::new_id())
+            .await;
+        assert!(
+            matches!(missing, Err(sqlx::Error::RowNotFound)),
+            "missing claim must not bump: {missing:?}"
+        );
+    });
+}
+
+#[test]
+fn settle_clears_run_token() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company = store
+            .create_company("Settle Co", "SET")
+            .await
+            .expect("company");
+        let agent = store
+            .create_agent(
+                company.id,
+                "Runner",
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("agent");
+        let run_row = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "manual",
+                None,
+                &json!({}),
+                Some("wake-token-2"),
+                Some("user"),
+                Some("user-1"),
+            )
+            .await
+            .expect("enqueue");
+        store
+            .set_run_token(run_row.id, "run-tok-hash", now() + time::Duration::hours(2))
+            .await
+            .expect("set run token");
+        assert!(
+            store
+                .get_run_token_row(run_row.id)
+                .await
+                .expect("token row before settle")
+                .is_some()
+        );
+
+        store
+            .settle_run(
+                run_row.id,
+                HeartbeatRunStatus::Succeeded,
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("settle");
+
+        // Settling clears both token columns, so the extractor row is
+        // gone and the raw columns read NULL.
+        assert!(
+            store
+                .get_run_token_row(run_row.id)
+                .await
+                .expect("token row after settle")
+                .is_none(),
+            "settled run must carry no token"
+        );
+        let raw = sqlx::query(
+            "SELECT run_token_hash, run_token_expires_at FROM heartbeat_runs WHERE id = ?",
+        )
+        .bind(run_row.id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .expect("raw token columns");
+        let hash: Option<String> = sqlx::Row::try_get(&raw, "run_token_hash").expect("hash col");
+        let expires: Option<String> =
+            sqlx::Row::try_get(&raw, "run_token_expires_at").expect("expires col");
+        assert_eq!(hash, None);
+        assert_eq!(expires, None);
+    });
+}
+
+#[test]
+fn count_users_and_list_user_company_ids() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let user = make_user(&store, "Mem", "mem@example.com").await;
+        let other = make_user(&store, "Oid", "oid@example.com").await;
+        let co_a = store
+            .create_company("Co A", "COA")
+            .await
+            .expect("company A");
+        let co_b = store
+            .create_company("Co B", "COB")
+            .await
+            .expect("company B");
+
+        assert_eq!(store.count_users().await.expect("count users"), 2);
+        assert!(
+            store
+                .list_user_company_ids(user.id)
+                .await
+                .expect("companies before grant")
+                .is_empty()
+        );
+
+        // Membership rows exactly as the board-claim grant path writes them.
+        for (company, status) in [(&co_a, "active"), (&co_b, "active")] {
+            sqlx::query(
+                "INSERT INTO company_memberships \
+                 (id, company_id, principal_type, principal_id, status, membership_role, created_at, updated_at) \
+                 VALUES (?, ?, 'user', ?, ?, 'owner', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            )
+            .bind(paperclip_domain::new_id().to_string())
+            .bind(company.id.to_string())
+            .bind(user.id.to_string())
+            .bind(status)
+            .execute(store.pool())
+            .await
+            .expect("insert membership");
+        }
+        let mut listed = store
+            .list_user_company_ids(user.id)
+            .await
+            .expect("companies after grant");
+        listed.sort();
+        let mut expected = vec![co_a.id, co_b.id];
+        expected.sort();
+        assert_eq!(listed, expected);
+        assert!(
+            store
+                .list_user_company_ids(other.id)
+                .await
+                .expect("other companies")
+                .is_empty()
+        );
     });
 }

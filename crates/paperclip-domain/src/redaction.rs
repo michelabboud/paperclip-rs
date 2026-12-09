@@ -8,7 +8,10 @@
 //! - **Objects**: a key whose lowercase form contains any of
 //!   `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`,
 //!   `api-key`, `authorization`, `credential`, `private_key`,
-//!   `access_key`, `client_secret`, or `cookie` is a credential key.
+//!   `access_key`, `client_secret`, `cookie`, `master_key`,
+//!   `encryption_key`, `session`, `pwd`, or `passphrase` is a
+//!   credential key. (`session` over-redacts e.g. `session_id`;
+//!   that is intended.)
 //!   Its value is replaced with `"***REDACTED***"`, whatever its type,
 //!   with two exemptions below. Non-credential values recurse.
 //! - **Number exemption**: number values are *never* redacted, even
@@ -24,26 +27,33 @@
 //!   `Bearer …` tokens become `Bearer ***REDACTED***`.
 //! - Booleans and numbers outside credential keys pass through.
 //!
-//! [`redact_text`] applies three hand-scanned replacements, in order:
+//! [`redact_text`] applies four hand-scanned replacements, in order:
 //!
 //! 1. `Bearer <token>` (the word `bearer`, case-insensitive, followed
 //!    by spaces/tabs and a non-whitespace token) becomes
 //!    `Bearer ***REDACTED***`. A preceding `Authorization:` is
 //!    outside the matched span and survives untouched.
-//! 2. `key=value` / `key: value` pairs whose key (lowercased) contains
-//!    `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, or
-//!    `api-key`: a value (non-whitespace run) of at least 4 characters
-//!    becomes `***REDACTED***`. The key, delimiter, and spacing before
-//!    the value are preserved verbatim.
-//! 3. JWT-shaped substrings: three base64url segments
+//! 2. `Basic <token>` (the word `basic`, case-insensitive, followed
+//!    by spaces/tabs and a non-whitespace token of at least 8
+//!    characters) becomes `Basic ***REDACTED***`.
+//! 3. `key=value` / `key: value` pairs whose key (lowercased) contains
+//!    `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`,
+//!    `api-key`, `authorization`, `cookie`, `credential`,
+//!    `private_key`, `session`, `master_key`, `pwd`, or `passphrase`:
+//!    a value (non-whitespace run) of at least 4 characters becomes
+//!    `***REDACTED***`. The key, delimiter, and spacing before the
+//!    value are preserved verbatim. A `Basic`/`Bearer` scheme word as
+//!    the value is left to steps 1–2.
+//! 4. JWT-shaped substrings: three base64url segments
 //!    (`[A-Za-z0-9_-]{8,}`) separated by dots become `***REDACTED***`.
 //!
 //! # Limits
 //!
 //! - Heuristic, not a parser: secrets split across lines, quoted or
-//!   encoded payloads, `Basic …` credentials in free text, and values
-//!   shorter than 4 characters in `key=value` text are not caught.
-//!   JWTs with a signature segment under 8 characters are missed.
+//!   encoded payloads, `Basic …` tokens under 8 characters, and
+//!   values shorter than 4 characters in `key=value` text are not
+//!   caught. JWTs with a signature segment under 8 characters are
+//!   missed.
 //! - Key matching is substring-based and over-redacts by design:
 //!   `"token_type": "Bearer"` is redacted, as is any non-number value
 //!   under a key merely containing `secret` (e.g. `secretSanta`).
@@ -74,12 +84,31 @@ const CREDENTIAL_KEY_PARTS: &[&str] = &[
     "access_key",
     "client_secret",
     "cookie",
+    "master_key",
+    "encryption_key",
+    "session",
+    "pwd",
+    "passphrase",
 ];
 
 /// Substrings that mark a `key=value` / `key: value` pair in free text
 /// for [`redact_text`].
 const TEXT_KEY_PARTS: &[&str] = &[
-    "password", "passwd", "secret", "token", "api_key", "apikey", "api-key",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "authorization",
+    "cookie",
+    "credential",
+    "private_key",
+    "session",
+    "master_key",
+    "pwd",
+    "passphrase",
 ];
 
 /// Whether `key` names credential material (case-insensitive substring
@@ -123,10 +152,11 @@ pub fn redact_value(value: &Value) -> Value {
 }
 
 /// Redact credential material from free text; see the module docs for
-/// the three replacements and their order.
+/// the four replacements and their order.
 pub fn redact_text(text: &str) -> String {
     let after_bearer = redact_bearer_tokens(text);
-    let after_key_values = redact_key_values(&after_bearer);
+    let after_basic = redact_basic_tokens(&after_bearer);
+    let after_key_values = redact_key_values(&after_basic);
     redact_jwt_substrings(&after_key_values)
 }
 
@@ -186,6 +216,43 @@ fn redact_bearer_tokens(text: &str) -> String {
     out
 }
 
+/// Replace every `Basic <token>` span (token at least 8 characters)
+/// with `Basic ***REDACTED***`.
+fn redact_basic_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 5 <= bytes.len() {
+        let word_boundary_before = i == 0 || !is_word_byte(bytes[i - 1]);
+        if word_boundary_before && &lower_bytes[i..i + 5] == b"basic" {
+            let mut token_start = i + 5;
+            while token_start < bytes.len() && is_inline_space(bytes[token_start]) {
+                token_start += 1;
+            }
+            if token_start > i + 5 && token_start < bytes.len() {
+                let mut token_end = token_start;
+                while token_end < bytes.len() && !is_whitespace_byte(bytes[token_end]) {
+                    token_end += 1;
+                }
+                if text[token_start..token_end].chars().count() >= 8 {
+                    out.push_str(&text[last..i]);
+                    out.push_str("Basic ");
+                    out.push_str(REDACTED);
+                    last = token_end;
+                    i = token_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Replace the value of every credential-shaped `key=value` /
 /// `key: value` pair (value at least 4 characters) with the marker,
 /// preserving the key, delimiter, and spacing verbatim.
@@ -227,7 +294,20 @@ fn redact_key_values(text: &str) -> String {
         }
         let key = &text[key_start..key_end];
         let value_len = text[value_start..core_end].chars().count();
-        if is_text_credential_key(key) && value_len >= 4 {
+        // A `Basic`/`Bearer` scheme word belongs to the scheme-word
+        // passes above; redacting it here would orphan the token.
+        let value_word = &text[value_start..core_end];
+        let is_scheme_word =
+            value_word.eq_ignore_ascii_case("basic") || value_word.eq_ignore_ascii_case("bearer");
+        let mut after_value = value_end;
+        let mut saw_space = false;
+        while after_value < bytes.len() && is_inline_space(bytes[after_value]) {
+            after_value += 1;
+            saw_space = true;
+        }
+        let followed_by_token =
+            saw_space && after_value < bytes.len() && !is_whitespace_byte(bytes[after_value]);
+        if is_text_credential_key(key) && value_len >= 4 && !(is_scheme_word && followed_by_token) {
             out.push_str(&text[last..value_start]);
             out.push_str(REDACTED);
             last = core_end;
@@ -443,5 +523,85 @@ mod tests {
         // Trailing sentence period survives.
         let text = format!("leaked {JWT}.");
         assert_eq!(redact_text(&text), "leaked ***REDACTED***.");
+    }
+
+    #[test]
+    fn basic_auth_in_text_is_redacted() {
+        assert_eq!(
+            redact_text("Authorization: Basic dXNlcjpoaW50ZXIy"),
+            "Authorization: Basic ***REDACTED***"
+        );
+        assert_eq!(
+            redact_text("sent basic [REDACTED] along"),
+            "sent Basic ***REDACTED*** along"
+        );
+        // Tokens under 8 characters are left alone.
+        assert_eq!(redact_text("Basic abc12"), "Basic abc12");
+        // Bearer still resolves cleanly under Authorization now that
+        // `authorization` is a text key part.
+        assert_eq!(
+            redact_text("Authorization: Bearer [REDACTED] token"),
+            "Authorization: Bearer ***REDACTED*** token"
+        );
+    }
+
+    #[test]
+    fn cookie_and_session_text_is_redacted() {
+        assert_eq!(
+            redact_text("Cookie: pc_session=abc123def456; Path=/"),
+            "Cookie: ***REDACTED***; Path=/"
+        );
+        assert_eq!(
+            redact_text("the session cookie is pc_session=abc123def456 ok"),
+            "the session cookie is pc_session=***REDACTED*** ok"
+        );
+        assert_eq!(
+            redact_text("session=abc123def456"),
+            "session=***REDACTED***"
+        );
+    }
+
+    #[test]
+    fn new_credential_keys_redact_in_objects_and_text() {
+        let value = json!({
+            "master_key": "mk-12345",
+            "encryption_key": "ek-12345",
+            "session_id": "sess-12345",
+            "pwd": "pw-12345",
+            "passphrase": "pp-12345",
+            "session": 42,
+            "token_count": 42
+        });
+        let redacted = redact_value(&value);
+        let obj = redacted.as_object().expect("object");
+        for key in [
+            "master_key",
+            "encryption_key",
+            "session_id",
+            "pwd",
+            "passphrase",
+        ] {
+            assert_eq!(obj[key], "***REDACTED***", "key {key}");
+        }
+        // Number and null exemptions still apply to the new keys.
+        assert_eq!(obj["session"], 42);
+        assert_eq!(obj["token_count"], 42);
+
+        assert_eq!(
+            redact_text("master_key=mk1234567890 done"),
+            "master_key=***REDACTED*** done"
+        );
+        assert_eq!(
+            redact_text("passphrase: correct-horse done"),
+            "passphrase: ***REDACTED*** done"
+        );
+        assert_eq!(
+            redact_text("credential=cred123456 done"),
+            "credential=***REDACTED*** done"
+        );
+        assert_eq!(
+            redact_text("private_key=key123456 done"),
+            "private_key=***REDACTED*** done"
+        );
     }
 }
