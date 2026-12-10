@@ -2248,3 +2248,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 | issues-long-tail — verdict-create reachability (U1) | 0 new (existing `POST /api/issues/{id}/interactions`) | PRESENT verdicts create DIVERGENT-BOUNDED (shape-only target, `qualityReview` loud 422, payload-level stale flip only, no current-revision check); seeded Phase-13 submit suite unchanged |
 | decisions effects — create_issue (U2) | 0 new (existing decide/execute path) | PRESENT DIVERGENT-BOUNDED (board-only authority carry D12-4/D13-8, multi-ref strict, claim-once idempotency, priority Medium inference); cancel_issue_tree deferred loud unchanged |
 | company skills — DELETE (U3) | 0 new (existing catalogued DELETE, was deferred-404) | PRESENT DIVERGENT-BOUNDED (board-only gate, bounded fail-closed protected guard, 422 message-embedded names, no FS quarantine/advisory lock); rename/import-install/policy gate ABSENT-FEASIBLE deferred loud unchanged |
+
+### 12. Phase 15 addendum (2026-12-09-phase15-contract)
+
+| Slice id | Routes | Phase-15 classification |
+|---|---|---|
+| company skills — DELETE wiring (W1) | 0 new (existing catalogued DELETE, was deferred-404) | PRESENT DIVERGENT-BOUNDED (board-only gate, bounded fail-closed protected guard with in-tx protected+usage recheck under U14-2, 422 message-embedded names, no advisory lock/BEGIN IMMEDIATE, warn-only activity log); rename/import-install/policy gate ABSENT-FEASIBLE deferred loud unchanged |
+| decisions effects — cancel_issue_tree (W2) | 0 new (existing decide/execute path) | PRESENT DIVERGENT-BOUNDED (signed BFS descendant scope at create, strict tree-change skip, CORE-lite origin deny over all referenced, claim-once replay, single target comment; interaction asserts and create-time descendant authz deferred loud); D13-8 remainder deferred loud unchanged |

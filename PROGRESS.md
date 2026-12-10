@@ -287,3 +287,12 @@
   deps delta. 974 tests enumerated, 0 failed; fmt/clippy
   clean, audit 1 allowed; smokes PASS; scenarios 10/10 at
   0.1.16. See docs/reviews/2026-12-09-phase14-review.md.
+- 2026-12-09 — Phase 15 built (11-agent workflow): skills
+  DELETE wired under U14-2 (guarded tx delete; gap-fix
+  slug-normalized usage matcher) and decisions
+  cancel_issue_tree (BFS signed descendant scope; gap-fix
+  fail-closed origin halves at create 403 + executor deny,
+  fixing security HIGH with mutation proofs). Zero routes/
+  migrations/deps delta. 1006 tests enumerated, 0 failed;
+  fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
+  10/10 at 0.1.17. See docs/reviews/2026-12-09-phase15-review.md.

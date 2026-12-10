@@ -186,6 +186,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   intersection guards), skills DELETE store ops landed
   (route wiring next under U14-2 ruling). 974 workspace
   tests; scenarios still 10/10.
+- **Phase 15 (done):** skills DELETE wired with guarded
+  in-tx delete; decisions cancel_issue_tree executes with
+  fail-closed origin authority at create and execution.
+  1006 workspace tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

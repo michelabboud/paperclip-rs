@@ -5,7 +5,8 @@
 //! Phase 12 S6a adds the skills write subset: managed create,
 //! description/categories/sharingScope PATCH, and
 //! inventory-aware files publish/delete (board-only; skill
-//! DELETE/rename/import stay deferred loud).
+//! DELETE ships board-only behind the Phase 15 W1 guarded
+//! prechecks; rename/import stay deferred loud).
 //!
 //! Gates: reads/stars/comments use `require_company` (contract
 //! pins, mirroring upstream `assertCompanyAccess`); version-create
@@ -65,11 +66,11 @@ pub fn routes() -> axum::Router<AppState> {
         )
         // Phase 12 S6a writes (board-only pin): managed create,
         // subset PATCH, inventory-aware files publish/delete.
-        // Skill DELETE stays deferred loud (explicit 404).
+        // Skill DELETE (Phase 15 W1, board-only guarded delete).
         .route("/api/companies/{cid}/skills", post(create_skill_managed))
         .route(
             "/api/companies/{cid}/skills/{skillId}",
-            patch(update_skill_subset).delete(skill_delete_absent),
+            patch(update_skill_subset).delete(delete_skill),
         )
         // Phase 11 S6.1 files READ + Phase 12 S6a files writes.
         .route(
@@ -600,12 +601,140 @@ fn is_markdown_path(file_path: &str) -> bool {
     file_name == "skill.md" || file_name.ends_with(".md")
 }
 
-/// Skill DELETE is DEFERRED LOUD (Phase 12 S6a): usage and
-/// protected-version substrate absent; explicit 404 so the
-/// surface reads absent, never a bare method rejection.
-async fn skill_delete_absent() -> Response {
-    ApiError::not_found("Skill deletion is not available in the bounded skills slice")
-        .into_response()
+/// Skill DELETE (Phase 15 W1, contract section 5.1 pin 2):
+/// board-gated guarded delete. Order: `company_id_or_400` →
+/// `require_company_board` → `resolve_skill` (absent 404) →
+/// protected precheck 422 → usage precheck 422 → the store's
+/// `delete_company_skill_guarded`, whose in-tx rechecks are
+/// authoritative (a handler precheck verdict never fakes
+/// success). Guard errors match explicitly BEFORE
+/// `ApiError::from` (a `Conflict` mapping would wrongly
+/// answer 409); message wording is upstream's
+/// (`company-skills.ts:7500` / `:7505`). On success the
+/// `company.skill_deleted` `{slug, name}` activity logs
+/// warn-only after commit and the pre-delete row answers 200.
+/// The `skills.remove` policy evaluate is NOT wired (recorded
+/// divergence, section 6 W15-3).
+async fn delete_skill(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, skill_id)): Path<(String, String)>,
+) -> Response {
+    let company_id = match company_id_or_400(&cid) {
+        Ok(company_id) => company_id,
+        Err(response) => return response,
+    };
+    into_response(
+        async {
+            require_company_board(&actor, company_id)?;
+            // Absent/cross-company answers the contract-pinned
+            // 404 wording (upstream route: "Skill not found").
+            let (row, skill_uuid) = resolve_skill(&state, company_id, &skill_id)
+                .await
+                .map_err(|err| match err {
+                    ApiError::NotFound(_) => ApiError::not_found("Skill not found"),
+                    other => other,
+                })?;
+            let name = row
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            // Protected precheck (fast path for upstream order/
+            // wording; the in-tx recheck stays authoritative).
+            let pins = state
+                .store
+                .heartbeat_skill_protected_pins(company_id)
+                .await
+                .map_err(ApiError::from)?;
+            let protected = match pins {
+                None => true,
+                Some(pins) if pins.is_empty() => false,
+                Some(pins) => {
+                    let versions = state
+                        .store
+                        .list_skill_versions(company_id, skill_uuid)
+                        .await
+                        .map_err(ApiError::from)?;
+                    versions.iter().any(|version| {
+                        version
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| pins.iter().any(|pin| pin == id))
+                    })
+                }
+            };
+            if protected {
+                return Err(ApiError::validation(format!(
+                    "Cannot delete skill \"{name}\" while an active or recovering run may still need it."
+                )));
+            }
+            // Usage precheck over the company agents (sorted
+            // names, upstream wording).
+            let agents = state
+                .store
+                .list_agents(company_id)
+                .await
+                .map_err(ApiError::from)?;
+            let mut in_use: Vec<String> = agents
+                .iter()
+                .filter(|agent| desired_entry_for_skill(&agent.adapter_config, &row).is_some())
+                .map(|agent| agent.name.clone())
+                .collect();
+            in_use.sort();
+            if !in_use.is_empty() {
+                return Err(ApiError::validation(format!(
+                    "Cannot delete skill \"{name}\" while it is still used by {}. Detach it from those agents first.",
+                    in_use.join(", ")
+                )));
+            }
+            // Guarded delete: explicit guard matching before
+            // any `ApiError::from` conversion.
+            let deleted = match state
+                .store
+                .delete_company_skill_guarded(company_id, skill_uuid)
+                .await
+            {
+                Ok(deleted) => deleted,
+                Err(paperclip_db::StoreError::SkillProtected) => {
+                    return Err(ApiError::validation(format!(
+                        "Cannot delete skill \"{name}\" while an active or recovering run may still need it."
+                    )));
+                }
+                Err(paperclip_db::StoreError::SkillInUse(names)) => {
+                    return Err(ApiError::validation(format!(
+                        "Cannot delete skill \"{name}\" while it is still used by {}. Detach it from those agents first.",
+                        names.join(", ")
+                    )));
+                }
+                Err(paperclip_db::StoreError::NotFound(_)) => {
+                    return Err(ApiError::not_found("Skill not found"));
+                }
+                Err(err) => return Err(ApiError::from(err)),
+            };
+            let slug = deleted
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let deleted_name = deleted
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            log_skill_activity_async(
+                &state,
+                &actor,
+                company_id,
+                "company.skill_deleted",
+                skill_uuid,
+                &json!({ "slug": slug, "name": deleted_name }),
+            )
+            .await;
+            ok(deleted)
+        }
+        .await,
+    )
 }
 
 async fn get_skill_file(
@@ -1491,10 +1620,6 @@ fn summarize_original(row: &Value) -> Value {
 /// unique slug / last-segment / id match (upstream
 /// `resolveSkillReference` bounded to the one source row).
 fn desired_entry_for_skill(agent_config: &Value, source: &Value) -> Option<Option<String>> {
-    let desired = agent_config
-        .get("paperclipSkillSync")?
-        .get("desiredSkills")?
-        .as_array()?;
     let source_key = source
         .get("key")
         .and_then(Value::as_str)
@@ -1504,39 +1629,10 @@ fn desired_entry_for_skill(agent_config: &Value, source: &Value) -> Option<Optio
         .and_then(Value::as_str)
         .unwrap_or_default();
     let source_id = source.get("id").and_then(Value::as_str).unwrap_or_default();
-    let last_segment = source_key.rsplit('/').next().unwrap_or(source_key);
-    for entry in desired {
-        let (raw_key, version_id) = match entry {
-            Value::String(text) => (text.trim().to_owned(), None),
-            Value::Object(map) => {
-                let key = map
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                let version = map
-                    .get("versionId")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.trim().is_empty())
-                    .map(str::to_owned);
-                (key, version)
-            }
-            _ => continue,
-        };
-        if raw_key.is_empty() {
-            continue;
-        }
-        let normalized = raw_key.trim_start_matches('/').to_lowercase();
-        let matches = normalized == source_key.to_lowercase()
-            || normalized == source_slug.to_lowercase()
-            || normalized == last_segment.to_lowercase()
-            || normalized == source_id.to_lowercase();
-        if matches {
-            return Some(version_id);
-        }
-    }
-    None
+    // Single matcher lives in the db crate (Phase 15 W1 pin 3):
+    // the guarded delete matches in-tx there, this wrapper
+    // delegates with the source identity extracted from the row.
+    paperclip_db::desired_entry_for_skill_config(agent_config, source_key, source_slug, source_id)
 }
 
 async fn get_fork_precheck(
@@ -2533,14 +2629,6 @@ mod tests {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         }
 
-        // Skill DELETE stays deferred loud 404.
-        let (status, _) = send(
-            router.clone(),
-            board_request(Method::DELETE, &skill_uri, json!(null)),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
         // Files: add a markdown file (new version, current flips).
         let (status, detail) = send(
             router.clone(),
@@ -2690,5 +2778,19 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{deleted}");
         assert_eq!(deleted["deletedPaths"], json!(["assets/blob.bin"]));
+
+        // Skill DELETE (Phase 15 W1): the fixture agent carries
+        // `{}` config (no `desiredSkills`) and the skill has no
+        // runs, so the guarded delete is a clean 200. Relocated
+        // to the end of this matrix (contract section 8.1(b)):
+        // an in-place delete would break the files assertions
+        // above on the same skill.
+        let (status, deleted_skill) = send(
+            router.clone(),
+            board_request(Method::DELETE, &skill_uri, json!(null)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{deleted_skill}");
+        assert_eq!(deleted_skill["id"], json!(skill_id));
     }
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.17 — 2026-12-09
+
+- Skills DELETE wired with guarded in-tx delete (protected
+  + usage rechecked in tx; slug-normalized matcher).
+- Decisions cancel_issue_tree executes: BFS signed scope,
+  reverse-order cancel; gap-fix fail-closed origin halves
+  (executor deny + create-time 403).
+- 1006 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase15-review.md.
+
 ## 0.1.16 — 2026-12-09
 
 - Verdict interactions creatable via POST /interactions

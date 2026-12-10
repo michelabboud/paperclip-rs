@@ -7,8 +7,9 @@
 //! decisions `resolve_blocker` executor branch (subset /
 //! remove-all / strict-stale / missing target / replay /
 //! cross-company remove-id; Phase 14 U2 flips the
-//! `create_issue` half to executed `{issueId}` while
-//! `cancel_issue_tree` stays deferred-loud) and the
+//! `create_issue` half to executed `{issueId}`; Phase 15
+//! W2 flips the `cancel_issue_tree` half to executed
+//! `{cancelledIssueIds}`) and the
 //! identity-less board decide guard. Oneshot + in-memory
 //! SQLite only; fake fixture secrets; no ports, no network.
 
@@ -837,8 +838,20 @@ async fn decide_http(router: &Router, decision_id: Uuid) -> (StatusCode, Value) 
 /// signer) for shapes the create snapshot gate cannot produce
 /// (cross-company remove ids, deferred effect types).
 async fn seed_decision_direct(store: &paperclip_db::Store, seed: &Seed, options: Value) -> Uuid {
+    seed_decision_direct_with_snapshots(store, seed, options, json!({})).await
+}
+
+/// Phase 15 W2 flip variant: seed with explicit signed target
+/// snapshots (the cancel executor requires the signed
+/// `descendantIds` scope; empty snapshots fail loud
+/// `invalid_signed_cancellation_scope` by design).
+async fn seed_decision_direct_with_snapshots(
+    store: &paperclip_db::Store,
+    seed: &Seed,
+    options: Value,
+    snapshots: Value,
+) -> Uuid {
     let id = paperclip_domain::new_id();
-    let snapshots = json!({});
     let spec = json!({
         "decisionId": id.to_string(),
         "options": options,
@@ -1068,7 +1081,7 @@ async fn decisions_resolve_blocker_cross_company_remove_id_is_noop_executed() {
 }
 
 #[tokio::test]
-async fn decisions_create_executes_and_cancel_stays_deferred_loud() {
+async fn decisions_create_executes_under_signed_target() {
     let (router, _state, store, seed) = setup().await;
 
     // Phase 14 U2 flip (contract 8.1): the create half now
@@ -1104,10 +1117,21 @@ async fn decisions_create_executes_and_cancel_stays_deferred_loud() {
     assert_eq!(created.title, "Spawned");
     assert_eq!(created.parent_id, Some(seed.origin_issue));
     assert_eq!(issue_count(&store, seed.company_a).await, before + 1);
+}
 
-    // The cancel half STAYS deferred, byte-identical
-    // assertions (contract 8.1): failed /
-    // deferred_effect_type, no fake success.
+#[tokio::test]
+async fn decisions_cancel_executes_root_only() {
+    let (router, _state, store, seed) = setup().await;
+
+    // Phase 15 W2 flip (contract 8.1; split from the create
+    // half above, which this file's contract explicitly
+    // allows, because executing create first would parent a
+    // child under the origin and correctly stale the signed
+    // empty scope): the cancel half now
+    // executes. The origin fixture has no children, so the
+    // result is exactly `{cancelledIssueIds: [<origin>]}`;
+    // the signed snapshot carries the empty descendant scope
+    // and the origin's current `updatedAt` stamp.
     let cancel_effect = json!({
         "type": "cancel_issue_tree",
         "targetIssueId": seed.origin_issue.to_string(),
@@ -1115,16 +1139,49 @@ async fn decisions_create_executes_and_cancel_stays_deferred_loud() {
         "reasonComment": "Cancel it.",
     });
     let options = json!([{ "id": "go", "label": "Go", "effects": [cancel_effect] }]);
-    let decision_id = seed_decision_direct(&store, &seed, options).await;
+    let origin_now = store
+        .get_issue(seed.origin_issue)
+        .await
+        .expect("origin issue");
+    let origin_stamp = origin_now
+        .updated_at
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("origin stamp");
+    let snapshots = json!({
+        seed.origin_issue.to_string(): {
+            "status": "todo",
+            "assigneeAgentId": seed.agent_a.to_string(),
+            "assigneeUserId": null,
+            "updatedAt": origin_stamp,
+            "descendantCount": 0,
+            "descendantIds": [],
+        }
+    });
+    let decision_id = seed_decision_direct_with_snapshots(&store, &seed, options, snapshots).await;
     let (status, decided) = decide_http(&router, decision_id).await;
     assert_eq!(status, StatusCode::OK, "{decided}");
-    assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
-    assert_eq!(decided["executions"][0]["status"], json!("failed"));
+    assert_eq!(decided["executionStatus"], json!("succeeded"), "{decided}");
+    assert_eq!(decided["executions"][0]["status"], json!("executed"));
+    assert_eq!(decided["executions"][0]["error"], Value::Null);
     assert_eq!(
-        decided["executions"][0]["error"],
-        json!("deferred_effect_type"),
+        decided["executions"][0]["result"],
+        json!({ "cancelledIssueIds": [seed.origin_issue.to_string()] }),
         "{decided}"
     );
+    let cancelled = store.get_issue(seed.origin_issue).await.expect("origin");
+    assert_eq!(
+        serde_json::to_value(cancelled.status).expect("status"),
+        json!("cancelled")
+    );
+    assert!(cancelled.cancelled_at.is_some());
+    let bodies: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM issue_comments WHERE issue_id = ? ORDER BY created_at",
+    )
+    .bind(seed.origin_issue.to_string())
+    .fetch_all(store.pool())
+    .await
+    .expect("origin comments");
+    assert_eq!(bodies, vec!["Cancel it.".to_owned()]);
 }
 
 #[tokio::test]

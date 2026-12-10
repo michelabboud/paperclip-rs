@@ -201,6 +201,18 @@ pub enum StoreError {
     InvalidData(String, String),
     #[error("invalid JSON stored for {0}: {1}")]
     InvalidJson(String, String),
+    /// Guarded skill delete (Phase 15 W1): an active or
+    /// recovering run may still need the skill (unknown pins
+    /// fail closed, or a pin names one of its versions). The
+    /// route maps it to the upstream-wording 422; message text
+    /// lives in the route, never in SQL.
+    #[error("skill protected by an active or recovering run")]
+    SkillProtected,
+    /// Guarded skill delete (Phase 15 W1): agent names (sorted
+    /// ascending) whose `desiredSkills` still reference the
+    /// skill. The route embeds them in the upstream-wording 422.
+    #[error("skill in use by agents: {0:?}")]
+    SkillInUse(Vec<String>),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -288,6 +300,123 @@ where
     T::Err: std::fmt::Display,
 {
     T::from_str(value).map_err(|e| StoreError::InvalidData(what.to_owned(), e.to_string()))
+}
+
+/// Single desired-skill usage matcher (Phase 15 W1, contract
+/// section 5.1 pin 3). Signature:
+/// `desired_entry_for_skill_config(agent_config, source_key,
+/// source_slug, source_id) -> Option<Option<String>>`.
+///
+/// Exact semantics of the server's `desired_entry_for_skill`
+/// (pinned shape `paperclipSkillSync.desiredSkills[]` of
+/// string | `{key, versionId?}`): `None` = the agent config
+/// carries no desired list, or no entry matches the source;
+/// `Some(version_id)` = the first matching entry, where the
+/// inner `None` means a matched entry with no (non-blank)
+/// `versionId`. An entry matches when its slug-normalized
+/// key (per `/`-segment, upstream `normalizeSkillKey`:
+/// trim, lowercase, runs of non-`[a-z0-9]` collapse to `-`,
+/// edge `-` trimmed, empty segments dropped) equals the
+/// likewise-normalized source key, slug, or key last
+/// segment, or its trimmed lowercased form equals the
+/// source id; blank keys and non-string/non-object entries
+/// are skipped. Living in the db crate is the point: the
+/// guarded delete matches inside its transaction here, and
+/// the server fn delegates to this one (the db crate cannot
+/// call the server crate) — one matcher, no fork. Recorded
+/// safe-direction divergence (unchanged from Phase 14):
+/// slug/last-segment/id matches may false-positive block a
+/// delete. GAP-FIX (security review MEDIUM/LOW): segment
+/// slug-normalization now also counts the non-canonical
+/// spellings upstream counts (`a//b`, trailing slash,
+/// underscore forms) instead of missing them.
+/// One upstream `normalizeAgentUrlKey` segment: trim,
+/// lowercase, runs of non-`[a-z0-9]` collapse to a single
+/// `-`, edge `-` trimmed; empty result is `None`.
+fn normalize_skill_slug_segment(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_dash = false;
+    for ch in value.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            out.extend(ch.to_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Upstream `normalizeSkillKey`: slug-normalize each
+/// `/`-segment, drop empty segments, rejoin with `/`.
+fn normalize_skill_key(value: &str) -> Option<String> {
+    let segments: Vec<String> = value
+        .split('/')
+        .filter_map(normalize_skill_slug_segment)
+        .collect();
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
+pub fn desired_entry_for_skill_config(
+    agent_config: &Value,
+    source_key: &str,
+    source_slug: &str,
+    source_id: &str,
+) -> Option<Option<String>> {
+    let desired = agent_config
+        .get("paperclipSkillSync")?
+        .get("desiredSkills")?
+        .as_array()?;
+    let last_segment = source_key.rsplit('/').next().unwrap_or(source_key);
+    let source_key_norm = normalize_skill_key(source_key);
+    let source_slug_norm = normalize_skill_key(source_slug);
+    let last_segment_norm = normalize_skill_key(last_segment);
+    let source_id_norm = source_id.trim().to_lowercase();
+    for entry in desired {
+        let (raw_key, version_id) = match entry {
+            Value::String(text) => (text.trim().to_owned(), None),
+            Value::Object(map) => {
+                let key = map
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                let version = map
+                    .get("versionId")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned);
+                (key, version)
+            }
+            _ => continue,
+        };
+        if raw_key.is_empty() {
+            continue;
+        }
+        // GAP-FIX: slug-normalize per segment (upstream
+        // `normalizeSkillKey`) so non-canonical spellings
+        // (`a//b`, trailing slash, underscore forms) count
+        // as upstream counts them; the id arm keeps the
+        // exact trimmed-lowercase compare.
+        let normalized = normalize_skill_key(&raw_key);
+        let matches = normalized.is_some()
+            && (normalized == source_key_norm
+                || normalized == source_slug_norm
+                || normalized == last_segment_norm
+                || raw_key.trim().to_lowercase() == source_id_norm);
+        if matches {
+            return Some(version_id);
+        }
+    }
+    None
 }
 
 /// The Phase-1 store. Clone-cheap (pool handle inside).
@@ -9751,6 +9880,275 @@ impl Store {
         Ok(row)
     }
 
+    /// `cancel_issue_tree` effect executor (Phase 15 W2,
+    /// contract section 5.2 pin 3): mirrors
+    /// `execute_decision_create_effect` (same claim / finish /
+    /// activity machinery, same in-tx order discipline).
+    /// Signature:
+    /// `execute_decision_cancel_tree_effect(decision_id,
+    /// effect_index, company_id, target_issue_id,
+    /// signed_descendant_ids: Option<&[Uuid]>, reason_comment,
+    /// decided_by_user_id, origin_run_id,
+    /// expected_target_updated_at: Option<&str>,
+    /// client_request_id, activity_details) -> StoreResult<Value>`,
+    /// returning the execution row exactly like sibling arms.
+    /// ONE tx, in this order: load the decision in-company
+    /// (absent/cross-company `NotFound`, before the tx claim) ->
+    /// claim `cancel_issue_tree` (terminal replay returns the
+    /// recorded row, never re-executes) -> `signed_descendant_ids
+    /// is None` finishes `failed` /
+    /// `invalid_signed_cancellation_scope` with result
+    /// `{reason: "invalid_signed_cancellation_scope"}` (legacy
+    /// rows whose signed snapshot carries no scope fail loud;
+    /// the executor never expands scope beyond the signed set)
+    /// -> fetch target + deduped signed descendants
+    /// company-scoped (`id, status, updated_at,
+    /// assignee_agent_id`; any missing/cross-company finishes
+    /// `failed` / `invalid_effect_reference`) -> origin deny
+    /// over ALL referenced issues (any referenced issue whose
+    /// agent assignee is not exactly the origin agent —
+    /// unassigned, user-assigned, or assigned to another agent
+    /// — finishes `failed` / `deny_decision_intersection` with
+    /// result `{reason, userReason: null, originReason:
+    /// "origin_agent_not_assignee"}`; GAP-FIX for the security
+    /// review HIGH: cancel is tree-wide and destructive, and
+    /// this op has no trust/privacy/interaction substrate, so
+    /// it fails closed on positive assignee evidence instead
+    /// of the sibling CORE-lite no-assignee branch) -> strict check
+    /// (`expected_target_updated_at` mismatch under
+    /// `decision_norm_ts`, or the deduped signed set differs
+    /// from a fresh in-tx BFS collect, finishes `skipped` /
+    /// `target_changed`) -> UPDATE each issue in
+    /// `reverse([target, ...signed])` order (`status =
+    /// 'cancelled'`, `cancelled_at = stamp`, `updated_at =
+    /// stamp` WHERE id + company) ->
+    /// `decision_effect_insert_comment` on the TARGET only ->
+    /// finish `executed` with result exactly
+    /// `{cancelledIssueIds: [<reversed ids>]}`. Existence
+    /// precedes strict precedes any write; nothing is cancelled
+    /// on any deny/skip/fail path. The decider half stays the
+    /// server executor's (cancel rides the board-direct branch;
+    /// no `decider_can_assign` call at this layer), and the
+    /// signed scope itself is produced at create time via
+    /// `list_issue_descendant_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_decision_cancel_tree_effect(
+        &self,
+        decision_id: Uuid,
+        effect_index: i64,
+        company_id: Uuid,
+        target_issue_id: Uuid,
+        signed_descendant_ids: Option<&[Uuid]>,
+        reason_comment: &str,
+        decided_by_user_id: &str,
+        origin_run_id: Uuid,
+        expected_target_updated_at: Option<&str>,
+        client_request_id: &str,
+        activity_details: &Value,
+    ) -> StoreResult<Value> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let decision = sqlx::query(
+            "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
+             FROM decisions WHERE id = ? AND company_id = ?",
+        )
+        .bind(decision_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("decision {decision_id}")))?;
+        let origin_agent = parse_uuid("origin_agent_id", &text(&decision, "origin_agent_id")?)?;
+        let origin_issue = parse_uuid("origin_issue_id", &text(&decision, "origin_issue_id")?)?;
+        let chosen = opt_text(&decision, "chosen_option_id")?;
+        let stamp = fmt_time(now());
+        let exec_id = match Self::decision_execution_claim(
+            conn,
+            decision_id,
+            effect_index,
+            "cancel_issue_tree",
+            target_issue_id,
+        )
+        .await?
+        {
+            Ok(id) => id,
+            Err(terminal) => return Ok(terminal),
+        };
+        // Every terminal finish below lands in this tx and
+        // commits (the claim row itself is the replay guard),
+        // mirroring the sibling ops.
+        macro_rules! finish {
+            ($status:expr, $error:expr, $result:expr) => {{
+                let row = Self::decision_effect_finish(
+                    conn,
+                    &exec_id,
+                    $status,
+                    $error,
+                    &$result,
+                    company_id,
+                    decision_id,
+                    origin_agent,
+                    origin_issue,
+                    chosen.as_deref(),
+                    origin_run_id,
+                    "cancel_issue_tree",
+                    target_issue_id,
+                    activity_details,
+                    &stamp,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(row);
+            }};
+        }
+        let Some(signed) = signed_descendant_ids else {
+            finish!(
+                "failed",
+                Some("invalid_signed_cancellation_scope"),
+                serde_json::json!({ "reason": "invalid_signed_cancellation_scope" })
+            );
+        };
+        let mut deduped: Vec<Uuid> = Vec::new();
+        for id in signed {
+            if !deduped.contains(id) {
+                deduped.push(*id);
+            }
+        }
+        let target = sqlx::query(
+            "SELECT id, status, updated_at, assignee_agent_id FROM issues \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(target_issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(target) = target else {
+            finish!(
+                "failed",
+                Some("invalid_effect_reference"),
+                serde_json::json!({ "reason": "invalid_effect_reference" })
+            );
+        };
+        let target_updated_at = text(&target, "updated_at")?;
+        // Target first, then every deduped signed descendant, in
+        // signed order; any missing/cross-company row fails
+        // closed before the origin or strict checks.
+        let mut assignees: Vec<Option<Uuid>> = vec![opt_uuid(&target, "assignee_agent_id")?];
+        for descendant in &deduped {
+            let row = sqlx::query(
+                "SELECT id, status, updated_at, assignee_agent_id FROM issues \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(descendant.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some(row) = row else {
+                finish!(
+                    "failed",
+                    Some("invalid_effect_reference"),
+                    serde_json::json!({ "reason": "invalid_effect_reference" })
+                );
+            };
+            assignees.push(opt_uuid(&row, "assignee_agent_id")?);
+        }
+        // Origin intersection over ALL referenced issues (after
+        // existence, before strictness — upstream order). The
+        // decider half is the server executor's, evaluated
+        // before this op, so `userReason` stays null here: this
+        // layer denies on the origin half only. GAP-FIX
+        // (security review HIGH): every referenced issue must
+        // be positively assigned to the origin agent. The
+        // sibling CORE-lite branch (no agent assignee passes)
+        // is not enough for a tree-wide destructive effect in
+        // an op with no trust/privacy substrate, so
+        // unassigned and user-assigned references deny here
+        // exactly like another agent's issue.
+        let origin_denied = assignees
+            .iter()
+            .any(|assignee| *assignee != Some(origin_agent));
+        if origin_denied {
+            finish!(
+                "failed",
+                Some("deny_decision_intersection"),
+                serde_json::json!({
+                    "reason": "deny_decision_intersection",
+                    "userReason": Value::Null,
+                    "originReason": "origin_agent_not_assignee",
+                })
+            );
+        }
+        let stamp_stale = match expected_target_updated_at {
+            Some(expected) => {
+                Self::decision_norm_ts(expected) != Self::decision_norm_ts(&target_updated_at)
+            }
+            None => false,
+        };
+        let fresh =
+            Self::collect_decision_descendant_ids(conn, company_id, target_issue_id).await?;
+        let tree_changed =
+            fresh.len() != deduped.len() || deduped.iter().any(|id| !fresh.contains(id));
+        if stamp_stale || tree_changed {
+            finish!(
+                "skipped",
+                Some("target_changed"),
+                serde_json::json!({ "reason": "target_changed" })
+            );
+        }
+        let mut cancelled: Vec<Uuid> = std::iter::once(target_issue_id)
+            .chain(deduped.iter().copied())
+            .collect();
+        cancelled.reverse();
+        for issue_id in &cancelled {
+            sqlx::query(
+                "UPDATE issues SET status = 'cancelled', cancelled_at = ?, \
+                 updated_at = ? WHERE id = ? AND company_id = ?",
+            )
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(issue_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        }
+        Self::decision_effect_insert_comment(
+            conn,
+            company_id,
+            target_issue_id,
+            decided_by_user_id,
+            origin_run_id,
+            client_request_id,
+            reason_comment,
+            &stamp,
+        )
+        .await?;
+        let result = serde_json::json!({
+            "cancelledIssueIds": cancelled
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>(),
+        });
+        let row = Self::decision_effect_finish(
+            conn,
+            &exec_id,
+            "executed",
+            None,
+            &result,
+            company_id,
+            decision_id,
+            origin_agent,
+            origin_issue,
+            chosen.as_deref(),
+            origin_run_id,
+            "cancel_issue_tree",
+            target_issue_id,
+            activity_details,
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
     // -- run tokens ------------------------------------------------------------
 
     pub async fn set_run_token(
@@ -13817,6 +14215,65 @@ impl Store {
         decision_execution_from(&row)
     }
 
+    /// BFS descendant collector on a caller connection (Phase 15
+    /// W2, contract section 5.2 pin 1): queue + visited seeded
+    /// with the root; per parent,
+    /// `SELECT id FROM issues WHERE company_id = ? AND
+    /// parent_id = ?`; a child already visited (cycle, or the
+    /// root reached again) is skipped, so the walk always
+    /// terminates and each descendant appears once. Returns
+    /// descendants in BFS order (parents before children,
+    /// per-parent rows in database order), excluding the root.
+    /// The single connection helper serves both create-time
+    /// signing (via the pool wrapper below) and the cancel-tree
+    /// executor's in-tx changed-tree compare, so both sides
+    /// walk the tree identically. The recursive-CTE subtree
+    /// read is deliberately not reused: capped and
+    /// depth/title-ordered — wrong order and shape here.
+    async fn collect_decision_descendant_ids(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        root_id: Uuid,
+    ) -> StoreResult<Vec<Uuid>> {
+        let mut queue: std::collections::VecDeque<Uuid> = std::collections::VecDeque::new();
+        queue.push_back(root_id);
+        let mut visited: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        visited.insert(root_id);
+        let mut result: Vec<Uuid> = Vec::new();
+        while let Some(parent_id) = queue.pop_front() {
+            let rows = sqlx::query("SELECT id FROM issues WHERE company_id = ? AND parent_id = ?")
+                .bind(company_id.to_string())
+                .bind(parent_id.to_string())
+                .fetch_all(&mut *conn)
+                .await?;
+            for row in &rows {
+                let child_id = parse_uuid("id", &text(row, "id")?)?;
+                if visited.insert(child_id) {
+                    result.push(child_id);
+                    queue.push_back(child_id);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Pool wrapper for `collect_decision_descendant_ids`.
+    /// Signature: `list_issue_descendant_ids(company_id,
+    /// root_id) -> StoreResult<Vec<Uuid>>`. For the decisions
+    /// create handler's signed-scope snapshot
+    /// (`descendantIds` in BFS order for cancel targets). A
+    /// leaf root returns an empty vec; a root absent from the
+    /// company likewise collects nothing (existence is the
+    /// caller's company-scoped fetch, not this walk's).
+    pub async fn list_issue_descendant_ids(
+        &self,
+        company_id: Uuid,
+        root_id: Uuid,
+    ) -> StoreResult<Vec<Uuid>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::collect_decision_descendant_ids(&mut conn, company_id, root_id).await
+    }
+
     async fn decision_effect_issue(
         conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
@@ -17226,12 +17683,26 @@ impl Store {
         &self,
         company_id: Uuid,
     ) -> StoreResult<Option<Vec<String>>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::heartbeat_skill_protected_pins_on(&mut conn, company_id).await
+    }
+
+    /// Executor-generic body of `heartbeat_skill_protected_pins`
+    /// (Phase 15 W1, contract section 5.1 pin 1): identical
+    /// fail-closed semantics, run on the caller's connection so
+    /// `delete_company_skill_guarded` re-reads the pins inside
+    /// its transaction. The public signature above is unchanged
+    /// (pool executor); its Phase-14 pins hold verbatim.
+    async fn heartbeat_skill_protected_pins_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+    ) -> StoreResult<Option<Vec<String>>> {
         let rows = sqlx::query(
             "SELECT status, finished_at, context_snapshot \
              FROM heartbeat_runs WHERE company_id = ?",
         )
         .bind(company_id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
         const TERMINAL: [&str; 5] = [
             "succeeded",
@@ -17262,6 +17733,117 @@ impl Store {
             }
         }
         Ok(Some(pins))
+    }
+
+    /// Guarded company-skill delete (Phase 15 W1, contract
+    /// section 5.1 pin 1). Supersedes-not-removes the bare
+    /// `delete_company_skill` above: that op stays byte-unchanged
+    /// for its Phase-14 store pins, and this op is the only
+    /// delete the route may wire. Signature:
+    /// `delete_company_skill_guarded(company_id, skill_id) ->
+    /// StoreResult<Value>`, returning the pre-delete row in the
+    /// `get_company_skill` projection. ONE `pool.begin()`
+    /// transaction, in this order: (1) SELECT the skill row
+    /// in-company on the tx connection (absent/cross-company is
+    /// `NotFound`; the pre-delete projection is captured here);
+    /// (2) protected re-read INSIDE the tx via the
+    /// executor-generic pin helper above — `None` pins
+    /// (absent/malformed pin sets on any active/recovering run),
+    /// or any pin naming one of the skill's
+    /// `company_skill_versions` ids (SELECT inside the tx),
+    /// is `StoreError::SkillProtected`; (3) usage re-read INSIDE
+    /// the tx over `SELECT name, adapter_config FROM agents
+    /// WHERE company_id = ?`, matched by
+    /// `desired_entry_for_skill_config` — sorted names non-empty
+    /// is `StoreError::SkillInUse(names)`; (4) DELETE on the tx,
+    /// commit, return the pre-delete row. Protected precedes
+    /// usage (upstream `assertUnused` order). Both guard verdicts
+    /// are computed on the tx connection, never on pool reads:
+    /// a handler-side precheck verdict computed before the tx
+    /// would leave the usage-attach race in the handler-to-tx
+    /// gap. Recorded residual (contract section 5.1 pin 4):
+    /// sqlx `AnyPool` transactions are deferred on SQLite with
+    /// no BEGIN IMMEDIATE/advisory substrate in this crate, so a
+    /// narrow commit-window race remains on file stores (memory
+    /// stores serialize fully on one connection); any guard hit
+    /// is still a loud error with the row intact, never a fake
+    /// success. The DELETE itself is the row only — FK cascades
+    /// fire per migrations 0028/0023 exactly as the bare op.
+    pub async fn delete_company_skill_guarded(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+    ) -> StoreResult<Value> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let skill = sqlx::query("SELECT * FROM company_skills WHERE id = ? AND company_id = ?")
+            .bind(skill_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("company skill {skill_id}")))?;
+        let pre_delete = company_skill_from(&skill)?;
+        let source_key = text(&skill, "key")?;
+        let source_slug = text(&skill, "slug")?;
+        let source_id = text(&skill, "id")?;
+        // (2) Protected recheck inside the tx (protected FIRST).
+        let protected = match Self::heartbeat_skill_protected_pins_on(conn, company_id).await? {
+            None => true,
+            Some(pins) => {
+                if pins.is_empty() {
+                    false
+                } else {
+                    let version_rows = sqlx::query(
+                        "SELECT id FROM company_skill_versions \
+                         WHERE company_id = ? AND company_skill_id = ?",
+                    )
+                    .bind(company_id.to_string())
+                    .bind(skill_id.to_string())
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    let mut hit = false;
+                    for row in &version_rows {
+                        if pins.contains(&text(row, "id")?) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    hit
+                }
+            }
+        };
+        if protected {
+            return Err(StoreError::SkillProtected);
+        }
+        // (3) Usage recheck inside the tx.
+        let agent_rows =
+            sqlx::query("SELECT name, adapter_config FROM agents WHERE company_id = ?")
+                .bind(company_id.to_string())
+                .fetch_all(&mut *conn)
+                .await?;
+        let mut in_use: Vec<String> = Vec::new();
+        for row in &agent_rows {
+            let Some(config) = opt_json(row, "adapter_config")? else {
+                continue;
+            };
+            if desired_entry_for_skill_config(&config, &source_key, &source_slug, &source_id)
+                .is_some()
+            {
+                in_use.push(text(row, "name")?);
+            }
+        }
+        if !in_use.is_empty() {
+            in_use.sort();
+            return Err(StoreError::SkillInUse(in_use));
+        }
+        // (4) Delete, commit, return the pre-delete row.
+        sqlx::query("DELETE FROM company_skills WHERE id = ? AND company_id = ?")
+            .bind(skill_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        tx.commit().await?;
+        Ok(pre_delete)
     }
 
     pub async fn fork_skill_db_only(

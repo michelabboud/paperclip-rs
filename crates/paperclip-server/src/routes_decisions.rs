@@ -15,10 +15,23 @@
 //! discipline via its dedicated store op (defaults parent
 //! and project from the signed target, honors draft
 //! `blockedByIssueIds`, result exactly `{issueId}`); the
-//! signed target stays the execution row's target. The
-//! remaining one (`cancel_issue_tree`) records a loud
-//! `failed`/`deferred_effect_type` row and never fakes
-//! success (full parity NO-GO, contract S3.2).
+//! signed target stays the execution row's target. Phase 15
+//! W2 adds the last one (`cancel_issue_tree`) under the same
+//! claim-once / strict-staleness / finish discipline via its
+//! dedicated store op: create signs the BFS descendant scope
+//! (`descendantCount`/`descendantIds`) into the target
+//! snapshot, and the executor cancels the signed tree in
+//! reverse order with the interpolated `reasonComment` on
+//! the target only (result exactly `{cancelledIssueIds}`).
+//! Recorded divergences: no upstream interaction-policy
+//! asserts (GAP-FIX, security review HIGH: create-time
+//! per-descendant authz and the in-tx origin deny now both
+//! require every cancel-referenced issue — target and
+//! descendants — to be positively assigned to the origin
+//! agent, failing closed where upstream would consult its
+//! full trust/privacy substrate); cancel rides the
+//! board-direct branch, so no decider `tasks:assign` half
+//! applies (decide is already board-gated).
 //! GAP-FIX (security review HIGH): `create_issue` executes
 //! only under origin intersection — the store op denies
 //! `deny_decision_intersection` when the origin agent lacks
@@ -585,7 +598,7 @@ fn validate_effect(raw: &Value) -> Result<Value, ApiError> {
     Ok(Value::Object(out))
 }
 
-fn validate_options(raw: &Value) -> Result<(Value, Vec<Uuid>), ApiError> {
+fn validate_options(raw: &Value) -> Result<(Value, Vec<Uuid>, Vec<Uuid>), ApiError> {
     let Some(options) = raw.as_array() else {
         return Err(ApiError::validation("field options must be an array"));
     };
@@ -597,6 +610,7 @@ fn validate_options(raw: &Value) -> Result<(Value, Vec<Uuid>), ApiError> {
     let mut normalized = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut targets: Vec<Uuid> = Vec::new();
+    let mut cancel_target_ids: Vec<Uuid> = Vec::new();
     for option in options {
         let Some(map) = option.as_object() else {
             return Err(ApiError::validation("decision option must be an object"));
@@ -664,12 +678,25 @@ fn validate_options(raw: &Value) -> Result<(Value, Vec<Uuid>), ApiError> {
                     targets.push(target);
                 }
             }
+            // Phase 15 W2: cancel targets additionally get
+            // their signed descendant scope at create (pin 2);
+            // `effect_target_ids` itself stays unchanged
+            // (cancel contributes only its direct target).
+            if normalized_effect.get("type").and_then(Value::as_str) == Some("cancel_issue_tree")
+                && let Some(target) = normalized_effect
+                    .get("targetIssueId")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| Uuid::parse_str(raw).ok())
+                && !cancel_target_ids.contains(&target)
+            {
+                cancel_target_ids.push(target);
+            }
             normalized_effects.push(normalized_effect);
         }
         out.insert("effects".to_owned(), Value::Array(normalized_effects));
         normalized.push(Value::Object(out));
     }
-    Ok((Value::Array(normalized), targets))
+    Ok((Value::Array(normalized), targets, cancel_target_ids))
 }
 
 fn validate_inputs(raw: &Value) -> Result<Value, ApiError> {
@@ -744,6 +771,7 @@ struct ParsedCreate {
     rule_key: Option<String>,
     options: Value,
     target_ids: Vec<Uuid>,
+    cancel_target_ids: Vec<Uuid>,
     inputs: Option<Value>,
     expires_at: Option<OffsetDateTime>,
     idempotency_key: Option<String>,
@@ -772,7 +800,7 @@ fn parse_create_decision(body: &Value) -> Result<ParsedCreate, ApiError> {
     let options_raw = body
         .get("options")
         .ok_or_else(|| ApiError::validation("field options is required"))?;
-    let (options, target_ids) = validate_options(options_raw)?;
+    let (options, target_ids, cancel_target_ids) = validate_options(options_raw)?;
     let inputs = match body.get("inputs") {
         None | Some(Value::Null) => None,
         Some(value) => Some(validate_inputs(value)?),
@@ -812,6 +840,7 @@ fn parse_create_decision(body: &Value) -> Result<ParsedCreate, ApiError> {
         rule_key,
         options,
         target_ids,
+        cancel_target_ids,
         inputs,
         expires_at,
         idempotency_key,
@@ -912,15 +941,78 @@ async fn create_one(
                 "All referenced issues must exist in the company",
             ));
         }
-        snapshots.insert(
-            target_id.to_string(),
-            json!({
-                "status": serde_json::to_value(issue.status).unwrap_or(Value::Null),
-                "assigneeAgentId": issue.assignee_agent_id.map(|u| Value::String(u.to_string())),
-                "assigneeUserId": issue.assignee_user_id.clone().map(Value::String),
-                "updatedAt": fmt_rfc3339(issue.updated_at),
-            }),
-        );
+        // GAP-FIX (security review HIGH; upstream
+        // `decisions.ts:184-189` required-action authz on the
+        // target): a cancel target must be positively
+        // assigned to the origin agent at create time, the
+        // same fail-closed predicate the executor re-checks
+        // in-tx. Unassigned, user-assigned, and other-agent
+        // targets never sign.
+        if parsed.cancel_target_ids.contains(target_id) && issue.assignee_agent_id != Some(agent_id)
+        {
+            return Err(ApiError::forbidden(
+                "Decision effect exceeds the origin authority boundary",
+            ));
+        }
+        let mut snapshot = json!({
+            "status": serde_json::to_value(issue.status).unwrap_or(Value::Null),
+            "assigneeAgentId": issue.assignee_agent_id.map(|u| Value::String(u.to_string())),
+            "assigneeUserId": issue.assignee_user_id.clone().map(Value::String),
+            "updatedAt": fmt_rfc3339(issue.updated_at),
+        });
+        // Phase 15 W2 (contract 5.2 pin 2): a cancel target's
+        // signed snapshot additionally carries its BFS
+        // descendant scope; signing auto-covers it via
+        // `targetSnapshots`. Every descendant is verified
+        // company-scoped with the same fetch pattern above.
+        if parsed.cancel_target_ids.contains(target_id) {
+            let descendant_ids = state
+                .store
+                .list_issue_descendant_ids(company_id, *target_id)
+                .await?;
+            for descendant_id in &descendant_ids {
+                let descendant =
+                    state
+                        .store
+                        .get_issue(*descendant_id)
+                        .await
+                        .map_err(|err| match err {
+                            paperclip_db::StoreError::NotFound(_) => ApiError::validation(
+                                "All referenced issues must exist in the company",
+                            ),
+                            other => ApiError::from(other),
+                        })?;
+                if descendant.company_id != company_id {
+                    return Err(ApiError::validation(
+                        "All referenced issues must exist in the company",
+                    ));
+                }
+                // GAP-FIX (security review HIGH; upstream
+                // `decisions.ts:192-199` per-descendant
+                // `issue:mutate` authz): every signed
+                // descendant must be positively assigned to
+                // the origin agent at create time, mirroring
+                // the executor's in-tx deny.
+                if descendant.assignee_agent_id != Some(agent_id) {
+                    return Err(ApiError::forbidden(
+                        "Decision effect exceeds the origin authority boundary",
+                    ));
+                }
+            }
+            if let Some(snapshot_obj) = snapshot.as_object_mut() {
+                snapshot_obj.insert("descendantCount".to_owned(), json!(descendant_ids.len()));
+                snapshot_obj.insert(
+                    "descendantIds".to_owned(),
+                    json!(
+                        descendant_ids
+                            .iter()
+                            .map(|id| id.to_string())
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
+        }
+        snapshots.insert(target_id.to_string(), snapshot);
     }
     let snapshots = Value::Object(snapshots);
 
@@ -1877,6 +1969,90 @@ async fn execute_decision_effects(
                             )
                             .await?
                     }
+                }
+            }
+            "cancel_issue_tree" => {
+                // Phase 15 W2 (contract 5.2 pin 4): mirror the
+                // create_issue arm's drift discipline. Missing
+                // or empty-after-interpolation `reasonComment`,
+                // or a strict effect with no signed target
+                // stamp, records the same loud deferred row
+                // (never call the op stamp-less). The signed
+                // descendant scope parses leniently into
+                // `Option<Vec<Uuid>>`: missing / non-array /
+                // any unparseable entry passes `None` through
+                // and the store op owns the loud
+                // `invalid_signed_cancellation_scope` finish.
+                // NO `decider_can_assign` call: cancel rides
+                // the board-direct branch upstream
+                // (`decisions.ts:464-478`) and Rust decide is
+                // already board-gated; the origin half over
+                // target + descendants is the store op's in-tx
+                // deny (every referenced issue must be
+                // assigned to the origin agent; GAP-FIX).
+                // The op owns claim-once
+                // replay, reverse-order cancels, the single
+                // target comment, and the exact
+                // `{cancelledIssueIds}` result.
+                let raw_reason = effect
+                    .get("reasonComment")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let reason = interpolate_input(raw_reason, &values);
+                let signed_descendants: Option<Vec<Uuid>> = match snapshots
+                    .get(&target_issue_id.to_string())
+                    .and_then(|s| s.get("descendantIds"))
+                {
+                    Some(Value::Array(items)) => {
+                        let mut parsed = Vec::with_capacity(items.len());
+                        let mut valid = true;
+                        for item in items {
+                            match item {
+                                Value::String(raw) => match Uuid::parse_str(raw) {
+                                    Ok(id) => parsed.push(id),
+                                    Err(_) => {
+                                        valid = false;
+                                        break;
+                                    }
+                                },
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        valid.then_some(parsed)
+                    }
+                    _ => None,
+                };
+                if reason.trim().is_empty() || expected_updated_at.is_none() {
+                    state
+                        .store
+                        .record_deferred_decision_effect(
+                            decision_id,
+                            idx,
+                            "cancel_issue_tree",
+                            target_issue_id,
+                            &activity_details,
+                        )
+                        .await?
+                } else {
+                    state
+                        .store
+                        .execute_decision_cancel_tree_effect(
+                            decision_id,
+                            idx,
+                            company_id,
+                            target_issue_id,
+                            signed_descendants.as_deref(),
+                            &reason,
+                            decided_by,
+                            origin_run_id,
+                            expected_updated_at.as_deref(),
+                            &client_request_id,
+                            &activity_details,
+                        )
+                        .await?
                 }
             }
             other => {

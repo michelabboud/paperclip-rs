@@ -1,15 +1,16 @@
-//! Phase 14 U3 Lane C attestation test (contract
-//! `docs/plans/2026-12-09-phase14-contract.md` section 5.3).
+//! Phase 15 W1 shipped-behavior attestation (contract
+//! `docs/plans/2026-12-09-phase15-contract.md` section 5.1 /
+//! 8.1(a); flips the Phase 14 deferred-loud attestation).
 //!
-//! U3 is gated on the U14-2 coordinator ruling (section 9):
-//! exact upstream protected parity is a FIRM DEFER and Lane C
-//! ships DELETE only if the coordinator accepts the bounded
-//! fail-closed approximation. No such ruling is recorded in
-//! the tree, so the deferred-loud shape must stand: DELETE
-//! answers 404 with the bounded-slice message for every
-//! actor, never fake success, and the skill row stays
-//! intact. This file pins that shape; it must flip together
-//! with the section 8.1 skills flip if U14-2 ever ships U3.
+//! U14-2 is ACCEPTED conditioned on the in-tx guard recheck,
+//! which shipped (L-DB `delete_company_skill_guarded` + Lane S
+//! route wiring): board DELETE behind protected + in-use
+//! guards, 200 with the pre-delete row on a clean delete. This
+//! file attests the shipped shape over the Phase-14
+//! using-agent fixture: board in-use 422 naming the agent
+//! (row intact), agent 403 (board-only gate), absent 404.
+//! Clean-200 and guard-matrix coverage lives in the NEW
+//! `routes_skills_delete.rs`.
 //!
 //! Oneshot + in-memory SQLite only; no ports, no network.
 
@@ -27,8 +28,6 @@ use paperclip_server::routes_skills::routes as skills_routes;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
-
-const DEFERRED: &str = "Skill deletion is not available in the bounded skills slice";
 
 async fn setup() -> (Router, paperclip_db::Store) {
     let store = paperclip_db::Store::connect_memory()
@@ -67,27 +66,32 @@ async fn send(router: Router, req: Request<Body>) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
-async fn skill_delete_stays_deferred_loud_404_and_row_intact() {
+async fn skill_delete_shipped_guarded_422_403_404_and_row_intact() {
     let (router, store) = setup().await;
     let company = store.create_company("Acme", "ACM").await.expect("company");
     let skill_id = store
         .insert_company_skill(company.id, "demo-skill", "Demo Skill", "# Demo\nBody.")
         .await
         .expect("skill");
-    // An agent that desires the skill: even a would-be usage
-    // 422 (contract 5.3 pin 2) must not become a fake delete
-    // while U3 is deferred.
+    // An agent that desires the skill: board DELETE answers
+    // the upstream-wording in-use 422 naming the agent.
     let_using_agent(&store, company.id).await;
     let uri = format!("/api/companies/{}/skills/{skill_id}", company.id);
 
-    // Board DELETE: loud deferred 404, exact bounded message.
+    // Board DELETE: 422 in-use naming the using agent.
     let (status, body) = send(
         router.clone(),
         request(Method::DELETE, &uri, None, json!(null)),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body, json!({ "error": DEFERRED }), "{body}");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "error": "Cannot delete skill \"Demo Skill\" while it is still used by Worker One. Detach it from those agents first."
+        }),
+        "{body}"
+    );
 
     // Row intact after the refused delete.
     let row = store
@@ -96,28 +100,16 @@ async fn skill_delete_stays_deferred_loud_404_and_row_intact() {
         .expect("skill row intact");
     assert_eq!(row["name"], json!("Demo Skill"), "{row}");
 
-    // Second DELETE: same loud 404, still no fake success.
-    let (status, body) = send(
-        router.clone(),
-        request(Method::DELETE, &uri, None, json!(null)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body, json!({ "error": DEFERRED }), "{body}");
-
-    // Agent DELETE: same deferred 404 (the handler consults
-    // no actor while deferred; the board-only gate of pin 4
-    // lands only with a shipped U3).
+    // Agent DELETE: 403 (the board-only gate now stands).
     let (status, body) = send(
         router.clone(),
         request(Method::DELETE, &uri, Some("agent-key"), json!(null)),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body, json!({ "error": DEFERRED }), "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, json!({ "error": "board access required" }), "{body}");
 
-    // Absent skill: still the deferred loud 404, never a
-    // fabricated 200-with-row.
+    // Absent skill: 404 "Skill not found" from the resolver.
     let absent = format!("/api/companies/{}/skills/{}", company.id, Uuid::new_v4());
     let (status, body) = send(
         router.clone(),
@@ -125,7 +117,7 @@ async fn skill_delete_stays_deferred_loud_404_and_row_intact() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body, json!({ "error": DEFERRED }), "{body}");
+    assert_eq!(body, json!({ "error": "Skill not found" }), "{body}");
 
     // The skill survived every refused delete above.
     store

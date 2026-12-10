@@ -1085,7 +1085,7 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     (
         "/api/companies/{cid}/skills/{skillId}",
         &["get", "patch", "delete"],
-        "Get, subset-update, or delete-deferred a company skill",
+        "Get, subset-update, or delete a company skill",
     ),
     (
         "/api/skills/catalog",
@@ -1727,9 +1727,15 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     // Phase 14 (INT integration): no new route or method. The
     // request_item_verdicts create kind widens the existing
     // interactions POST payload; the create_issue decision effect
-    // executes inside the existing decide POST; skills DELETE
-    // stays deferred loud 404 (its "delete-deferred" summary
-    // above stands). No catalog row changes.
+    // executes inside the existing decide POST. No catalog row
+    // changes.
+    // Phase 15 (INT integration): no new route or method. The
+    // skills DELETE now executes behind the board gate with
+    // protected and in-use guards rechecked inside the delete
+    // transaction (its "delete" summary above stands); the
+    // cancel_issue_tree decision effect executes inside the
+    // existing decide POST, so the decide summary is unchanged.
+    // No catalog row delta.
 ];
 
 /// `GET /api/openapi.json`: the static OpenAPI 3.1 document generated
