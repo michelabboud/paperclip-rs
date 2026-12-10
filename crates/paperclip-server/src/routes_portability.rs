@@ -12,7 +12,12 @@
 //! import wave on the same preview/apply routes (`goals[]`
 //! manifest extension, preview `goalPlans`, single-tx apply via
 //! `import_apply_atomic` goal inputs; export goals stays
-//! deferred loud 422).
+//! deferred loud 422). Phase 19 A2 adds the import issues wave
+//! on the same routes (`issues[]` manifest entries, preview
+//! `issuePlans` unconditional create, single-tx apply via
+//! `import_apply_atomic` issue inputs; export issues and the
+//! recurring/labels/documents/workProducts/attachments/monitor
+//! sub-shapes stay deferred loud per contract 5.2 pins 2/6).
 //!
 //! Gate for every route: board (after `require_company`) or a
 //! same-company CEO agent (upstream `assertSameCompanyCeoAgentOrBoard`,
@@ -1147,6 +1152,53 @@ struct ImportValidation {
     agent_plans: Vec<Value>,
     project_plans: Vec<Value>,
     goal_plans: Vec<Value>,
+    issue_plans: Vec<Value>,
+}
+
+/// Trimmed non-empty string field of a manifest entry.
+fn trimmed_string(entry: &Value, key: &str) -> Option<String> {
+    entry
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Issue plan slug (contract 5.2 pin 1): manifest `slug` if
+/// present/nonempty else `slugify(title)`; empty when both are
+/// unusable (the preview title-required error case).
+fn manifest_issue_slug(entry: &Value) -> String {
+    trimmed_string(entry, "slug").unwrap_or_else(|| {
+        slugify(
+            entry
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+    })
+}
+
+/// Deduped trimmed string items of a manifest array field, in
+/// listed order (non-array/absent reads as empty).
+fn deduped_strings(value: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(items) = value.and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty())
+                && !out.iter().any(|seen| seen.as_str() == text)
+            {
+                out.push(text.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// RFC3339 validity for preserved manifest timestamps (only
+/// valid values travel to the store op; invalid ones warn).
+fn is_valid_rfc3339(text: &str) -> bool {
+    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).is_ok()
 }
 
 async fn validate_import(
@@ -1194,8 +1246,9 @@ async fn validate_import(
     let mut warnings: Vec<String> = Vec::new();
 
     // Include resolution: bounded preview plans agents +
-    // projects (Phase 12 S5 wave 2); issues/skills stay
-    // deferred loud. Export keeps its own deferred pin.
+    // projects (Phase 12 S5 wave 2) + goals (Phase 18 Z2) +
+    // issues (Phase 19 A2); skills stays deferred loud.
+    // Export keeps its own deferred pin.
     let mut include = json!({
         "company": true,
         "agents": true,
@@ -1207,13 +1260,13 @@ async fn validate_import(
     if let Some(requested) = object.get("include").and_then(Value::as_object) {
         for (key, value) in requested {
             match key.as_str() {
-                "company" | "agents" | "projects" | "goals" => match value.as_bool() {
+                "company" | "agents" | "projects" | "goals" | "issues" => match value.as_bool() {
                     Some(flag) => {
                         include[key.as_str()] = json!(flag);
                     }
                     None => errors.push(format!("include.{key} must be a boolean")),
                 },
-                "issues" | "skills" => {
+                "skills" => {
                     if value.as_bool() == Some(true) {
                         errors.push(format!(
                             "include.{key} import planning is deferred in the bounded portability slice"
@@ -1749,6 +1802,94 @@ async fn validate_import(
             }
         }
     }
+    // Issue plans (Phase 19 A2, contract 5.2 pins 1-2):
+    // EVERY manifest issue is an unconditional `create` (no
+    // lookup, no collision check; `skip` never emitted).
+    // Recurring issues ALSO push a loud deferred error so
+    // apply aborts 422 with zero writes (A19-7 default).
+    // agent_safe policy errors carry the exact upstream
+    // strings. `nameOverrides` apply AFTER the loop (Rust
+    // projects/goals precedent; recorded divergence from the
+    // upstream dead-loop no-op, A19-5).
+    let mut issue_plans: Vec<Value> = Vec::new();
+    if include["issues"].as_bool() == Some(true) {
+        let manifest_issues: Vec<Value> = manifest_value
+            .get("issues")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for entry in &manifest_issues {
+            let slug = manifest_issue_slug(entry);
+            if slug.is_empty() {
+                errors.push("Issue title is required".to_owned());
+                continue;
+            }
+            let title = trimmed_string(entry, "title").unwrap_or_else(|| slug.clone());
+            let recurring = entry.get("recurring").and_then(Value::as_bool) == Some(true)
+                || entry.get("routine").is_some_and(|v| !v.is_null())
+                || entry.get("legacyRecurrence").is_some_and(|v| !v.is_null());
+            if recurring {
+                errors.push(format!(
+                    "Issue \"{slug}\" routine import is deferred in the bounded portability slice"
+                ));
+            }
+            if entry
+                .get("executionWorkspaceSettings")
+                .is_some_and(|v| !v.is_null())
+            {
+                errors.push(format!(
+                    "Safe import does not allow task {slug} executionWorkspaceSettings."
+                ));
+            }
+            if entry
+                .get("assigneeAdapterOverrides")
+                .is_some_and(|v| !v.is_null())
+            {
+                errors.push(format!(
+                    "Safe import does not allow task {slug} assigneeAdapterOverrides."
+                ));
+            }
+            if let Some(triggers) = entry
+                .get("routine")
+                .and_then(|routine| routine.get("triggers"))
+                .and_then(Value::as_array)
+            {
+                for trigger in triggers {
+                    let kind = trigger
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if kind != "schedule" {
+                        errors.push(format!(
+                            "Safe import does not allow routine task {slug} {kind} triggers."
+                        ));
+                    }
+                }
+            }
+            issue_plans.push(json!({
+                "slug": slug,
+                "action": "create",
+                "plannedTitle": title,
+                "reason": if recurring {
+                    json!("Recurring task will be imported as a routine.")
+                } else {
+                    Value::Null
+                },
+            }));
+        }
+        for plan in &mut issue_plans {
+            let plan_slug = plan
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(override_title) = name_overrides.get(&plan_slug)
+                && let Some(object) = plan.as_object_mut()
+            {
+                object.insert("plannedTitle".to_owned(), json!(override_title));
+            }
+        }
+    }
     if !for_apply {
         warnings.push(
             "Import apply is deferred in the bounded portability slice; this preview writes nothing."
@@ -1767,6 +1908,7 @@ async fn validate_import(
         agent_plans,
         project_plans,
         goal_plans,
+        issue_plans,
     })
 }
 
@@ -1796,7 +1938,7 @@ async fn post_import_preview(
             "agentPlans": validation.agent_plans,
             "projectPlans": validation.project_plans,
             "goalPlans": validation.goal_plans,
-            "issuePlans": [],
+            "issuePlans": validation.issue_plans,
         },
         "manifest": validation.manifest,
         "files": Value::Object(validation.files),
@@ -1915,6 +2057,7 @@ struct PreparedImport {
     inputs: Vec<Value>,
     project_inputs: Vec<Value>,
     goal_inputs: Vec<Value>,
+    issue_inputs: Vec<Value>,
     ciphertexts: BTreeMap<String, String>,
     warnings: Vec<String>,
     missing_required: Vec<String>,
@@ -1939,6 +2082,8 @@ async fn prepare_import(
     project_plans: &[Value],
     include_goals: bool,
     goal_plans: &[Value],
+    include_issues: bool,
+    issue_plans: &[Value],
 ) -> Result<PreparedImport, ApiError> {
     let mut warnings: Vec<String> = Vec::new();
     let mut missing_required: Vec<String> = Vec::new();
@@ -2587,10 +2732,419 @@ async fn prepare_import(
             goal_inputs.push(input);
         }
     }
+    // Issue inputs (Phase 19 A2, contract 5.2 pin 3): built
+    // from the preview issue plans joined back to their
+    // manifest entries by slug (manifest order; duplicate
+    // slugs consume successive entries). Slug-level warnings
+    // (pin 5) and the pin-6 deferred sub-shapes are computed
+    // PRE-TX here with known-sets; the store op silently
+    // nulls/skips unresolved refs in-tx (defense in depth).
+    let mut issue_inputs: Vec<Value> = Vec::new();
+    if include_issues {
+        let manifest_issues: Vec<Value> = manifest
+            .get("issues")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut entry_positions: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, entry) in manifest_issues.iter().enumerate() {
+            let slug = manifest_issue_slug(entry);
+            if !slug.is_empty() {
+                entry_positions.entry(slug).or_default().push(index);
+            }
+        }
+        let mut consumed: HashMap<String, usize> = HashMap::new();
+        // Project-unknown resolves silently in the store
+        // (pin 5: no warning), so no project known-set is
+        // needed here; only existing agent statuses gate
+        // the assignee warnings below.
+        let mut existing_agent_status: HashMap<String, String> = HashMap::new();
+        for agent in state
+            .store
+            .list_agents(company.id)
+            .await
+            .map_err(ApiError::from)?
+        {
+            existing_agent_status.insert(agent_slug(&agent), enum_string(&agent.status));
+        }
+        let batch_issue_slugs: HashSet<String> = issue_plans
+            .iter()
+            .filter_map(|plan| plan.get("slug").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        // Workspace keys minted by THIS apply's projects
+        // section, per project manifest slug (create plans
+        // only; skip plans mint nothing). Mirrors the key
+        // derivation in the project inputs above.
+        let mut imported_workspace_keys: HashMap<String, HashSet<String>> = HashMap::new();
+        if include_projects {
+            let manifest_projects: Vec<Value> = manifest
+                .get("projects")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let manifest_project_slug_of = |project: &Value| -> String {
+                trimmed_string(project, "slug").unwrap_or_else(|| {
+                    slugify(
+                        project
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("project"),
+                    )
+                })
+            };
+            for plan in project_plans {
+                if plan.get("action").and_then(Value::as_str) == Some("skip") {
+                    continue;
+                }
+                let Some(plan_slug) = plan.get("slug").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(project) = manifest_projects
+                    .iter()
+                    .find(|p| manifest_project_slug_of(p) == plan_slug)
+                else {
+                    continue;
+                };
+                let mut keys: HashSet<String> = HashSet::new();
+                if let Some(workspaces) = project.get("workspaces").and_then(Value::as_array) {
+                    for workspace in workspaces {
+                        let key = trimmed_string(workspace, "key").unwrap_or_else(|| {
+                            let candidate = slugify(
+                                workspace
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("workspace"),
+                            );
+                            if candidate.is_empty() {
+                                "workspace".to_owned()
+                            } else {
+                                candidate
+                            }
+                        });
+                        keys.insert(key);
+                    }
+                }
+                imported_workspace_keys.insert(plan_slug.to_owned(), keys);
+            }
+        }
+        // Accepted-edge state mirroring the store passes
+        // (listed order; edges that would close a cycle
+        // through already-accepted edges warn-and-skip).
+        let mut accepted_parents: HashMap<String, String> = HashMap::new();
+        let mut accepted_blocks: HashSet<(String, String)> = HashSet::new();
+        let mut blocks_forward: HashMap<String, Vec<String>> = HashMap::new();
+        for plan in issue_plans {
+            let slug = plan
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let planned_title = plan
+                .get("plannedTitle")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| slug.clone());
+            let slot = consumed.entry(slug.clone()).or_insert(0);
+            let entry = entry_positions
+                .get(&slug)
+                .and_then(|indexes| indexes.get(*slot))
+                .map(|index| &manifest_issues[*index]);
+            *slot += 1;
+            let Some(entry) = entry else {
+                issue_inputs.push(json!({
+                    "slug": slug,
+                    "title": planned_title,
+                    "action": "create",
+                    "created_by_user_id": created_by,
+                }));
+                continue;
+            };
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let status = trimmed_string(entry, "status");
+            let priority = trimmed_string(entry, "priority");
+            let billing_code = trimmed_string(entry, "billingCode");
+            let project_slug = trimmed_string(entry, "projectSlug");
+            let workspace_key = trimmed_string(entry, "projectWorkspaceKey");
+            let assignee_slug = trimmed_string(entry, "assigneeAgentSlug");
+            let parent_slug = trimmed_string(entry, "parentSlug");
+            let blocked_by = deduped_strings(entry.get("blockedBy"));
+            if let Some(key) = &workspace_key {
+                let resolved = project_slug.as_ref().is_some_and(|project| {
+                    imported_workspace_keys
+                        .get(project)
+                        .is_some_and(|keys| keys.contains(key))
+                });
+                if !resolved {
+                    warnings.push(format!(
+                        "Task {slug} references workspace key {key}, but that workspace was not imported."
+                    ));
+                }
+            }
+            let mut assignee_resolved = false;
+            if let Some(assignee) = &assignee_slug {
+                if selected.iter().any(|want| want == assignee) {
+                    assignee_resolved = true;
+                } else if let Some(agent_status) = existing_agent_status.get(assignee) {
+                    if agent_status == "pending_approval" || agent_status == "terminated" {
+                        warnings.push(format!(
+                            "Task {slug} assignee {assignee} is {agent_status}; imported work was left unassigned."
+                        ));
+                    } else {
+                        assignee_resolved = true;
+                    }
+                }
+            }
+            if status.as_deref() == Some("in_progress") && !assignee_resolved {
+                warnings.push(format!(
+                    "Task {slug} was downgraded to todo because its assignee could not be imported as assignable work."
+                ));
+            }
+            if let Some(parent) = &parent_slug {
+                if parent == &slug {
+                    warnings.push(format!(
+                        "Task {slug} parent {parent} was skipped because it would create a parent cycle."
+                    ));
+                } else if !batch_issue_slugs.contains(parent) {
+                    warnings.push(format!(
+                        "Task {slug} parent {parent} was skipped because that task was not imported."
+                    ));
+                } else {
+                    let mut cursor = parent.clone();
+                    let mut seen: HashSet<String> = HashSet::new();
+                    let mut would_cycle = false;
+                    loop {
+                        if cursor == slug {
+                            would_cycle = true;
+                            break;
+                        }
+                        if !seen.insert(cursor.clone()) {
+                            break;
+                        }
+                        match accepted_parents.get(&cursor) {
+                            Some(next) => cursor = next.clone(),
+                            None => break,
+                        }
+                    }
+                    if would_cycle {
+                        warnings.push(format!(
+                            "Task {slug} parent {parent} was skipped because it would create a parent cycle."
+                        ));
+                    } else {
+                        accepted_parents
+                            .entry(slug.clone())
+                            .or_insert_with(|| parent.clone());
+                    }
+                }
+            }
+            for blocker in &blocked_by {
+                if blocker == &slug {
+                    continue;
+                }
+                if !batch_issue_slugs.contains(blocker) {
+                    warnings.push(format!(
+                        "Task {slug} blocker {blocker} was skipped because that task was not imported."
+                    ));
+                    continue;
+                }
+                let mut stack: Vec<String> = vec![slug.clone()];
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut would_cycle = false;
+                while let Some(node) = stack.pop() {
+                    if &node == blocker {
+                        would_cycle = true;
+                        break;
+                    }
+                    if !seen.insert(node.clone()) {
+                        continue;
+                    }
+                    if let Some(next) = blocks_forward.get(&node) {
+                        stack.extend(next.iter().cloned());
+                    }
+                }
+                if would_cycle {
+                    warnings.push(format!(
+                        "Task {slug} blocker {blocker} was skipped because it would create a blocking cycle."
+                    ));
+                    continue;
+                }
+                if accepted_blocks.insert((blocker.clone(), slug.clone())) {
+                    blocks_forward
+                        .entry(blocker.clone())
+                        .or_default()
+                        .push(slug.clone());
+                }
+            }
+            // Pin-6 deferred sub-shapes: loud warnings, the
+            // issue still creates, zero rows for the shape.
+            let mut labels = deduped_strings(entry.get("labelNames"));
+            if let Some(ids) = entry.get("labelIds").and_then(Value::as_array) {
+                for item in ids {
+                    let text = match item {
+                        Value::String(text) => {
+                            let text = text.trim();
+                            if text.is_empty() {
+                                None
+                            } else {
+                                Some(text.to_owned())
+                            }
+                        }
+                        Value::Null => None,
+                        other => Some(other.to_string()),
+                    };
+                    if let Some(text) = text
+                        && !labels.iter().any(|seen| seen == &text)
+                    {
+                        labels.push(text);
+                    }
+                }
+            }
+            if !labels.is_empty() {
+                warnings.push(format!(
+                    "Task \"{slug}\" labels ({}) were not imported because issue labels are deferred in the bounded portability slice.",
+                    labels.join(", ")
+                ));
+            }
+            if entry
+                .get("documents")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+            {
+                warnings.push(format!(
+                    "Task \"{slug}\" documents were not imported because issue documents are deferred in the bounded portability slice."
+                ));
+            }
+            if entry
+                .get("workProducts")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+            {
+                warnings.push(format!(
+                    "Task \"{slug}\" work products were not imported because issue work products are deferred in the bounded portability slice."
+                ));
+            }
+            if let Some(attachments) = entry.get("attachments").and_then(Value::as_array) {
+                for attachment in attachments {
+                    let name = attachment
+                        .get("originalFilename")
+                        .and_then(Value::as_str)
+                        .or_else(|| attachment.get("sha256").and_then(Value::as_str))
+                        .unwrap_or("attachment");
+                    warnings.push(format!(
+                        "Task \"{slug}\" attachment {name} was skipped because attachment import is deferred in the bounded portability slice."
+                    ));
+                }
+            }
+            if entry.get("monitor").is_some_and(|v| !v.is_null()) {
+                warnings.push(format!(
+                    "Task \"{slug}\" monitor was not imported because issue monitors are deferred in the bounded portability slice."
+                ));
+            }
+            // Preserved timestamps (pin 1): only valid RFC3339
+            // values travel; invalid-with-warning (upstream
+            // `readPortableIssueTimestamp` form).
+            let mut timestamps = Map::new();
+            for (camel, snake) in [
+                ("createdAt", "created_at"),
+                ("updatedAt", "updated_at"),
+                ("startedAt", "started_at"),
+                ("completedAt", "completed_at"),
+                ("cancelledAt", "cancelled_at"),
+            ] {
+                let raw = entry
+                    .get(camel)
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.get(snake).and_then(Value::as_str));
+                match raw {
+                    Some(text) if is_valid_rfc3339(text) => {
+                        timestamps.insert(snake.to_owned(), json!(text));
+                    }
+                    Some(_) => {
+                        warnings.push(format!(
+                            "Task {slug} {camel} was ignored because it is not a valid timestamp."
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            let mut comments_out: Vec<Value> = Vec::new();
+            if let Some(comments) = entry.get("comments").and_then(Value::as_array) {
+                for comment in comments {
+                    let Some(body) = comment.get("body").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let author_agent_slug = trimmed_string(comment, "authorAgentSlug")
+                        .or_else(|| trimmed_string(comment, "author_agent_slug"));
+                    if let Some(author) = &author_agent_slug
+                        && !selected.iter().any(|want| want == author)
+                        && !existing_slugs.contains(author)
+                    {
+                        warnings.push(format!(
+                            "Comment on task {slug} was imported as a system comment because author agent {author} was not imported."
+                        ));
+                    }
+                    let comment_created_at = comment
+                        .get("createdAt")
+                        .and_then(Value::as_str)
+                        .or_else(|| comment.get("created_at").and_then(Value::as_str))
+                        .filter(|text| is_valid_rfc3339(text))
+                        .map(str::to_owned);
+                    comments_out.push(json!({
+                        "body": body,
+                        "author_type": comment
+                            .get("authorType")
+                            .and_then(Value::as_str)
+                            .or_else(|| comment.get("author_type").and_then(Value::as_str))
+                            .map(str::to_owned)
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                        "author_agent_slug": author_agent_slug
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                        "author_user_id": trimmed_string(comment, "authorUserId")
+                            .or_else(|| trimmed_string(comment, "author_user_id"))
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                        "presentation": comment.get("presentation").cloned().unwrap_or(Value::Null),
+                        "metadata": comment.get("metadata").cloned().unwrap_or(Value::Null),
+                        "created_at": comment_created_at
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                    }));
+                }
+            }
+            issue_inputs.push(json!({
+                "slug": slug,
+                "title": planned_title,
+                "action": "create",
+                "description": description.map(Value::String).unwrap_or(Value::Null),
+                "status": status.map(Value::String).unwrap_or(Value::Null),
+                "priority": priority.map(Value::String).unwrap_or(Value::Null),
+                "billing_code": billing_code.map(Value::String).unwrap_or(Value::Null),
+                "project_manifest_slug": project_slug.map(Value::String).unwrap_or(Value::Null),
+                "project_workspace_key": workspace_key.map(Value::String).unwrap_or(Value::Null),
+                "assignee_agent_slug": assignee_slug.map(Value::String).unwrap_or(Value::Null),
+                "parent_slug": parent_slug.map(Value::String).unwrap_or(Value::Null),
+                "blocked_by_slugs": blocked_by,
+                "labels": labels,
+                "documents": entry.get("documents").cloned().unwrap_or_else(|| json!([])),
+                "work_products": entry.get("workProducts").cloned().unwrap_or_else(|| json!([])),
+                "attachments": entry.get("attachments").cloned().unwrap_or_else(|| json!([])),
+                "monitor": entry.get("monitor").cloned().unwrap_or(Value::Null),
+                "timestamps": Value::Object(timestamps),
+                "comments": comments_out,
+                "created_by_user_id": created_by,
+            }));
+        }
+    }
     Ok(PreparedImport {
         inputs,
         project_inputs,
         goal_inputs,
+        issue_inputs,
         ciphertexts,
         warnings,
         missing_required,
@@ -2722,6 +3276,8 @@ async fn post_import_apply(
         &validation.project_plans,
         validation.include["goals"].as_bool() == Some(true),
         &validation.goal_plans,
+        validation.include["issues"].as_bool() == Some(true),
+        &validation.issue_plans,
     )
     .await?;
     if !prepared.missing_required.is_empty() {
@@ -2741,6 +3297,7 @@ async fn post_import_apply(
             &prepared.inputs,
             &prepared.project_inputs,
             &prepared.goal_inputs,
+            &prepared.issue_inputs,
             &prepared.ciphertexts,
         )
         .await
@@ -2757,6 +3314,11 @@ async fn post_import_apply(
         .unwrap_or_default();
     let goal_results: Vec<Value> = applied
         .get("goals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let issue_results: Vec<Value> = applied
+        .get("issues")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -2779,6 +3341,7 @@ async fn post_import_apply(
             &json!({
                 "agentCount": results.len(),
                 "projectCount": project_results.len(),
+                "issueCount": issue_results.len(),
                 "companyAction": "none",
                 "importMode": "agent_safe",
             }),
@@ -2816,11 +3379,22 @@ async fn post_import_apply(
             })
         })
         .collect();
+    let issues_out: Vec<Value> = issue_results
+        .iter()
+        .map(|result| {
+            json!({
+                "id": result.get("id").cloned().unwrap_or(Value::Null),
+                "title": result.get("title").cloned().unwrap_or(Value::Null),
+                "action": result.get("action").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
     ok(json!({
         "companyId": company_id.to_string(),
         "agents": agents_out,
         "projects": projects_out,
         "goals": goals_out,
+        "issues": issues_out,
         "warnings": warnings,
     }))
 }

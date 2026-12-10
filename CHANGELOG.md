@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.21 — 2026-12-09
+
+- SELECT* hardening: all 164 `SELECT *` sites in
+  paperclip-db replaced with explicit final-schema column
+  lists (fixes the sqlx statement-cache vs ALTER race class;
+  deterministic 0043→0044 harness + 50× flake protocol).
+- Import issues wave: preview `issuePlans` (unconditional
+  create), single-tx apply agents→projects→goals→issues
+  with comments + preserved timestamps; recurring aborts
+  loud 422; labels/documents/workProducts/attachments/
+  monitor deferred loud; export issues stays 422.
+- 1118 tests enumerated (1117 passed + 1 ETXTBSY flake,
+  isolated-green); scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase19-review.md.
+
 ## 0.1.20 — 2026-12-09
 
 - Issues substrate (0044): source_trust + conversation

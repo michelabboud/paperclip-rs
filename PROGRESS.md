@@ -332,3 +332,18 @@
   19. 1096 tests enumerated, 0 failed; fmt/clippy clean,
   audit 1 allowed; smokes PASS; scenarios 10/10 at 0.1.20.
   See docs/reviews/2026-12-09-phase18-review.md.
+- 2026-12-09 — Phase 19 built (10-agent workflow, INT
+  zero-edit): A1 SELECT* hardening PASS (full 164-site
+  sweep to explicit final-schema lists; deterministic
+  0043→0044 harness + 50/50 flake protocol — the phase8
+  race root cause is fixed), A2 import issues wave PASS
+  post-gap-fix (preview issuePlans, single-tx apply with
+  comments/timestamps, recurring aborts loud 422; manifest
+  authorUserId attribution forgery MEDIUM fixed at store,
+  mutation-proven). Coordinator ratified A19-1..9 defaults,
+  the 9-vs-5 mechanical flips, and Store::from_pool kept;
+  one server SELECT* (`routes_cases.rs:350`) deferred loud.
+  1118 tests enumerated; coordinator full run 1117 passed
+  + 1 ETXTBSY flake (isolated-green); fmt/clippy clean,
+  audit 1 allowed; smokes PASS; scenarios 10/10 at 0.1.21.
+  See docs/reviews/2026-12-09-phase19-review.md.

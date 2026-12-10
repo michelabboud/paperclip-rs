@@ -517,6 +517,16 @@ impl Store {
         &self.pool
     }
 
+    /// Wrap an existing pool without connecting or migrating
+    /// (Phase 19 A1 harness): staged-schema tests must run
+    /// store reads on a pool whose schema predates later
+    /// migrations, then re-run them after another `Store`
+    /// applies the remaining migrations to the same file.
+    /// Callers own migration state; `migrate` is NOT run here.
+    pub fn from_pool(pool: AnyPool, sqlite: bool) -> Self {
+        Self { pool, sqlite }
+    }
+
     /// Same-company guard for an optional FK reference: when present, the
     /// referenced row must exist and belong to `company_id`. A missing or
     /// cross-company reference is a Conflict (never a raw FK Database
@@ -912,7 +922,7 @@ impl Store {
     }
 
     pub async fn get_company(&self, id: Uuid) -> StoreResult<Company> {
-        let row = sqlx::query("SELECT * FROM companies WHERE id = ?")
+        let row = sqlx::query("SELECT id,name,description,status,pause_reason,paused_at,issue_prefix,issue_counter,budget_monthly_cents,spend_month_utc,spent_sub_cents,default_responsible_user_id,require_board_approval_for_new_agents,created_at,updated_at,interaction_resolver_governance FROM companies WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -921,7 +931,7 @@ impl Store {
     }
 
     pub async fn list_companies(&self) -> StoreResult<Vec<Company>> {
-        let rows = sqlx::query("SELECT * FROM companies ORDER BY created_at, id")
+        let rows = sqlx::query("SELECT id,name,description,status,pause_reason,paused_at,issue_prefix,issue_counter,budget_monthly_cents,spend_month_utc,spent_sub_cents,default_responsible_user_id,require_board_approval_for_new_agents,created_at,updated_at,interaction_resolver_governance FROM companies ORDER BY created_at, id")
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(company_from).collect()
@@ -1029,7 +1039,7 @@ impl Store {
         secret_ciphertexts: &std::collections::BTreeMap<String, String>,
     ) -> StoreResult<Vec<Value>> {
         let out = self
-            .import_apply_atomic(company_id, inputs, &[], &[], secret_ciphertexts)
+            .import_apply_atomic(company_id, inputs, &[], &[], &[], secret_ciphertexts)
             .await?;
         Ok(out
             .get("agents")
@@ -1039,14 +1049,16 @@ impl Store {
     }
 
     /// Atomic import apply (Phase 12 S5; goals extension Phase
-    /// 18 Z2): agents section → projects section → goals section
-    /// (create → links → parent second pass) → reportsTo second
-    /// pass, ONE transaction (with `project_inputs` and
-    /// `goal_inputs` empty the behavior is exactly the former
-    /// `import_agents_atomic`). Returns `{"agents":
-    /// [{slug,id,name,action}], "projects":
+    /// 18 Z2; issues extension Phase 19 A2): agents section →
+    /// projects section → goals section (create → links →
+    /// parent second pass) → issues section → reportsTo second
+    /// pass, ONE transaction (with `project_inputs`,
+    /// `goal_inputs`, and `issue_inputs` empty the behavior is
+    /// exactly the former `import_agents_atomic`). Returns
+    /// `{"agents": [{slug,id,name,action}], "projects":
     /// [{slug,id,name,action,leadAgentId,leadWarning?}],
-    /// "goals": [{slug,id,title,action}]}` with goal action
+    /// "goals": [{slug,id,title,action}], "issues":
+    /// [{slug,id,title,action}]}` with goal/issue action
     /// `created` | `skipped`.
     ///
     /// Project input element shape (lane-internal JSON):
@@ -1102,12 +1114,58 @@ impl Store {
     /// `parent_slug` resolves manifest-slug FIRST, then
     /// `slugify(title)`; self-parent and unknown parents stay
     /// NULL.
+    ///
+    /// Issue input element shape (Phase 19 A2 pin 4,
+    /// lane-internal JSON): `{slug, title, action?
+    /// ("create"|"skip"|"rename", alias `collision_strategy`),
+    /// existing_issue_id?, description?, status?, priority?,
+    /// billing_code?, project_manifest_slug?,
+    /// project_workspace_key?, assignee_agent_slug?,
+    /// parent_slug?, blocked_by_slugs? ([string]),
+    /// timestamps?{created_at,updated_at,started_at,
+    /// completed_at,cancelled_at} (top-level snake/camel keys
+    /// also read; invalid RFC3339 ignored), comments?
+    /// ([{body, author_type?, author_agent_slug?,
+    /// author_user_id?, presentation?, metadata?,
+    /// created_at?}]), created_by_user_id?}`. Pre-validation
+    /// (before the tx, whole-apply abort): slug/title
+    /// nonempty, action in the enum set. In-tx per input, in
+    /// listed order: project resolves imported-by-manifest-
+    /// slug FIRST, then the `slugify(name)` fallback; the
+    /// workspace resolves ONLY from workspaces minted by this
+    /// apply's projects section, else NULL; the assignee
+    /// resolves imported ∪ existing, with
+    /// `pending_approval`/`terminated` agents left NULL; the
+    /// goal derives from the resolved project's `goal_id`
+    /// (NULL wins) or, projectless, the company's earliest
+    /// goal. Creation goes through `create_issue_in_tx`
+    /// (`source_trust: None`, identifier allocated by its
+    /// in-tx counter, manifest identifiers ignored), then a
+    /// post-create UPDATE in the same tx lands status (valid
+    /// else `backlog`; `in_progress` without an assignee →
+    /// `todo`), `billing_code`, `project_workspace_id`, and
+    /// preserved timestamps (`completed_at`/`cancelled_at`
+    /// fall back to now for done/cancelled). Comments INSERT
+    /// in-tx with author derivation (resolved agent → `agent`,
+    /// else manifest `authorType == "user"` with an importing
+    /// user (`created_by_user_id`) → `user` attributed to that
+    /// importer — manifest author ids are ignored — else
+    /// `system`) and verbatim
+    /// `presentation`/`metadata` JSON text. Parent and
+    /// blocked-by edges resolve against THIS batch's slug map
+    /// only (second passes): missing/self/cyclic edges are
+    /// skipped silently here (the route already warned), never
+    /// passed at create time. `skip` resolves
+    /// `existing_issue_id` in-company (`InvalidData` abort
+    /// when unresolved, mirroring goals) and creates no row.
+    /// `NewIssue` itself is NOT extended.
     pub async fn import_apply_atomic(
         &self,
         company_id: Uuid,
         inputs: &[Value],
         project_inputs: &[Value],
         goal_inputs: &[Value],
+        issue_inputs: &[Value],
         secret_ciphertexts: &std::collections::BTreeMap<String, String>,
     ) -> StoreResult<Value> {
         fn slugify(input: &str) -> String {
@@ -1128,6 +1186,30 @@ impl Store {
         }
         fn invalid(message: String) -> StoreError {
             StoreError::InvalidData("importAgentsAtomic".into(), message)
+        }
+        // Preserved import timestamps (Phase 19 A2 pin 4
+        // step 5): read `timestamps{...}` first, then top-level
+        // snake/camel keys; only valid RFC3339 survives,
+        // normalized to the canonical store format.
+        fn ts_value(input: &Value, plain: &str, camel: &str) -> Option<String> {
+            let raw = input
+                .get("timestamps")
+                .and_then(|t| t.get(plain).or_else(|| t.get(camel)))
+                .and_then(Value::as_str)
+                .or_else(|| input.get(plain).and_then(Value::as_str))
+                .or_else(|| input.get(camel).and_then(Value::as_str))?;
+            let parsed = OffsetDateTime::parse(raw, &Rfc3339).ok()?;
+            Some(fmt_time(parsed))
+        }
+        // Verbatim JSON text for comment presentation/metadata
+        // (Phase 19 A2 pin 4 step 6, A19-8): strings as-is,
+        // other values serialized, absent/null stays NULL.
+        fn json_text(value: Option<&Value>) -> Option<String> {
+            match value {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(other) => Some(other.to_string()),
+            }
         }
 
         // Pre-validate every element before opening the transaction.
@@ -1277,6 +1359,37 @@ impl Store {
                         }
                     }
                 }
+            }
+        }
+
+        // Issue elements pre-validate the same way (Phase 19
+        // A2 pin 4): slug/title nonempty, action in
+        // create|skip|rename. Every other shape is
+        // warn-and-continue in-tx (the route already warned).
+        for (index, input) in issue_inputs.iter().enumerate() {
+            if input
+                .get("slug")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(invalid(format!("issue_inputs[{index}].slug is required")));
+            }
+            if input
+                .get("title")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(invalid(format!("issue_inputs[{index}].title is required")));
+            }
+            let action = input
+                .get("action")
+                .or_else(|| input.get("collision_strategy"))
+                .and_then(Value::as_str)
+                .unwrap_or("create");
+            if !matches!(action, "create" | "skip" | "rename") {
+                return Err(invalid(format!(
+                    "issue_inputs[{index}].action \"{action}\" is not create, skip, or rename"
+                )));
             }
         }
 
@@ -1521,6 +1634,14 @@ impl Store {
         let mut project_results: Vec<Value> = Vec::with_capacity(project_inputs.len());
         let mut projects_by_manifest_slug: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        // Imported workspace key -> id per project (Phase 19
+        // A2 pin 4 step 1): only workspaces minted by this
+        // apply's projects section resolve issue workspace
+        // keys, keyed by the resolved project id.
+        let mut imported_workspaces_by_project: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, String>,
+        > = std::collections::HashMap::new();
         if !project_inputs.is_empty() {
             fn hydrate_workspace_keys(
                 value: &mut Value,
@@ -1841,6 +1962,10 @@ impl Store {
                         .await?;
                     }
                 }
+                if !workspace_keys.is_empty() {
+                    imported_workspaces_by_project
+                        .insert(project_id.clone(), workspace_keys.clone());
+                }
                 let mut policy = input
                     .get("execution_workspace_policy")
                     .cloned()
@@ -2146,6 +2271,432 @@ impl Store {
             }
         }
 
+        // Issues section (Phase 19 A2 pin 4): agents/projects/
+        // goals are already in-tx. Per input, in listed order:
+        // resolve project/workspace/assignee/goal, create via
+        // `create_issue_in_tx` (identifier allocated by its
+        // in-tx counter; manifest identifiers ignored), then
+        // the post-create UPDATE and in-tx comments. Parent
+        // and blocked-by edges land in second passes below
+        // against this batch's slug map ONLY. Unresolved refs
+        // stay NULL/skipped silently here (route warned);
+        // the only in-tx abort is an unresolved skip target.
+        let mut issue_results: Vec<Value> = Vec::with_capacity(issue_inputs.len());
+        if !issue_inputs.is_empty() {
+            let project_rows =
+                sqlx::query("SELECT id, name, goal_id FROM projects WHERE company_id = ?")
+                    .bind(company_id.to_string())
+                    .fetch_all(&mut *tx)
+                    .await?;
+            let mut projects_by_slug_issues: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut goal_by_project: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
+            for row in &project_rows {
+                let id = text(row, "id")?;
+                let name = text(row, "name")?;
+                let slug = {
+                    let candidate = slugify(&name);
+                    if candidate.is_empty() {
+                        id.clone()
+                    } else {
+                        candidate
+                    }
+                };
+                projects_by_slug_issues
+                    .entry(slug)
+                    .or_insert_with(|| id.clone());
+                goal_by_project.insert(id, opt_text(row, "goal_id")?);
+            }
+            let agent_rows = sqlx::query("SELECT id, status FROM agents WHERE company_id = ?")
+                .bind(company_id.to_string())
+                .fetch_all(&mut *tx)
+                .await?;
+            let mut agent_status_by_id: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for row in &agent_rows {
+                agent_status_by_id.insert(text(row, "id")?, text(row, "status")?);
+            }
+            let earliest_goal: Option<String> = match sqlx::query(
+                "SELECT id FROM goals WHERE company_id = ? ORDER BY created_at, id LIMIT 1",
+            )
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                Some(row) => Some(text(&row, "id")?),
+                None => None,
+            };
+            // Batch slug -> issue id (first duplicate wins,
+            // mirroring the goals parent pass).
+            let mut issue_ids_by_slug: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut created_issues: Vec<(String, Uuid, usize, Option<String>)> = Vec::new();
+            for (index, input) in issue_inputs.iter().enumerate() {
+                let slug = input
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let title = input
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let action = input
+                    .get("action")
+                    .or_else(|| input.get("collision_strategy"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("create");
+                let created_by: Option<String> = input
+                    .get("created_by_user_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let (issue_uuid, result_action) = if action == "skip" {
+                    let existing = match input.get("existing_issue_id").and_then(Value::as_str) {
+                        Some(want) => {
+                            sqlx::query("SELECT id FROM issues WHERE id = ? AND company_id = ?")
+                                .bind(want)
+                                .bind(company_id.to_string())
+                                .fetch_optional(&mut *tx)
+                                .await?
+                        }
+                        None => None,
+                    };
+                    let Some(row) = existing else {
+                        return Err(invalid(format!(
+                            "issue_inputs[{index}] skip target for slug {slug} does not exist in this company"
+                        )));
+                    };
+                    let existing_id = text(&row, "id")?;
+                    let existing_uuid = Uuid::parse_str(&existing_id).map_err(|_| {
+                        invalid(format!(
+                            "issue_inputs[{index}] skip target {existing_id} is not a uuid"
+                        ))
+                    })?;
+                    (existing_uuid, "skipped")
+                } else {
+                    // Step 1: project (manifest slug FIRST, then
+                    // slugify(name) fallback); workspace only
+                    // from this apply's imported workspaces.
+                    let project_id: Option<Uuid> = input
+                        .get("project_manifest_slug")
+                        .and_then(Value::as_str)
+                        .and_then(|want| {
+                            projects_by_manifest_slug
+                                .get(want)
+                                .cloned()
+                                .or_else(|| projects_by_slug_issues.get(want).cloned())
+                        })
+                        .and_then(|id| Uuid::parse_str(&id).ok());
+                    let workspace_id: Option<String> = match (
+                        project_id,
+                        input.get("project_workspace_key").and_then(Value::as_str),
+                    ) {
+                        (Some(pid), Some(key)) => imported_workspaces_by_project
+                            .get(&pid.to_string())
+                            .and_then(|keys| keys.get(key).cloned()),
+                        _ => None,
+                    };
+                    // Step 2: assignee (pending_approval /
+                    // terminated agents stay unassigned).
+                    let assignee_agent_id: Option<Uuid> = input
+                        .get("assignee_agent_slug")
+                        .and_then(Value::as_str)
+                        .and_then(|want| by_slug.get(want))
+                        .and_then(|(id, _)| Uuid::parse_str(id).ok())
+                        .filter(|id| {
+                            !matches!(
+                                agent_status_by_id.get(&id.to_string()).map(String::as_str),
+                                Some("pending_approval") | Some("terminated")
+                            )
+                        });
+                    // Step 3: goal derive (project goal NULL
+                    // wins; projectless takes the earliest goal).
+                    let goal_id: Option<Uuid> = match project_id {
+                        Some(pid) => goal_by_project
+                            .get(&pid.to_string())
+                            .cloned()
+                            .flatten()
+                            .and_then(|id| Uuid::parse_str(&id).ok()),
+                        None => earliest_goal
+                            .as_deref()
+                            .and_then(|id| Uuid::parse_str(id).ok()),
+                    };
+                    let priority = input
+                        .get("priority")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| IssuePriority::from_str(raw).ok())
+                        .unwrap_or(IssuePriority::Medium);
+                    // Step 4: create (no workspace/status/
+                    // timestamps on `NewIssue` — step 5 lands
+                    // them in the same tx).
+                    let pregen_id = new_id();
+                    Self::create_issue_in_tx(
+                        &mut tx,
+                        company_id,
+                        pregen_id,
+                        &NewIssue {
+                            project_id,
+                            goal_id,
+                            parent_id: None,
+                            title: title.clone(),
+                            description: input
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            priority,
+                            assignee_agent_id,
+                            assignee_user_id: None,
+                            blocked_by_issue_ids: vec![],
+                        },
+                        created_by.as_deref(),
+                        None,
+                    )
+                    .await?;
+                    // Step 5: post-create UPDATE.
+                    let status_raw = input.get("status").and_then(Value::as_str);
+                    let valid_status = status_raw.filter(|s| {
+                        matches!(
+                            *s,
+                            "backlog"
+                                | "todo"
+                                | "in_progress"
+                                | "in_review"
+                                | "done"
+                                | "blocked"
+                                | "cancelled"
+                        )
+                    });
+                    let final_status = match valid_status {
+                        Some("in_progress") if assignee_agent_id.is_none() => "todo",
+                        Some(other) => other,
+                        None => "backlog",
+                    };
+                    let completed_ts = ts_value(input, "completed_at", "completedAt")
+                        .or_else(|| (final_status == "done").then(|| stamp.clone()));
+                    let cancelled_ts = ts_value(input, "cancelled_at", "cancelledAt")
+                        .or_else(|| (final_status == "cancelled").then(|| stamp.clone()));
+                    sqlx::query(
+                        "UPDATE issues SET status = ?, billing_code = COALESCE(?, billing_code), \
+                         project_workspace_id = COALESCE(?, project_workspace_id), \
+                         created_at = COALESCE(?, created_at), updated_at = COALESCE(?, updated_at), \
+                         started_at = COALESCE(?, started_at), completed_at = COALESCE(?, completed_at), \
+                         cancelled_at = COALESCE(?, cancelled_at) \
+                         WHERE id = ? AND company_id = ?",
+                    )
+                    .bind(final_status)
+                    .bind(input.get("billing_code").and_then(Value::as_str))
+                    .bind(&workspace_id)
+                    .bind(ts_value(input, "created_at", "createdAt"))
+                    .bind(ts_value(input, "updated_at", "updatedAt"))
+                    .bind(ts_value(input, "started_at", "startedAt"))
+                    .bind(completed_ts)
+                    .bind(cancelled_ts)
+                    .bind(pregen_id.to_string())
+                    .bind(company_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                    (pregen_id, "created")
+                };
+                // Step 6: comments, in-tx INSERT (never the
+                // pool-bound `create_comment_attributed`).
+                if let Some(comments) = input.get("comments").and_then(Value::as_array) {
+                    for comment in comments {
+                        let Some(body) = comment.get("body").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let author_agent_id: Option<String> = comment
+                            .get("author_agent_slug")
+                            .and_then(Value::as_str)
+                            .and_then(|want| by_slug.get(want))
+                            .map(|(id, _)| id.clone());
+                        let (author_type, author_user_id): (&str, Option<String>) =
+                            if author_agent_id.is_some() {
+                                ("agent", None)
+                            } else if matches!(
+                                comment
+                                    .get("author_type")
+                                    .or_else(|| comment.get("authorType"))
+                                    .and_then(Value::as_str),
+                                Some("user")
+                            ) {
+                                // Contract pin 4 step 6 + upstream
+                                // apply: a user comment is attributed
+                                // to the importing user (`created_by`),
+                                // never to a manifest-supplied id.
+                                match &created_by {
+                                    Some(uid) => ("user", Some(uid.clone())),
+                                    None => ("system", None),
+                                }
+                            } else {
+                                ("system", None)
+                            };
+                        let comment_created = comment
+                            .get("created_at")
+                            .or_else(|| comment.get("createdAt"))
+                            .and_then(Value::as_str)
+                            .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok())
+                            .map(fmt_time)
+                            .unwrap_or_else(|| stamp.clone());
+                        sqlx::query(
+                            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, \
+                             author_user_id, author_type, created_by_run_id, client_request_id, body, \
+                             presentation, metadata, created_at, updated_at) \
+                             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)",
+                        )
+                        .bind(new_id().to_string())
+                        .bind(company_id.to_string())
+                        .bind(issue_uuid.to_string())
+                        .bind(&author_agent_id)
+                        .bind(&author_user_id)
+                        .bind(author_type)
+                        .bind(body)
+                        .bind(json_text(comment.get("presentation")))
+                        .bind(json_text(comment.get("metadata")))
+                        .bind(&comment_created)
+                        .bind(&comment_created)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+                issue_ids_by_slug
+                    .entry(slug.clone())
+                    .or_insert_with(|| issue_uuid.to_string());
+                created_issues.push((slug.clone(), issue_uuid, index, created_by.clone()));
+                issue_results.push(serde_json::json!({
+                    "slug": slug, "id": issue_uuid, "title": title, "action": result_action,
+                }));
+            }
+            // Step 7: parent second pass (batch map only).
+            // Edges are accepted in listed order; an edge that
+            // would close a cycle through already-accepted
+            // edges, a self-parent, or an unknown slug stays
+            // NULL silently here (route already warned).
+            let mut accepted_parents: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for (_slug, issue_uuid, index, _created_by) in &created_issues {
+                let input = &issue_inputs[*index];
+                let Some(parent_slug) = input.get("parent_slug").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(parent_id) = issue_ids_by_slug.get(parent_slug) else {
+                    continue;
+                };
+                let issue_id = issue_uuid.to_string();
+                if *parent_id == issue_id {
+                    continue;
+                }
+                let mut cursor = parent_id.clone();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut would_cycle = false;
+                loop {
+                    if cursor == issue_id {
+                        would_cycle = true;
+                        break;
+                    }
+                    if !seen.insert(cursor.clone()) {
+                        break;
+                    }
+                    match accepted_parents.get(&cursor) {
+                        Some(next) => cursor = next.clone(),
+                        None => break,
+                    }
+                }
+                if would_cycle {
+                    continue;
+                }
+                accepted_parents.insert(issue_id, parent_id.clone());
+            }
+            for (child_id, parent_id) in &accepted_parents {
+                sqlx::query("UPDATE issues SET parent_id = ? WHERE id = ? AND company_id = ?")
+                    .bind(parent_id)
+                    .bind(child_id)
+                    .bind(company_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // Step 8: blocked-by second pass (batch map only,
+            // deduped; NEVER passed at create time — forward
+            // refs would fail same-company validation). Edge
+            // (blocker -> blocked) is `blocks` direction,
+            // mirroring `create_issue_in_tx`. Self, missing,
+            // duplicate, and cycle-closing edges skip silently.
+            let mut blocks_forward: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            let mut seen_edges: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            let mut accepted_edges: Vec<(String, String, Option<String>)> = Vec::new();
+            for (_slug, issue_uuid, index, created_by) in &created_issues {
+                let input = &issue_inputs[*index];
+                let Some(list) = input.get("blocked_by_slugs").and_then(Value::as_array) else {
+                    continue;
+                };
+                let blocked_id = issue_uuid.to_string();
+                for item in list {
+                    let Some(blocker_slug) = item.as_str() else {
+                        continue;
+                    };
+                    let Some(blocker_id) = issue_ids_by_slug.get(blocker_slug) else {
+                        continue;
+                    };
+                    if *blocker_id == blocked_id {
+                        continue;
+                    }
+                    let pair = (blocker_id.clone(), blocked_id.clone());
+                    if !seen_edges.insert(pair.clone()) {
+                        continue;
+                    }
+                    // Cycle iff blocked reaches blocker through
+                    // already-accepted forward edges.
+                    let mut stack: Vec<String> = vec![blocked_id.clone()];
+                    let mut seen: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    let mut would_cycle = false;
+                    while let Some(node) = stack.pop() {
+                        if node == *blocker_id {
+                            would_cycle = true;
+                            break;
+                        }
+                        if !seen.insert(node.clone()) {
+                            continue;
+                        }
+                        if let Some(next) = blocks_forward.get(&node) {
+                            stack.extend(next.iter().cloned());
+                        }
+                    }
+                    if would_cycle {
+                        continue;
+                    }
+                    blocks_forward
+                        .entry(blocker_id.clone())
+                        .or_default()
+                        .push(blocked_id.clone());
+                    accepted_edges.push((
+                        blocker_id.clone(),
+                        blocked_id.clone(),
+                        created_by.clone(),
+                    ));
+                }
+            }
+            for (blocker_id, blocked_id, edge_created_by) in &accepted_edges {
+                sqlx::query(
+                    "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, \
+                     type, created_by_agent_id, created_by_user_id, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, 'blocks', NULL, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(company_id.to_string())
+                .bind(blocker_id)
+                .bind(blocked_id)
+                .bind(edge_created_by.as_deref())
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
         // Second pass: reportsTo inside the same transaction. A bad
         // target id trips the FK and rolls the whole batch back.
         for (agent_id, index) in &created {
@@ -2175,11 +2726,12 @@ impl Store {
         tx.commit().await?;
         Ok(serde_json::json!({
             "agents": results, "projects": project_results, "goals": goal_results,
+            "issues": issue_results,
         }))
     }
 
     pub async fn get_agent(&self, id: Uuid) -> StoreResult<Agent> {
-        let row = sqlx::query("SELECT * FROM agents WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,name,role,title,icon,status,lifecycle_state,reports_to,capabilities,adapter_type,adapter_config,runtime_config,default_environment_id,budget_monthly_cents,spend_month_utc,spent_sub_cents,pause_reason,paused_at,error_reason,permissions,last_heartbeat_at,metadata,created_by_user_id,created_at,updated_at FROM agents WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -2188,7 +2740,7 @@ impl Store {
     }
 
     pub async fn list_agents(&self, company_id: Uuid) -> StoreResult<Vec<Agent>> {
-        let rows = sqlx::query("SELECT * FROM agents WHERE company_id = ? ORDER BY created_at, id")
+        let rows = sqlx::query("SELECT id,company_id,name,role,title,icon,status,lifecycle_state,reports_to,capabilities,adapter_type,adapter_config,runtime_config,default_environment_id,budget_monthly_cents,spend_month_utc,spent_sub_cents,pause_reason,paused_at,error_reason,permissions,last_heartbeat_at,metadata,created_by_user_id,created_at,updated_at FROM agents WHERE company_id = ? ORDER BY created_at, id")
             .bind(company_id.to_string())
             .fetch_all(&self.pool)
             .await?;
@@ -2257,7 +2809,7 @@ impl Store {
     }
 
     pub async fn list_goals(&self, company_id: Uuid) -> StoreResult<Vec<Goal>> {
-        let rows = sqlx::query("SELECT * FROM goals WHERE company_id = ? ORDER BY created_at, id")
+        let rows = sqlx::query("SELECT id,company_id,title,description,level,status,parent_id,owner_agent_id,created_at,updated_at FROM goals WHERE company_id = ? ORDER BY created_at, id")
             .bind(company_id.to_string())
             .fetch_all(&self.pool)
             .await?;
@@ -2265,7 +2817,7 @@ impl Store {
     }
 
     pub async fn get_goal(&self, id: Uuid) -> StoreResult<Goal> {
-        let row = sqlx::query("SELECT * FROM goals WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,title,description,level,status,parent_id,owner_agent_id,created_at,updated_at FROM goals WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -2308,7 +2860,7 @@ impl Store {
     }
 
     pub async fn get_project(&self, id: Uuid) -> StoreResult<Project> {
-        let row = sqlx::query("SELECT * FROM projects WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,goal_id,name,description,visibility,status,lead_agent_id,target_date,color,icon,env,archived_at,created_at,updated_at,execution_workspace_policy FROM projects WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -2318,7 +2870,7 @@ impl Store {
 
     pub async fn list_projects(&self, company_id: Uuid) -> StoreResult<Vec<Project>> {
         let rows =
-            sqlx::query("SELECT * FROM projects WHERE company_id = ? ORDER BY created_at, id")
+            sqlx::query("SELECT id,company_id,goal_id,name,description,visibility,status,lead_agent_id,target_date,color,icon,env,archived_at,created_at,updated_at,execution_workspace_policy FROM projects WHERE company_id = ? ORDER BY created_at, id")
                 .bind(company_id.to_string())
                 .fetch_all(&self.pool)
                 .await?;
@@ -2561,7 +3113,7 @@ impl Store {
     }
 
     pub async fn get_issue(&self, id: Uuid) -> StoreResult<Issue> {
-        let row = sqlx::query("SELECT * FROM issues WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -2574,7 +3126,7 @@ impl Store {
         if let Ok(uuid) = Uuid::parse_str(reference) {
             return self.get_issue(uuid).await;
         }
-        let row = sqlx::query("SELECT * FROM issues WHERE identifier = ?")
+        let row = sqlx::query("SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE identifier = ?")
             .bind(reference)
             .fetch_optional(&self.pool)
             .await?
@@ -2589,7 +3141,7 @@ impl Store {
         assignee_agent_id: Option<Uuid>,
     ) -> StoreResult<Vec<Issue>> {
         let rows = sqlx::query(
-            "SELECT * FROM issues WHERE company_id = ? \
+            "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE company_id = ? \
              AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) \
              AND (CAST(? AS TEXT) IS NULL OR assignee_agent_id = CAST(? AS TEXT)) \
              ORDER BY created_at, id",
@@ -3072,7 +3624,7 @@ impl Store {
     /// this op's body is the definition; signature is normative.
     pub async fn get_default_company_goal(&self, company_id: Uuid) -> StoreResult<Option<Goal>> {
         let row = sqlx::query(
-            "SELECT * FROM goals WHERE company_id = ? \
+            "SELECT id,company_id,title,description,level,status,parent_id,owner_agent_id,created_at,updated_at FROM goals WHERE company_id = ? \
              ORDER BY created_at ASC, id ASC LIMIT 1",
         )
         .bind(company_id.to_string())
@@ -3114,7 +3666,7 @@ impl Store {
     }
 
     pub async fn get_approval(&self, id: Uuid) -> StoreResult<Approval> {
-        let row = sqlx::query("SELECT * FROM approvals WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,type,requested_by_agent_id,requested_by_user_id,status,payload,decision_note,decided_by_user_id,decided_at,created_at,updated_at FROM approvals WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -3139,7 +3691,7 @@ impl Store {
         status_filter: Option<ApprovalStatus>,
     ) -> StoreResult<Vec<Approval>> {
         let rows = sqlx::query(
-            "SELECT * FROM approvals WHERE company_id = ? AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) ORDER BY created_at, id",
+            "SELECT id,company_id,type,requested_by_agent_id,requested_by_user_id,status,payload,decision_note,decided_by_user_id,decided_at,created_at,updated_at FROM approvals WHERE company_id = ? AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) ORDER BY created_at, id",
         )
         .bind(company_id.to_string())
         .bind(status_filter.map(|s| s.as_str().to_owned()))
@@ -3677,7 +4229,7 @@ impl Store {
     }
 
     pub async fn get_run(&self, id: Uuid) -> StoreResult<HeartbeatRun> {
-        let row = sqlx::query("SELECT * FROM heartbeat_runs WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,agent_id,scope_kind,issue_id,invocation_source,trigger_detail,status,responsible_user_id,started_at,finished_at,error,wakeup_request_id,exit_code,signal,cost_accounted_at,usage_json,result_json,session_id_before,session_id_after,stdout_excerpt,stderr_excerpt,error_code,external_run_id,retry_of_run_id,scheduled_retry_at,scheduled_retry_attempt,scheduled_retry_reason,context_snapshot,cost_accounting_pending,next_event_seq,created_at,updated_at,run_token_hash,run_token_expires_at FROM heartbeat_runs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -3687,7 +4239,7 @@ impl Store {
 
     pub async fn list_runs(&self, company_id: Uuid, limit: i64) -> StoreResult<Vec<HeartbeatRun>> {
         let rows = sqlx::query(
-            "SELECT * FROM heartbeat_runs WHERE company_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            "SELECT id,company_id,agent_id,scope_kind,issue_id,invocation_source,trigger_detail,status,responsible_user_id,started_at,finished_at,error,wakeup_request_id,exit_code,signal,cost_accounted_at,usage_json,result_json,session_id_before,session_id_after,stdout_excerpt,stderr_excerpt,error_code,external_run_id,retry_of_run_id,scheduled_retry_at,scheduled_retry_attempt,scheduled_retry_reason,context_snapshot,cost_accounting_pending,next_event_seq,created_at,updated_at,run_token_hash,run_token_expires_at FROM heartbeat_runs WHERE company_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
         )
         .bind(company_id.to_string())
         .bind(limit)
@@ -4561,7 +5113,7 @@ impl Store {
     }
 
     pub async fn get_routine(&self, id: Uuid) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT * FROM routines WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,project_id,goal_id,parent_issue_id,title,description,assignee_agent_id,priority,status,concurrency_policy,catch_up_policy,activity_gate_policy,activity_gate_scope,origin_kind,origin_id,variables,env,latest_revision_number,created_by_agent_id,created_by_user_id,responsible_user_id,updated_by_agent_id,updated_by_user_id,last_triggered_at,last_enqueued_at,created_at,updated_at FROM routines WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -4647,7 +5199,7 @@ impl Store {
     /// Enabled schedule triggers whose next fire time has arrived.
     pub async fn due_schedule_triggers(&self, now_text: &str) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM routine_triggers WHERE enabled = 1 AND archived = 0 AND kind = 'schedule' \
+            "SELECT id,company_id,routine_id,kind,label,enabled,archived,cron_expression,timezone,next_run_at,last_fired_at,public_id,signing_mode,last_result,setup_pending,secret_id,replay_window_sec,last_rotated_at,last_webhook_delivery,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,created_at,updated_at FROM routine_triggers WHERE enabled = 1 AND archived = 0 AND kind = 'schedule' \
              AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at, id",
         )
         .bind(now_text)
@@ -4723,7 +5275,7 @@ impl Store {
     }
 
     pub async fn trigger_by_public_id(&self, public_id: &str) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT * FROM routine_triggers WHERE public_id = ?")
+        let row = sqlx::query("SELECT id,company_id,routine_id,kind,label,enabled,archived,cron_expression,timezone,next_run_at,last_fired_at,public_id,signing_mode,last_result,setup_pending,secret_id,replay_window_sec,last_rotated_at,last_webhook_delivery,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,created_at,updated_at FROM routine_triggers WHERE public_id = ?")
             .bind(public_id)
             .fetch_optional(&self.pool)
             .await?
@@ -4909,7 +5461,7 @@ impl Store {
         .execute(&self.pool)
         .await?;
         let row = sqlx::query(
-            "SELECT * FROM budget_policies WHERE company_id = ? AND scope_type = ? AND scope_id = ? AND metric = 'billed_cents' AND window_kind = ?",
+            "SELECT id,company_id,scope_type,scope_id,metric,window_kind,amount_cents,warn_percent,hard_stop_enabled,unpriced_usage_policy,notify_enabled,is_active,enforcement_version,created_by_user_id,updated_by_user_id,created_at,updated_at FROM budget_policies WHERE company_id = ? AND scope_type = ? AND scope_id = ? AND metric = 'billed_cents' AND window_kind = ?",
         )
         .bind(company_id.to_string())
         .bind(scope_type)
@@ -4931,7 +5483,7 @@ impl Store {
 
     pub async fn list_budget_policies(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM budget_policies WHERE company_id = ? ORDER BY created_at, id",
+            "SELECT id,company_id,scope_type,scope_id,metric,window_kind,amount_cents,warn_percent,hard_stop_enabled,unpriced_usage_policy,notify_enabled,is_active,enforcement_version,created_by_user_id,updated_by_user_id,created_at,updated_at FROM budget_policies WHERE company_id = ? ORDER BY created_at, id",
         )
         .bind(company_id.to_string())
         .fetch_all(&self.pool)
@@ -6148,7 +6700,7 @@ impl Store {
     }
 
     pub async fn get_user(&self, id: Uuid) -> StoreResult<User> {
-        let row = sqlx::query("SELECT * FROM \"user\" WHERE id = ?")
+        let row = sqlx::query("SELECT id,name,email,email_verified,image,created_at,updated_at,password_hash,is_instance_admin FROM \"user\" WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -6157,7 +6709,7 @@ impl Store {
     }
 
     pub async fn get_user_by_email(&self, email: &str) -> StoreResult<Option<User>> {
-        let row = sqlx::query("SELECT * FROM \"user\" WHERE email = ?")
+        let row = sqlx::query("SELECT id,name,email,email_verified,image,created_at,updated_at,password_hash,is_instance_admin FROM \"user\" WHERE email = ?")
             .bind(email)
             .fetch_optional(&self.pool)
             .await?;
@@ -6533,7 +7085,7 @@ impl Store {
     }
 
     pub async fn get_invite_by_token_hash(&self, token_hash: &str) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT * FROM invites WHERE token_hash = ?")
+        let row = sqlx::query("SELECT id,company_id,invite_type,token_hash,allowed_join_types,defaults_payload,expires_at,invited_by_user_id,revoked_at,accepted_at,created_at,updated_at FROM invites WHERE token_hash = ?")
             .bind(token_hash)
             .fetch_optional(&self.pool)
             .await?;
@@ -6544,7 +7096,7 @@ impl Store {
     }
 
     pub async fn get_invite_by_id(&self, id: Uuid) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT * FROM invites WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,invite_type,token_hash,allowed_join_types,defaults_payload,expires_at,invited_by_user_id,revoked_at,accepted_at,created_at,updated_at FROM invites WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -6576,7 +7128,7 @@ impl Store {
             }
         };
         let rows = sqlx::query(
-            "SELECT * FROM invites WHERE company_id = ? AND (? IS NULL OR \
+            "SELECT id,company_id,invite_type,token_hash,allowed_join_types,defaults_payload,expires_at,invited_by_user_id,revoked_at,accepted_at,created_at,updated_at FROM invites WHERE company_id = ? AND (? IS NULL OR \
              (? = 'pending' AND revoked_at IS NULL AND accepted_at IS NULL AND expires_at > ?) OR \
              (? = 'accepted' AND accepted_at IS NOT NULL) OR \
              (? = 'revoked' AND revoked_at IS NOT NULL) OR \
@@ -6696,7 +7248,7 @@ impl Store {
     }
 
     pub async fn get_join_request(&self, id: Uuid) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT * FROM join_requests WHERE id = ?")
+        let row = sqlx::query("SELECT id,invite_id,company_id,request_type,status,request_ip,requesting_user_id,request_email_snapshot,agent_name,adapter_type,capabilities,agent_defaults_payload,claim_secret_hash,claim_secret_expires_at,claim_secret_consumed_at,created_agent_id,approved_by_user_id,approved_at,rejected_by_user_id,rejected_at,created_at,updated_at FROM join_requests WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -6715,7 +7267,7 @@ impl Store {
         offset: i64,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM join_requests WHERE company_id = ? \
+            "SELECT id,invite_id,company_id,request_type,status,request_ip,requesting_user_id,request_email_snapshot,agent_name,adapter_type,capabilities,agent_defaults_payload,claim_secret_hash,claim_secret_expires_at,claim_secret_consumed_at,created_agent_id,approved_by_user_id,approved_at,rejected_by_user_id,rejected_at,created_at,updated_at FROM join_requests WHERE company_id = ? \
              AND (? IS NULL OR status = ?) AND (? IS NULL OR request_type = ?) \
              ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
         )
@@ -6995,7 +7547,7 @@ impl Store {
         principal_id: &str,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM principal_permission_grants \
+            "SELECT id,company_id,principal_type,principal_id,permission_key,scope,granted_by_user_id,created_at,updated_at FROM principal_permission_grants \
              WHERE company_id = ? AND principal_type = ? AND principal_id = ? \
              ORDER BY permission_key ASC, id ASC",
         )
@@ -7218,7 +7770,7 @@ impl Store {
                 .replace('_', "\\_")
         );
         let rows = sqlx::query(
-            "SELECT * FROM \"user\" \
+            "SELECT id,name,email,email_verified,image,created_at,updated_at,password_hash,is_instance_admin FROM \"user\" \
              WHERE LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(email) LIKE ? ESCAPE '\\' \
              ORDER BY name ASC, email ASC, id ASC LIMIT ?",
         )
@@ -7278,7 +7830,7 @@ impl Store {
         .execute(&self.pool)
         .await
         .map_err(|e| constraint_conflict(e, "board key hash already exists".to_owned()))?;
-        let row = sqlx::query("SELECT * FROM board_api_keys WHERE id = ?")
+        let row = sqlx::query("SELECT id,user_id,company_id,name,key_hash,scopes,last_used_at,revoked_at,expires_at,created_at,locked_profile FROM board_api_keys WHERE id = ?")
             .bind(id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -7292,7 +7844,7 @@ impl Store {
         include_revoked: bool,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM board_api_keys \
+            "SELECT id,user_id,company_id,name,key_hash,scopes,last_used_at,revoked_at,expires_at,created_at,locked_profile FROM board_api_keys \
              WHERE (? IS NULL OR user_id = ?) AND (? IS NULL OR company_id = ?) \
              AND (? = 1 OR revoked_at IS NULL) \
              ORDER BY created_at DESC, id DESC",
@@ -7315,7 +7867,7 @@ impl Store {
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;
-        let row = sqlx::query("SELECT * FROM board_api_keys WHERE id = ?")
+        let row = sqlx::query("SELECT id,user_id,company_id,name,key_hash,scopes,last_used_at,revoked_at,expires_at,created_at,locked_profile FROM board_api_keys WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -7389,7 +7941,7 @@ impl Store {
     }
 
     pub async fn get_secret(&self, id: Uuid) -> StoreResult<Option<SecretRow>> {
-        let row = sqlx::query("SELECT * FROM company_secrets WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -7406,7 +7958,7 @@ impl Store {
         scope: &str,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT * FROM company_secrets WHERE company_id = ? AND name = ? AND scope = ? AND deleted_at IS NULL",
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND name = ? AND scope = ? AND deleted_at IS NULL",
         )
         .bind(company_id.to_string())
         .bind(name)
@@ -7425,7 +7977,7 @@ impl Store {
     /// are excluded.
     pub async fn list_secrets(&self, company_id: Uuid) -> StoreResult<Vec<SecretRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM company_secrets WHERE company_id = ? AND deleted_at IS NULL ORDER BY name, scope, id",
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND deleted_at IS NULL ORDER BY name, scope, id",
         )
         .bind(company_id.to_string())
         .fetch_all(&self.pool)
@@ -7468,7 +8020,7 @@ impl Store {
         scope: &str,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT * FROM company_secrets \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
              WHERE company_id = ? AND key = ? AND scope = ? AND deleted_at IS NULL",
         )
         .bind(company_id.to_string())
@@ -7502,7 +8054,7 @@ impl Store {
     /// excludes `material` (ciphertext) by construction.
     pub async fn list_secret_versions(&self, secret_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM company_secret_versions WHERE secret_id = ? \
+            "SELECT id,secret_id,version,material,value_sha256,provider_version_ref,status,fingerprint_sha256,rotation_job_id,created_by_agent_id,created_by_user_id,created_at,revoked_at FROM company_secret_versions WHERE secret_id = ? \
              ORDER BY version DESC, created_at DESC, id DESC",
         )
         .bind(secret_id.to_string())
@@ -7660,7 +8212,7 @@ impl Store {
         created_by_agent_id: Option<&str>,
     ) -> StoreResult<SecretRow> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query("SELECT * FROM company_secrets WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
             .await?
@@ -7870,7 +8422,7 @@ impl Store {
         company_id: Uuid,
     ) -> StoreResult<Vec<ProviderConfigRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM company_secret_provider_configs WHERE company_id = ? \
+            "SELECT id,company_id,provider,display_name,status,is_default,config,health_status,health_checked_at,health_message,health_details,disabled_at,created_by_agent_id,created_by_user_id,created_at,updated_at FROM company_secret_provider_configs WHERE company_id = ? \
              ORDER BY created_at ASC, id ASC",
         )
         .bind(company_id.to_string())
@@ -7882,7 +8434,7 @@ impl Store {
     /// One provider config by id (any company); `None` when
     /// absent. Callers scope by company (cross-company -> 404).
     pub async fn get_provider_config(&self, id: Uuid) -> StoreResult<Option<ProviderConfigRow>> {
-        let row = sqlx::query("SELECT * FROM company_secret_provider_configs WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,provider,display_name,status,is_default,config,health_status,health_checked_at,health_message,health_details,disabled_at,created_by_agent_id,created_by_user_id,created_at,updated_at FROM company_secret_provider_configs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -7979,7 +8531,7 @@ impl Store {
         patch: &Value,
     ) -> StoreResult<Option<ProviderConfigRow>> {
         let mut tx = self.pool.begin().await?;
-        let Some(row) = sqlx::query("SELECT * FROM company_secret_provider_configs WHERE id = ?")
+        let Some(row) = sqlx::query("SELECT id,company_id,provider,display_name,status,is_default,config,health_status,health_checked_at,health_message,health_details,disabled_at,created_by_agent_id,created_by_user_id,created_at,updated_at FROM company_secret_provider_configs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
             .await?
@@ -8051,7 +8603,7 @@ impl Store {
     /// deleted row; `None` when absent.
     pub async fn delete_provider_config(&self, id: Uuid) -> StoreResult<Option<ProviderConfigRow>> {
         let mut tx = self.pool.begin().await?;
-        let Some(row) = sqlx::query("SELECT * FROM company_secret_provider_configs WHERE id = ?")
+        let Some(row) = sqlx::query("SELECT id,company_id,provider,display_name,status,is_default,config,health_status,health_checked_at,health_message,health_details,disabled_at,created_by_agent_id,created_by_user_id,created_at,updated_at FROM company_secret_provider_configs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
             .await?
@@ -8094,7 +8646,7 @@ impl Store {
         id: Uuid,
     ) -> StoreResult<Option<ProviderConfigRow>> {
         let mut tx = self.pool.begin().await?;
-        let Some(row) = sqlx::query("SELECT * FROM company_secret_provider_configs WHERE id = ?")
+        let Some(row) = sqlx::query("SELECT id,company_id,provider,display_name,status,is_default,config,health_status,health_checked_at,health_message,health_details,disabled_at,created_by_agent_id,created_by_user_id,created_at,updated_at FROM company_secret_provider_configs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
             .await?
@@ -8246,7 +8798,7 @@ impl Store {
         id: Uuid,
     ) -> StoreResult<Option<UserSecretDefinitionRow>> {
         let row = sqlx::query(
-            "SELECT * FROM user_secret_definitions \
+            "SELECT id,company_id,key,name,description,status,provider,managed_mode,provider_config_id,provider_metadata,usage_guidance,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,deleted_at,created_at,updated_at FROM user_secret_definitions \
              WHERE company_id = ? AND id = ? AND deleted_at IS NULL",
         )
         .bind(company_id.to_string())
@@ -8269,7 +8821,7 @@ impl Store {
         key: &str,
     ) -> StoreResult<Option<UserSecretDefinitionRow>> {
         let row = sqlx::query(
-            "SELECT * FROM user_secret_definitions \
+            "SELECT id,company_id,key,name,description,status,provider,managed_mode,provider_config_id,provider_metadata,usage_guidance,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,deleted_at,created_at,updated_at FROM user_secret_definitions \
              WHERE company_id = ? AND key = ? AND deleted_at IS NULL",
         )
         .bind(company_id.to_string())
@@ -8289,7 +8841,7 @@ impl Store {
         company_id: Uuid,
     ) -> StoreResult<Vec<UserSecretDefinitionRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM user_secret_definitions \
+            "SELECT id,company_id,key,name,description,status,provider,managed_mode,provider_config_id,provider_metadata,usage_guidance,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,deleted_at,created_at,updated_at FROM user_secret_definitions \
              WHERE company_id = ? AND deleted_at IS NULL \
              ORDER BY created_at DESC, id DESC",
         )
@@ -8422,7 +8974,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
         let Some(row) = sqlx::query(
-            "SELECT * FROM user_secret_definitions \
+            "SELECT id,company_id,key,name,description,status,provider,managed_mode,provider_config_id,provider_metadata,usage_guidance,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,deleted_at,created_at,updated_at FROM user_secret_definitions \
              WHERE company_id = ? AND id = ? AND deleted_at IS NULL",
         )
         .bind(company_id.to_string())
@@ -8467,7 +9019,7 @@ impl Store {
         .execute(&mut *conn)
         .await?;
         tx.commit().await?;
-        let row = sqlx::query("SELECT * FROM user_secret_definitions WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,key,name,description,status,provider,managed_mode,provider_config_id,provider_metadata,usage_guidance,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,deleted_at,created_at,updated_at FROM user_secret_definitions WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -8489,7 +9041,7 @@ impl Store {
         definition_id: Uuid,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT * FROM company_secrets \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
              WHERE company_id = ? AND scope = 'user' AND owner_user_id = ? \
              AND user_secret_definition_id = ? AND deleted_at IS NULL",
         )
@@ -8512,7 +9064,7 @@ impl Store {
         owner_user_id: &str,
     ) -> StoreResult<Vec<SecretRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM company_secrets \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
              WHERE company_id = ? AND scope = 'user' AND owner_user_id = ? \
              AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
         )
@@ -8646,7 +9198,7 @@ impl Store {
         .await
         .map_err(|e| constraint_conflict(e, "issue or company does not exist".to_owned()))?;
         let row = sqlx::query(
-            "SELECT * FROM issue_read_states \
+            "SELECT id,company_id,issue_id,user_id,last_read_at,created_at,updated_at FROM issue_read_states \
              WHERE company_id = ? AND issue_id = ? AND user_id = ?",
         )
         .bind(company_id.to_string())
@@ -8682,7 +9234,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
         let Some(row) = sqlx::query(
-            "SELECT * FROM issue_read_states \
+            "SELECT id,company_id,issue_id,user_id,last_read_at,created_at,updated_at FROM issue_read_states \
              WHERE company_id = ? AND issue_id = ? AND user_id = ?",
         )
         .bind(company_id.to_string())
@@ -8776,7 +9328,7 @@ impl Store {
         .await
         .map_err(|e| constraint_conflict(e, "issue or company does not exist".to_owned()))?;
         let row = sqlx::query(
-            "SELECT * FROM issue_inbox_archives \
+            "SELECT id,company_id,issue_id,user_id,archived_by_actor_type,archived_by_agent_id,archived_by_run_id,archived_at,created_at,updated_at FROM issue_inbox_archives \
              WHERE company_id = ? AND issue_id = ? AND user_id = ?",
         )
         .bind(company_id.to_string())
@@ -8815,7 +9367,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
         let Some(row) = sqlx::query(
-            "SELECT * FROM issue_inbox_archives \
+            "SELECT id,company_id,issue_id,user_id,archived_by_actor_type,archived_by_agent_id,archived_by_run_id,archived_at,created_at,updated_at FROM issue_inbox_archives \
              WHERE company_id = ? AND issue_id = ? AND user_id = ?",
         )
         .bind(company_id.to_string())
@@ -9537,7 +10089,7 @@ impl Store {
             )));
         }
         let Some(row) = sqlx::query(
-            "SELECT * FROM issue_thread_interactions \
+            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -9762,7 +10314,7 @@ impl Store {
             .execute(&mut *conn)
             .await?;
         let refreshed = sqlx::query(
-            "SELECT * FROM issue_thread_interactions \
+            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -9830,7 +10382,7 @@ impl Store {
 
     /// One challenge by id; `None` when absent.
     pub async fn get_cli_auth_challenge(&self, id: Uuid) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT * FROM cli_auth_challenges WHERE id = ?")
+        let row = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_id,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -9847,7 +10399,7 @@ impl Store {
         &self,
         secret_hash: &str,
     ) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT * FROM cli_auth_challenges WHERE secret_hash = ?")
+        let row = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_id,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE secret_hash = ?")
             .bind(secret_hash)
             .fetch_optional(&self.pool)
             .await?;
@@ -9893,7 +10445,7 @@ impl Store {
         })?;
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
-        let Some(row) = sqlx::query("SELECT * FROM cli_auth_challenges WHERE id = ?")
+        let Some(row) = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_id,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *conn)
             .await?
@@ -9956,7 +10508,7 @@ impl Store {
                 "cli-auth challenge {id} changed concurrently"
             )));
         }
-        let refreshed = sqlx::query("SELECT * FROM cli_auth_challenges WHERE id = ?")
+        let refreshed = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_id,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *conn)
             .await?
@@ -10955,7 +11507,7 @@ impl Store {
             format!("%{}%", escaped.to_lowercase())
         });
         let rows = sqlx::query(
-            "SELECT * FROM company_skills WHERE company_id = ? \
+            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id FROM company_skills WHERE company_id = ? \
              AND (? IS NULL OR LOWER(name) LIKE ? ESCAPE '\\' \
                   OR LOWER(key) LIKE ? ESCAPE '\\' \
                   OR LOWER(slug) LIKE ? ESCAPE '\\' \
@@ -11015,7 +11567,7 @@ impl Store {
     /// One skill scoped to its company; absent or cross-company
     /// is `NotFound` (pinned return is `Value`, not `Option`).
     pub async fn get_company_skill(&self, company_id: Uuid, skill_id: Uuid) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT * FROM company_skills WHERE company_id = ? AND id = ?")
+        let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id FROM company_skills WHERE company_id = ? AND id = ?")
             .bind(company_id.to_string())
             .bind(skill_id.to_string())
             .fetch_optional(&self.pool)
@@ -11071,7 +11623,7 @@ impl Store {
     ) -> StoreResult<Option<Value>> {
         let company_text = company_id.to_string();
         if let Ok(skill_uuid) = Uuid::parse_str(reference) {
-            let row = sqlx::query("SELECT * FROM company_skills WHERE company_id = ? AND id = ?")
+            let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id FROM company_skills WHERE company_id = ? AND id = ?")
                 .bind(&company_text)
                 .bind(skill_uuid.to_string())
                 .fetch_optional(&self.pool)
@@ -11081,7 +11633,7 @@ impl Store {
             }
         }
         let row = sqlx::query(
-            "SELECT * FROM company_skills WHERE company_id = ? AND (key = ? OR slug = ?) \
+            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id FROM company_skills WHERE company_id = ? AND (key = ? OR slug = ?) \
              ORDER BY key ASC, id ASC",
         )
         .bind(&company_text)
@@ -11103,7 +11655,7 @@ impl Store {
         id: Uuid,
         include_runtime_services: bool,
     ) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT * FROM execution_workspaces WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,project_id,project_workspace_id,source_issue_id,mode,strategy_type,name,status,cwd,repo_url,base_ref,branch_name,provider_type,provider_ref,derived_from_execution_workspace_id,last_used_at,opened_at,closed_at,cleanup_eligible_at,cleanup_reason,metadata_json,created_at,updated_at FROM execution_workspaces WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -11125,7 +11677,7 @@ impl Store {
     /// phase, contract section 3.4).
     pub async fn list_execution_workspaces(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM execution_workspaces WHERE company_id = ? \
+            "SELECT id,company_id,project_id,project_workspace_id,source_issue_id,mode,strategy_type,name,status,cwd,repo_url,base_ref,branch_name,provider_type,provider_ref,derived_from_execution_workspace_id,last_used_at,opened_at,closed_at,cleanup_eligible_at,cleanup_reason,metadata_json,created_at,updated_at FROM execution_workspaces WHERE company_id = ? \
              ORDER BY created_at ASC, id ASC",
         )
         .bind(company_id.to_string())
@@ -11170,7 +11722,7 @@ impl Store {
     ) -> StoreResult<Vec<Value>> {
         let company_id = text(workspace_row, "company_id")?;
         let rows = sqlx::query(
-            "SELECT * FROM workspace_runtime_services \
+            "SELECT id,company_id,project_id,project_workspace_id,execution_workspace_id,issue_id,scope_type,scope_id,service_name,status,lifecycle,reuse_key,command,cwd,port,url,provider,provider_ref,owner_agent_id,started_by_run_id,last_used_at,started_at,stopped_at,stop_policy_json,exposure_json,exposure_handle,backend_url,health_status,config_index,created_at,updated_at FROM workspace_runtime_services \
              WHERE execution_workspace_id = ? AND company_id = ? \
              ORDER BY created_at ASC, id ASC",
         )
@@ -11194,7 +11746,7 @@ impl Store {
         interaction_id: Uuid,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT * FROM issue_thread_interactions \
+            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -11279,7 +11831,7 @@ impl Store {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT * FROM issue_thread_interactions \
+            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -11469,7 +12021,7 @@ impl Store {
     }
 
     pub async fn get_environment(&self, id: Uuid) -> StoreResult<Option<EnvironmentRow>> {
-        let row = sqlx::query("SELECT * FROM environments WHERE id = ?")
+        let row = sqlx::query("SELECT id,name,description,driver,status,config_json,env_vars_json,metadata_json,created_at,updated_at FROM environments WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -11485,7 +12037,7 @@ impl Store {
         driver: Option<&str>,
     ) -> StoreResult<Vec<EnvironmentRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM environments \
+            "SELECT id,name,description,driver,status,config_json,env_vars_json,metadata_json,created_at,updated_at FROM environments \
              WHERE (? IS NULL OR status = ?) AND (? IS NULL OR driver = ?) \
              ORDER BY created_at ASC, name ASC",
         )
@@ -11537,7 +12089,7 @@ impl Store {
         // writes `{}`), so it resolves after `current` loads.
         let stamp = fmt_time(now());
         let mut tx = self.pool.begin().await?;
-        let existing = sqlx::query("SELECT * FROM environments WHERE id = ?")
+        let existing = sqlx::query("SELECT id,name,description,driver,status,config_json,env_vars_json,metadata_json,created_at,updated_at FROM environments WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
             .await?
@@ -11610,7 +12162,7 @@ impl Store {
         if let Err(err) = updated_rows {
             return Err(environment_unique_conflict(err));
         }
-        let row = sqlx::query("SELECT * FROM environments WHERE id = ?")
+        let row = sqlx::query("SELECT id,name,description,driver,status,config_json,env_vars_json,metadata_json,created_at,updated_at FROM environments WHERE id = ?")
             .bind(id.to_string())
             .fetch_one(&mut *tx)
             .await?;
@@ -11841,7 +12393,7 @@ impl Store {
         &self,
         user_id: Uuid,
     ) -> StoreResult<Option<WorkspacePreferenceRow>> {
-        let row = sqlx::query("SELECT * FROM user_workspace_preferences WHERE user_id = ?")
+        let row = sqlx::query("SELECT id,user_id,coordinator_workspace_enabled,classic_workspace_enabled,time_zone,created_at,updated_at FROM user_workspace_preferences WHERE user_id = ?")
             .bind(user_id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -11860,7 +12412,7 @@ impl Store {
         let stamp = fmt_time(now());
         let user_text = user_id.to_string();
         let mut tx = self.pool.begin().await?;
-        let existing = sqlx::query("SELECT * FROM user_workspace_preferences WHERE user_id = ?")
+        let existing = sqlx::query("SELECT id,user_id,coordinator_workspace_enabled,classic_workspace_enabled,time_zone,created_at,updated_at FROM user_workspace_preferences WHERE user_id = ?")
             .bind(&user_text)
             .fetch_optional(&mut *tx)
             .await?;
@@ -11907,7 +12459,7 @@ impl Store {
                 id
             }
         };
-        let row = sqlx::query("SELECT * FROM user_workspace_preferences WHERE id = ?")
+        let row = sqlx::query("SELECT id,user_id,coordinator_workspace_enabled,classic_workspace_enabled,time_zone,created_at,updated_at FROM user_workspace_preferences WHERE id = ?")
             .bind(row_id.to_string())
             .fetch_one(&mut *tx)
             .await?;
@@ -12051,7 +12603,7 @@ impl Store {
         let company_text = company_id.map(|id| id.to_string());
         let mut tx = self.pool.begin().await?;
         let existing = sqlx::query(
-            "SELECT * FROM plugin_entities \
+            "SELECT id,plugin_id,company_id,entity_type,scope_kind,scope_id,external_id,title,status,data_json,created_at,updated_at FROM plugin_entities \
              WHERE coalesce(company_id, '') = coalesce(?, '') \
                AND plugin_id = ? AND entity_type = ? \
                AND coalesce(external_id, '') = coalesce(?, '')",
@@ -12105,7 +12657,7 @@ impl Store {
                 id
             }
         };
-        let row = sqlx::query("SELECT * FROM plugin_entities WHERE id = ?")
+        let row = sqlx::query("SELECT id,plugin_id,company_id,entity_type,scope_kind,scope_id,external_id,title,status,data_json,created_at,updated_at FROM plugin_entities WHERE id = ?")
             .bind(&id)
             .fetch_one(&mut *tx)
             .await?;
@@ -12131,7 +12683,7 @@ impl Store {
         // another company's rows.
         let company_text = company_id.map(|id| id.to_string());
         let rows = sqlx::query(
-            "SELECT * FROM plugin_entities \
+            "SELECT id,plugin_id,company_id,entity_type,scope_kind,scope_id,external_id,title,status,data_json,created_at,updated_at FROM plugin_entities \
              WHERE plugin_id = ? \
                AND ((? IS NULL AND company_id IS NULL) OR company_id = ?) \
                AND (? IS NULL OR scope_kind = ?) \
@@ -12198,7 +12750,7 @@ impl Store {
         company_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM plugin_lifecycle_inbox \
+            "SELECT id,plugin_id,company_id,kind,payload_json,acked_at,created_at FROM plugin_lifecycle_inbox \
              WHERE plugin_id = ? AND company_id = ? \
              ORDER BY created_at, id",
         )
@@ -13103,7 +13655,7 @@ impl Store {
         key: &str,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT * FROM finance_events WHERE company_id = ? AND idempotency_key = ?",
+            "SELECT id,company_id,agent_id,issue_id,project_id,goal_id,heartbeat_run_id,cost_event_id,idempotency_key,receipt_hash,billing_code,description,event_kind,direction,biller,provider,execution_adapter_type,pricing_tier,region,model,quantity,unit,amount_sub_cents,currency,estimated,external_invoice_id,metadata_json,occurred_at,created_at FROM finance_events WHERE company_id = ? AND idempotency_key = ?",
         )
         .bind(company_id.to_string())
         .bind(key)
@@ -13343,7 +13895,7 @@ impl Store {
             }),
         )
         .await?;
-        let row = sqlx::query("SELECT * FROM finance_events WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,agent_id,issue_id,project_id,goal_id,heartbeat_run_id,cost_event_id,idempotency_key,receipt_hash,billing_code,description,event_kind,direction,biller,provider,execution_adapter_type,pricing_tier,region,model,quantity,unit,amount_sub_cents,currency,estimated,external_invoice_id,metadata_json,occurred_at,created_at FROM finance_events WHERE id = ?")
             .bind(id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -13537,7 +14089,7 @@ impl Store {
         let (from, to) = cost_range_bounds(Some(from_rfc3339), Some(to_rfc3339))?;
         let limit = if limit <= 0 { 100 } else { limit };
         let rows = sqlx::query(
-            "SELECT * FROM finance_events WHERE company_id = ? AND occurred_at >= ? AND occurred_at <= ? \
+            "SELECT id,company_id,agent_id,issue_id,project_id,goal_id,heartbeat_run_id,cost_event_id,idempotency_key,receipt_hash,billing_code,description,event_kind,direction,biller,provider,execution_adapter_type,pricing_tier,region,model,quantity,unit,amount_sub_cents,currency,estimated,external_invoice_id,metadata_json,occurred_at,created_at FROM finance_events WHERE company_id = ? AND occurred_at >= ? AND occurred_at <= ? \
              ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ?",
         )
         .bind(company_id.to_string())
@@ -13746,7 +14298,7 @@ impl Store {
         include_archived: bool,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM responsibility_areas WHERE company_id = ? AND owner_user_id = ? \
+            "SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE company_id = ? AND owner_user_id = ? \
              AND (? = 1 OR status <> 'archived') \
              ORDER BY sort_order ASC, lower(title) ASC, created_at ASC, id ASC",
         )
@@ -13765,7 +14317,7 @@ impl Store {
         area_id: Uuid,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT * FROM responsibility_areas \
+            "SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas \
              WHERE id = ? AND company_id = ? AND owner_user_id = ?",
         )
         .bind(area_id.to_string())
@@ -13786,7 +14338,7 @@ impl Store {
         title: &str,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT * FROM responsibility_areas WHERE company_id = ? AND owner_user_id = ? \
+            "SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE company_id = ? AND owner_user_id = ? \
              AND lower(title) = lower(?) AND status <> 'archived' \
              ORDER BY created_at ASC, id ASC",
         )
@@ -13858,7 +14410,7 @@ impl Store {
                 format!("Another area is already called \"{title}\""),
             ));
         }
-        let row = sqlx::query("SELECT * FROM responsibility_areas WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE id = ?")
             .bind(id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -13871,7 +14423,7 @@ impl Store {
         area_id: Uuid,
         patch: &Value,
     ) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT * FROM responsibility_areas WHERE id = ? AND company_id = ?")
+        let row = sqlx::query("SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE id = ? AND company_id = ?")
             .bind(area_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&self.pool)
@@ -13921,7 +14473,7 @@ impl Store {
         .map_err(|e| {
             constraint_conflict(e, format!("Another area is already called \"{title}\""))
         })?;
-        let row = sqlx::query("SELECT * FROM responsibility_areas WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE id = ?")
             .bind(area_id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -13935,7 +14487,7 @@ impl Store {
         move_to: Option<Uuid>,
     ) -> StoreResult<Option<Value>> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query("SELECT * FROM responsibility_areas WHERE id = ? AND company_id = ?")
+        let row = sqlx::query("SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE id = ? AND company_id = ?")
             .bind(area_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -13952,7 +14504,7 @@ impl Store {
                 ));
             }
             let target = sqlx::query(
-                "SELECT * FROM responsibility_areas \
+                "SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas \
                  WHERE id = ? AND company_id = ? AND owner_user_id = ?",
             )
             .bind(target_id.to_string())
@@ -14023,7 +14575,7 @@ impl Store {
         include_let_go: bool,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM responsibilities WHERE company_id = ? AND owner_user_id = ? \
+            "SELECT id,company_id,owner_user_id,area_id,title,description,standard,metric_kind,metric_name,metric_unit,metric_target,metric_low,metric_high,metric_current,metric_direction,metric_updated_at,run_by_agent_id,status,source,evidence,health_override,health_note,sort_order,proposed_by_agent_id,confirmed_at,created_at,updated_at FROM responsibilities WHERE company_id = ? AND owner_user_id = ? \
              AND status <> 'dismissed' AND (? = 1 OR status <> 'let_go') \
              ORDER BY sort_order ASC, created_at ASC, id ASC",
         )
@@ -14036,7 +14588,7 @@ impl Store {
     }
 
     pub async fn get_responsibility(&self, id: Uuid) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT * FROM responsibilities WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,owner_user_id,area_id,title,description,standard,metric_kind,metric_name,metric_unit,metric_target,metric_low,metric_high,metric_current,metric_direction,metric_updated_at,run_by_agent_id,status,source,evidence,health_override,health_note,sort_order,proposed_by_agent_id,confirmed_at,created_at,updated_at FROM responsibilities WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -14183,7 +14735,7 @@ impl Store {
         id: Uuid,
         set: &Value,
     ) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT * FROM responsibilities WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,owner_user_id,area_id,title,description,standard,metric_kind,metric_name,metric_unit,metric_target,metric_low,metric_high,metric_current,metric_direction,metric_updated_at,run_by_agent_id,status,source,evidence,health_override,health_note,sort_order,proposed_by_agent_id,confirmed_at,created_at,updated_at FROM responsibilities WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -14341,7 +14893,7 @@ impl Store {
         company_id: Uuid,
         id: Uuid,
     ) -> StoreResult<Option<Value>> {
-        let existing = sqlx::query("SELECT * FROM responsibilities WHERE id = ?")
+        let existing = sqlx::query("SELECT id,company_id,owner_user_id,area_id,title,description,standard,metric_kind,metric_name,metric_unit,metric_target,metric_low,metric_high,metric_current,metric_direction,metric_updated_at,run_by_agent_id,status,source,evidence,health_override,health_note,sort_order,proposed_by_agent_id,confirmed_at,created_at,updated_at FROM responsibilities WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -14364,7 +14916,7 @@ impl Store {
         responsibility_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM responsibility_links WHERE responsibility_id = ? \
+            "SELECT id,company_id,responsibility_id,project_id,issue_id,routine_id,skill_id,created_at FROM responsibility_links WHERE responsibility_id = ? \
              ORDER BY created_at ASC, id ASC",
         )
         .bind(responsibility_id.to_string())
@@ -14435,7 +14987,7 @@ impl Store {
             return Err(StoreError::NotFound(format!("{label} {target_id}")));
         }
         let existing = sqlx::query(
-            "SELECT * FROM responsibility_links WHERE responsibility_id = ? AND project_id = ? \
+            "SELECT id,company_id,responsibility_id,project_id,issue_id,routine_id,skill_id,created_at FROM responsibility_links WHERE responsibility_id = ? AND project_id = ? \
              OR responsibility_id = ? AND issue_id = ? \
              OR responsibility_id = ? AND routine_id = ? \
              OR responsibility_id = ? AND skill_id = ?",
@@ -14511,7 +15063,7 @@ impl Store {
                 "responsibility link target does not exist".to_owned(),
             ));
         }
-        let row = sqlx::query("SELECT * FROM responsibility_links WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,responsibility_id,project_id,issue_id,routine_id,skill_id,created_at FROM responsibility_links WHERE id = ?")
             .bind(id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -14524,7 +15076,7 @@ impl Store {
         link_id: Uuid,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT * FROM responsibility_links WHERE id = ? AND responsibility_id = ?",
+            "SELECT id,company_id,responsibility_id,project_id,issue_id,routine_id,skill_id,created_at FROM responsibility_links WHERE id = ? AND responsibility_id = ?",
         )
         .bind(link_id.to_string())
         .bind(responsibility_id.to_string())
@@ -14591,7 +15143,7 @@ impl Store {
         .execute(&self.pool)
         .await
         .map_err(|e| constraint_conflict(e, "decision origin does not exist".to_owned()))?;
-        let row = sqlx::query("SELECT * FROM decision_bundles WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,title,summary,origin_agent_id,origin_issue_id,origin_run_id,created_at FROM decision_bundles WHERE id = ?")
             .bind(id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -14693,7 +15245,7 @@ impl Store {
     }
 
     pub async fn get_decision(&self, id: Uuid) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT * FROM decisions WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,bundle_id,origin_agent_id,origin_issue_id,origin_run_id,rule_key,title,body,options_json,inputs_json,status,execution_status,chosen_option_id,input_values_json,decided_by_user_id,decided_at,expires_at,idempotency_key,signed_spec,target_snapshots_json,continuation_policy,metadata_json,created_at,updated_at FROM decisions WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -14707,7 +15259,7 @@ impl Store {
         key: &str,
     ) -> StoreResult<Option<Value>> {
         let row =
-            sqlx::query("SELECT * FROM decisions WHERE company_id = ? AND idempotency_key = ?")
+            sqlx::query("SELECT id,company_id,bundle_id,origin_agent_id,origin_issue_id,origin_run_id,rule_key,title,body,options_json,inputs_json,status,execution_status,chosen_option_id,input_values_json,decided_by_user_id,decided_at,expires_at,idempotency_key,signed_spec,target_snapshots_json,continuation_policy,metadata_json,created_at,updated_at FROM decisions WHERE company_id = ? AND idempotency_key = ?")
                 .bind(company_id.to_string())
                 .bind(key)
                 .fetch_optional(&self.pool)
@@ -14997,7 +15549,7 @@ impl Store {
         target_issue_id: Uuid,
     ) -> StoreResult<Result<String, Value>> {
         let existing = sqlx::query(
-            "SELECT * FROM decision_effect_executions \
+            "SELECT id,decision_id,effect_index,effect_type,target_issue_id,status,result_json,error,activity_log_id,executed_at FROM decision_effect_executions \
              WHERE decision_id = ? AND effect_index = ?",
         )
         .bind(decision_id.to_string())
@@ -15031,7 +15583,7 @@ impl Store {
                     return Err(StoreError::Database(e));
                 }
                 let row = sqlx::query(
-                    "SELECT * FROM decision_effect_executions \
+                    "SELECT id,decision_id,effect_index,effect_type,target_issue_id,status,result_json,error,activity_log_id,executed_at FROM decision_effect_executions \
                      WHERE decision_id = ? AND effect_index = ?",
                 )
                 .bind(decision_id.to_string())
@@ -15115,7 +15667,7 @@ impl Store {
         .bind(exec_id)
         .execute(&mut *conn)
         .await?;
-        let row = sqlx::query("SELECT * FROM decision_effect_executions WHERE id = ?")
+        let row = sqlx::query("SELECT id,decision_id,effect_index,effect_type,target_issue_id,status,result_json,error,activity_log_id,executed_at FROM decision_effect_executions WHERE id = ?")
             .bind(exec_id)
             .fetch_one(&mut *conn)
             .await?;
@@ -15990,7 +16542,7 @@ impl Store {
         decision_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM decision_effect_executions WHERE decision_id = ? \
+            "SELECT id,decision_id,effect_index,effect_type,target_issue_id,status,result_json,error,activity_log_id,executed_at FROM decision_effect_executions WHERE decision_id = ? \
              ORDER BY effect_index ASC",
         )
         .bind(decision_id.to_string())
@@ -16211,7 +16763,7 @@ impl Store {
         company_id: Uuid,
         case_id: Uuid,
     ) -> StoreResult<sqlx::any::AnyRow> {
-        sqlx::query("SELECT * FROM cases WHERE id = ? AND company_id = ?")
+        sqlx::query("SELECT id,company_id,project_id,case_number,identifier,case_type,key,title,summary,status,fields_json,parent_case_id,created_by_agent_id,created_by_user_id,completed_at,created_at,updated_at FROM cases WHERE id = ? AND company_id = ?")
             .bind(case_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&self.pool)
@@ -16273,7 +16825,7 @@ impl Store {
         let company = self.get_company(company_id).await?;
         let mut tx = self.pool.begin().await?;
         let existing = sqlx::query(
-            "SELECT * FROM cases WHERE company_id = ? AND case_type = ? \
+            "SELECT id,company_id,project_id,case_number,identifier,case_type,key,title,summary,status,fields_json,parent_case_id,created_by_agent_id,created_by_user_id,completed_at,created_at,updated_at FROM cases WHERE company_id = ? AND case_type = ? \
              AND ((key = ? AND ? IS NOT NULL) OR (key IS NULL AND ? IS NULL))",
         )
         .bind(company_id.to_string())
@@ -16503,7 +17055,7 @@ impl Store {
         let limit = if limit <= 0 { 100 } else { limit };
         let offset = offset.max(0);
         let sql = format!(
-            "SELECT * FROM cases WHERE company_id = ? \
+            "SELECT id,company_id,project_id,case_number,identifier,case_type,key,title,summary,status,fields_json,parent_case_id,created_by_agent_id,created_by_user_id,completed_at,created_at,updated_at FROM cases WHERE company_id = ? \
              AND (? IS NULL OR case_type = ?) \
              AND (? IS NULL OR status = ?) \
              AND (? IS NULL OR project_id = ?) \
@@ -16558,7 +17110,7 @@ impl Store {
         case_ref: &str,
     ) -> StoreResult<Option<Value>> {
         if let Ok(case_uuid) = Uuid::parse_str(case_ref) {
-            let row = sqlx::query("SELECT * FROM cases WHERE id = ? AND company_id = ?")
+            let row = sqlx::query("SELECT id,company_id,project_id,case_number,identifier,case_type,key,title,summary,status,fields_json,parent_case_id,created_by_agent_id,created_by_user_id,completed_at,created_at,updated_at FROM cases WHERE id = ? AND company_id = ?")
                 .bind(case_uuid.to_string())
                 .bind(company_id.to_string())
                 .fetch_optional(&self.pool)
@@ -16568,7 +17120,7 @@ impl Store {
             }
         }
         let row = sqlx::query(
-            "SELECT * FROM cases WHERE company_id = ? AND lower(identifier) = lower(?) \
+            "SELECT id,company_id,project_id,case_number,identifier,case_type,key,title,summary,status,fields_json,parent_case_id,created_by_agent_id,created_by_user_id,completed_at,created_at,updated_at FROM cases WHERE company_id = ? AND lower(identifier) = lower(?) \
              ORDER BY created_at ASC, id ASC",
         )
         .bind(company_id.to_string())
@@ -16885,7 +17437,7 @@ impl Store {
         .bind(&stamp)
         .execute(&self.pool)
         .await?;
-        let row = sqlx::query("SELECT * FROM case_events WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,case_id,kind,actor_type,actor_user_id,actor_agent_id,run_id,payload_json,created_at,updated_at FROM case_events WHERE id = ?")
             .bind(id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -16895,7 +17447,7 @@ impl Store {
     pub async fn list_case_events(&self, case_id: Uuid, limit: i64) -> StoreResult<Vec<Value>> {
         let limit = if limit <= 0 { 100 } else { limit.min(500) };
         let rows = sqlx::query(
-            "SELECT * FROM case_events WHERE case_id = ? \
+            "SELECT id,company_id,case_id,kind,actor_type,actor_user_id,actor_agent_id,run_id,payload_json,created_at,updated_at FROM case_events WHERE case_id = ? \
              ORDER BY created_at DESC, id DESC LIMIT ?",
         )
         .bind(case_id.to_string())
@@ -16969,7 +17521,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        let row = sqlx::query("SELECT * FROM case_issue_links WHERE case_id = ? AND issue_id = ?")
+        let row = sqlx::query("SELECT id,company_id,case_id,issue_id,role,created_by_run_id,created_at,updated_at FROM case_issue_links WHERE case_id = ? AND issue_id = ?")
             .bind(case_id.to_string())
             .bind(issue_id.to_string())
             .fetch_one(&self.pool)
@@ -17273,7 +17825,7 @@ impl Store {
             .await?
             .ok_or_else(|| StoreError::NotFound("Case document not found".to_owned()))?;
         let document = case_document_value(&doc_row, false, true)?;
-        let rev_row = sqlx::query("SELECT * FROM document_revisions WHERE id = ?")
+        let rev_row = sqlx::query("SELECT id,company_id,document_id,revision_number,title,format,body,change_summary,created_by_agent_id,created_by_user_id,created_by_run_id,created_at FROM document_revisions WHERE id = ?")
             .bind(revision_id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -17364,7 +17916,7 @@ impl Store {
         };
         let document_id = text(&link, "doc_id")?;
         let rows = sqlx::query(
-            "SELECT * FROM document_revisions WHERE company_id = ? AND document_id = ? \
+            "SELECT id,company_id,document_id,revision_number,title,format,body,change_summary,created_by_agent_id,created_by_user_id,created_by_run_id,created_at FROM document_revisions WHERE company_id = ? AND document_id = ? \
              ORDER BY revision_number DESC",
         )
         .bind(company_id.to_string())
@@ -17431,7 +17983,7 @@ impl Store {
         }
         let document_id = text(&existing, "doc_id")?;
         let source = sqlx::query(
-            "SELECT * FROM document_revisions WHERE id = ? AND document_id = ? AND company_id = ?",
+            "SELECT id,company_id,document_id,revision_number,title,format,body,change_summary,created_by_agent_id,created_by_user_id,created_by_run_id,created_at FROM document_revisions WHERE id = ? AND document_id = ? AND company_id = ?",
         )
         .bind(revision_id.to_string())
         .bind(&document_id)
@@ -17534,7 +18086,7 @@ impl Store {
             .case_document_link_row(company_id, case_id, key)
             .await?
             .ok_or_else(|| StoreError::NotFound("Case document not found".to_owned()))?;
-        let rev_row = sqlx::query("SELECT * FROM document_revisions WHERE id = ?")
+        let rev_row = sqlx::query("SELECT id,company_id,document_id,revision_number,title,format,body,change_summary,created_by_agent_id,created_by_user_id,created_by_run_id,created_at FROM document_revisions WHERE id = ?")
             .bind(new_revision_id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -17587,7 +18139,7 @@ impl Store {
 
     pub async fn list_labels(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows =
-            sqlx::query("SELECT * FROM labels WHERE company_id = ? ORDER BY name ASC, id ASC")
+            sqlx::query("SELECT id,company_id,name,color,created_at,updated_at FROM labels WHERE company_id = ? ORDER BY name ASC, id ASC")
                 .bind(company_id.to_string())
                 .fetch_all(&self.pool)
                 .await?;
@@ -17620,15 +18172,17 @@ impl Store {
                 "A label with this name already exists".to_owned(),
             ));
         }
-        let row = sqlx::query("SELECT * FROM labels WHERE id = ?")
-            .bind(id.to_string())
-            .fetch_one(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT id,company_id,name,color,created_at,updated_at FROM labels WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
         label_from(&row)
     }
 
     pub async fn delete_label(&self, company_id: Uuid, id: Uuid) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT * FROM labels WHERE id = ? AND company_id = ?")
+        let row = sqlx::query("SELECT id,company_id,name,color,created_at,updated_at FROM labels WHERE id = ? AND company_id = ?")
             .bind(id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&self.pool)
@@ -17790,7 +18344,7 @@ impl Store {
         secret_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM company_secret_bindings \
+            "SELECT id,company_id,secret_id,target_type,target_id,config_path,version_selector,required,label,projection_class,projection_allowlist_key,created_at,updated_at FROM company_secret_bindings \
              WHERE company_id = ? AND secret_id = ? \
              ORDER BY created_at DESC, id DESC",
         )
@@ -17809,7 +18363,7 @@ impl Store {
         config_path: Option<&str>,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM company_secret_bindings \
+            "SELECT id,company_id,secret_id,target_type,target_id,config_path,version_selector,required,label,projection_class,projection_allowlist_key,created_at,updated_at FROM company_secret_bindings \
              WHERE company_id = ? AND target_type = 'plugin' AND target_id = ? \
              AND secret_id = ? AND (? IS NULL OR config_path = ?) \
              ORDER BY config_path ASC, id ASC",
@@ -17873,7 +18427,7 @@ impl Store {
         .bind(&stamp)
         .execute(&self.pool)
         .await?;
-        let row = sqlx::query("SELECT * FROM secret_access_events WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,secret_id,user_secret_definition_id,secret_scope,version,provider,responsible_user_id,credential_owner_user_id,credential_subject_type,credential_subject_id,actor_type,actor_id,consumer_type,consumer_id,config_path,issue_id,heartbeat_run_id,plugin_id,outcome,error_code,created_at FROM secret_access_events WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -17897,7 +18451,7 @@ impl Store {
         secret_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM secret_access_events \
+            "SELECT id,company_id,secret_id,user_secret_definition_id,secret_scope,version,provider,responsible_user_id,credential_owner_user_id,credential_subject_type,credential_subject_id,actor_type,actor_id,consumer_type,consumer_id,config_path,issue_id,heartbeat_run_id,plugin_id,outcome,error_code,created_at FROM secret_access_events \
              WHERE company_id = ? AND secret_id = ? \
              ORDER BY created_at DESC, id DESC",
         )
@@ -17922,7 +18476,7 @@ impl Store {
         agent_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM company_secret_bindings \
+            "SELECT id,company_id,secret_id,target_type,target_id,config_path,version_selector,required,label,projection_class,projection_allowlist_key,created_at,updated_at FROM company_secret_bindings \
              WHERE company_id = ? AND target_type = 'agent' AND target_id = ? \
              ORDER BY config_path ASC, created_at ASC, id ASC",
         )
@@ -17954,7 +18508,7 @@ impl Store {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT * FROM company_secret_bindings \
+            "SELECT id,company_id,secret_id,target_type,target_id,config_path,version_selector,required,label,projection_class,projection_allowlist_key,created_at,updated_at FROM company_secret_bindings \
              WHERE company_id = ? AND id IN ({placeholders}) \
              ORDER BY config_path ASC, created_at ASC, id ASC"
         );
@@ -18022,7 +18576,7 @@ impl Store {
         proposal_id: Uuid,
     ) -> StoreResult<Option<SecretProposalRow>> {
         let row = sqlx::query(
-            "SELECT * FROM company_secret_proposals \
+            "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
              WHERE company_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -18177,7 +18731,7 @@ impl Store {
         offset: i64,
     ) -> StoreResult<Vec<SecretProposalRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM company_secret_proposals \
+            "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
              WHERE company_id = ? \
              AND (proposed_by_agent_id = ? \
                   OR (kind = 'binding' AND target_id = ?)) \
@@ -18216,7 +18770,7 @@ impl Store {
         let rows = match (status, order_resolved) {
             (Some(status), true) => {
                 sqlx::query(
-                    "SELECT * FROM company_secret_proposals \
+                    "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
                      WHERE company_id = ? AND status = ? \
                      ORDER BY (resolved_at IS NULL), resolved_at DESC, \
                      created_at DESC, id DESC LIMIT ? OFFSET ?",
@@ -18230,7 +18784,7 @@ impl Store {
             }
             (Some(status), false) => {
                 sqlx::query(
-                    "SELECT * FROM company_secret_proposals \
+                    "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
                      WHERE company_id = ? AND status = ? \
                      ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 )
@@ -18243,7 +18797,7 @@ impl Store {
             }
             (None, true) => {
                 sqlx::query(
-                    "SELECT * FROM company_secret_proposals \
+                    "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
                      WHERE company_id = ? \
                      ORDER BY (resolved_at IS NULL), resolved_at DESC, \
                      created_at DESC, id DESC LIMIT ? OFFSET ?",
@@ -18256,7 +18810,7 @@ impl Store {
             }
             (None, false) => {
                 sqlx::query(
-                    "SELECT * FROM company_secret_proposals \
+                    "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
                      WHERE company_id = ? \
                      ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 )
@@ -18583,7 +19137,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
         let proposal_row = sqlx::query(
-            "SELECT * FROM company_secret_proposals \
+            "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
              WHERE company_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -18746,7 +19300,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
         let proposal_row = sqlx::query(
-            "SELECT * FROM company_secret_proposals \
+            "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
              WHERE company_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -19012,7 +19566,7 @@ impl Store {
         idempotency_key: &str,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT * FROM routine_runs WHERE company_id = ? AND routine_id = ? \
+            "SELECT id,company_id,routine_id,trigger_id,source,status,triggered_at,responsible_user_id,idempotency_key,trigger_payload,linked_issue_id,failure_reason,routine_revision_id,dispatch_fingerprint,coalesced_into_run_id,completed_at,created_at,updated_at FROM routine_runs WHERE company_id = ? AND routine_id = ? \
              AND trigger_id = ? AND source = ? AND idempotency_key = ? \
              ORDER BY created_at ASC, id ASC",
         )
@@ -19137,7 +19691,7 @@ impl Store {
     ) -> StoreResult<Vec<Value>> {
         self.get_company_skill(company_id, skill_id).await?;
         let rows = sqlx::query(
-            "SELECT * FROM company_skill_comments \
+            "SELECT id,company_id,company_skill_id,parent_comment_id,author_agent_id,author_user_id,body,deleted_at,created_at,updated_at FROM company_skill_comments \
              WHERE company_id = ? AND company_skill_id = ? AND deleted_at IS NULL \
              ORDER BY created_at ASC, id ASC",
         )
@@ -19205,7 +19759,7 @@ impl Store {
         .bind(&stamp)
         .execute(&self.pool)
         .await?;
-        let row = sqlx::query("SELECT * FROM company_skill_comments WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,company_skill_id,parent_comment_id,author_agent_id,author_user_id,body,deleted_at,created_at,updated_at FROM company_skill_comments WHERE id = ?")
             .bind(id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -19219,7 +19773,7 @@ impl Store {
         comment_id: Uuid,
     ) -> StoreResult<sqlx::any::AnyRow> {
         sqlx::query(
-            "SELECT * FROM company_skill_comments \
+            "SELECT id,company_id,company_skill_id,parent_comment_id,author_agent_id,author_user_id,body,deleted_at,created_at,updated_at FROM company_skill_comments \
              WHERE id = ? AND company_id = ? AND company_skill_id = ? \
              AND deleted_at IS NULL",
         )
@@ -19269,7 +19823,7 @@ impl Store {
         .bind(comment_id.to_string())
         .execute(&self.pool)
         .await?;
-        let row = sqlx::query("SELECT * FROM company_skill_comments WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,company_skill_id,parent_comment_id,author_agent_id,author_user_id,body,deleted_at,created_at,updated_at FROM company_skill_comments WHERE id = ?")
             .bind(comment_id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -19283,7 +19837,7 @@ impl Store {
     ) -> StoreResult<Vec<Value>> {
         self.get_company_skill(company_id, skill_id).await?;
         let rows = sqlx::query(
-            "SELECT * FROM company_skill_versions \
+            "SELECT id,company_id,company_skill_id,revision_number,label,release_id,release_name,released_at,file_inventory_json,author_agent_id,author_user_id,created_at FROM company_skill_versions \
              WHERE company_id = ? AND company_skill_id = ? \
              ORDER BY revision_number DESC, created_at DESC, id DESC",
         )
@@ -19301,7 +19855,7 @@ impl Store {
         version_id: Uuid,
     ) -> StoreResult<Value> {
         let row = sqlx::query(
-            "SELECT * FROM company_skill_versions \
+            "SELECT id,company_id,company_skill_id,revision_number,label,release_id,release_name,released_at,file_inventory_json,author_agent_id,author_user_id,created_at FROM company_skill_versions \
              WHERE id = ? AND company_id = ? AND company_skill_id = ?",
         )
         .bind(version_id.to_string())
@@ -19343,7 +19897,7 @@ impl Store {
     ) -> StoreResult<Value> {
         let (author_agent_id, author_user_id) = Self::skill_version_author(author_kind, author_id)?;
         let mut tx = self.pool.begin().await?;
-        let skill = sqlx::query("SELECT * FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -19514,7 +20068,7 @@ impl Store {
         };
         let (author_agent_id, author_user_id) = Self::skill_version_author(author_kind, author_id)?;
         let mut tx = self.pool.begin().await?;
-        let skill = sqlx::query("SELECT * FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -20005,7 +20559,7 @@ impl Store {
     ) -> StoreResult<Value> {
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
-        let skill = sqlx::query("SELECT * FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *conn)
@@ -20083,7 +20637,7 @@ impl Store {
         slug: &str,
     ) -> StoreResult<Value> {
         let mut tx = self.pool.begin().await?;
-        let source = sqlx::query("SELECT * FROM company_skills WHERE id = ? AND company_id = ?")
+        let source = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(source_skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -20195,7 +20749,7 @@ impl Store {
     // `materialized: false` at revision 0.
 
     pub async fn get_skill_policy(&self, company_id: Uuid) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT * FROM company_skill_policies WHERE company_id = ?")
+        let row = sqlx::query("SELECT company_id,schema_version,revision,default_effect,rules_json,created_at,updated_at FROM company_skill_policies WHERE company_id = ?")
             .bind(company_id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -20365,7 +20919,7 @@ impl Store {
         thread_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM document_annotation_comments \
+            "SELECT id,company_id,thread_id,issue_id,case_id,document_id,body,author_type,author_agent_id,author_user_id,created_by_run_id,issue_comment_id,source_trust,created_at,updated_at FROM document_annotation_comments \
              WHERE company_id = ? AND thread_id = ? ORDER BY created_at ASC, id ASC",
         )
         .bind(company_id.to_string())
@@ -20504,7 +21058,7 @@ impl Store {
         thread_id: Uuid,
     ) -> StoreResult<Value> {
         let row = sqlx::query(
-            "SELECT * FROM document_annotation_threads WHERE company_id = ? AND id = ?",
+            "SELECT id,company_id,issue_id,case_id,document_id,base_revision_id,base_revision_number,anchor_selector_json,quote,position_json,prefix,suffix,anchor_state,anchor_confidence,anchor_reason,status,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_actor_id,resolved_at,created_at,updated_at FROM document_annotation_threads WHERE company_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
         .bind(thread_id.to_string())
@@ -20533,7 +21087,7 @@ impl Store {
             }
         };
         let rows = sqlx::query(
-            "SELECT * FROM document_annotation_threads \
+            "SELECT id,company_id,issue_id,case_id,document_id,base_revision_id,base_revision_number,anchor_selector_json,quote,position_json,prefix,suffix,anchor_state,anchor_confidence,anchor_reason,status,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_actor_id,resolved_at,created_at,updated_at FROM document_annotation_threads \
              WHERE company_id = ? AND issue_id = ? AND document_id = ? \
                AND (? IS NULL OR status = ?) \
              ORDER BY created_at ASC, id ASC",
@@ -20593,7 +21147,7 @@ impl Store {
             }
         };
         let rows = sqlx::query(
-            "SELECT * FROM document_annotation_threads \
+            "SELECT id,company_id,issue_id,case_id,document_id,base_revision_id,base_revision_number,anchor_selector_json,quote,position_json,prefix,suffix,anchor_state,anchor_confidence,anchor_reason,status,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_actor_id,resolved_at,created_at,updated_at FROM document_annotation_threads \
              WHERE company_id = ? AND case_id = ? AND document_id = ? \
                AND (? IS NULL OR status = ?) \
              ORDER BY updated_at DESC, id DESC",
@@ -20627,7 +21181,7 @@ impl Store {
         document_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM document_annotation_threads \
+            "SELECT id,company_id,issue_id,case_id,document_id,base_revision_id,base_revision_number,anchor_selector_json,quote,position_json,prefix,suffix,anchor_state,anchor_confidence,anchor_reason,status,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_actor_id,resolved_at,created_at,updated_at FROM document_annotation_threads \
              WHERE company_id = ? AND case_id = ? AND document_id = ? AND status = 'open' \
              ORDER BY created_at ASC, id ASC",
         )
@@ -20652,7 +21206,7 @@ impl Store {
         document_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM document_annotation_threads \
+            "SELECT id,company_id,issue_id,case_id,document_id,base_revision_id,base_revision_number,anchor_selector_json,quote,position_json,prefix,suffix,anchor_state,anchor_confidence,anchor_reason,status,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_actor_id,resolved_at,created_at,updated_at FROM document_annotation_threads \
              WHERE company_id = ? AND issue_id = ? AND document_id = ? AND status = 'open' \
              ORDER BY created_at ASC, id ASC",
         )
@@ -20781,7 +21335,7 @@ impl Store {
         .execute(&self.pool)
         .await?;
         let row = sqlx::query(
-            "SELECT * FROM document_annotation_comments WHERE company_id = ? AND id = ?",
+            "SELECT id,company_id,thread_id,issue_id,case_id,document_id,body,author_type,author_agent_id,author_user_id,created_by_run_id,issue_comment_id,source_trust,created_at,updated_at FROM document_annotation_comments WHERE company_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
         .bind(id.to_string())
@@ -21788,7 +22342,7 @@ impl Store {
 
     pub async fn list_chat_endpoints(&self, company_id: Uuid) -> StoreResult<Vec<ChatEndpointRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM chat_endpoints WHERE company_id = ? ORDER BY created_at, id",
+            "SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE company_id = ? ORDER BY created_at, id",
         )
         .bind(company_id.to_string())
         .fetch_all(&self.pool)
@@ -21797,7 +22351,7 @@ impl Store {
     }
 
     pub async fn get_chat_endpoint(&self, id: Uuid) -> StoreResult<ChatEndpointRow> {
-        let row = sqlx::query("SELECT * FROM chat_endpoints WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -21810,7 +22364,7 @@ impl Store {
         provider: &str,
         public_id: &str,
     ) -> StoreResult<Option<ChatEndpointRow>> {
-        let row = sqlx::query("SELECT * FROM chat_endpoints WHERE public_id = ? AND provider = ?")
+        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE public_id = ? AND provider = ?")
             .bind(public_id)
             .bind(provider)
             .fetch_optional(&self.pool)
@@ -21965,7 +22519,7 @@ impl Store {
     }
 
     pub async fn get_chat_conversation(&self, id: Uuid) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT * FROM chat_conversations WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,endpoint_id,issue_id,external_conversation_id,external_thread_id,session_generation,external_label,provider_url,is_direct_message,state,last_activity_at,created_at,updated_at FROM chat_conversations WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -21983,7 +22537,7 @@ impl Store {
         session_generation: i64,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT * FROM chat_conversations WHERE endpoint_id = ? AND external_conversation_id = ? \
+            "SELECT id,company_id,endpoint_id,issue_id,external_conversation_id,external_thread_id,session_generation,external_label,provider_url,is_direct_message,state,last_activity_at,created_at,updated_at FROM chat_conversations WHERE endpoint_id = ? AND external_conversation_id = ? \
              AND external_thread_id = ? AND session_generation = ?",
         )
         .bind(endpoint_id.to_string())
@@ -22023,7 +22577,7 @@ impl Store {
 
     pub async fn list_chat_conversations(&self, endpoint_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM chat_conversations WHERE endpoint_id = ? ORDER BY created_at, id",
+            "SELECT id,company_id,endpoint_id,issue_id,external_conversation_id,external_thread_id,session_generation,external_label,provider_url,is_direct_message,state,last_activity_at,created_at,updated_at FROM chat_conversations WHERE endpoint_id = ? ORDER BY created_at, id",
         )
         .bind(endpoint_id.to_string())
         .fetch_all(&self.pool)
@@ -22037,7 +22591,7 @@ impl Store {
         issue_id: Uuid,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT * FROM chat_conversations WHERE issue_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            "SELECT id,company_id,endpoint_id,issue_id,external_conversation_id,external_thread_id,session_generation,external_label,provider_url,is_direct_message,state,last_activity_at,created_at,updated_at FROM chat_conversations WHERE issue_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(issue_id.to_string())
         .fetch_optional(&self.pool)
@@ -22091,7 +22645,7 @@ impl Store {
             }
             Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => {
                 let existing = sqlx::query(
-                    "SELECT * FROM chat_deliveries WHERE endpoint_id = ? AND (provider_event_id = ? OR deduplication_key = ?)",
+                    "SELECT id,company_id,endpoint_id,conversation_id,provider_event_id,deduplication_key,event_kind,normalized_event,state,attempts,redacted_error,next_attempt_at,received_at,processed_at,created_at,updated_at FROM chat_deliveries WHERE endpoint_id = ? AND (provider_event_id = ? OR deduplication_key = ?)",
                 )
                 .bind(endpoint_id.to_string())
                 .bind(provider_event_id)
@@ -22110,7 +22664,7 @@ impl Store {
     }
 
     pub async fn get_chat_delivery(&self, id: Uuid) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT * FROM chat_deliveries WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,endpoint_id,conversation_id,provider_event_id,deduplication_key,event_kind,normalized_event,state,attempts,redacted_error,next_attempt_at,received_at,processed_at,created_at,updated_at FROM chat_deliveries WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;

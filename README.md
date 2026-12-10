@@ -202,6 +202,11 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   (0044) with participant-gated conversation branch; import
   goals wave (preview + single-tx apply). 1096 workspace
   tests; scenarios still 10/10.
+- **Phase 19 (done):** SELECT* hardening (164 explicit-list
+  sites; fixes the ALTER/cache race class) and import issues
+  wave (preview plans + single-tx apply with comments and
+  preserved timestamps; recurring aborts loud). 1118
+  workspace tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

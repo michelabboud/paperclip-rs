@@ -1220,7 +1220,7 @@ fn import_apply_projects_happy_skip_and_rollback() {
             "execution_workspace_policy": { "defaultWorkspaceId": "ws-main" },
         })];
         let out = store
-            .import_apply_atomic(company.id, &agents, &projects, &[], &ciphertexts)
+            .import_apply_atomic(company.id, &agents, &projects, &[], &[], &ciphertexts)
             .await
             .expect("apply with projects");
         assert_eq!(out["agents"][0]["action"], json!("created"));
@@ -1275,7 +1275,7 @@ fn import_apply_projects_happy_skip_and_rollback() {
             "existing_project_id": project_id.to_string(),
         })];
         let out2 = store
-            .import_apply_atomic(company.id, &[], &skip, &[], &BTreeMap::new())
+            .import_apply_atomic(company.id, &[], &skip, &[], &[], &BTreeMap::new())
             .await
             .expect("skip apply");
         assert_eq!(out2["projects"][0]["action"], json!("skipped"));
@@ -1285,7 +1285,7 @@ fn import_apply_projects_happy_skip_and_rollback() {
             "slug": "beta", "name": "Beta", "lead_agent_slug": "ghost",
         })];
         let out3 = store
-            .import_apply_atomic(company.id, &[], &ghost, &[], &BTreeMap::new())
+            .import_apply_atomic(company.id, &[], &ghost, &[], &[], &BTreeMap::new())
             .await
             .expect("ghost lead apply");
         assert!(out3["projects"][0]["leadAgentId"].is_null());
@@ -1305,6 +1305,7 @@ fn import_apply_projects_happy_skip_and_rollback() {
                 company.id,
                 &bad_agents,
                 &bad_projects,
+                &[],
                 &[],
                 &BTreeMap::new(),
             )
