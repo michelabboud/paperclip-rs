@@ -8,16 +8,29 @@
 //! with per-effect execution rows (migration 0033); Phase 12
 //! S6 adds `assign_issue` under the same claim/staleness/
 //! finish discipline (board-only authority divergence D12-4
-//! recorded: no origin-intersection substrate). Phase 13 adds
+//! recorded for the Phase 11-13 effects). Phase 13 adds
 //! `resolve_blocker` under the same discipline via the
-//! dedicated store op. The remaining two (`create_issue`,
-//! `cancel_issue_tree`) record loud
-//! `failed`/`deferred_effect_type` rows and never fake
+//! dedicated store op. Phase 14 U2 adds `create_issue`
+//! under the same claim-once / strict-staleness / finish
+//! discipline via its dedicated store op (defaults parent
+//! and project from the signed target, honors draft
+//! `blockedByIssueIds`, result exactly `{issueId}`); the
+//! signed target stays the execution row's target. The
+//! remaining one (`cancel_issue_tree`) records a loud
+//! `failed`/`deferred_effect_type` row and never fakes
 //! success (full parity NO-GO, contract S3.2).
+//! GAP-FIX (security review HIGH): `create_issue` executes
+//! only under origin intersection — the store op denies
+//! `deny_decision_intersection` when the origin agent lacks
+//! mutate (CORE-lite predicate) on any referenced issue, and
+//! the executor denies the same when an assignee-bearing
+//! `create_issue`/`assign_issue` draft's decider lacks
+//! null-scope `tasks:assign`. The other effects keep the
+//! recorded board-only divergence (U14-3 substrate).
 //! Continuation delivery is attempted after settle/dismiss/
 //! cancel/lazy-expire when policy wakes the origin agent.
-//! Origin-intersection + interaction policy stay DEFERRED
-//! (no decide substrate); archive proposals remain NO-GO.
+//! Interaction policy stays DEFERRED (no decide substrate);
+//! archive proposals remain NO-GO.
 //!
 //! Authz pins: create/bundle require company then an agent with
 //! run context (403 otherwise); list is board-only; stats are
@@ -1354,6 +1367,116 @@ fn row_uuid(row: &Value, key: &str) -> Option<Uuid> {
         .and_then(|s| Uuid::parse_str(s).ok())
 }
 
+/// Leniently parsed `create_issue` draft (Phase 14 U2,
+/// contract 5.2 pin 3): mirrors the assign/resolve executor
+/// arms — the signed spec was create-validated, so any
+/// drift (both assignees, bad UUID, oversized or non-array
+/// `blockedByIssueIds`, missing/blank/overlong title, bad
+/// description) yields `None` and the caller records the
+/// loud deferred row instead of guessing.
+struct CreateIssueDraft {
+    title: String,
+    description: Option<String>,
+    parent_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    goal_id: Option<Uuid>,
+    assignee_agent_id: Option<Uuid>,
+    assignee_user_id: Option<String>,
+    blocked_by_issue_ids: Vec<Uuid>,
+}
+
+fn opt_draft_uuid(draft: &Map<String, Value>, key: &str) -> Option<Option<Uuid>> {
+    match draft.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => Uuid::parse_str(raw).ok().map(Some),
+        Some(_) => None,
+    }
+}
+
+fn parse_create_issue_draft(effect: &Value) -> Option<CreateIssueDraft> {
+    let draft = effect.get("draft")?.as_object()?;
+    let title = match draft.get("title") {
+        Some(Value::String(raw)) => {
+            let text = raw.trim();
+            if text.is_empty() || text.chars().count() > 500 {
+                return None;
+            }
+            text.to_owned()
+        }
+        _ => return None,
+    };
+    let description = match draft.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if raw.chars().count() <= 100_000 => Some(raw.clone()),
+        Some(_) => return None,
+    };
+    let parent_id = opt_draft_uuid(draft, "parentId")?;
+    let project_id = opt_draft_uuid(draft, "projectId")?;
+    let goal_id = opt_draft_uuid(draft, "goalId")?;
+    let assignee_agent_id = opt_draft_uuid(draft, "assigneeAgentId")?;
+    let assignee_user_id = match draft.get("assigneeUserId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let text = raw.trim();
+            if text.is_empty() || text.chars().count() > 10_000 {
+                return None;
+            }
+            Some(text.to_owned())
+        }
+        Some(_) => return None,
+    };
+    // Create allows zero assignees (unlike assign's xor);
+    // both set is drift.
+    if assignee_agent_id.is_some() && assignee_user_id.is_some() {
+        return None;
+    }
+    let blocked_by_issue_ids = match draft.get("blockedByIssueIds") {
+        None => Vec::new(),
+        Some(Value::Array(items)) if items.len() <= 100 => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(raw) => ids.push(Uuid::parse_str(raw).ok()?),
+                    _ => return None,
+                }
+            }
+            ids
+        }
+        Some(_) => return None,
+    };
+    Some(CreateIssueDraft {
+        title,
+        description,
+        parent_id,
+        project_id,
+        goal_id,
+        assignee_agent_id,
+        assignee_user_id,
+        blocked_by_issue_ids,
+    })
+}
+
+/// Decider `tasks:assign` half of origin intersection
+/// (GAP-FIX; upstream `decisions.ts:464-478`): true when the
+/// decider Actor effectively holds a null-scope
+/// `tasks:assign` grant (instance-admin/local-implicit, a
+/// role default via membership, or an explicit null-scope
+/// grant row — the bounded access core's effective-grant
+/// semantics). Scoped grants do not count here (fail closed,
+/// recorded divergence): a scoped-only decider denies loud
+/// via the same `deny_decision_intersection` row.
+async fn decider_can_assign(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<bool, ApiError> {
+    Ok(
+        crate::routes_access::effective_grant_keys(state, actor, company_id)
+            .await?
+            .contains("tasks:assign"),
+    )
+}
+
 /// Execute the chosen option's effects sequentially in index
 /// order (contract S3.1/S3.3): signed-spec verification already
 /// gated decide; every referenced issue is existence-checked
@@ -1365,6 +1488,7 @@ async fn execute_decision_effects(
     claimed: &Value,
     decided_by: &str,
     origin_responsible: Option<String>,
+    decider_actor: &Actor,
 ) -> Result<Vec<Value>, ApiError> {
     let decision_id =
         row_uuid(claimed, "id").ok_or_else(|| ApiError::internal("decision row missing id"))?;
@@ -1499,7 +1623,14 @@ async fn execute_decision_effects(
                 let valid_shape = usize::from(assignee_agent_id.is_some())
                     + usize::from(assignee_user_id.is_some())
                     == 1;
-                if valid_shape {
+                // GAP-FIX decider half: `assign_issue` always
+                // bears an assignee, so the decider must hold
+                // `tasks:assign` (upstream `decisions.ts:464`);
+                // shape drift still records the deferred row
+                // first (checked above via `valid_shape`).
+                let decider_ok =
+                    valid_shape && decider_can_assign(state, decider_actor, company_id).await?;
+                if valid_shape && decider_ok {
                     state
                         .store
                         .execute_decision_assign_effect(
@@ -1514,6 +1645,25 @@ async fn execute_decision_effects(
                             origin_run_id,
                             &client_request_id,
                             expected_updated_at.as_deref(),
+                            &activity_details,
+                        )
+                        .await?
+                } else if valid_shape {
+                    // Decider lacks `tasks:assign`: loud deny
+                    // row, no assignment applied.
+                    state
+                        .store
+                        .record_denied_decision_effect(
+                            decision_id,
+                            idx,
+                            "assign_issue",
+                            target_issue_id,
+                            "deny_decision_intersection",
+                            &json!({
+                                "reason": "deny_decision_intersection",
+                                "userReason": "deny_tasks_assign",
+                                "originReason": Value::Null,
+                            }),
                             &activity_details,
                         )
                         .await?
@@ -1585,6 +1735,143 @@ async fn execute_decision_effects(
                                 decision_id,
                                 idx,
                                 "resolve_blocker",
+                                target_issue_id,
+                                &activity_details,
+                            )
+                            .await?
+                    }
+                }
+            }
+            "create_issue" => {
+                // Phase 14 U2 (contract 5.2 pin 3): mirror
+                // the assign/resolve arms. Parse the draft
+                // leniently; on any drift record the same
+                // loud deferred row. Strict staleness is
+                // MULTI-REF here (target + effective parent
+                // + every blocker): the target-only
+                // `expected_updated_at` above is
+                // insufficient, so build the full stamp
+                // map from the create-time snapshots (a
+                // strict effect missing any referenced
+                // snapshot is drift -> deferred row).
+                // Lenient passes `None` (no stamp checks).
+                // The store op owns claim-once (replay
+                // returns the same `{issueId}` with zero
+                // duplicates), same-company existence for
+                // every reference, the parent/project
+                // defaults from the signed target, and
+                // the executed finish whose result is
+                // exactly `{"issueId": <new id>}`. Title
+                // and description pass verbatim (no
+                // interpolation, no comment insert). The
+                // store op also owns the origin half of the
+                // intersection deny (in-tx); the decider half
+                // runs just below before the op is called.
+                let draft = parse_create_issue_draft(effect);
+                let expected: Option<Option<Vec<(Uuid, String)>>> = match &draft {
+                    Some(parsed)
+                        if effect.get("staleness").and_then(Value::as_str) == Some("strict") =>
+                    {
+                        let mut referenced = vec![target_issue_id];
+                        if let Some(parent) = parsed.parent_id
+                            && !referenced.contains(&parent)
+                        {
+                            referenced.push(parent);
+                        }
+                        for blocker in &parsed.blocked_by_issue_ids {
+                            if !referenced.contains(blocker) {
+                                referenced.push(*blocker);
+                            }
+                        }
+                        let mut stamps = Vec::with_capacity(referenced.len());
+                        let mut complete = true;
+                        for referenced_id in referenced {
+                            match snapshots
+                                .get(&referenced_id.to_string())
+                                .and_then(|s| s.get("updatedAt"))
+                                .and_then(Value::as_str)
+                            {
+                                Some(stamp) => stamps.push((referenced_id, stamp.to_owned())),
+                                None => {
+                                    complete = false;
+                                    break;
+                                }
+                            }
+                        }
+                        Some(complete.then_some(stamps))
+                    }
+                    Some(_) => Some(None),
+                    None => None,
+                };
+                match (draft, expected) {
+                    (Some(parsed), Some(expected_stamps)) => {
+                        let expected_refs: Option<Vec<(Uuid, &str)>> =
+                            expected_stamps.as_ref().map(|stamps| {
+                                stamps
+                                    .iter()
+                                    .map(|(id, stamp)| (*id, stamp.as_str()))
+                                    .collect()
+                            });
+                        // GAP-FIX decider half: an
+                        // assignee-bearing draft requires the
+                        // decider's `tasks:assign` (upstream
+                        // `decisions.ts:464`); no-assignee
+                        // drafts ride the board-direct branch.
+                        // The origin half is the store op's
+                        // in-tx check. Denial records the loud
+                        // intersection row and creates nothing.
+                        let needs_assign =
+                            parsed.assignee_agent_id.is_some() || parsed.assignee_user_id.is_some();
+                        let decider_ok = !needs_assign
+                            || decider_can_assign(state, decider_actor, company_id).await?;
+                        if decider_ok {
+                            state
+                                .store
+                                .execute_decision_create_effect(
+                                    decision_id,
+                                    idx,
+                                    company_id,
+                                    target_issue_id,
+                                    &parsed.title,
+                                    parsed.description.as_deref(),
+                                    parsed.parent_id,
+                                    parsed.project_id,
+                                    parsed.goal_id,
+                                    parsed.assignee_agent_id,
+                                    parsed.assignee_user_id.as_deref(),
+                                    &parsed.blocked_by_issue_ids,
+                                    decided_by,
+                                    origin_run_id,
+                                    expected_refs.as_deref(),
+                                    &activity_details,
+                                )
+                                .await?
+                        } else {
+                            state
+                                .store
+                                .record_denied_decision_effect(
+                                    decision_id,
+                                    idx,
+                                    "create_issue",
+                                    target_issue_id,
+                                    "deny_decision_intersection",
+                                    &json!({
+                                        "reason": "deny_decision_intersection",
+                                        "userReason": "deny_tasks_assign",
+                                        "originReason": Value::Null,
+                                    }),
+                                    &activity_details,
+                                )
+                                .await?
+                        }
+                    }
+                    _ => {
+                        state
+                            .store
+                            .record_deferred_decision_effect(
+                                decision_id,
+                                idx,
+                                "create_issue",
                                 target_issue_id,
                                 &activity_details,
                             )
@@ -1683,6 +1970,7 @@ async fn deliver_decision_continuation(state: &AppState, decision_id: Uuid) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn decide_inner(
     state: &AppState,
     company_id: Uuid,
@@ -1691,6 +1979,7 @@ async fn decide_inner(
     input: &DecideInput,
     dismissed: bool,
     dismiss_reason: Option<&str>,
+    decider_actor: &Actor,
 ) -> Result<Value, ApiError> {
     let decision_id = parse_decision_id(row.get("id").and_then(Value::as_str).unwrap_or_default())?;
     let metadata = row
@@ -1855,9 +2144,15 @@ async fn decide_inner(
     // ops, aggregate settle CAS running -> terminal, then the
     // continuation delivery attempt. Skipped counts as
     // not-executed; zero effects settle succeeded.
-    let executions =
-        execute_decision_effects(state, company_id, &claimed, decided_by, origin_responsible)
-            .await?;
+    let executions = execute_decision_effects(
+        state,
+        company_id,
+        &claimed,
+        decided_by,
+        origin_responsible,
+        decider_actor,
+    )
+    .await?;
     let executed_count = executions
         .iter()
         .filter(|e| e.get("status").and_then(Value::as_str) == Some("executed"))
@@ -1891,7 +2186,17 @@ async fn decide_decision(
     let input = parse_decide_body(&body)?;
     let (row, company_id, _origin) = load_decision(&state, &actor, &id).await?;
     verify_row(&state, &row)?;
-    let decided = decide_inner(&state, company_id, &decided_by, &row, &input, false, None).await?;
+    let decided = decide_inner(
+        &state,
+        company_id,
+        &decided_by,
+        &row,
+        &input,
+        false,
+        None,
+        &actor,
+    )
+    .await?;
     json_response(StatusCode::OK, decided)
 }
 
@@ -1941,6 +2246,7 @@ async fn dismiss_decision(
             &input,
             true,
             reason.as_deref(),
+            &actor,
         )
         .await?;
         return json_response(StatusCode::OK, decided);
@@ -2115,6 +2421,7 @@ mod tests {
                     priority: IssuePriority::Medium,
                     assignee_agent_id: assignee,
                     assignee_user_id: None,
+                    blocked_by_issue_ids: vec![],
                 },
             )
             .await

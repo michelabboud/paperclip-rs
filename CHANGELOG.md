@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.16 — 2026-12-09
+
+- Verdict interactions creatable via POST /interactions
+  (full payload validation; qualityReview loud 422).
+- Decisions create_issue executes: NewIssue blockedBy
+  substrate with shared in-tx create helper, multi-ref
+  strict staleness, claim-once replay. Gap-fix added
+  origin-intersection + decider tasks:assign guards
+  (deny_decision_intersection) with mutation tests.
+- Skills DELETE store ops landed, route stays loud 404
+  deferred (U14-2 accepted bounded guard; wiring next).
+- 974 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase14-review.md.
+
 ## 0.1.15 — 2026-12-09
 
 - Secrets providers (0038): descriptors + health, provider-

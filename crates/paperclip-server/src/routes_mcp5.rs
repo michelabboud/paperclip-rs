@@ -418,6 +418,7 @@ mod tests {
                     priority: IssuePriority::Medium,
                     assignee_agent_id: assignee,
                     assignee_user_id: None,
+                    blocked_by_issue_ids: vec![],
                 },
             )
             .await

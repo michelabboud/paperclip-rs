@@ -598,7 +598,7 @@ async fn explicit_grants(
 /// actor role, plus explicit rows with a null scope. Actors
 /// that bypass the gate (LocalImplicit / instance-admin)
 /// effectively hold every key for clamp purposes.
-async fn effective_grant_keys(
+pub(crate) async fn effective_grant_keys(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,

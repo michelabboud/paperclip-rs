@@ -522,6 +522,7 @@ async fn create_issue_inner(
                 priority,
                 assignee_agent_id,
                 assignee_user_id,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await

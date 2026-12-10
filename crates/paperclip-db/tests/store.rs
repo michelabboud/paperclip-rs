@@ -64,6 +64,7 @@ fn new_issue(
         priority: IssuePriority::Medium,
         assignee_agent_id,
         assignee_user_id: assignee_user_id.map(str::to_owned),
+        blocked_by_issue_ids: vec![],
     }
 }
 

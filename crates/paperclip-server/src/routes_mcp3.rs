@@ -431,6 +431,7 @@ mod tests {
                     priority: IssuePriority::Medium,
                     assignee_agent_id: Some(agent_a.id),
                     assignee_user_id: None,
+                    blocked_by_issue_ids: vec![],
                 },
             )
             .await
@@ -447,6 +448,7 @@ mod tests {
                     priority: IssuePriority::Medium,
                     assignee_agent_id: None,
                     assignee_user_id: None,
+                    blocked_by_issue_ids: vec![],
                 },
             )
             .await

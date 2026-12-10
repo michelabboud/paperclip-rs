@@ -449,6 +449,67 @@ impl Store {
             Ok(())
         }
     }
+
+    /// Transaction-bound variant of `validate_same_company_ref`
+    /// (Phase 14 U2): same guard, evaluated on the caller's `conn`
+    /// so ref validation, the issue insert, and any relation rows
+    /// commit or roll back together. `table` is an internal
+    /// constant at every call site, never user input.
+    async fn validate_same_company_ref_tx(
+        conn: &mut sqlx::AnyConnection,
+        table: &str,
+        label: &str,
+        id: Option<Uuid>,
+        company_id: Uuid,
+    ) -> StoreResult<()> {
+        let Some(id) = id else { return Ok(()) };
+        let row = match table {
+            "projects" => {
+                sqlx::query("SELECT company_id FROM projects WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            "goals" => {
+                sqlx::query("SELECT company_id FROM goals WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            "issues" => {
+                sqlx::query("SELECT company_id FROM issues WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            "agents" => {
+                sqlx::query("SELECT company_id FROM agents WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            other => {
+                return Err(StoreError::InvalidData(
+                    "table".to_owned(),
+                    other.to_owned(),
+                ));
+            }
+        };
+        let conflict = || {
+            StoreError::Conflict(format!(
+                "referenced {label} {id} belongs to another company or does not exist"
+            ))
+        };
+        let Some(row) = row else {
+            return Err(conflict());
+        };
+        let owner = parse_uuid("company_id", &text(&row, "company_id")?)?;
+        if owner != company_id {
+            Err(conflict())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Map a constraint violation on insert to Conflict; anything else stays
@@ -487,6 +548,15 @@ fn constraint_conflict(e: sqlx::Error, message: String) -> StoreError {
 
 /// Fields for a new issue. The identifier is allocated from the company
 /// counter by the store; callers never choose numbers.
+///
+/// `blocked_by_issue_ids` (Phase 14 U2): issues that block this one;
+/// each becomes a `blocks` relation row `(blocker -> new issue)` in
+/// the creation transaction. Duplicates are deduped; each blocker
+/// must exist in the same company, must not be the new issue
+/// itself, and must not close a blocked-by cycle. Normal HTTP
+/// create passes an empty vec (no `blockedByIssueIds` input this
+/// phase); the decisions `create_issue` executor passes the signed
+/// draft list.
 pub struct NewIssue {
     pub project_id: Option<Uuid>,
     pub goal_id: Option<Uuid>,
@@ -496,6 +566,7 @@ pub struct NewIssue {
     pub priority: IssuePriority,
     pub assignee_agent_id: Option<Uuid>,
     pub assignee_user_id: Option<String>,
+    pub blocked_by_issue_ids: Vec<Uuid>,
 }
 
 /// Exact decimal rendering of a sub-cent sum: cents with exactly
@@ -1711,67 +1782,197 @@ impl Store {
 
     // -- issues ------------------------------------------------------------
 
+    /// Shared in-transaction issue insert (Phase 14 U2, contract
+    /// section 5.2 pin 1): validates every reference on `conn`
+    /// (project/goal/parent/agent same-company, plus EACH deduped
+    /// blocker same-company), refuses a self-block
+    /// (`blocker == id`) and any blocked-by cycle reachable from a
+    /// blocker — refusals write NO rows — then allocates the
+    /// per-company number in-tx, inserts the issue row, and inserts
+    /// one `blocks` relation row `(blocker -> id)` per deduped
+    /// blocker with `created_by_agent_id` NULL and
+    /// `created_by_user_id = created_by_user_id` (the decider on
+    /// the decision-effect path, `None` on the plain create path).
+    /// Returns the new issue id (the caller-supplied `id`).
+    async fn create_issue_in_tx(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        id: Uuid,
+        new: &NewIssue,
+        created_by_user_id: Option<&str>,
+    ) -> StoreResult<Uuid> {
+        if new.assignee_agent_id.is_some() && new.assignee_user_id.is_some() {
+            return Err(StoreError::Conflict(
+                "issue can only have one assignee".to_owned(),
+            ));
+        }
+        let prefix_row = sqlx::query("SELECT issue_prefix FROM companies WHERE id = ?")
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("company {company_id}")))?;
+        let issue_prefix = text(&prefix_row, "issue_prefix")?;
+        Self::validate_same_company_ref_tx(conn, "projects", "project", new.project_id, company_id)
+            .await?;
+        Self::validate_same_company_ref_tx(conn, "goals", "goal", new.goal_id, company_id).await?;
+        Self::validate_same_company_ref_tx(
+            conn,
+            "issues",
+            "parent issue",
+            new.parent_id,
+            company_id,
+        )
+        .await?;
+        Self::validate_same_company_ref_tx(
+            conn,
+            "agents",
+            "agent",
+            new.assignee_agent_id,
+            company_id,
+        )
+        .await?;
+        let mut blockers: Vec<Uuid> = Vec::new();
+        for blocker in &new.blocked_by_issue_ids {
+            if !blockers.contains(blocker) {
+                blockers.push(*blocker);
+            }
+        }
+        if blockers.contains(&id) {
+            return Err(StoreError::Conflict(
+                "an issue cannot block itself".to_owned(),
+            ));
+        }
+        for blocker in &blockers {
+            Self::validate_same_company_ref_tx(
+                conn,
+                "issues",
+                "blocked-by issue",
+                Some(*blocker),
+                company_id,
+            )
+            .await?;
+        }
+        // Cycle walk mirroring upstream `syncBlockedByIssueIds`:
+        // from each blocker, follow incoming `blocks` edges
+        // transitively; reaching the new id would close a cycle.
+        // Unreachable for a freshly allocated id (no edges point at
+        // it yet); pinned for parity/reuse.
+        let mut visited: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+        let mut stack: Vec<Uuid> = blockers.clone();
+        while let Some(current) = stack.pop() {
+            if current == id {
+                return Err(StoreError::Conflict(
+                    "blocked-by relations would create a cycle".to_owned(),
+                ));
+            }
+            if !visited.insert(current) {
+                continue;
+            }
+            let rows = sqlx::query(
+                "SELECT issue_id FROM issue_relations \
+                 WHERE company_id = ? AND related_issue_id = ? AND type = 'blocks'",
+            )
+            .bind(company_id.to_string())
+            .bind(current.to_string())
+            .fetch_all(&mut *conn)
+            .await?;
+            for row in &rows {
+                stack.push(parse_uuid("issue_id", &text(row, "issue_id")?)?);
+            }
+        }
+        let stamp = fmt_time(now());
+        // Allocate the number in-tx (tx variant of
+        // `allocate_issue_number`); the identifier unique is the
+        // arbiter under contention.
+        let number_row = sqlx::query(
+            "UPDATE companies SET issue_counter = CASE \
+               WHEN issue_counter >= (SELECT COALESCE(MAX(issue_number), 0) FROM issues WHERE company_id = companies.id) \
+               THEN issue_counter + 1 \
+               ELSE (SELECT COALESCE(MAX(issue_number), 0) + 1 FROM issues WHERE company_id = companies.id) \
+             END, updated_at = ? WHERE id = ? RETURNING issue_counter",
+        )
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("company {company_id}")))?;
+        let number = int(&number_row, "issue_counter")?;
+        let identifier = format_issue_identifier(&issue_prefix, number)
+            .map_err(|e| StoreError::InvalidData("issue_prefix".to_owned(), e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
+             priority, assignee_agent_id, assignee_user_id, issue_number, identifier, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(new.project_id.map(|u| u.to_string()))
+        .bind(new.goal_id.map(|u| u.to_string()))
+        .bind(new.parent_id.map(|u| u.to_string()))
+        .bind(&new.title)
+        .bind(new.description.clone())
+        .bind(new.priority.as_str())
+        .bind(new.assignee_agent_id.map(|u| u.to_string()))
+        .bind(new.assignee_user_id.clone())
+        .bind(number)
+        .bind(&identifier)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                StoreError::Conflict("issue identifier allocation contention".to_owned())
+            }
+            sqlx::Error::Database(ref d)
+                if d.is_foreign_key_violation() || d.is_check_violation() =>
+            {
+                StoreError::Conflict(
+                    "referenced project, goal, parent issue or agent belongs to another company or does not exist"
+                        .to_owned(),
+                )
+            }
+            other => StoreError::Database(other),
+        })?;
+        for blocker in &blockers {
+            sqlx::query(
+                "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, \
+                 type, created_by_agent_id, created_by_user_id, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, 'blocks', NULL, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(blocker.to_string())
+            .bind(id.to_string())
+            .bind(created_by_user_id)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(id)
+    }
+
+    /// Create an issue (plus `blocks` relation rows for
+    /// `NewIssue::blocked_by_issue_ids`, deduped) in one
+    /// transaction via `create_issue_in_tx`. Both-assignees is a
+    /// `Conflict`; missing/cross-company references (project,
+    /// goal, parent, agent, or any blocker) are `Conflict`;
+    /// missing company is `NotFound`. Relation rows created here
+    /// carry `created_by_user_id` NULL (no creator parameter on
+    /// this path); the decision-effect path stamps the decider.
     pub async fn create_issue(&self, company_id: Uuid, new: NewIssue) -> StoreResult<Issue> {
         if new.assignee_agent_id.is_some() && new.assignee_user_id.is_some() {
             return Err(StoreError::Conflict(
                 "issue can only have one assignee".to_owned(),
             ));
         }
-        let company = self.get_company(company_id).await?;
-        self.validate_same_company_ref("projects", "project", new.project_id, company_id)
-            .await?;
-        self.validate_same_company_ref("goals", "goal", new.goal_id, company_id)
-            .await?;
-        self.validate_same_company_ref("issues", "parent issue", new.parent_id, company_id)
-            .await?;
-        self.validate_same_company_ref("agents", "agent", new.assignee_agent_id, company_id)
-            .await?;
-        // Allocate + insert with one retry: a concurrent allocator can
-        // take the same number first; the identifier unique is the arbiter.
-        for _attempt in 0..3 {
-            let number = self.allocate_issue_number(company_id).await?;
-            let identifier = format_issue_identifier(&company.issue_prefix, number)
-                .map_err(|e| StoreError::InvalidData("issue_prefix".to_owned(), e.to_string()))?;
-            let id = new_id();
-            let stamp = fmt_time(now());
-            match sqlx::query(
-                "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
-                 priority, assignee_agent_id, assignee_user_id, issue_number, identifier, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(id.to_string())
-            .bind(company_id.to_string())
-            .bind(new.project_id.map(|u| u.to_string()))
-            .bind(new.goal_id.map(|u| u.to_string()))
-            .bind(new.parent_id.map(|u| u.to_string()))
-            .bind(&new.title)
-            .bind(new.description.clone())
-            .bind(new.priority.as_str())
-            .bind(new.assignee_agent_id.map(|u| u.to_string()))
-            .bind(new.assignee_user_id.clone())
-            .bind(number)
-            .bind(&identifier)
-            .bind(&stamp)
-            .bind(&stamp)
-            .execute(&self.pool)
-            .await
-            {
-                Ok(_) => return self.get_issue(id).await,
-                Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => continue,
-                Err(sqlx::Error::Database(ref d))
-                    if d.is_foreign_key_violation() || d.is_check_violation() =>
-                {
-                    return Err(StoreError::Conflict(
-                        "referenced project, goal, parent issue or agent belongs to another company or does not exist"
-                            .to_owned(),
-                    ));
-                }
-                Err(e) => return Err(StoreError::Database(e)),
-            }
-        }
-        Err(StoreError::Conflict(
-            "issue identifier allocation contention".to_owned(),
-        ))
+        let id = new_id();
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        Self::create_issue_in_tx(conn, company_id, id, &new, None).await?;
+        tx.commit().await?;
+        self.get_issue(id).await
     }
 
     pub async fn get_issue(&self, id: Uuid) -> StoreResult<Issue> {
@@ -9212,6 +9413,344 @@ impl Store {
         Ok(row)
     }
 
+    /// `create_issue` decision effect executor (Phase 14 U2,
+    /// contract section 5.2 pin 2): creates a NEW issue from the
+    /// signed draft, inside the claim-once transaction, mirroring
+    /// `execute_decision_assign_effect` /
+    /// `execute_decision_resolve_blocker_effect`.
+    ///
+    /// Signature: `execute_decision_create_effect(decision_id,
+    /// effect_index, company_id, target_issue_id, title,
+    /// description, parent_issue_id, project_id, goal_id,
+    /// assignee_agent_id, assignee_user_id, blocked_by_issue_ids,
+    /// decided_by_user_id, origin_run_id, expected_updated_ats,
+    /// activity_details) -> StoreResult<Value>`.
+    ///
+    /// Steps, ONE tx: load the decision in-company (`NotFound` if
+    /// absent); claim via `decision_execution_claim` with effect
+    /// type `create_issue` (a terminal row replays as-is — this is
+    /// the idempotency mechanism; there is no issue-create
+    /// idempotency-key substrate); read the target row
+    /// company-scoped plus ALL referenced rows (effective parent,
+    /// every deduped blocker, effective project/goal, agent
+    /// assignee) — any missing/cross-company finishes
+    /// `failed`/`invalid_effect_reference` with NO issue created
+    /// (blockers are direct refs: no resolve_blocker-style
+    /// foreign-id no-op leniency). Strict mode
+    /// (`expected_updated_ats = Some`): EVERY referenced issue's
+    /// current `updated_at` (seconds-normalized) must equal its
+    /// snapshot or the effect finishes `skipped`/`target_changed`
+    /// with no issue; lenient (`None`): no stamp checks. Origin
+    /// intersection (GAP-FIX; upstream `decisions.ts:461-478`):
+    /// the origin agent must hold mutate over every referenced
+    /// issue (target, effective parent, every blocker) under
+    /// the CORE-lite write predicate — the issue is unassigned
+    /// or assigned to the origin agent; any other-agent
+    /// assignee finishes `failed`/`deny_decision_intersection`
+    /// with no issue created. The decider `tasks:assign` half
+    /// is evaluated by the server executor (it owns the
+    /// decider Actor) before this op is called.
+    /// Assignee shape: neither/agent-only/user-only are valid
+    /// (both-set or empty user string is `InvalidData` before the
+    /// tx, mirroring the assign op). Defaults: parent =
+    /// `parent_issue_id ?? target_issue_id`, project =
+    /// `project_id ??` target's CURRENT `project_id`, goal =
+    /// `goal_id` as passed, description as passed, priority
+    /// `Medium`, title verbatim. The issue inserts via
+    /// `create_issue_in_tx` in the same tx (relations stamped
+    /// `created_by_user_id = decided_by_user_id`); finish is
+    /// `executed` with result exactly `{"issueId": "<new id>"}`.
+    /// The execution row's `target_issue_id` stays the SIGNED
+    /// target. Activity goes through the shared decision-finish
+    /// path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_decision_create_effect(
+        &self,
+        decision_id: Uuid,
+        effect_index: i64,
+        company_id: Uuid,
+        target_issue_id: Uuid,
+        title: &str,
+        description: Option<&str>,
+        parent_issue_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        goal_id: Option<Uuid>,
+        assignee_agent_id: Option<Uuid>,
+        assignee_user_id: Option<&str>,
+        blocked_by_issue_ids: &[Uuid],
+        decided_by_user_id: &str,
+        origin_run_id: Uuid,
+        expected_updated_ats: Option<&[(Uuid, &str)]>,
+        activity_details: &Value,
+    ) -> StoreResult<Value> {
+        if assignee_agent_id.is_some() && assignee_user_id.is_some() {
+            return Err(p10_invalid("assignee", "issue can only have one assignee"));
+        }
+        if let Some(user) = assignee_user_id
+            && user.trim().is_empty()
+        {
+            return Err(p10_invalid("assigneeUserId", "must be non-empty"));
+        }
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let decision = sqlx::query(
+            "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
+             FROM decisions WHERE id = ? AND company_id = ?",
+        )
+        .bind(decision_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("decision {decision_id}")))?;
+        let origin_agent = parse_uuid("origin_agent_id", &text(&decision, "origin_agent_id")?)?;
+        let origin_issue = parse_uuid("origin_issue_id", &text(&decision, "origin_issue_id")?)?;
+        let chosen = opt_text(&decision, "chosen_option_id")?;
+        let stamp = fmt_time(now());
+        let exec_id = match Self::decision_execution_claim(
+            conn,
+            decision_id,
+            effect_index,
+            "create_issue",
+            target_issue_id,
+        )
+        .await?
+        {
+            Ok(id) => id,
+            Err(terminal) => return Ok(terminal),
+        };
+        // Every invalid-reference path finishes the claimed row
+        // `failed` in this tx and commits (the claim row itself
+        // is the replay guard), mirroring the sibling ops.
+        macro_rules! finish_failed {
+            () => {{
+                let row = Self::decision_effect_finish(
+                    conn,
+                    &exec_id,
+                    "failed",
+                    Some("invalid_effect_reference"),
+                    &serde_json::json!({ "reason": "invalid_effect_reference" }),
+                    company_id,
+                    decision_id,
+                    origin_agent,
+                    origin_issue,
+                    chosen.as_deref(),
+                    origin_run_id,
+                    "create_issue",
+                    target_issue_id,
+                    activity_details,
+                    &stamp,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(row);
+            }};
+        }
+        let target = sqlx::query(
+            "SELECT id, project_id, assignee_agent_id, updated_at FROM issues \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(target_issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(target) = target else {
+            finish_failed!();
+        };
+        let effective_parent = parent_issue_id.unwrap_or(target_issue_id);
+        let effective_project = project_id.or(opt_uuid(&target, "project_id")?);
+        let target_updated_at = text(&target, "updated_at")?;
+        // Origin-intersection assignees per referenced issue,
+        // collected alongside the stamps below (target first).
+        let mut issue_assignees: Vec<(Uuid, Option<Uuid>)> =
+            vec![(target_issue_id, opt_uuid(&target, "assignee_agent_id")?)];
+        // Current `updated_at` per referenced issue (target,
+        // effective parent, every deduped blocker) for the strict
+        // multi-ref stamp compare; any missing row fails closed.
+        let mut issue_stamps: std::collections::BTreeMap<Uuid, String> =
+            std::collections::BTreeMap::new();
+        issue_stamps.insert(target_issue_id, target_updated_at);
+        let mut blockers: Vec<Uuid> = Vec::new();
+        for blocker in blocked_by_issue_ids {
+            if !blockers.contains(blocker) {
+                blockers.push(*blocker);
+            }
+        }
+        for referenced in std::iter::once(effective_parent).chain(blockers.iter().copied()) {
+            if issue_stamps.contains_key(&referenced) {
+                continue;
+            }
+            let row = sqlx::query(
+                "SELECT updated_at, assignee_agent_id FROM issues \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(referenced.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some(row) = row else {
+                finish_failed!();
+            };
+            issue_stamps.insert(referenced, text(&row, "updated_at")?);
+            issue_assignees.push((referenced, opt_uuid(&row, "assignee_agent_id")?));
+        }
+        if let Some(project) = effective_project {
+            let row = sqlx::query("SELECT id FROM projects WHERE id = ? AND company_id = ?")
+                .bind(project.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+            if row.is_none() {
+                finish_failed!();
+            }
+        }
+        if let Some(goal) = goal_id {
+            let row = sqlx::query("SELECT id FROM goals WHERE id = ? AND company_id = ?")
+                .bind(goal.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+            if row.is_none() {
+                finish_failed!();
+            }
+        }
+        if let Some(agent) = assignee_agent_id {
+            let row = sqlx::query("SELECT id FROM agents WHERE id = ? AND company_id = ?")
+                .bind(agent.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+            if row.is_none() {
+                finish_failed!();
+            }
+        }
+        // Origin intersection (after existence, before
+        // staleness — upstream order): the origin agent must
+        // hold mutate over EVERY referenced issue. The decider
+        // half (`tasks:assign`) is the executor's, evaluated
+        // before this op, so `userReason` stays null here: this
+        // layer denies on the origin half only.
+        let origin_denied = issue_assignees
+            .iter()
+            .any(|(_, assignee)| matches!(assignee, Some(other) if *other != origin_agent));
+        if origin_denied {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "failed",
+                Some("deny_decision_intersection"),
+                &serde_json::json!({
+                    "reason": "deny_decision_intersection",
+                    "userReason": Value::Null,
+                    "originReason": "origin_agent_not_assignee",
+                }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "create_issue",
+                target_issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
+        if let Some(expected_list) = expected_updated_ats {
+            let mut stale = false;
+            for (referenced, expected) in expected_list {
+                let current = match issue_stamps.get(referenced) {
+                    Some(current) => Some(current.clone()),
+                    None => {
+                        let row = sqlx::query(
+                            "SELECT updated_at FROM issues \
+                             WHERE id = ? AND company_id = ?",
+                        )
+                        .bind(referenced.to_string())
+                        .bind(company_id.to_string())
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                        row.map(|row| text(&row, "updated_at")).transpose()?
+                    }
+                };
+                match current {
+                    Some(current)
+                        if Self::decision_norm_ts(expected) == Self::decision_norm_ts(&current) =>
+                    {
+                        continue;
+                    }
+                    _ => {
+                        stale = true;
+                        break;
+                    }
+                }
+            }
+            if stale {
+                let row = Self::decision_effect_finish(
+                    conn,
+                    &exec_id,
+                    "skipped",
+                    Some("target_changed"),
+                    &serde_json::json!({ "reason": "target_changed" }),
+                    company_id,
+                    decision_id,
+                    origin_agent,
+                    origin_issue,
+                    chosen.as_deref(),
+                    origin_run_id,
+                    "create_issue",
+                    target_issue_id,
+                    activity_details,
+                    &stamp,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(row);
+            }
+        }
+        let new_issue = NewIssue {
+            project_id: effective_project,
+            goal_id,
+            parent_id: Some(effective_parent),
+            title: title.to_owned(),
+            description: description.map(str::to_owned),
+            priority: IssuePriority::Medium,
+            assignee_agent_id,
+            assignee_user_id: assignee_user_id.map(str::to_owned),
+            blocked_by_issue_ids: blockers,
+        };
+        let created_id = Self::create_issue_in_tx(
+            conn,
+            company_id,
+            new_id(),
+            &new_issue,
+            Some(decided_by_user_id),
+        )
+        .await?;
+        let row = Self::decision_effect_finish(
+            conn,
+            &exec_id,
+            "executed",
+            None,
+            &serde_json::json!({ "issueId": created_id.to_string() }),
+            company_id,
+            decision_id,
+            origin_agent,
+            origin_issue,
+            chosen.as_deref(),
+            origin_run_id,
+            "create_issue",
+            target_issue_id,
+            activity_details,
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
     // -- run tokens ------------------------------------------------------------
 
     pub async fn set_run_token(
@@ -13870,6 +14409,74 @@ impl Store {
         Ok(row)
     }
 
+    /// Claim-once `failed` finish with a caller-chosen error +
+    /// result (GAP-FIX): the executor's deny half of decision
+    /// origin intersection (`deny_decision_intersection` when
+    /// the decider lacks `tasks:assign` for an assignee-bearing
+    /// `create_issue`/`assign_issue` effect). Mirrors
+    /// `record_deferred_decision_effect`'s claim discipline: a
+    /// terminal row replays as-is, so a denied effect is never
+    /// re-executed and never creates its payload.
+    pub async fn record_denied_decision_effect(
+        &self,
+        decision_id: Uuid,
+        effect_index: i64,
+        effect_type: &str,
+        target_issue_id: Uuid,
+        error: &str,
+        result: &Value,
+        activity_details: &Value,
+    ) -> StoreResult<Value> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let decision = sqlx::query(
+            "SELECT company_id, origin_agent_id, origin_issue_id, origin_run_id, \
+             chosen_option_id FROM decisions WHERE id = ?",
+        )
+        .bind(decision_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("decision {decision_id}")))?;
+        let company_id = parse_uuid("company_id", &text(&decision, "company_id")?)?;
+        let origin_agent = parse_uuid("origin_agent_id", &text(&decision, "origin_agent_id")?)?;
+        let origin_issue = parse_uuid("origin_issue_id", &text(&decision, "origin_issue_id")?)?;
+        let origin_run = parse_uuid("origin_run_id", &text(&decision, "origin_run_id")?)?;
+        let chosen = opt_text(&decision, "chosen_option_id")?;
+        let stamp = fmt_time(now());
+        let exec_id = match Self::decision_execution_claim(
+            conn,
+            decision_id,
+            effect_index,
+            effect_type,
+            target_issue_id,
+        )
+        .await?
+        {
+            Ok(id) => id,
+            Err(terminal) => return Ok(terminal),
+        };
+        let row = Self::decision_effect_finish(
+            conn,
+            &exec_id,
+            "failed",
+            Some(error),
+            result,
+            company_id,
+            decision_id,
+            origin_agent,
+            origin_issue,
+            chosen.as_deref(),
+            origin_run,
+            effect_type,
+            target_issue_id,
+            activity_details,
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
     pub async fn list_decision_effect_executions(
         &self,
         decision_id: Uuid,
@@ -16570,6 +17177,93 @@ impl Store {
         self.get_company_skill(company_id, skill_id).await
     }
 
+    /// Hard-delete one company skill (Phase 14 U3, contract
+    /// section 5.3 pin 3): fetch-then-DELETE-then-return-row,
+    /// mirroring `update_company_skill_subset`'s fetch. Signature:
+    /// `delete_company_skill(company_id, skill_id) ->
+    /// StoreResult<Value>`, returning the pre-delete row in the
+    /// `get_company_skill` projection. Absent or cross-company is
+    /// `NotFound` (via `get_company_skill`). The DELETE is the row
+    /// only — no tombstone, no filesystem quarantine (Rust skills
+    /// are DB-only); FK cascades fire per migration 0028
+    /// (versions/stars/comments CASCADE, `forked_from_skill_id`
+    /// SET NULL on children) and migration 0023 (responsibility
+    /// links CASCADE). Guard ordering (protected pins, then agent
+    /// usage) is the route lane's; this op is the store half.
+    pub async fn delete_company_skill(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+    ) -> StoreResult<Value> {
+        let row = self.get_company_skill(company_id, skill_id).await?;
+        sqlx::query("DELETE FROM company_skills WHERE id = ? AND company_id = ?")
+            .bind(skill_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    /// Bounded fail-closed protected-pin read (Phase 14 U3,
+    /// contract section 5.3 pins 1+3). Signature:
+    /// `heartbeat_skill_protected_pins(company_id) ->
+    /// StoreResult<Option<Vec<String>>>`.
+    ///
+    /// A run is "active or recovering" when its status is NOT IN
+    /// (`succeeded`, `failed`, `timed_out`, `cancelled`,
+    /// `interrupted`) OR its `finished_at` IS NULL; terminal +
+    /// finished runs never block. For every active/recovering run
+    /// in the company, `context_snapshot.skillVersions` must be
+    /// present and an object whose values are all UUID strings:
+    /// absent/not-object/non-string/non-UUID anywhere returns
+    /// `None` (fail-closed unknown — the route blocks the delete).
+    /// Otherwise returns `Some(pins)` with every pin value
+    /// collected across those runs (empty when there are no
+    /// active/recovering runs or all pin sets are empty objects);
+    /// the route intersects `pins` with the skill's
+    /// `company_skill_versions` ids via `list_skill_versions`.
+    pub async fn heartbeat_skill_protected_pins(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Option<Vec<String>>> {
+        let rows = sqlx::query(
+            "SELECT status, finished_at, context_snapshot \
+             FROM heartbeat_runs WHERE company_id = ?",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        const TERMINAL: [&str; 5] = [
+            "succeeded",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "interrupted",
+        ];
+        let mut pins: Vec<String> = Vec::new();
+        for row in &rows {
+            let status = text(row, "status")?;
+            let finished_at = opt_text(row, "finished_at")?;
+            if TERMINAL.contains(&status.as_str()) && finished_at.is_some() {
+                continue;
+            }
+            let snapshot = opt_json_or_null(row, "context_snapshot")?;
+            let Some(versions) = snapshot.get("skillVersions").and_then(Value::as_object) else {
+                return Ok(None);
+            };
+            for value in versions.values() {
+                let Some(pin) = value.as_str() else {
+                    return Ok(None);
+                };
+                if Uuid::parse_str(pin).is_err() {
+                    return Ok(None);
+                }
+                pins.push(pin.to_owned());
+            }
+        }
+        Ok(Some(pins))
+    }
+
     pub async fn fork_skill_db_only(
         &self,
         company_id: Uuid,
@@ -18675,5 +19369,57 @@ impl Store {
             )
         })?;
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod phase14_unit_tests {
+    use super::*;
+
+    /// Self-block defense (Phase 14 U2): `create_issue_in_tx` with
+    /// the new id listed in its own blockers refuses with
+    /// `Conflict` and writes no rows (no issue, no relations).
+    #[test]
+    fn create_issue_in_tx_refuses_self_block_without_writing_rows() {
+        sqlx::test_block_on(async {
+            let store = Store::connect_memory().await.expect("memory store");
+            let company = store
+                .create_company("Unit Co", "U14")
+                .await
+                .expect("company");
+            let id = Uuid::now_v7();
+            let new = NewIssue {
+                project_id: None,
+                goal_id: None,
+                parent_id: None,
+                title: "Self blocked".to_owned(),
+                description: None,
+                priority: IssuePriority::Medium,
+                assignee_agent_id: None,
+                assignee_user_id: None,
+                blocked_by_issue_ids: vec![id],
+            };
+            let mut tx = store.pool().begin().await.expect("begin");
+            let conn = &mut *tx;
+            let err = Store::create_issue_in_tx(conn, company.id, id, &new, Some("user-1"))
+                .await
+                .expect_err("self block must refuse");
+            assert!(
+                matches!(&err, StoreError::Conflict(message) if message.contains("itself")),
+                "{err:?}"
+            );
+            drop(tx);
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE company_id = ?")
+                .bind(company.id.to_string())
+                .fetch_one(store.pool())
+                .await
+                .expect("count issues");
+            assert_eq!(count, 0);
+            let relations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issue_relations")
+                .fetch_one(store.pool())
+                .await
+                .expect("count relations");
+            assert_eq!(relations, 0);
+        });
     }
 }

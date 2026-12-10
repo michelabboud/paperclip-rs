@@ -66,6 +66,7 @@ async fn setup() -> (axum::Router, paperclip_db::Store, Seed) {
                 priority: IssuePriority::Medium,
                 assignee_agent_id: Some(agent),
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await

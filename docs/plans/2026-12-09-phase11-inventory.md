@@ -2240,3 +2240,11 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 | access (Tier B cheap, T4) | 7 added (33 of 40 incl. Tier A) | PRESENT onboarding×2 (path-only) + cli-auth×4 + /cli-auth/me (0041) DIVERGENT-BOUNDED (agent_key 422, lockedProfile/scopes narrowing deferred); logo/test-resolution/invite-skills ABSENT-FEASIBLE unchanged; OAuth-AS ABSENT-FEASIBLE unchanged |
 | chat-channels-management-core (T5) | 0 new (10 of 58) | PRESENT unchanged; mention gate fail-closed + limiter eviction DIVERGENT-BOUNDED hardening (ADJ-3/ADJ-4); publications/other×4/48 mgmt ABSENT-FEASIBLE unchanged |
 | decisions effects (T5) | resolve_blocker | PRESENT DIVERGENT-BOUNDED (board-only authority carry D12-4); create_issue/cancel_issue_tree deferred loud unchanged |
+
+### 11. Phase 14 addendum (2026-12-09-phase14-contract)
+
+| Slice id | Routes | Phase-14 classification |
+|---|---|---|
+| issues-long-tail — verdict-create reachability (U1) | 0 new (existing `POST /api/issues/{id}/interactions`) | PRESENT verdicts create DIVERGENT-BOUNDED (shape-only target, `qualityReview` loud 422, payload-level stale flip only, no current-revision check); seeded Phase-13 submit suite unchanged |
+| decisions effects — create_issue (U2) | 0 new (existing decide/execute path) | PRESENT DIVERGENT-BOUNDED (board-only authority carry D12-4/D13-8, multi-ref strict, claim-once idempotency, priority Medium inference); cancel_issue_tree deferred loud unchanged |
+| company skills — DELETE (U3) | 0 new (existing catalogued DELETE, was deferred-404) | PRESENT DIVERGENT-BOUNDED (board-only gate, bounded fail-closed protected guard, 422 message-embedded names, no FS quarantine/advisory lock); rename/import-install/policy gate ABSENT-FEASIBLE deferred loud unchanged |

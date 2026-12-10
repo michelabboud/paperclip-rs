@@ -181,6 +181,11 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   fail-closed mention gate + limiter eviction, decisions
   resolve_blocker. 948 workspace tests; scenarios still
   10/10. Remaining long tail stays deferred loud.
+- **Phase 14 (done):** verdict interactions creatable,
+  decisions create_issue executes (with origin + decider
+  intersection guards), skills DELETE store ops landed
+  (route wiring next under U14-2 ruling). 974 workspace
+  tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

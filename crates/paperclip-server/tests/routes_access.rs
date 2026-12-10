@@ -725,6 +725,7 @@ async fn member_protections_patch_and_archive_reassignment() {
                 priority: IssuePriority::Medium,
                 assignee_agent_id: None,
                 assignee_user_id: Some(operator.id.to_string()),
+                blocked_by_issue_ids: vec![],
             },
         )
         .await

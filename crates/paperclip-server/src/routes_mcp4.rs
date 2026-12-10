@@ -723,9 +723,12 @@ where
 /// Stale-target expiry, IN-lite (contract 5.2): after a successful
 /// document PUT/restore, pending confirmation/checkbox rows whose
 /// payload target names this key on this issue with a superseded
-/// revisionId flip to `expired` with a `stale_target` result. Runs
-/// on the caller's transaction connection; target parsing is
-/// read-tolerant (unparseable payloads are skipped, never fatal).
+/// revisionId flip to `expired` with a `stale_target` result.
+/// Pending verdicts rows flip on their PAYLOAD-level target only
+/// (per-item targets stay out), carrying their existing result
+/// items. Runs on the caller's transaction connection; target
+/// parsing is read-tolerant (unparseable payloads are skipped,
+/// never fatal).
 /// `current_revision_id == None` is the Phase 8 document-DELETE
 /// case (section 5.1): every parsed target revision is stale.
 async fn flip_stale_targets(
@@ -737,9 +740,10 @@ async fn flip_stale_targets(
     stamp: &str,
 ) -> Result<(), ApiError> {
     let rows = sqlx::query(
-        "SELECT id, kind, payload FROM issue_thread_interactions \
+        "SELECT id, kind, payload, result FROM issue_thread_interactions \
          WHERE company_id = ? AND issue_id = ? AND status = 'pending' \
-           AND kind IN ('request_confirmation', 'request_checkbox_confirmation')",
+           AND kind IN ('request_confirmation', 'request_checkbox_confirmation', \
+                        'request_item_verdicts')",
     )
     .bind(issue.company_id.to_string())
     .bind(issue.id.to_string())
@@ -789,11 +793,26 @@ async fn flip_stale_targets(
             continue;
         }
         let interaction_id = row_uuid(row, "id")?;
-        let result = json!({
-            "version": 1,
-            "outcome": "stale_target",
-            "staleTarget": target.clone(),
-        });
+        let result = if row_text(row, "kind")?.as_str() == "request_item_verdicts" {
+            let existing_items = row_opt_text(row, "result")?
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|value| value.get("items").cloned())
+                .filter(|items| items.is_array())
+                .unwrap_or_else(|| json!([]));
+            json!({
+                "version": 1,
+                "outcome": "stale_target",
+                "complete": false,
+                "items": existing_items,
+                "staleTarget": target.clone(),
+            })
+        } else {
+            json!({
+                "version": 1,
+                "outcome": "stale_target",
+                "staleTarget": target.clone(),
+            })
+        };
         sqlx::query(
             "UPDATE issue_thread_interactions SET status = 'expired', result = ?, \
              resolved_by_agent_id = ?, resolved_by_user_id = ?, resolved_at = ?, \
@@ -2572,11 +2591,12 @@ async fn get_related_work(
 
 // -- interactions --------------------------------------------------------------
 
-const CORE_KINDS: [&str; 4] = [
+const CORE_KINDS: [&str; 5] = [
     "suggest_tasks",
     "ask_user_questions",
     "request_confirmation",
     "request_checkbox_confirmation",
+    "request_item_verdicts",
 ];
 
 struct InteractionRow {
@@ -2659,8 +2679,8 @@ fn interaction_from_row(row: &sqlx::any::AnyRow) -> Result<InteractionRow, ApiEr
 
 /// Synthetic administrative outcome for a pending row presented on
 /// a terminal issue (upstream `buildAdministrativeOutcomeResult`):
-/// ask_user_questions carries the answers form, the other CORE
-/// kinds the outcome form.
+/// ask_user_questions carries the answers form, request_item_verdicts
+/// the items form, the remaining CORE kinds the outcome form.
 fn administrative_outcome(kind: &str) -> Value {
     if kind == "ask_user_questions" {
         json!({
@@ -2669,6 +2689,13 @@ fn administrative_outcome(kind: &str) -> Value {
             "reason": Value::Null,
             "answers": [],
             "summaryMarkdown": Value::Null,
+        })
+    } else if kind == "request_item_verdicts" {
+        json!({
+            "version": 1,
+            "outcome": "issue_closed",
+            "complete": false,
+            "items": [],
         })
     } else {
         json!({ "version": 1, "outcome": "issue_closed", "reason": Value::Null })
@@ -3238,6 +3265,152 @@ fn validate_request_checkbox(payload: &mut Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn validate_request_item_verdicts(payload: &mut Value) -> Result<(), ApiError> {
+    p_version_one(payload)?;
+    p_req_trimmed(payload, "prompt", 1, 1000)?;
+    // detailsMarkdown: raw length, no trim (upstream z.string().max).
+    match payload.get("detailsMarkdown") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            if char_count(text) > 20_000 {
+                return Err(validation(
+                    "payload field detailsMarkdown exceeds 20000 characters",
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(validation("payload field detailsMarkdown must be a string"));
+        }
+    }
+    let items = p_req_array(payload, "items")?;
+    p_check_len(items.len(), "items", 1, 200)?;
+    let mut seen_items: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        if item.as_object().is_none() {
+            return Err(validation("payload items entries must be objects"));
+        }
+        // Quality-review binding has no Rust substrate: accepting a
+        // bound item would create an unbound quality-gate row, so a
+        // non-null `qualityReview` on any item refuses loudly.
+        if item.get("qualityReview").is_some_and(|v| !v.is_null()) {
+            return Err(validation("quality review binding is not supported"));
+        }
+        let item_id = p_req_trimmed(item, "id", 1, 120)?;
+        if seen_items.contains(&item_id) {
+            return Err(validation("payload item ids must be unique"));
+        }
+        seen_items.push(item_id);
+        p_req_trimmed(item, "label", 1, 120)?;
+        p_opt_trimmed(item, "description", 0, 500)?;
+        // previewMarkdown: raw length, no trim; null/absent allowed.
+        match item.get("previewMarkdown") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => {
+                if char_count(text) > 20_000 {
+                    return Err(validation(
+                        "payload field previewMarkdown exceeds 20000 characters",
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(validation("payload field previewMarkdown must be a string"));
+            }
+        }
+        if let Some(href) = p_opt_trimmed(item, "href", 1, 2000)? {
+            let lower = href.to_ascii_lowercase();
+            let ok_href = href.starts_with('#')
+                || (href.starts_with('/') && !href.starts_with("//"))
+                || lower.starts_with("http://")
+                || lower.starts_with("https://");
+            if !ok_href {
+                return Err(validation(
+                    "payload item href must be a root-relative path, same-page fragment, or http(s) URL",
+                ));
+            }
+        }
+        p_opt_guid(item, "attachmentId")?;
+        match item.get("target") {
+            None | Some(Value::Null) => {}
+            Some(target) => validate_target(&target.clone())?,
+        }
+    }
+    // verdicts: default [approve, reject] when absent; a supplied
+    // array must be 2..=3 unique enum values containing both
+    // approve and reject (defer optional).
+    if payload.get("verdicts").is_none() {
+        payload
+            .as_object_mut()
+            .expect("payload object")
+            .insert("verdicts".to_owned(), json!(["approve", "reject"]));
+    }
+    let verdict_values = match payload.get("verdicts") {
+        Some(Value::Array(values)) => values.clone(),
+        _ => return Err(validation("payload field verdicts must be an array")),
+    };
+    p_check_len(verdict_values.len(), "verdicts", 2, 3)?;
+    let mut enabled: Vec<String> = Vec::with_capacity(verdict_values.len());
+    for value in &verdict_values {
+        let text = value
+            .as_str()
+            .ok_or_else(|| validation("payload verdicts entries must be strings"))?;
+        if !matches!(text, "approve" | "reject" | "defer") {
+            return Err(validation(
+                "payload verdicts entries must be approve, reject, or defer",
+            ));
+        }
+        if enabled.iter().any(|seen| seen == text) {
+            return Err(validation("payload verdicts must be unique"));
+        }
+        enabled.push(text.to_owned());
+    }
+    if !enabled.iter().any(|v| v == "approve") || !enabled.iter().any(|v| v == "reject") {
+        return Err(validation(
+            "payload verdicts must include approve and reject; defer is optional",
+        ));
+    }
+    // requireReasonOn: default [reject] when absent; a supplied
+    // array must be <=3 unique enum values, each enabled above.
+    if payload.get("requireReasonOn").is_none() {
+        payload
+            .as_object_mut()
+            .expect("payload object")
+            .insert("requireReasonOn".to_owned(), json!(["reject"]));
+    }
+    let reason_values = match payload.get("requireReasonOn") {
+        Some(Value::Array(values)) => values.clone(),
+        _ => return Err(validation("payload field requireReasonOn must be an array")),
+    };
+    p_check_len(reason_values.len(), "requireReasonOn", 0, 3)?;
+    let mut reason_on: Vec<String> = Vec::with_capacity(reason_values.len());
+    for value in &reason_values {
+        let text = value
+            .as_str()
+            .ok_or_else(|| validation("payload requireReasonOn entries must be strings"))?;
+        if !matches!(text, "approve" | "reject" | "defer") {
+            return Err(validation(
+                "payload requireReasonOn entries must be approve, reject, or defer",
+            ));
+        }
+        if reason_on.iter().any(|seen| seen == text) {
+            return Err(validation("payload requireReasonOn must be unique"));
+        }
+        if !enabled.iter().any(|seen| seen == text) {
+            return Err(validation(
+                "payload requireReasonOn must reference enabled verdicts",
+            ));
+        }
+        reason_on.push(text.to_owned());
+    }
+    p_opt_trimmed(payload, "reasonLabel", 1, 160)?;
+    p_apply_bool_default(payload, "allowBulkApprove", true)?;
+    p_apply_bool_default(payload, "supersedeOnUserComment", false)?;
+    match payload.get("target") {
+        None | Some(Value::Null) => {}
+        Some(target) => validate_target(&target.clone())?,
+    }
+    Ok(())
+}
+
 struct PreparedCreate {
     kind: String,
     requested_resolver_policy: String,
@@ -3352,6 +3525,7 @@ fn parse_create(body: &Value) -> Result<PreparedCreate, ApiError> {
         "ask_user_questions" => validate_ask_user_questions(&mut payload)?,
         "request_confirmation" => validate_request_confirmation(&mut payload)?,
         "request_checkbox_confirmation" => validate_request_checkbox(&mut payload)?,
+        "request_item_verdicts" => validate_request_item_verdicts(&mut payload)?,
         _ => unreachable!("kind checked against CORE_KINDS"),
     }
     Ok(PreparedCreate {
@@ -4967,6 +5141,7 @@ mod tests {
                     priority: IssuePriority::Medium,
                     assignee_agent_id: assignee,
                     assignee_user_id: None,
+                    blocked_by_issue_ids: vec![],
                 },
             )
             .await
@@ -6188,7 +6363,9 @@ mod tests {
             .map(|i| json!({"clientKey": format!("t{i}"), "title": "x"}))
             .collect();
         let cases: Vec<Value> = vec![
-            // Unsupported / missing kind, bad continuation, missing payload.
+            // Verdicts kind is supported but this payload lacks the
+            // required prompt/items; missing kind, bad continuation,
+            // and missing payload also refuse here.
             json!({"kind": "request_item_verdicts", "payload": {"version": 1}}),
             json!({"payload": suggest_payload()}),
             json!({"kind": "suggest_tasks", "continuationPolicy": "sometimes", "payload": suggest_payload()}),

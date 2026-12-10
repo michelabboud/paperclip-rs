@@ -73,6 +73,7 @@ async fn make_issue(store: &Store, company_id: Uuid, title: &str, agent: Option<
                 priority: IssuePriority::Medium,
                 assignee_agent_id: agent,
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await
@@ -1103,6 +1104,7 @@ fn blocker_wake_and_subtree_diagnostics() {
                     priority: IssuePriority::Medium,
                     assignee_agent_id: None,
                     assignee_user_id: None,
+                    blocked_by_issue_ids: vec![],
                 },
             )
             .await
@@ -1119,6 +1121,7 @@ fn blocker_wake_and_subtree_diagnostics() {
                     priority: IssuePriority::Medium,
                     assignee_agent_id: None,
                     assignee_user_id: None,
+                    blocked_by_issue_ids: vec![],
                 },
             )
             .await
@@ -1135,6 +1138,7 @@ fn blocker_wake_and_subtree_diagnostics() {
                     priority: IssuePriority::Medium,
                     assignee_agent_id: None,
                     assignee_user_id: None,
+                    blocked_by_issue_ids: vec![],
                 },
             )
             .await

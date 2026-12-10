@@ -281,6 +281,7 @@ async fn cross_tenant_agent_gets_404() {
                 priority: IssuePriority::Medium,
                 assignee_agent_id: Some(agent_b),
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await
@@ -748,6 +749,7 @@ async fn issue_cost_summary_and_exclude_root_loud() {
                 priority: IssuePriority::Medium,
                 assignee_agent_id: Some(agent_id),
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await
@@ -814,6 +816,7 @@ async fn reference_sync_hooks_title_comment_and_delete() {
                 priority: IssuePriority::Medium,
                 assignee_agent_id: Some(agent_id),
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await

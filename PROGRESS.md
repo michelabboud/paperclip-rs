@@ -275,3 +275,15 @@
   allowed; both smokes PASS; scenarios 10/10 at 0.1.15.
   Per-phase cleanup adopted (cargo clean + /tmp sweep after
   commit). See docs/reviews/2026-12-09-phase13-review.md.
+- 2026-12-09 — Phase 14 built (13-agent workflow, smaller
+  chunk): verdict-create reachability (CORE_KINDS+validator;
+  qualityReview loud 422), decisions create_issue
+  (NewIssue.blockedByIssueIds + in-tx helper + executor;
+  gap-fix added origin-intersection + decider tasks:assign
+  guards beyond the contract pin, mutation-verified),
+  skills DELETE deferred loud (store ops landed unused;
+  coordinator U14-2 accepts bounded guard conditional on
+  in-tx recheck — Phase 15 wiring). Zero routes/migrations/
+  deps delta. 974 tests enumerated, 0 failed; fmt/clippy
+  clean, audit 1 allowed; smokes PASS; scenarios 10/10 at
+  0.1.16. See docs/reviews/2026-12-09-phase14-review.md.

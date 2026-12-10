@@ -1207,6 +1207,7 @@ async fn admit_message(
                 priority: IssuePriority::Medium,
                 assignee_agent_id: Some(endpoint.assigned_agent_id),
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await

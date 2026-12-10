@@ -52,6 +52,7 @@ async fn make_issue(store: &Store, company_id: Uuid, title: &str) -> Uuid {
                 priority: IssuePriority::Medium,
                 assignee_agent_id: None,
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await

@@ -427,6 +427,7 @@ pub async fn fire_routine(
                 priority,
                 assignee_agent_id: Some(assignee),
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await?;

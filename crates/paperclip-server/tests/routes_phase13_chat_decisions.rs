@@ -6,8 +6,9 @@
 //! and the limiter sweeps expired buckets. Plus the
 //! decisions `resolve_blocker` executor branch (subset /
 //! remove-all / strict-stale / missing target / replay /
-//! cross-company remove-id; `create_issue` +
-//! `cancel_issue_tree` stay deferred-loud) and the
+//! cross-company remove-id; Phase 14 U2 flips the
+//! `create_issue` half to executed `{issueId}` while
+//! `cancel_issue_tree` stays deferred-loud) and the
 //! identity-less board decide guard. Oneshot + in-memory
 //! SQLite only; fake fixture secrets; no ports, no network.
 
@@ -156,6 +157,7 @@ async fn make_issue(
                 priority: IssuePriority::Medium,
                 assignee_agent_id: agent,
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await
@@ -1066,34 +1068,63 @@ async fn decisions_resolve_blocker_cross_company_remove_id_is_noop_executed() {
 }
 
 #[tokio::test]
-async fn decisions_create_and_cancel_effects_stay_deferred_loud() {
+async fn decisions_create_executes_and_cancel_stays_deferred_loud() {
     let (router, _state, store, seed) = setup().await;
-    for effect in [
-        json!({
-            "type": "create_issue",
-            "targetIssueId": seed.origin_issue.to_string(),
-            "staleness": "lenient",
-            "draft": { "title": "Spawned" },
-        }),
-        json!({
-            "type": "cancel_issue_tree",
-            "targetIssueId": seed.origin_issue.to_string(),
-            "staleness": "strict",
-            "reasonComment": "Cancel it.",
-        }),
-    ] {
-        let options = json!([{ "id": "go", "label": "Go", "effects": [effect.clone()] }]);
-        let decision_id = seed_decision_direct(&store, &seed, options).await;
-        let (status, decided) = decide_http(&router, decision_id).await;
-        assert_eq!(status, StatusCode::OK, "effect {effect} -> {decided}");
-        assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
-        assert_eq!(decided["executions"][0]["status"], json!("failed"));
-        assert_eq!(
-            decided["executions"][0]["error"],
-            json!("deferred_effect_type"),
-            "{decided}"
-        );
-    }
+
+    // Phase 14 U2 flip (contract 8.1): the create half now
+    // executes with result exactly `{issueId}`; the new
+    // issue's parent/project default from the signed target.
+    let before = issue_count(&store, seed.company_a).await;
+    let create_effect = json!({
+        "type": "create_issue",
+        "targetIssueId": seed.origin_issue.to_string(),
+        "staleness": "lenient",
+        "draft": { "title": "Spawned" },
+    });
+    let options = json!([{ "id": "go", "label": "Go", "effects": [create_effect] }]);
+    let decision_id = seed_decision_direct(&store, &seed, options).await;
+    let (status, decided) = decide_http(&router, decision_id).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["executionStatus"], json!("succeeded"), "{decided}");
+    assert_eq!(decided["executions"][0]["status"], json!("executed"));
+    assert_eq!(decided["executions"][0]["error"], Value::Null);
+    let result = decided["executions"][0]["result"].clone();
+    let result_obj = result.as_object().expect("result object");
+    assert_eq!(result_obj.len(), 1);
+    let new_issue_id: Uuid = result_obj["issueId"]
+        .as_str()
+        .expect("issueId")
+        .parse()
+        .expect("uuid");
+    assert_eq!(
+        decided["executions"][0]["targetIssueId"],
+        json!(seed.origin_issue.to_string())
+    );
+    let created = store.get_issue(new_issue_id).await.expect("created issue");
+    assert_eq!(created.title, "Spawned");
+    assert_eq!(created.parent_id, Some(seed.origin_issue));
+    assert_eq!(issue_count(&store, seed.company_a).await, before + 1);
+
+    // The cancel half STAYS deferred, byte-identical
+    // assertions (contract 8.1): failed /
+    // deferred_effect_type, no fake success.
+    let cancel_effect = json!({
+        "type": "cancel_issue_tree",
+        "targetIssueId": seed.origin_issue.to_string(),
+        "staleness": "strict",
+        "reasonComment": "Cancel it.",
+    });
+    let options = json!([{ "id": "go", "label": "Go", "effects": [cancel_effect] }]);
+    let decision_id = seed_decision_direct(&store, &seed, options).await;
+    let (status, decided) = decide_http(&router, decision_id).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
+    assert_eq!(decided["executions"][0]["status"], json!("failed"));
+    assert_eq!(
+        decided["executions"][0]["error"],
+        json!("deferred_effect_type"),
+        "{decided}"
+    );
 }
 
 #[tokio::test]

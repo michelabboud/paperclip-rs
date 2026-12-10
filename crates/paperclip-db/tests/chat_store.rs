@@ -177,6 +177,7 @@ async fn chat_conversation_delivery_and_link_ops_scenario() {
                 priority: IssuePriority::Medium,
                 assignee_agent_id: Some(agent_id),
                 assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
             },
         )
         .await

@@ -1724,6 +1724,12 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["get"],
         "Current board user snapshot for CLI auth",
     ),
+    // Phase 14 (INT integration): no new route or method. The
+    // request_item_verdicts create kind widens the existing
+    // interactions POST payload; the create_issue decision effect
+    // executes inside the existing decide POST; skills DELETE
+    // stays deferred loud 404 (its "delete-deferred" summary
+    // above stands). No catalog row changes.
 ];
 
 /// `GET /api/openapi.json`: the static OpenAPI 3.1 document generated
