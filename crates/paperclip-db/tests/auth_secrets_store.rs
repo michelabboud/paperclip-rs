@@ -427,19 +427,17 @@ fn second_claim_first_admin_returns_false() {
                 .await
                 .expect("first claim")
         );
-        // The 0005 partial unique index refuses a second admin outright…
+        // Phase 12 D12-1 / migration 0035: the 0005 partial unique
+        // index is DROPPED (upstream multi-admin parity), so a raw
+        // second-admin UPDATE now succeeds…
         let raw = sqlx::query("UPDATE \"user\" SET is_instance_admin = 1 WHERE id = ?")
             .bind(second.id.to_string())
             .execute(store.pool())
-            .await;
-        assert!(
-            matches!(
-                raw,
-                Err(sqlx::Error::Database(ref d)) if d.is_unique_violation()
-            ),
-            "second admin must violate the partial unique index: {raw:?}"
-        );
-        // …and the store maps that lost race to a plain false.
+            .await
+            .expect("second admin allowed post-0035");
+        assert_eq!(raw.rows_affected(), 1);
+        // …but `claim_first_admin` still refuses via its count
+        // guard now that an admin exists.
         assert!(
             !store
                 .claim_first_admin(second.id)
@@ -447,7 +445,7 @@ fn second_claim_first_admin_returns_false() {
                 .expect("second claim"),
             "second claim must lose"
         );
-        assert_eq!(store.count_instance_admins().await.expect("count"), 1);
+        assert_eq!(store.count_instance_admins().await.expect("count"), 2);
     });
 }
 

@@ -245,3 +245,18 @@
   source-shape level (no pnpm/node_modules upstream; live TS boot
   not attempted). Script committed at scenarios/pc-scenarios.py,
   record at docs/reviews/2026-12-09-scenarios.md.
+- 2026-12-09 — Phase 12 built (16-agent workflow + gap-fix):
+  chat ingress bounded core (0034; Slack/GitHub HMAC ingress,
+  publications/other providers loud 422, 48 mgmt routes 404),
+  access Tier A (0035; 26 methods, multi-admin parity D12-1,
+  invite-grant clamp gap-fix), secrets SECRETS-A (0036; rotate,
+  metadata PATCH split, usage, catalog, owner-only user-scope
+  cure), case annotations (0037 rebuild exactly-one; 7 routes),
+  import wave-2 projects (single-tx apply, export deferred),
+  skills writes subset + decisions assign_issue (D12-4).
+  Security BLOCKERs (access smuggling, chat null trust,
+  secrets owner) all fixed in gap-fix with mutation proofs;
+  revoke-current functional. 894 tests enumerated, 0 failed;
+  clippy/fmt clean, audit 1 allowed; both smokes PASS;
+  scenarios 10/10 at 0.1.14. See
+  docs/reviews/2026-12-09-phase12-review.md.

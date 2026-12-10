@@ -5,7 +5,10 @@
 //! agent-safe APPLY (`POST /imports/apply`, board-only, single-tx
 //! via the pinned `import_agents_atomic` store op; preview errors
 //! abort with zero writes — stronger than upstream sequential
-//! writes, recorded divergence).
+//! writes, recorded divergence). Phase 12 S5 wave 2 plans and
+//! applies projects inside the same preview/apply routes via
+//! `import_apply_atomic` (import-only; export projects stays
+//! deferred loud; goals are a later wave).
 //!
 //! Gate for every route: board (after `require_company`) or a
 //! same-company CEO agent (upstream `assertSameCompanyCeoAgentOrBoard`,
@@ -93,6 +96,24 @@ fn slugify(input: &str) -> String {
         slug.pop();
     }
     slug
+}
+
+/// Upstream `uniqueProjectName` (company-portability.ts:1904):
+/// `Name`, else `Name 2`, `Name 3`, ... until the slug is free.
+fn unique_project_name(base_name: &str, taken_slugs: &mut HashSet<String>) -> String {
+    if !taken_slugs.contains(&slugify(base_name)) {
+        taken_slugs.insert(slugify(base_name));
+        return base_name.to_owned();
+    }
+    let mut idx = 2;
+    loop {
+        let candidate = format!("{base_name} {idx}");
+        if !taken_slugs.contains(&slugify(&candidate)) {
+            taken_slugs.insert(slugify(&candidate));
+            return candidate;
+        }
+        idx += 1;
+    }
 }
 
 fn agent_slug(agent: &Agent) -> String {
@@ -1119,6 +1140,7 @@ struct ImportValidation {
     files: Map<String, Value>,
     selected_slugs: Vec<String>,
     agent_plans: Vec<Value>,
+    project_plans: Vec<Value>,
 }
 
 async fn validate_import(
@@ -1165,7 +1187,9 @@ async fn validate_import(
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // Include resolution: bounded preview plans agents only.
+    // Include resolution: bounded preview plans agents +
+    // projects (Phase 12 S5 wave 2); issues/skills stay
+    // deferred loud. Export keeps its own deferred pin.
     let mut include = json!({
         "company": true,
         "agents": true,
@@ -1176,12 +1200,13 @@ async fn validate_import(
     if let Some(requested) = object.get("include").and_then(Value::as_object) {
         for (key, value) in requested {
             match key.as_str() {
-                "company" | "agents" => {
-                    if let Some(flag) = value.as_bool() {
+                "company" | "agents" | "projects" => match value.as_bool() {
+                    Some(flag) => {
                         include[key.as_str()] = json!(flag);
                     }
-                }
-                "projects" | "issues" | "skills" => {
+                    None => errors.push(format!("include.{key} must be a boolean")),
+                },
+                "issues" | "skills" => {
                     if value.as_bool() == Some(true) {
                         errors.push(format!(
                             "include.{key} import planning is deferred in the bounded portability slice"
@@ -1345,6 +1370,27 @@ async fn validate_import(
         }
     }
 
+    // Project env bindings are validated agent-safe in preview
+    // (Phase 12 S5): an unknown envInput kind for a project is a
+    // preview error, never a silent skip at apply.
+    if let Some(env_inputs) = manifest_value.get("envInputs").and_then(Value::as_array) {
+        for input in env_inputs {
+            let Some(project_slug) = input.get("projectSlug").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = input
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let key = input.get("key").and_then(Value::as_str).unwrap_or_default();
+            if kind != "plain" && kind != "secret" {
+                errors.push(format!(
+                    "Env input \"{key}\" for project \"{project_slug}\" has unknown kind \"{kind}\"."
+                ));
+            }
+        }
+    }
+
     // Selection + collision plans against existing company agents.
     // Apply is deferred: plans describe intent only, nothing writes.
     let selection: Option<Vec<String>> = match object.get("agents") {
@@ -1428,6 +1474,95 @@ async fn validate_import(
             "reason": reason,
         }));
     }
+    // Project plans (Phase 12 S5 wave 2): agent-safe NEVER
+    // updates (update exists only upstream board_full+replace,
+    // and replace is refused on this route). Collision is by
+    // slugify(name) against existing project names (no url_key
+    // column in the Rust schema): skip -> existing id; rename
+    // -> uniqueProjectName ("Name 2", ...). nameOverrides apply
+    // afterwards, keyed by plan slug.
+    let mut project_plans: Vec<Value> = Vec::new();
+    if include["projects"].as_bool() == Some(true) {
+        let manifest_projects: Vec<Value> = manifest_value
+            .get("projects")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let existing_projects = state
+            .store
+            .list_projects(company_id)
+            .await
+            .map_err(ApiError::from)?;
+        let mut existing_by_slug: HashMap<String, (Uuid, String)> = HashMap::new();
+        let mut taken_slugs: HashSet<String> = HashSet::new();
+        for project in &existing_projects {
+            let slug = slugify(&project.name);
+            taken_slugs.insert(slug.clone());
+            existing_by_slug
+                .entry(slug)
+                .or_insert((project.id, project.name.clone()));
+        }
+        for project in &manifest_projects {
+            let name = project
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            let slug = project
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| slugify(name.as_deref().unwrap_or("project")));
+            let name = name.unwrap_or_else(|| slug.clone());
+            let collision_slug = slugify(&name);
+            let collision_slug = if collision_slug.is_empty() {
+                slug.clone()
+            } else {
+                collision_slug
+            };
+            let (action, planned_name, existing_id, reason): (&str, String, Value, Value) =
+                match existing_by_slug.get(&collision_slug) {
+                    Some((existing_id, existing_name)) if collision_strategy == "skip" => (
+                        "skip",
+                        existing_name.clone(),
+                        json!(existing_id.to_string()),
+                        json!("Existing slug matched; skip strategy."),
+                    ),
+                    Some((existing_id, _existing_name)) => {
+                        let renamed = unique_project_name(&name, &mut taken_slugs);
+                        (
+                            "create",
+                            renamed,
+                            json!(existing_id.to_string()),
+                            json!("Existing slug matched; rename strategy."),
+                        )
+                    }
+                    None => ("create", name, Value::Null, Value::Null),
+                };
+            project_plans.push(json!({
+                "slug": slug,
+                "action": action,
+                "plannedName": planned_name,
+                "existingProjectId": existing_id,
+                "reason": reason,
+            }));
+        }
+        for plan in &mut project_plans {
+            let plan_slug = plan
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(override_name) = name_overrides.get(&plan_slug)
+                && let Some(object) = plan.as_object_mut()
+            {
+                object.insert("plannedName".to_owned(), json!(override_name));
+            }
+        }
+    }
     if !for_apply {
         warnings.push(
             "Import apply is deferred in the bounded portability slice; this preview writes nothing."
@@ -1444,6 +1579,7 @@ async fn validate_import(
         files,
         selected_slugs,
         agent_plans,
+        project_plans,
     })
 }
 
@@ -1471,7 +1607,7 @@ async fn post_import_preview(
         "plan": {
             "companyAction": "none",
             "agentPlans": validation.agent_plans,
-            "projectPlans": [],
+            "projectPlans": validation.project_plans,
             "issuePlans": [],
         },
         "manifest": validation.manifest,
@@ -1589,6 +1725,7 @@ fn apply_extra_errors(manifest: &Value, overrides: &Value, selected: &[String]) 
 
 struct PreparedImport {
     inputs: Vec<Value>,
+    project_inputs: Vec<Value>,
     ciphertexts: BTreeMap<String, String>,
     warnings: Vec<String>,
     missing_required: Vec<String>,
@@ -1609,6 +1746,8 @@ async fn prepare_import(
     collision_strategy: &str,
     created_by: &str,
     existing_slugs: &HashSet<String>,
+    include_projects: bool,
+    project_plans: &[Value],
 ) -> Result<PreparedImport, ApiError> {
     let mut warnings: Vec<String> = Vec::new();
     let mut missing_required: Vec<String> = Vec::new();
@@ -1813,8 +1952,259 @@ async fn prepare_import(
             "created_by_user_id": created_by,
         }));
     }
+
+    // Project inputs (Phase 12 S5 wave 2). Lead resolution and
+    // secret minting complete in-tx in `import_apply_atomic`;
+    // here the handler resolves values, encrypts secrets
+    // pre-tx under `project:{slug}\x1f{key}` slots, validates
+    // status/icon, and records lead warnings. Manifest has NO
+    // goal field: `goal_id` stays NULL in the store op.
+    let mut project_inputs: Vec<Value> = Vec::new();
+    if include_projects {
+        let manifest_projects: Vec<Value> = manifest
+            .get("projects")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let manifest_slug_of = |project: &Value| -> String {
+            project
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    slugify(
+                        project
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("project"),
+                    )
+                })
+        };
+        for plan in project_plans {
+            let slug = plan
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let action = plan
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("create")
+                .to_owned();
+            let planned_name = plan
+                .get("plannedName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let existing_project_id = plan
+                .get("existingProjectId")
+                .cloned()
+                .unwrap_or(Value::Null);
+            // Store slug for creates is slugify(plannedName)
+            // (rename -> "Name 2" slug); envInputs matching
+            // above stays on the manifest plan slug.
+            let store_slug = if action == "skip" {
+                slug.clone()
+            } else {
+                let candidate = slugify(&planned_name);
+                if candidate.is_empty() {
+                    slug.clone()
+                } else {
+                    candidate
+                }
+            };
+            let Some(manifest_project) = manifest_projects
+                .iter()
+                .find(|p| manifest_slug_of(p) == slug)
+            else {
+                project_inputs.push(json!({
+                    "slug": store_slug,
+                    "action": action,
+                    "existing_project_id": existing_project_id,
+                    "name": planned_name,
+                    "created_by_user_id": created_by,
+                }));
+                continue;
+            };
+            let lead_agent_slug = manifest_project
+                .get("leadAgentSlug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            if let Some(lead_slug) = &lead_agent_slug
+                && !selected.iter().any(|want| want == lead_slug)
+                && !existing_slugs.contains(lead_slug)
+            {
+                warnings.push(format!(
+                    "Project \"{slug}\" lead agent \"{lead_slug}\" was not found among imported or existing agents; lead left unset."
+                ));
+            }
+            // Plain seed from manifest.env (string or plain
+            // binding forms); secret_ref forms were rejected
+            // globally in preview validation.
+            let mut env_bindings = Map::new();
+            if let Some(env_obj) = manifest_project.get("env").and_then(Value::as_object) {
+                for (env_key, env_value) in env_obj {
+                    let plain = match env_value {
+                        Value::String(text) => Some(text.clone()),
+                        Value::Object(binding) => {
+                            let kind = binding
+                                .get("kind")
+                                .or_else(|| binding.get("type"))
+                                .and_then(Value::as_str);
+                            if kind == Some("plain") {
+                                binding
+                                    .get("value")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(value) = plain {
+                        env_bindings
+                            .insert(env_key.clone(), json!({"kind": "plain", "value": value}));
+                    }
+                }
+            }
+            for input in &env_inputs {
+                if input.get("projectSlug").and_then(Value::as_str) != Some(slug.as_str()) {
+                    continue;
+                }
+                let key = input
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let kind = input
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if input.get("portability").and_then(Value::as_str) == Some("system_dependent") {
+                    warnings.push(format!(
+                        "Environment input {key} for project {slug} is system-dependent and may need manual adjustment after import."
+                    ));
+                }
+                let value = resolve_env_input_value(input, secret_values)
+                    .filter(|text| !text.trim().is_empty());
+                if value.is_none() {
+                    if input.get("requirement").and_then(Value::as_str) == Some("required") {
+                        missing_required.push(env_input_scoped_key(input));
+                    }
+                    continue;
+                }
+                let value = value.expect("checked non-empty");
+                match kind {
+                    "plain" => {
+                        env_bindings.insert(key, json!({"kind": "plain", "value": value}));
+                    }
+                    "secret" => {
+                        let slot = format!("project:{slug}\u{1}{key}");
+                        let ciphertext = provider
+                            .encrypt(&company.id.to_string(), &value)
+                            .map_err(|err| ApiError::internal(err.to_string()))?;
+                        ciphertexts.insert(slot.clone(), ciphertext);
+                        env_bindings.insert(key, json!({"kind": "secret", "secret_key": slot}));
+                    }
+                    _ => {}
+                }
+            }
+            let status = match manifest_project.get("status").and_then(Value::as_str) {
+                Some(
+                    value @ ("backlog" | "planned" | "in_progress" | "completed" | "cancelled"),
+                ) => value.to_owned(),
+                _ => "backlog".to_owned(),
+            };
+            let non_empty_string = |field: &str| -> Value {
+                match manifest_project.get(field) {
+                    Some(Value::String(text)) if !text.is_empty() => json!(text),
+                    _ => Value::Null,
+                }
+            };
+            let workspaces: Vec<Value> = manifest_project
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|workspace| {
+                            let ws_name = workspace
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .map(str::to_owned);
+                            let ws_key = workspace
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    slugify(ws_name.as_deref().unwrap_or("workspace"))
+                                });
+                            let ws_key = if ws_key.is_empty() {
+                                "workspace".to_owned()
+                            } else {
+                                ws_key
+                            };
+                            let ws_string = |field: &str| -> Value {
+                                workspace
+                                    .get(field)
+                                    .and_then(Value::as_str)
+                                    .map(|text| json!(text))
+                                    .unwrap_or(Value::Null)
+                            };
+                            json!({
+                                "key": ws_key,
+                                "name": ws_name.unwrap_or_else(|| workspace
+                                    .get("key")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("workspace")
+                                    .to_owned()),
+                                "source_type": ws_string("sourceType"),
+                                "repo_url": ws_string("repoUrl"),
+                                "repo_ref": ws_string("repoRef"),
+                                "default_ref": ws_string("defaultRef"),
+                                "visibility": ws_string("visibility"),
+                                "setup_command": ws_string("setupCommand"),
+                                "cleanup_command": ws_string("cleanupCommand"),
+                                "metadata": workspace.get("metadata").cloned().unwrap_or(Value::Null),
+                                "is_primary": workspace.get("isPrimary").and_then(Value::as_bool).unwrap_or(false),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            project_inputs.push(json!({
+                "slug": store_slug,
+                "action": action,
+                "existing_project_id": existing_project_id,
+                "created_by_user_id": created_by,
+                "name": planned_name,
+                "description": non_empty_string("description"),
+                "lead_agent_slug": lead_agent_slug.map(Value::String).unwrap_or(Value::Null),
+                "target_date": non_empty_string("targetDate"),
+                "color": non_empty_string("color"),
+                "icon": non_empty_string("icon"),
+                "status": status,
+                "env_bindings": Value::Object(env_bindings),
+                "execution_workspace_policy": manifest_project
+                    .get("executionWorkspacePolicy")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                "workspaces": workspaces,
+            }));
+        }
+    }
     Ok(PreparedImport {
         inputs,
+        project_inputs,
         ciphertexts,
         warnings,
         missing_required,
@@ -1942,6 +2332,8 @@ async fn post_import_apply(
         &validation.collision_strategy,
         &created_by,
         &existing_slugs,
+        validation.include["projects"].as_bool() == Some(true),
+        &validation.project_plans,
     )
     .await?;
     if !prepared.missing_required.is_empty() {
@@ -1954,11 +2346,26 @@ async fn post_import_apply(
             Json(json!({"error": message, "errors": [message]})),
         ));
     }
-    let results = state
+    let applied = state
         .store
-        .import_agents_atomic(company_id, &prepared.inputs, &prepared.ciphertexts)
+        .import_apply_atomic(
+            company_id,
+            &prepared.inputs,
+            &prepared.project_inputs,
+            &prepared.ciphertexts,
+        )
         .await
         .map_err(ApiError::from)?;
+    let results: Vec<Value> = applied
+        .get("agents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let project_results: Vec<Value> = applied
+        .get("projects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     // requireBoardApproval pattern (routes_core hire gate).
     create_pending_hire_approvals(&state, &company, &results, &created_by).await?;
     // Activity parity (upstream logs company.imported after apply;
@@ -1977,6 +2384,7 @@ async fn post_import_apply(
             None,
             &json!({
                 "agentCount": results.len(),
+                "projectCount": project_results.len(),
                 "companyAction": "none",
                 "importMode": "agent_safe",
             }),
@@ -1994,9 +2402,20 @@ async fn post_import_apply(
             })
         })
         .collect();
+    let projects_out: Vec<Value> = project_results
+        .iter()
+        .map(|result| {
+            json!({
+                "id": result.get("id").cloned().unwrap_or(Value::Null),
+                "name": result.get("name").cloned().unwrap_or(Value::Null),
+                "action": result.get("action").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
     ok(json!({
         "companyId": company_id.to_string(),
         "agents": agents_out,
+        "projects": projects_out,
         "warnings": warnings,
     }))
 }
@@ -3118,5 +3537,308 @@ mod tests {
         );
         let serialized = serde_json::to_string(&created.adapter_config).expect("serialize");
         assert!(!serialized.contains("/tmp/evil"), "{serialized}");
+    }
+
+    /// Phase 12 S5 wave 2: project plans in preview (rename /
+    /// skip / nameOverrides / unknown env kind), atomic apply
+    /// (lead resolution, plain+secret env, workspaces, policy
+    /// hydration, bogus status fallback), and the loud abort.
+    #[tokio::test]
+    async fn import_wave2_projects_preview_and_apply() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let existing = store
+            .create_project(company.id, None, "Alpha Project", None)
+            .await
+            .expect("existing project");
+        let preview_uri = format!("/api/companies/{}/imports/preview", company.id);
+        let apply_uri = format!("/api/companies/{}/imports/apply", company.id);
+        let target = json!({ "mode": "existing_company", "companyId": company.id.to_string() });
+
+        let manifest_with = |include_weird: bool| {
+            let mut env_inputs = json!([
+                {
+                    "key": "MODE", "projectSlug": "alpha-project", "kind": "plain",
+                    "requirement": "optional", "defaultValue": "fast", "portability": "portable"
+                },
+                {
+                    "key": "DEPLOY_TOKEN", "projectSlug": "alpha-project", "kind": "secret",
+                    "requirement": "optional", "defaultValue": "", "portability": "portable"
+                }
+            ]);
+            if include_weird {
+                env_inputs.as_array_mut().expect("envInputs").push(json!({
+                    "key": "WEIRD", "projectSlug": "beta-project", "kind": "mystery",
+                    "requirement": "optional", "defaultValue": "", "portability": "portable"
+                }));
+            }
+            json!({
+                "agents": [{
+                    "slug": "worker", "name": "Worker", "role": "engineer", "title": null,
+                    "capabilities": null, "reportsToSlug": null,
+                    "adapterType": "claude_local", "adapterConfig": {},
+                    "runtimeConfig": {}, "permissions": {}, "budgetMonthlyCents": 0
+                }],
+                "projects": [
+                    {
+                        "slug": "alpha-project", "name": "Alpha Project",
+                        "description": "Imported alpha.", "status": "planned",
+                        "leadAgentSlug": "worker", "icon": "rocket", "color": "#abcdef",
+                        "targetDate": "2030-01-01",
+                        "env": { "PLAIN_SEED": "seed-value" },
+                        "executionWorkspacePolicy": {
+                            "mode": "shared_workspace",
+                            "defaultProjectWorkspaceKey": "main-ws"
+                        },
+                        "workspaces": [
+                            {
+                                "key": "main-ws", "name": "Main WS", "sourceType": "local",
+                                "repoUrl": "https://example.com/repo.git", "isPrimary": true
+                            },
+                            { "key": "second", "name": "Second", "sourceType": "local" }
+                        ]
+                    },
+                    {
+                        "slug": "beta-project", "name": "Beta Project",
+                        "status": "bogus-status", "leadAgentSlug": "ghost-agent",
+                        "workspaces": []
+                    }
+                ],
+                "envInputs": env_inputs
+            })
+        };
+
+        // Preview: unknown project env kind is an error; plans
+        // still computed (rename collision on alpha).
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &preview_uri,
+                json!({
+                    "source": {
+                        "type": "inline",
+                        "files": { "manifest.json": manifest_with(true).to_string() }
+                    },
+                    "target": target,
+                    "include": { "projects": true },
+                    "collisionStrategy": "rename",
+                    "nameOverrides": { "beta-project": "Beta Renamed" }
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["include"]["projects"], json!(true), "{body}");
+        let joined = body["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("unknown kind"), "{joined}");
+        let plans = body["plan"]["projectPlans"]
+            .as_array()
+            .expect("projectPlans");
+        assert_eq!(plans.len(), 2, "{body}");
+        assert_eq!(plans[0]["slug"], json!("alpha-project"));
+        assert_eq!(plans[0]["action"], json!("create"));
+        assert_eq!(
+            plans[0]["plannedName"],
+            json!("Alpha Project 2"),
+            "{plans:?}"
+        );
+        assert_eq!(
+            plans[0]["existingProjectId"],
+            json!(existing.id.to_string())
+        );
+        assert_eq!(plans[1]["slug"], json!("beta-project"));
+        assert_eq!(plans[1]["action"], json!("create"));
+        assert_eq!(plans[1]["plannedName"], json!("Beta Renamed"), "{plans:?}");
+        assert_eq!(plans[1]["existingProjectId"], Value::Null);
+        // Preview writes nothing.
+        assert_eq!(
+            store
+                .list_projects(company.id)
+                .await
+                .expect("projects")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.list_agents(company.id).await.expect("agents").len(),
+            0
+        );
+
+        // Preview skip strategy: alpha plans skip to existing id.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &preview_uri,
+                json!({
+                    "source": {
+                        "type": "inline",
+                        "files": { "manifest.json": manifest_with(false).to_string() }
+                    },
+                    "target": target,
+                    "include": { "projects": true },
+                    "collisionStrategy": "skip"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let plans = body["plan"]["projectPlans"]
+            .as_array()
+            .expect("projectPlans");
+        assert_eq!(plans[0]["action"], json!("skip"), "{plans:?}");
+        assert_eq!(plans[0]["plannedName"], json!("Alpha Project"));
+        assert_eq!(body["errors"], json!([]), "{body}");
+
+        // Apply with the weird env kind aborts 422, zero writes.
+        let mut bad_body = apply_body(company.id, manifest_with(true), json!({}));
+        bad_body["include"] = json!({ "projects": true });
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &apply_uri, bad_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            store.list_agents(company.id).await.expect("agents").len(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_projects(company.id)
+                .await
+                .expect("projects")
+                .len(),
+            1
+        );
+
+        // Clean apply: agents + projects in one tx.
+        let mut body = apply_body(company.id, manifest_with(false), json!({}));
+        body["include"] = json!({ "projects": true });
+        body["secretValues"] = json!({
+            "project:alpha-project:DEPLOY_TOKEN": "deploy-secret-value"
+        });
+        let (status, applied) = send(
+            router.clone(),
+            board_request(Method::POST, &apply_uri, body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        let projects_out = applied["projects"].as_array().expect("projects out");
+        assert_eq!(projects_out.len(), 2, "{applied}");
+        assert_eq!(
+            projects_out[0]["name"],
+            json!("Alpha Project 2"),
+            "{applied}"
+        );
+        assert_eq!(projects_out[0]["action"], json!("created"));
+        assert_eq!(projects_out[1]["name"], json!("Beta Project"));
+        let warnings = applied["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(warnings.contains("ghost-agent"), "{warnings}");
+
+        let agents = store.list_agents(company.id).await.expect("agents");
+        assert_eq!(agents.len(), 1);
+        let worker_id = agents[0].id;
+        let projects = store.list_projects(company.id).await.expect("projects");
+        assert_eq!(projects.len(), 3);
+        let alpha = projects
+            .iter()
+            .find(|p| p.name == "Alpha Project 2")
+            .expect("alpha 2");
+        assert_eq!(alpha.lead_agent_id, Some(worker_id));
+        assert_eq!(alpha.status, paperclip_domain::ProjectStatus::Planned);
+        let beta = projects
+            .iter()
+            .find(|p| p.name == "Beta Project")
+            .expect("beta");
+        assert_eq!(beta.lead_agent_id, None);
+        assert_eq!(beta.status, paperclip_domain::ProjectStatus::Backlog);
+        assert_eq!(beta.goal_id, None);
+
+        use sqlx::Row;
+        let env_row = sqlx::query("SELECT env FROM projects WHERE id = ?")
+            .bind(alpha.id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("env row");
+        let env_text: Option<String> = env_row.try_get("env").expect("env");
+        let env_json: Value =
+            serde_json::from_str(env_text.as_deref().unwrap_or("{}")).expect("env json");
+        assert_eq!(env_json["MODE"], json!("fast"), "{env_json}");
+        assert_eq!(env_json["PLAIN_SEED"], json!("seed-value"), "{env_json}");
+        assert!(
+            !env_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("deploy-secret-value"),
+            "plaintext secret in projects.env"
+        );
+        let policy_row =
+            sqlx::query("SELECT execution_workspace_policy FROM projects WHERE id = ?")
+                .bind(alpha.id.to_string())
+                .fetch_one(store.pool())
+                .await
+                .expect("policy row");
+        let policy_text: Option<String> = policy_row
+            .try_get("execution_workspace_policy")
+            .expect("policy");
+        let policy: Value =
+            serde_json::from_str(policy_text.as_deref().unwrap_or("{}")).expect("policy json");
+        assert_eq!(policy["mode"], json!("shared_workspace"), "{policy}");
+        // Store hydration substitutes the workspace id into the
+        // key value in place (no key rename in the bounded op).
+        let default_ws = policy["defaultProjectWorkspaceKey"]
+            .as_str()
+            .expect("hydrated default workspace id");
+        let ws_rows = sqlx::query(
+            "SELECT id, name FROM project_workspaces WHERE project_id = ? ORDER BY name ASC",
+        )
+        .bind(alpha.id.to_string())
+        .fetch_all(store.pool())
+        .await
+        .expect("workspaces");
+        assert_eq!(ws_rows.len(), 2);
+        let ws_ids: Vec<String> = ws_rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("id").expect("ws id"))
+            .collect();
+        assert!(
+            ws_ids.iter().any(|id| id == default_ws),
+            "{policy} {ws_ids:?}"
+        );
+
+        // Project secret minted + bound, ciphertext only.
+        let secret_rows =
+            sqlx::query("SELECT name, ciphertext FROM company_secrets WHERE company_id = ?")
+                .bind(company.id.to_string())
+                .fetch_all(store.pool())
+                .await
+                .expect("secrets");
+        assert_eq!(secret_rows.len(), 1);
+        let ciphertext: String = secret_rows[0].try_get("ciphertext").expect("ciphertext");
+        assert!(!ciphertext.contains("deploy-secret-value"));
+        let binding_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM company_secret_bindings \
+             WHERE company_id = ? AND target_type = 'project' AND target_id = ?",
+        )
+        .bind(company.id.to_string())
+        .bind(alpha.id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .expect("bindings");
+        assert_eq!(binding_count, 1);
     }
 }

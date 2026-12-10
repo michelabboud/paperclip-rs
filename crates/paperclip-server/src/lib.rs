@@ -12,11 +12,14 @@ pub mod issue_references;
 pub mod plugin_host;
 pub mod plugin_worker;
 pub mod responsibility_bars;
+pub mod routes_access;
 pub mod routes_adapters;
 pub mod routes_auth;
+pub mod routes_case_annotations;
 pub mod routes_case_documents;
 pub mod routes_cases;
 pub mod routes_catalog;
+pub mod routes_chat;
 pub mod routes_cimd;
 pub mod routes_core;
 pub mod routes_decisions;
@@ -161,10 +164,13 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_decisions::routes())
         .merge(routes_cases::routes())
         .merge(routes_case_documents::routes())
+        .merge(routes_case_annotations::routes())
         .merge(routes_portability::routes())
         .merge(routes_skills::routes())
         .merge(routes_skill_policy::routes())
-        .merge(routes_cimd::routes());
+        .merge(routes_cimd::routes())
+        .merge(routes_chat::routes())
+        .merge(routes_access::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
     // auth middleware also covers the fallback: unknown /api paths get
@@ -296,6 +302,39 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
                     .and_then(|r| r.strip_suffix("/fire"))
             {
                 return !rest.is_empty() && !rest.contains('/');
+            }
+            // Chat provider ingress (Phase 12 lane R1): the handler
+            // self-authenticates with the provider HMAC over raw
+            // bytes, so this shape-exact POST pair is exempt from
+            // the actor middleware; the host guard still applies.
+            if *method == Method::POST
+                && let Some(rest) = path.strip_prefix("/api/chat-webhooks/")
+                && let Some((public_id, provider)) = rest.split_once('/')
+            {
+                return !public_id.is_empty() && !provider.is_empty() && !provider.contains('/');
+            }
+            // Public invite token routes (Phase 12 S2): the
+            // handlers self-authenticate (token-hash lookup for
+            // GET, board-session enforcement for human accept,
+            // claim-secret compare for key claim), so these
+            // shape-exact single-segment forms are exempt; the
+            // host-origin guard still applies above them.
+            if *method == Method::GET
+                && let Some(rest) = path.strip_prefix("/api/invites/")
+            {
+                return !rest.is_empty() && !rest.contains('/');
+            }
+            if *method == Method::POST
+                && let Some(rest) = path.strip_prefix("/api/invites/")
+                && let Some(token) = rest.strip_suffix("/accept")
+            {
+                return !token.is_empty() && !token.contains('/');
+            }
+            if *method == Method::POST
+                && let Some(rest) = path.strip_prefix("/api/join-requests/")
+                && let Some(id) = rest.strip_suffix("/claim-api-key")
+            {
+                return !id.is_empty() && !id.contains('/');
             }
             let Some(rest) = path.strip_prefix("/api/board-claim/") else {
                 return false;
@@ -746,6 +785,46 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["post"],
         "Fire a routine from a public webhook trigger (HMAC-authenticated)",
     ),
+    (
+        "/api/companies/{cid}/chat-endpoints",
+        &["get", "post"],
+        "List and create chat endpoints",
+    ),
+    (
+        "/api/chat-endpoints/{id}",
+        &["get", "patch"],
+        "Get or update a chat endpoint",
+    ),
+    (
+        "/api/chat-endpoints/{id}/setup",
+        &["post"],
+        "Configure, verify, pause, resume, reconnect or remove a chat endpoint",
+    ),
+    (
+        "/api/chat-endpoints/{id}/setup-secret",
+        &["post"],
+        "Generate a chat ingress signing/webhook secret (returned once)",
+    ),
+    (
+        "/api/chat-endpoints/{id}/conversations",
+        &["get"],
+        "List a chat endpoint's conversations",
+    ),
+    (
+        "/api/chat-endpoints/{id}/conversations/{conversationId}/publications",
+        &["post"],
+        "Publish to a chat conversation (deferred loud)",
+    ),
+    (
+        "/api/issues/{id}/chat-binding",
+        &["get"],
+        "Get an issue's chat binding",
+    ),
+    (
+        "/api/chat-webhooks/{publicId}/{provider}",
+        &["post"],
+        "Chat provider webhook ingress (signature-authenticated)",
+    ),
     ("/api/auth/sign-up", &["post"], "Create an account"),
     ("/api/auth/sign-in", &["post"], "Sign in"),
     ("/api/auth/sign-out", &["post"], "Sign out"),
@@ -781,9 +860,24 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Resolve a secret value for an agent",
     ),
     (
+        "/api/companies/{cid}/secrets/catalog",
+        &["get"],
+        "List company-scope secret catalog metadata",
+    ),
+    (
         "/api/companies/{cid}/secrets/{id}",
         &["get", "patch", "delete"],
-        "Get, rotate, or delete a secret",
+        "Get, update metadata for, or delete a secret",
+    ),
+    (
+        "/api/companies/{cid}/secrets/{id}/rotate",
+        &["post"],
+        "Rotate a company-scope secret value",
+    ),
+    (
+        "/api/companies/{cid}/secrets/{id}/usage",
+        &["get"],
+        "List a secret's binding usage",
     ),
     ("/api/adapters", &["get"], "List concrete adapter types"),
     (
@@ -943,8 +1037,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{cid}/skills",
-        &["get"],
-        "List the company skill library",
+        &["get", "post"],
+        "List or create (managed) a company skill",
     ),
     (
         "/api/companies/{cid}/skills/categories",
@@ -953,8 +1047,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{cid}/skills/{skillId}",
-        &["get"],
-        "Get a company skill by id, key, or slug",
+        &["get", "patch", "delete"],
+        "Get, subset-update, or delete-deferred a company skill",
     ),
     (
         "/api/skills/catalog",
@@ -1268,8 +1362,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{cid}/skills/{skillId}/files",
-        &["get"],
-        "Read a company skill file (writes deferred loud)",
+        &["get", "patch", "delete"],
+        "Read, publish, or delete a company skill file",
     ),
     (
         "/api/companies/{cid}/skill-policy",
@@ -1290,6 +1384,140 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/runner/v1/connect/{runId}",
         &["get"],
         "Runner spike WebSocket connect (ticket-proof auth)",
+    ),
+    // Phase 12 (INT integration): case annotations (S4) and
+    // access management (S2). Chat endpoints (S1) rows sit with
+    // the routine-webhook block above.
+    (
+        "/api/cases/{id}/documents/{key}/annotations",
+        &["get", "post"],
+        "List or create case document annotation threads",
+    ),
+    (
+        "/api/cases/{id}/documents/{key}/annotations/{threadId}",
+        &["get", "patch"],
+        "Get or update a case annotation thread",
+    ),
+    (
+        "/api/cases/{id}/documents/{key}/annotations/{threadId}/comments",
+        &["post"],
+        "Add a comment to a case annotation thread",
+    ),
+    (
+        "/api/cases/{id}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}",
+        &["put", "delete"],
+        "Set or remove a reaction on a case annotation comment",
+    ),
+    (
+        "/api/bootstrap/claim",
+        &["post"],
+        "Claim first instance admin (browser session)",
+    ),
+    (
+        "/api/companies/{cid}/invites",
+        &["get", "post"],
+        "List or create company invites",
+    ),
+    (
+        "/api/invites/{inviteId}/revoke",
+        &["post"],
+        "Revoke a company invite",
+    ),
+    (
+        "/api/invites/{token}",
+        &["get"],
+        "Get an invite by public token",
+    ),
+    (
+        "/api/invites/{token}/accept",
+        &["post"],
+        "Accept an invite by public token",
+    ),
+    (
+        "/api/companies/{cid}/openclaw/invite-prompt",
+        &["post"],
+        "Generate an OpenClaw invite prompt (CEO agent or board)",
+    ),
+    (
+        "/api/companies/{cid}/join-requests",
+        &["get"],
+        "List company join requests",
+    ),
+    (
+        "/api/companies/{cid}/join-requests/{requestId}/approve",
+        &["post"],
+        "Approve a company join request",
+    ),
+    (
+        "/api/companies/{cid}/join-requests/{requestId}/reject",
+        &["post"],
+        "Reject a company join request",
+    ),
+    (
+        "/api/join-requests/{requestId}/claim-api-key",
+        &["post"],
+        "Claim an agent API key with the claim secret",
+    ),
+    (
+        "/api/companies/{cid}/members",
+        &["get"],
+        "List company members",
+    ),
+    (
+        "/api/companies/{cid}/user-directory",
+        &["get"],
+        "Search the company user directory",
+    ),
+    (
+        "/api/companies/{cid}/members/{memberId}",
+        &["patch"],
+        "Update a company member",
+    ),
+    (
+        "/api/companies/{cid}/members/{memberId}/role-and-grants",
+        &["patch"],
+        "Update a member role and grants (rank-clamped)",
+    ),
+    (
+        "/api/companies/{cid}/members/{memberId}/permissions",
+        &["patch"],
+        "Update a member permissions",
+    ),
+    (
+        "/api/companies/{cid}/members/{memberId}/archive",
+        &["post"],
+        "Archive a company member",
+    ),
+    ("/api/admin/users", &["get"], "List admin users"),
+    (
+        "/api/admin/users/{userId}/promote-instance-admin",
+        &["post"],
+        "Promote a user to instance admin",
+    ),
+    (
+        "/api/admin/users/{userId}/demote-instance-admin",
+        &["post"],
+        "Demote an instance admin",
+    ),
+    (
+        "/api/admin/users/{userId}/company-access",
+        &["get", "put"],
+        "Get or set a user's company access",
+    ),
+    (
+        "/api/board-api-keys",
+        &["get", "post"],
+        "List or create board API keys",
+    ),
+    (
+        "/api/board-api-keys/{keyId}",
+        &["delete"],
+        "Revoke a board API key",
+    ),
+    (
+        "/api/cli-auth/revoke-current",
+        &["post"],
+        "Revoke the current board API key",
     ),
 ];
 

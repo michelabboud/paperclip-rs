@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.14 — 2026-12-09
+
+- Chat ingress bounded core (0034): management subset +
+  Slack/GitHub webhook ingress (HMAC, dedupe); publications
+  and other providers loud 422; 48 management routes absent.
+- Access Tier A (0035): invites/join requests/members/admin/
+  board keys/bootstrap (26 methods); grant clamps at create
+  and mint (smuggling BLOCKER fixed in gap-fix).
+- Secrets SECRETS-A (0036): key/provider/owner columns +
+  versions; rotate route, metadata-only PATCH split, usage,
+  catalog; owner-only user-scope reveal/resolve.
+- Case annotations (0037 rebuild, exactly-one CHECK): 7
+  routes triple-scoped; PUT/restore remap.
+- Import wave 2 projects: preview plans + single-tx apply
+  with in-tx recheck; export stays deferred loud.
+- Skills writes subset (managed create, subset PATCH, files
+  PATCH/DELETE over version inventory) and decisions
+  assign_issue execution (D12-4 recorded divergence).
+- 894 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase12-review.md.
+
 ## 0.1.13 — 2026-12-09
 
 - Live scenario suite committed (`scenarios/pc-scenarios.py`):

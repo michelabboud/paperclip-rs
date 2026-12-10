@@ -155,7 +155,7 @@ fn created(value: Value) -> JsonResult {
 }
 
 /// Path UUIDs: anything unparseable is 404 (no oracle about the shape).
-fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
 }
 
@@ -1643,7 +1643,7 @@ async fn delete_document(
 // fields are unknown keys (422). Comment `source_trust` is
 // always written NULL (contract 5.1/5.3 — resolver deferred).
 
-const ANNOTATION_REACTIONS: [&str; 4] = ["done", "check", "thumbs_up", "question"];
+pub(crate) const ANNOTATION_REACTIONS: [&str; 4] = ["done", "check", "thumbs_up", "question"];
 
 fn reject_unknown_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
     if let Some(object) = body.as_object() {
@@ -1659,7 +1659,7 @@ fn reject_unknown_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
 /// Annotation comment body (upstream `multilineTextSchema` +
 /// 1..=20000): escaped line breaks normalized, then length in
 /// characters (house `char_count` convention).
-fn parse_annotation_body(body: &Value) -> Result<String, ApiError> {
+pub(crate) fn parse_annotation_body(body: &Value) -> Result<String, ApiError> {
     let raw = match body.get("body") {
         Some(Value::String(text)) => text.clone(),
         _ => return Err(validation("missing or invalid required field: body")),
@@ -1713,7 +1713,7 @@ fn parse_annotation_position(value: &Value) -> Result<Value, ApiError> {
 /// Strict selector parse (upstream zod schemas): quote exact
 /// 1..=10000 chars, prefix/suffix <=1000 (default ""), position
 /// four non-negative integers with end > start.
-fn parse_annotation_selector(body: &Value) -> Result<Value, ApiError> {
+pub(crate) fn parse_annotation_selector(body: &Value) -> Result<Value, ApiError> {
     let selector = body
         .get("selector")
         .ok_or_else(|| validation("missing or invalid required field: selector"))?;
@@ -1782,7 +1782,7 @@ async fn assert_linked_issue_comment(
     Ok(Some(comment_id))
 }
 
-fn actor_run_id(actor: &Actor) -> Option<Uuid> {
+pub(crate) fn actor_run_id(actor: &Actor) -> Option<Uuid> {
     match actor {
         Actor::Agent { run_id, .. } => *run_id,
         _ => None,
@@ -1791,7 +1791,9 @@ fn actor_run_id(actor: &Actor) -> Option<Uuid> {
 
 /// `(agent_id, user_id, actor_type, actor_id)` for annotation
 /// writes; board user id uses the house `board_user_id` form.
-fn annotation_actor_fields(actor: &Actor) -> (Option<Uuid>, Option<String>, &'static str, String) {
+pub(crate) fn annotation_actor_fields(
+    actor: &Actor,
+) -> (Option<Uuid>, Option<String>, &'static str, String) {
     match actor {
         Actor::Agent { agent_id, .. } => (Some(*agent_id), None, "agent", agent_id.to_string()),
         Actor::Board { .. } => (
@@ -1804,7 +1806,7 @@ fn annotation_actor_fields(actor: &Actor) -> (Option<Uuid>, Option<String>, &'st
     }
 }
 
-fn value_uuid(value: &Value, field: &str) -> Option<Uuid> {
+pub(crate) fn value_uuid(value: &Value, field: &str) -> Option<Uuid> {
     value
         .get(field)
         .and_then(Value::as_str)
@@ -2035,7 +2037,7 @@ async fn get_annotation_thread(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn annotation_comment_value(
+pub(crate) fn annotation_comment_value(
     company_id: Uuid,
     thread_id: Uuid,
     body_text: &str,
@@ -2350,7 +2352,7 @@ async fn patch_annotation_thread(
 /// rebuild it with its reaction summary (upstream
 /// `withReactions` shape), for reaction responses. Tables per
 /// contract 5.1 DDL; a shape mismatch surfaces as a loud 500.
-async fn fetch_annotation_comment_with_reactions(
+pub(crate) async fn fetch_annotation_comment_with_reactions(
     state: &AppState,
     company_id: Uuid,
     thread_id: Uuid,

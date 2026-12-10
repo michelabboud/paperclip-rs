@@ -5,8 +5,11 @@
 //!
 //! Phase 11 S3 executes TWO of six effect types synchronously
 //! inside decide (`comment_on_issue`, `update_issue_status`)
-//! with per-effect execution rows (migration 0033); the other
-//! four record loud `failed`/`deferred_effect_type` rows and
+//! with per-effect execution rows (migration 0033); Phase 12
+//! S6 adds `assign_issue` under the same claim/staleness/
+//! finish discipline (board-only authority divergence D12-4
+//! recorded: no origin-intersection substrate). The remaining
+//! three record loud `failed`/`deferred_effect_type` rows and
 //! never fake success (full parity NO-GO, contract S3.2).
 //! Continuation delivery is attempted after settle/dismiss/
 //! cancel/lazy-expire when policy wakes the origin agent.
@@ -1460,6 +1463,60 @@ async fn execute_decision_effects(
                         &activity_details,
                     )
                     .await?
+            }
+            "assign_issue" => {
+                // Exactly-one was validated at create and the
+                // spec is signed; the executor re-derives the
+                // assignee shape and records a loud failed row
+                // on any drift instead of guessing.
+                let assignee_agent_id = match effect.get("assigneeAgentId") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(uuid_field(value, "assigneeAgentId")?),
+                };
+                let assignee_user_id = match effect.get("assigneeUserId") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) if !text.trim().is_empty() => {
+                        Some(text.trim().to_owned())
+                    }
+                    Some(_) => None,
+                };
+                let comment = effect
+                    .get("comment")
+                    .and_then(Value::as_str)
+                    .map(|c| interpolate_input(c, &values));
+                let valid_shape = usize::from(assignee_agent_id.is_some())
+                    + usize::from(assignee_user_id.is_some())
+                    == 1;
+                if valid_shape {
+                    state
+                        .store
+                        .execute_decision_assign_effect(
+                            decision_id,
+                            idx,
+                            company_id,
+                            target_issue_id,
+                            assignee_agent_id,
+                            assignee_user_id.as_deref(),
+                            comment.as_deref(),
+                            decided_by,
+                            origin_run_id,
+                            &client_request_id,
+                            expected_updated_at.as_deref(),
+                            &activity_details,
+                        )
+                        .await?
+                } else {
+                    state
+                        .store
+                        .record_deferred_decision_effect(
+                            decision_id,
+                            idx,
+                            "assign_issue",
+                            target_issue_id,
+                            &activity_details,
+                        )
+                        .await?
+                }
             }
             other => {
                 state
@@ -3269,7 +3326,9 @@ mod tests {
             json!("invalid_effect_reference")
         );
 
-        // assign_issue -> loud deferred row, NO mutation, aggregate failed.
+        // assign_issue -> executed (Phase 12 S6b flip): the
+        // issue is reassigned in the decision company and the
+        // aggregate settles succeeded.
         let unassigned = make_issue(&store, seed.company_a, "Unassigned", None).await;
         let assign_opts = json!([{
             "id": "go", "label": "Go",
@@ -3292,20 +3351,18 @@ mod tests {
         .await;
         let (status, decided) = decide_option(&router, id, "go", None).await;
         assert_eq!(status, StatusCode::OK, "{decided}");
-        assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
-        assert_eq!(decided["executions"][0]["status"], json!("failed"));
+        assert_eq!(decided["executionStatus"], json!("succeeded"), "{decided}");
+        assert_eq!(decided["executions"][0]["status"], json!("executed"));
+        assert_eq!(decided["executions"][0]["error"], Value::Null);
         assert_eq!(
-            decided["executions"][0]["error"],
-            json!("deferred_effect_type")
-        );
-        assert_eq!(
-            decided["executions"][0]["result"]["reason"],
-            json!("deferred_effect_type")
+            decided["executions"][0]["result"]["issueId"],
+            json!(unassigned.to_string())
         );
         let after = store.get_issue(unassigned).await.expect("unassigned");
-        assert_eq!(after.assignee_agent_id, None);
+        assert_eq!(after.assignee_agent_id, Some(seed.agent_a));
+        assert_eq!(after.assignee_user_id, None);
 
-        // Mixed comment + assign -> partial.
+        // Mixed comment + assign -> both execute, aggregate succeeded.
         let mixed_opts = json!([{
             "id": "go", "label": "Go",
             "effects": [
@@ -3340,13 +3397,12 @@ mod tests {
         .await;
         let (status, decided) = decide_option(&router, id, "go", None).await;
         assert_eq!(status, StatusCode::OK, "{decided}");
-        assert_eq!(decided["executionStatus"], json!("partial"), "{decided}");
+        assert_eq!(decided["executionStatus"], json!("succeeded"), "{decided}");
         assert_eq!(decided["executions"][0]["status"], json!("executed"));
-        assert_eq!(decided["executions"][1]["status"], json!("failed"));
-        assert_eq!(
-            decided["executions"][1]["error"],
-            json!("deferred_effect_type")
-        );
+        assert_eq!(decided["executions"][1]["status"], json!("executed"));
+        assert_eq!(decided["executions"][1]["error"], Value::Null);
+        let after = store.get_issue(unassigned).await.expect("unassigned");
+        assert_eq!(after.assignee_agent_id, Some(seed.agent_a));
     }
 
     #[tokio::test]
@@ -3470,5 +3526,146 @@ mod tests {
         .expect("wake count replay");
         assert_eq!(wakes, 1);
         assert_eq!(comment_count(&store, seed.issue_a).await, 1);
+    }
+
+    #[tokio::test]
+    async fn effects_assign_user_strict_and_unknown_assignee_matrix() {
+        let _guard = lock_env().await;
+        let (router, store, seed) = setup().await;
+
+        // User assignee + interpolated comment, lenient.
+        let target = make_issue(&store, seed.company_a, "Assign user", None).await;
+        let opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "assign_issue",
+                "targetIssueId": target.to_string(),
+                "staleness": "lenient",
+                "assigneeUserId": "user-42",
+                "comment": "Assigned for {{input.note}}.",
+            }],
+        }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            opts,
+            None,
+            snapshots_for(target, "2000-01-01T00:00:00Z"),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) =
+            decide_option(&router, id, "go", Some(json!({ "note": "review" }))).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("succeeded"), "{decided}");
+        assert_eq!(
+            decided["executions"][0]["result"]["assigneeUserId"],
+            json!("user-42")
+        );
+        let after = store.get_issue(target).await.expect("target");
+        assert_eq!(after.assignee_user_id.as_deref(), Some("user-42"));
+        assert_eq!(after.assignee_agent_id, None);
+        let comments: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM issue_comments WHERE issue_id = ? ORDER BY created_at ASC",
+        )
+        .bind(target.to_string())
+        .fetch_all(store.pool())
+        .await
+        .expect("comments");
+        assert_eq!(comments, vec!["Assigned for review.".to_owned()]);
+
+        // Strict staleness: stale snapshot skips, no mutation.
+        let target = make_issue(&store, seed.company_a, "Assign strict", None).await;
+        let opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "assign_issue",
+                "targetIssueId": target.to_string(),
+                "staleness": "strict",
+                "assigneeAgentId": seed.agent_a.to_string(),
+            }],
+        }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            opts,
+            None,
+            snapshots_for(target, "2000-01-01T00:00:00Z"),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executions"][0]["status"], json!("skipped"));
+        assert_eq!(decided["executions"][0]["error"], json!("target_changed"));
+        let after = store.get_issue(target).await.expect("target");
+        assert_eq!(after.assignee_agent_id, None);
+
+        // Unknown agent assignee -> failed/invalid_effect_reference.
+        let target = make_issue(&store, seed.company_a, "Assign ghost", None).await;
+        let ghost = paperclip_domain::new_id();
+        let opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "assign_issue",
+                "targetIssueId": target.to_string(),
+                "staleness": "lenient",
+                "assigneeAgentId": ghost.to_string(),
+            }],
+        }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            opts,
+            None,
+            snapshots_for(target, "2000-01-01T00:00:00Z"),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
+        assert_eq!(
+            decided["executions"][0]["error"],
+            json!("invalid_effect_reference")
+        );
+        let after = store.get_issue(target).await.expect("target");
+        assert_eq!(after.assignee_agent_id, None);
+
+        // Cross-company agent assignee -> failed, no mutation.
+        let foreign_agent = make_agent(&store, seed.company_b, "Foreign", "key-foreign").await;
+        let target = make_issue(&store, seed.company_a, "Assign cross", None).await;
+        let opts = json!([{
+            "id": "go", "label": "Go",
+            "effects": [{
+                "type": "assign_issue",
+                "targetIssueId": target.to_string(),
+                "staleness": "lenient",
+                "assigneeAgentId": foreign_agent.to_string(),
+            }],
+        }]);
+        let id = seed_decision(
+            &store,
+            &seed,
+            opts,
+            None,
+            snapshots_for(target, "2000-01-01T00:00:00Z"),
+            now() + time::Duration::days(7),
+            None,
+        )
+        .await;
+        let (status, decided) = decide_option(&router, id, "go", None).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
+        assert_eq!(
+            decided["executions"][0]["error"],
+            json!("invalid_effect_reference"),
+            "{decided}"
+        );
+        let after = store.get_issue(target).await.expect("target");
+        assert_eq!(after.assignee_agent_id, None);
     }
 }

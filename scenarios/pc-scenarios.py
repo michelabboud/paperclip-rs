@@ -84,7 +84,7 @@ try:
 
     def s1():
         st, health, _ = call("GET", "/api/health")
-        assert st == 200 and health.get("database") == "sqlite" and health.get("version") == "0.1.12", (st, health)
+        assert st == 200 and health.get("database") == "sqlite" and health.get("version") == open("VERSION").read().strip(), (st, health)
         st, sess, _ = call("GET", "/api/auth/get-session", cookie=cookie)
         assert st == 200, (st, sess)
         user = sess.get("user") or sess

@@ -199,12 +199,14 @@ async fn board_lifecycle_agent_resolve_and_reveal_rules() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
 
-    // Board rotates: version 2, resolve returns the new value.
+    // Board rotates via the rotate route (Phase 12 S3 flip:
+    // PATCH is metadata-only now): version 2, resolve returns
+    // the new value.
     let (status, rotated) = send(
         router.clone(),
         board_request(
-            Method::PATCH,
-            &format!("{base}/{id}"),
+            Method::POST,
+            &format!("{base}/{id}/rotate"),
             Some(serde_json::json!({ "value": "sk-new-value" })),
         ),
     )
@@ -441,16 +443,20 @@ async fn create_patch_delete_write_audit_rows() {
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let id = created["id"].as_str().expect("secret id").to_owned();
 
-    let (status, _) = send(
+    // Metadata-only PATCH (Phase 12 S3 flip): description
+    // changes, value rotation lives on the rotate route.
+    let (status, patched) = send(
         router.clone(),
         board_request(
             Method::PATCH,
             &format!("{base}/{id}"),
-            Some(serde_json::json!({ "value": "audit-value-2" })),
+            Some(serde_json::json!({ "description": "audit-value-2" })),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["description"], "audit-value-2");
+    assert_eq!(patched["version"], 1);
 
     let (status, _) = send(
         router.clone(),

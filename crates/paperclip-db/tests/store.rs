@@ -960,21 +960,23 @@ async fn seed_document(store: &Store, company_id: Uuid, issue_id: Uuid) -> Uuid 
 }
 
 #[test]
-fn fresh_migrate_applies_0001_through_0033() {
+fn fresh_migrate_applies_0001_through_0037() {
     run(async {
         let store = Store::connect_memory().await.expect("connect memory");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
             .fetch_one(store.pool())
             .await
             .expect("migration count");
-        // Phase 11 ledger: 0029-0033 added (contract section 3).
-        assert_eq!(count, 33);
+        // Phase 11 ledger: 0029-0033 added (contract section 3);
+        // Phase 12: 0034 chat, 0035 access, 0036 secrets, 0037
+        // case annotations (contract section 3 ledger).
+        assert_eq!(count, 37);
         let latest: String =
-            sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version LIKE '0033%'")
+            sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version LIKE '0037%'")
                 .fetch_one(store.pool())
                 .await
-                .expect("0033 ledger row");
-        assert_eq!(latest, "0033_decision_effect_executions");
+                .expect("0037 ledger row");
+        assert_eq!(latest, "0037_case_annotations");
     });
 }
 

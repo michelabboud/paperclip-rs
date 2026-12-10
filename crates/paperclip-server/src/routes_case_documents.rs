@@ -5,8 +5,9 @@
 //! with the S1.4 case trust gate applied to reads/writes
 //! unchanged. Parity order: load -> key validate -> body
 //! validate -> locked 409 -> base-revision rules (locked/base
-//! live in the store op). Case annotations stay ABSENT (no
-//! routes; substrate deferred loud, contract S2.3).
+//! live in the store op). Case annotations (Phase 12 S4)
+//! live in `routes_case_annotations`; PUT/restore here remap
+//! open case-thread anchors handler-side.
 //!
 //! Response shapes are upstream-verbatim: GET/lock/unlock and
 //! restore's document are the flat row with `key`, `body`, and
@@ -66,7 +67,7 @@ fn json_response(status: StatusCode, value: Value) -> HandlerResult {
 /// trim/lowercase), 1..120 chars matching
 /// `^[A-Za-z0-9_.:-]+$`; 422 here vs upstream 400 (house
 /// precedent, recorded).
-fn validate_document_key(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn validate_document_key(raw: &str) -> Result<String, ApiError> {
     let valid = !raw.is_empty()
         && raw.chars().count() <= 120
         && raw
@@ -232,6 +233,13 @@ async fn put_case_document(
     let key = validate_document_key(&raw_key)?;
     let parsed = parse_put_body(&body)?;
     assert_case_write_trusted(&state, &actor, &loaded).await?;
+    // Previous body for annotation remap (Phase 12 S4):
+    // captured pre-write; remap runs only for an existing
+    // document whose body actually changed.
+    let previous = state
+        .store
+        .get_case_document(loaded.company_id, loaded.case_id, &key)
+        .await?;
     let (actor_type, user_id, agent_id) = actor_values(&actor);
     let result = state
         .store
@@ -249,6 +257,26 @@ async fn put_case_document(
             agent_id,
         )
         .await?;
+    if let Some(previous) = &previous {
+        let previous_body = previous.get("latestBody").and_then(Value::as_str);
+        let previous_id = previous
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|text| Uuid::parse_str(text).ok());
+        if let (Some(previous_body), Some(previous_id)) = (previous_body, previous_id)
+            && previous_body != parsed.body
+        {
+            crate::routes_case_annotations::remap_open_case_annotations(
+                &state,
+                loaded.company_id,
+                loaded.case_id,
+                previous_id,
+                previous_body,
+                &parsed.body,
+            )
+            .await?;
+        }
+    }
     log_case_document_activity(
         &state,
         &actor,
@@ -347,6 +375,11 @@ async fn restore_case_document(
     let revision_id = Uuid::parse_str(&raw_revision)
         .map_err(|_| ApiError::not_found("Case document revision not found"))?;
     assert_case_write_trusted(&state, &actor, &loaded).await?;
+    // Previous body for annotation remap (Phase 12 S4).
+    let previous = state
+        .store
+        .get_case_document(loaded.company_id, loaded.case_id, &key)
+        .await?;
     let (actor_type, user_id, agent_id) = actor_values(&actor);
     let result = state
         .store
@@ -360,6 +393,35 @@ async fn restore_case_document(
             agent_id,
         )
         .await?;
+    if let Some(previous) = &previous {
+        let previous_body = previous.get("latestBody").and_then(Value::as_str);
+        let previous_id = previous
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|text| Uuid::parse_str(text).ok());
+        let restored = state
+            .store
+            .get_case_document(loaded.company_id, loaded.case_id, &key)
+            .await?;
+        let restored_body = restored
+            .as_ref()
+            .and_then(|doc| doc.get("latestBody"))
+            .and_then(Value::as_str);
+        if let (Some(previous_body), Some(previous_id), Some(restored_body)) =
+            (previous_body, previous_id, restored_body)
+            && previous_body != restored_body
+        {
+            crate::routes_case_annotations::remap_open_case_annotations(
+                &state,
+                loaded.company_id,
+                loaded.case_id,
+                previous_id,
+                previous_body,
+                restored_body,
+            )
+            .await?;
+        }
+    }
     log_case_document_activity(
         &state,
         &actor,

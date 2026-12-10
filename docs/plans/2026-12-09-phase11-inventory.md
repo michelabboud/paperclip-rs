@@ -2216,3 +2216,16 @@ chat-channels-management-core (58), access instance-admin (40), responsibilities
 secrets-widening (34), issues-long-tail (29) — each still needs its own contract slice;
 (c) no cloud route is counted as feasible anywhere in this inventory.
 
+### 10. Phase 12 addendum (2026-12-09-phase12-contract)
+
+| Slice id | Routes | Phase-12 classification |
+|---|---|---|
+| chat-channels-management-core | 10 of 58 | PRESENT (management subset + Slack/GitHub ingress); publications DIVERGENT-BOUNDED (422 loud); 48 ABSENT-FEASIBLE unchanged |
+| access | 26 of 40 | PRESENT Tier A, DIVERGENT-BOUNDED gates (scoped authz); 14 ABSENT-FEASIBLE unchanged (Tier B/C) |
+| secrets-widening | 5 surface changes | DIVERGENT-BOUNDED (PATCH split, company-gate catalog); remainder ABSENT-FEASIBLE unchanged |
+| issues-long-tail | 0 of 29 | unchanged ABSENT-FEASIBLE (deferred loud this phase) |
+| cases-documents-labels-handoffs (annotations) | 7 | PRESENT |
+| import-apply-core (wave 2) | projects in preview/apply | DIVERGENT-BOUNDED (import-only; export deferred) |
+| skills-crud-widening / skills-files | 4 writes | PRESENT subset; remainder ABSENT-FEASIBLE unchanged |
+| decisions effects | assign_issue | DIVERGENT-BOUNDED (board-only authority, D12-4); 3 types deferred loud |
+

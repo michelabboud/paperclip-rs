@@ -168,6 +168,13 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   skills files read, final inventory audit published
   (187 present + 28 divergent of 1282 upstream routes; the
   752-route feasible long tail is future phases).
+- **Phase 12 (done):** chat ingress bounded core (0034,
+  Slack/GitHub HMAC ingress), access Tier A (0035, 26
+  methods), secrets SECRETS-A (0036: rotate, PATCH split,
+  owner-only user scope), case annotations (0037 rebuild,
+  7 routes), import wave-2 projects, skills writes subset,
+  decisions assign_issue. 894 workspace tests; scenarios
+  still 10/10. Remaining long tail stays deferred loud.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).
