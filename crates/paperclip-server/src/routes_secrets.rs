@@ -23,14 +23,17 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use paperclip_db::{NewSecret, SecretRow, StoreError};
+use paperclip_db::{
+    NewProviderConfig, NewSecret, NewUserSecretDefinition, ProviderConfigRow, SecretRow,
+    StoreError, UserSecretDefinitionRow,
+};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Actor, sha256_hex};
+use crate::auth::{Actor, BoardSource, sha256_hex};
 use crate::error::ApiError;
 use crate::services::secrets::{SecretProvider, global_provider};
 
@@ -54,6 +57,72 @@ pub fn routes() -> axum::Router<AppState> {
             post(rotate_secret_value),
         )
         .route("/api/companies/{cid}/secrets/{id}/usage", get(secret_usage))
+        // Phase 13 T1: providers + configs (company-prefixed
+        // single-id routes; literal discovery/remote-import
+        // segments registered before the `{id}` routes).
+        .route(
+            "/api/companies/{cid}/secret-providers",
+            get(list_secret_providers),
+        )
+        .route(
+            "/api/companies/{cid}/secret-providers/health",
+            get(global_provider_health),
+        )
+        .route(
+            "/api/companies/{cid}/secret-provider-configs",
+            get(list_provider_configs).post(create_provider_config),
+        )
+        .route(
+            "/api/companies/{cid}/secret-provider-configs/discovery/preview",
+            post(discovery_preview),
+        )
+        .route(
+            "/api/companies/{cid}/secret-provider-configs/{id}",
+            get(get_provider_config)
+                .patch(patch_provider_config)
+                .delete(delete_provider_config),
+        )
+        .route(
+            "/api/companies/{cid}/secret-provider-configs/{id}/default",
+            post(set_default_provider_config),
+        )
+        .route(
+            "/api/companies/{cid}/secret-provider-configs/{id}/health",
+            post(provider_config_health_check),
+        )
+        .route(
+            "/api/companies/{cid}/secrets/remote-import/preview",
+            post(remote_import_preview),
+        )
+        .route(
+            "/api/companies/{cid}/secrets/remote-import",
+            post(remote_import),
+        )
+        // Phase 13 T2: user-secret definitions + me/user-secrets.
+        .route(
+            "/api/companies/{cid}/user-secret-definitions",
+            get(list_definitions).post(create_definition),
+        )
+        .route(
+            "/api/companies/{cid}/user-secret-definitions/{definitionId}",
+            axum::routing::patch(patch_definition).delete(delete_definition),
+        )
+        .route(
+            "/api/companies/{cid}/user-secret-definitions/{definitionId}/coverage",
+            get(definition_coverage),
+        )
+        .route(
+            "/api/companies/{cid}/me/user-secrets",
+            get(list_my_secrets).post(create_my_secret),
+        )
+        .route(
+            "/api/companies/{cid}/me/user-secrets/{secretId}",
+            axum::routing::patch(patch_my_secret).delete(delete_my_secret),
+        )
+        .route(
+            "/api/companies/{cid}/me/user-secrets/{secretId}/rotate",
+            post(rotate_my_secret),
+        )
 }
 
 // -- helpers ---------------------------------------------------------------
@@ -717,4 +786,2064 @@ async fn resolve_secret(
             "version": secret.version,
         }),
     )
+}
+
+// -- Phase 13 T1/T2 helpers ------------------------------------------------
+
+const SECRET_PROVIDERS: [&str; 4] = [
+    "local_encrypted",
+    "aws_secrets_manager",
+    "gcp_secret_manager",
+    "vault",
+];
+const COMING_SOON_PROVIDERS: [&str; 2] = ["gcp_secret_manager", "vault"];
+const PROVIDER_CONFIG_STATUSES: [&str; 4] = ["ready", "warning", "coming_soon", "disabled"];
+const SECRET_STATUSES: [&str; 4] = ["active", "disabled", "archived", "deleted"];
+
+fn is_coming_soon_provider(provider: &str) -> bool {
+    COMING_SOON_PROVIDERS.contains(&provider)
+}
+
+fn is_locked_config_status(status: &str) -> bool {
+    matches!(status, "disabled" | "coming_soon")
+}
+
+fn parse_provider(raw: &str) -> Result<String, ApiError> {
+    if SECRET_PROVIDERS.contains(&raw) {
+        Ok(raw.to_owned())
+    } else {
+        Err(ApiError::validation(format!(
+            "unsupported secret provider {raw:?}"
+        )))
+    }
+}
+
+/// Provider descriptors (upstream `types/secrets.ts` shape).
+/// ADJ-5: aws pins `configured: false` (honest-for-Rust
+/// divergence from upstream's conditional env loading).
+fn provider_descriptor(provider: &str) -> Value {
+    let (label, requires_external_ref, supports_managed, supports_external_refs, configured) =
+        match provider {
+            "local_encrypted" => ("Local encrypted (default)", false, true, false, true),
+            "aws_secrets_manager" => ("AWS Secrets Manager", false, true, true, false),
+            "gcp_secret_manager" => ("GCP Secret Manager", true, false, true, false),
+            _ => ("HashiCorp Vault", true, false, true, false),
+        };
+    json!({
+        "id": provider,
+        "label": label,
+        "requiresExternalRef": requires_external_ref,
+        "supportsManagedValues": supports_managed,
+        "supportsExternalReferences": supports_external_refs,
+        "configured": configured,
+    })
+}
+
+/// Sensitive config keys are refused by canonical form
+/// (lowercased, `-`/`_` stripped) matching the upstream deny
+/// pattern in `validators/secret.ts`.
+fn is_sensitive_config_key(key: &str) -> bool {
+    let canonical: String = key
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        canonical.as_str(),
+        "accesskey"
+            | "accesskeyid"
+            | "secretaccesskey"
+            | "secretkey"
+            | "token"
+            | "password"
+            | "passwd"
+            | "credential"
+            | "credentials"
+            | "privatekey"
+            | "pem"
+            | "jwt"
+            | "sessiontoken"
+            | "serviceaccount"
+            | "serviceaccountjson"
+            | "clientsecret"
+            | "secretid"
+            | "unsealkey"
+            | "recoverykey"
+            | "keyfile"
+            | "keyfilepath"
+            | "tokenfile"
+            | "tokenfilepath"
+    )
+}
+
+fn check_config_object(config: &Value) -> Result<&serde_json::Map<String, Value>, ApiError> {
+    config
+        .as_object()
+        .ok_or_else(|| ApiError::validation("field config must be a JSON object"))
+}
+
+fn reject_unknown_config_keys(
+    map: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), ApiError> {
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ApiError::validation(format!(
+                "unknown provider config field {key:?} is not supported"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn opt_config_text(
+    map: &serde_json::Map<String, Value>,
+    field: &str,
+    max_chars: usize,
+) -> Result<Option<String>, ApiError> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > max_chars {
+                return Err(ApiError::validation(format!(
+                    "field config.{field} must be 1..={max_chars} characters"
+                )));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field config.{field} must be a string"
+        ))),
+    }
+}
+
+fn valid_aws_region(region: &str) -> bool {
+    // ^[a-z]{2}(?:-gov)?-[a-z]+-\d+$
+    let Some((before_number, number)) = region.rsplit_once('-') else {
+        return false;
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let head = before_number.strip_suffix("-gov").unwrap_or(before_number);
+    let Some((tld, zone)) = head.split_once('-') else {
+        return false;
+    };
+    tld.len() == 2
+        && tld.bytes().all(|b| b.is_ascii_lowercase())
+        && !zone.is_empty()
+        && !zone.contains('-')
+        && zone.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn valid_gcp_project(project: &str) -> bool {
+    // ^[a-z][a-z0-9-]{4,127}$ (total 5..=128 chars)
+    project.len() >= 5
+        && project.len() <= 128
+        && project
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase())
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_vault_origin(address: &str) -> bool {
+    // Origin-only http(s) URL: scheme + host (+ optional port), no
+    // credentials, path (beyond "/"), query, or fragment.
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return false;
+    };
+    if scheme != "http" && scheme != "https" || rest.is_empty() {
+        return false;
+    }
+    if rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let authority = match rest.find('/') {
+        Some(idx) => {
+            if &rest[idx..] != "/" {
+                return false;
+            }
+            &rest[..idx]
+        }
+        None => rest,
+    };
+    if authority.is_empty() {
+        return false;
+    }
+    let host = authority
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(authority, |(host, _)| host);
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']'))
+}
+
+/// Strict per-provider config validation (upstream payload
+/// schemas): sensitive keys denied first, then per-provider
+/// key allowlists and value shapes.
+fn validate_provider_config(provider: &str, config: &Value) -> Result<Value, ApiError> {
+    let map = check_config_object(config)?;
+    for key in map.keys() {
+        if is_sensitive_config_key(key) {
+            return Err(ApiError::validation(format!(
+                "Provider vault config cannot persist sensitive field: {key}"
+            )));
+        }
+    }
+    match provider {
+        "local_encrypted" => {
+            reject_unknown_config_keys(map, &["backupReminderAcknowledged"])?;
+            if let Some(value) = map.get("backupReminderAcknowledged")
+                && !value.is_boolean()
+            {
+                return Err(ApiError::validation(
+                    "field config.backupReminderAcknowledged must be a boolean",
+                ));
+            }
+        }
+        "aws_secrets_manager" => {
+            reject_unknown_config_keys(
+                map,
+                &[
+                    "region",
+                    "namespace",
+                    "secretNamePrefix",
+                    "kmsKeyId",
+                    "ownerTag",
+                    "environmentTag",
+                ],
+            )?;
+            let region = opt_config_text(map, "region", 64)?.ok_or_else(|| {
+                ApiError::validation("field config.region is required for aws_secrets_manager")
+            })?;
+            if !valid_aws_region(&region) {
+                return Err(ApiError::validation(format!(
+                    "Invalid AWS region {region:?}"
+                )));
+            }
+            for field in [
+                "namespace",
+                "secretNamePrefix",
+                "ownerTag",
+                "environmentTag",
+            ] {
+                opt_config_text(map, field, 160)?;
+            }
+            opt_config_text(map, "kmsKeyId", 512)?;
+        }
+        "gcp_secret_manager" => {
+            reject_unknown_config_keys(
+                map,
+                &["projectId", "location", "namespace", "secretNamePrefix"],
+            )?;
+            if let Some(project) = opt_config_text(map, "projectId", 128)?
+                && !valid_gcp_project(&project)
+            {
+                return Err(ApiError::validation(format!(
+                    "Invalid GCP project id {project:?}"
+                )));
+            }
+            for field in ["location", "namespace", "secretNamePrefix"] {
+                opt_config_text(map, field, 160)?;
+            }
+        }
+        "vault" => {
+            reject_unknown_config_keys(
+                map,
+                &["address", "namespace", "mountPath", "secretPathPrefix"],
+            )?;
+            if let Some(address) = opt_config_text(map, "address", 2048)?
+                && !valid_vault_origin(&address)
+            {
+                return Err(ApiError::validation(
+                    "Vault address must be an origin-only HTTP(S) URL without credentials, path, query, or fragment",
+                ));
+            }
+            for field in ["namespace", "mountPath", "secretPathPrefix"] {
+                opt_config_text(map, field, 160)?;
+            }
+        }
+        _ => {
+            return Err(ApiError::validation(format!(
+                "unsupported secret provider {provider:?}"
+            )));
+        }
+    }
+    Ok(config.clone())
+}
+
+fn provider_config_json(config: &ProviderConfigRow) -> Value {
+    json!({
+        "id": config.id.to_string(),
+        "companyId": config.company_id.to_string(),
+        "provider": config.provider,
+        "displayName": config.display_name,
+        "status": config.status,
+        "isDefault": config.is_default,
+        "config": config.config,
+        "healthStatus": config.health_status,
+        "healthCheckedAt": config.health_checked_at.map(fmt_time),
+        "healthMessage": config.health_message,
+        "healthDetails": config.health_details,
+        "disabledAt": config.disabled_at.map(fmt_time),
+        "createdByAgentId": config.created_by_agent_id,
+        "createdByUserId": config.created_by_user_id,
+        "createdAt": fmt_time(config.created_at),
+        "updatedAt": fmt_time(config.updated_at),
+    })
+}
+
+fn definition_json(definition: &UserSecretDefinitionRow) -> Value {
+    json!({
+        "id": definition.id.to_string(),
+        "companyId": definition.company_id.to_string(),
+        "key": definition.key,
+        "name": definition.name,
+        "description": definition.description,
+        "status": definition.status,
+        "provider": definition.provider,
+        "managedMode": definition.managed_mode,
+        "providerConfigId": definition.provider_config_id,
+        "providerMetadata": definition.provider_metadata,
+        "usageGuidance": definition.usage_guidance,
+        "createdByAgentId": definition.created_by_agent_id,
+        "createdByUserId": definition.created_by_user_id,
+        "updatedByAgentId": definition.updated_by_agent_id,
+        "updatedByUserId": definition.updated_by_user_id,
+        "deletedAt": definition.deleted_at.map(fmt_time),
+        "createdAt": fmt_time(definition.created_at),
+        "updatedAt": fmt_time(definition.updated_at),
+    })
+}
+
+async fn entity_audit(
+    state: &AppState,
+    company_id: Uuid,
+    actor: &Actor,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    details: Value,
+) -> Result<(), ApiError> {
+    let (actor_type, actor_id, agent_id) = match actor {
+        Actor::Board { .. } => ("board", board_user_id(actor), None),
+        Actor::Agent { agent_id, .. } => ("agent", agent_id.to_string(), Some(*agent_id)),
+        Actor::None => return Err(ApiError::unauthorized("authentication required")),
+    };
+    state
+        .store
+        .log_activity(
+            company_id,
+            actor_type,
+            &actor_id,
+            action,
+            entity_type,
+            entity_id,
+            agent_id,
+            None,
+            &details,
+        )
+        .await
+        .map_err(ApiError::from)
+}
+
+fn not_found_provider_config() -> ApiError {
+    ApiError::not_found("Provider vault not found")
+}
+
+async fn fetch_provider_config(
+    state: &AppState,
+    company_id: Uuid,
+    raw_id: &str,
+) -> Result<ProviderConfigRow, ApiError> {
+    let id = Uuid::parse_str(raw_id).map_err(|_| not_found_provider_config())?;
+    let config = state
+        .store
+        .get_provider_config(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(not_found_provider_config)?;
+    if config.company_id != company_id {
+        return Err(not_found_provider_config());
+    }
+    Ok(config)
+}
+
+/// Selectable check (upstream `assertSelectableProviderConfig`):
+/// same company + provider, not coming_soon/disabled. Missing
+/// config is 404 (upstream `assertProviderConfigForSecret`);
+/// mismatches and locks are 422.
+async fn assert_selectable_provider_config(
+    state: &AppState,
+    company_id: Uuid,
+    provider: &str,
+    config_id: &str,
+) -> Result<ProviderConfigRow, ApiError> {
+    let id = Uuid::parse_str(config_id)
+        .map_err(|_| ApiError::validation("field providerConfigId must be a UUID"))?;
+    let config = state
+        .store
+        .get_provider_config(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(not_found_provider_config)?;
+    if config.company_id != company_id {
+        return Err(ApiError::validation(
+            "Provider vault must belong to same company",
+        ));
+    }
+    if config.provider != provider {
+        return Err(ApiError::validation(
+            "Provider vault must match the secret provider",
+        ));
+    }
+    if config.status == "coming_soon" {
+        return Err(ApiError::validation(
+            "Provider vault is locked while coming soon",
+        ));
+    }
+    if config.status == "disabled" {
+        return Err(ApiError::validation("Provider vault is disabled"));
+    }
+    Ok(config)
+}
+
+fn stub_health(provider: &str) -> Value {
+    json!({
+        "provider": provider,
+        "status": "warn",
+        "message": format!("{provider} provider is available for external references but not configured for runtime resolution"),
+        "warnings": ["Linked external references can be stored as metadata, but runtime resolution will fail until this provider is configured."],
+    })
+}
+
+fn local_module_health(state: &AppState) -> (bool, String) {
+    // `ok` exactly when the global local provider loads; the
+    // load failure detail never reaches the wire.
+    match global_provider(&state.config) {
+        Ok(_) => (true, "Local encrypted provider is ready".to_owned()),
+        Err(_) => (
+            false,
+            "Local encrypted provider could not load its master key material".to_owned(),
+        ),
+    }
+}
+
+fn parse_config_status(raw: &str) -> Result<String, ApiError> {
+    if PROVIDER_CONFIG_STATUSES.contains(&raw) {
+        Ok(raw.to_owned())
+    } else {
+        Err(ApiError::validation(format!(
+            "unsupported provider config status {raw:?}"
+        )))
+    }
+}
+
+fn parse_page_size(body: &Value) -> Result<(), ApiError> {
+    match body.get("pageSize") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(value) if (1..=100).contains(&value) && number.is_i64() => Ok(()),
+            _ => Err(ApiError::validation(
+                "field pageSize must be an integer between 1 and 100",
+            )),
+        },
+        Some(_) => Err(ApiError::validation(
+            "field pageSize must be an integer between 1 and 100",
+        )),
+    }
+}
+
+fn opt_bounded_text(
+    body: &Value,
+    field: &str,
+    max_chars: usize,
+) -> Result<Option<String>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > max_chars {
+                return Err(ApiError::validation(format!(
+                    "field {field} must be at most {max_chars} characters"
+                )));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field {field} must be a string"
+        ))),
+    }
+}
+
+// -- Phase 13 T1 handlers --------------------------------------------------
+
+async fn list_secret_providers(actor: Actor, Path(cid): Path<String>) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let items: Vec<Value> = SECRET_PROVIDERS
+        .iter()
+        .map(|provider| provider_descriptor(provider))
+        .collect();
+    json_response(StatusCode::OK, Value::Array(items))
+}
+
+async fn global_provider_health(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let (local_ok, local_message) = local_module_health(&state);
+    let mut providers = vec![json!({
+        "provider": "local_encrypted",
+        "status": if local_ok { "ok" } else { "error" },
+        "message": local_message,
+    })];
+    for provider in ["aws_secrets_manager", "gcp_secret_manager", "vault"] {
+        providers.push(stub_health(provider));
+    }
+    json_response(StatusCode::OK, json!({ "providers": providers }))
+}
+
+async fn list_provider_configs(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let mut rows = state
+        .store
+        .list_provider_configs(cid)
+        .await
+        .map_err(ApiError::from)?;
+    // Upstream lists newest first; the store op is oldest first.
+    rows.reverse();
+    let items: Vec<Value> = rows.iter().map(provider_config_json).collect();
+    json_response(StatusCode::OK, Value::Array(items))
+}
+
+async fn create_provider_config(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    object(&body)?;
+    reject_unknown_keys(
+        &body,
+        &["provider", "displayName", "status", "isDefault", "config"],
+    )?;
+    let provider = parse_provider(required_str(&body, "provider")?)?;
+    let display_name_raw = required_str(&body, "displayName")?;
+    let display_name = display_name_raw.trim();
+    if display_name.is_empty() || display_name.chars().count() > 120 {
+        return Err(ApiError::validation(
+            "field displayName must be 1..=120 characters",
+        ));
+    }
+    let status = match opt_str(&body, "status")? {
+        Some(raw) => parse_config_status(raw)?,
+        None => {
+            if is_coming_soon_provider(&provider) {
+                "coming_soon".to_owned()
+            } else {
+                "ready".to_owned()
+            }
+        }
+    };
+    let is_default = match body.get("isDefault") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(ApiError::validation("field isDefault must be a boolean"));
+        }
+    };
+    let config_input = match body.get("config") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) => value.clone(),
+    };
+    let config = validate_provider_config(&provider, &config_input)?;
+    if is_coming_soon_provider(&provider) && !matches!(status.as_str(), "coming_soon" | "disabled")
+    {
+        return Err(ApiError::validation(format!(
+            "{provider} provider vaults are locked while coming soon"
+        )));
+    }
+    if is_locked_config_status(&status) && is_default {
+        return Err(ApiError::validation(
+            "Only ready or warning provider vaults can be default",
+        ));
+    }
+    let created = state
+        .store
+        .create_provider_config(NewProviderConfig {
+            company_id: cid,
+            provider: provider.clone(),
+            display_name: display_name.to_owned(),
+            status: Some(status),
+            is_default,
+            config,
+            created_by_agent_id: None,
+            created_by_user_id: Some(board_user_id(&actor)),
+        })
+        .await
+        .map_err(store_validation)?;
+    let entity_id = created.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        "secret_provider_config.created",
+        "secret_provider_config",
+        &entity_id,
+        json!({
+            "provider": created.provider,
+            "displayName": created.display_name,
+            "status": created.status,
+            "isDefault": created.is_default,
+        }),
+    )
+    .await?;
+    json_response(StatusCode::CREATED, provider_config_json(&created))
+}
+
+async fn get_provider_config(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, id)): Path<(String, String)>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let config = fetch_provider_config(&state, cid, &id).await?;
+    json_response(StatusCode::OK, provider_config_json(&config))
+}
+
+async fn patch_provider_config(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    object(&body)?;
+    reject_unknown_keys(&body, &["displayName", "status", "isDefault", "config"])?;
+    let existing = fetch_provider_config(&state, cid, &id).await?;
+    if let Some(raw) = opt_str(&body, "displayName")? {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 120 {
+            return Err(ApiError::validation(
+                "field displayName must be 1..=120 characters",
+            ));
+        }
+    } else if body.get("displayName").is_some() {
+        return Err(ApiError::validation("field displayName must be a string"));
+    }
+    let effective_status = match opt_str(&body, "status")? {
+        Some(raw) => parse_config_status(raw)?,
+        None => {
+            if body.get("status").is_some() {
+                return Err(ApiError::validation("field status must be a string"));
+            }
+            existing.status.clone()
+        }
+    };
+    let is_default_patch = match body.get("isDefault") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => {
+            return Err(ApiError::validation("field isDefault must be a boolean"));
+        }
+    };
+    if let Some(config_input) = body.get("config")
+        && !config_input.is_null()
+    {
+        validate_provider_config(&existing.provider, config_input)?;
+    }
+    if is_coming_soon_provider(&existing.provider)
+        && !matches!(effective_status.as_str(), "coming_soon" | "disabled")
+    {
+        return Err(ApiError::validation(format!(
+            "{} provider vaults are locked while coming soon",
+            existing.provider
+        )));
+    }
+    if is_locked_config_status(&effective_status) && is_default_patch == Some(true) {
+        return Err(ApiError::validation(
+            "Only ready or warning provider vaults can be default",
+        ));
+    }
+    let mut patch = body.clone();
+    if let Some(Value::String(text)) = patch.get("displayName").cloned() {
+        patch["displayName"] = json!(text.trim());
+    }
+    let updated = state
+        .store
+        .update_provider_config(existing.id, &patch)
+        .await
+        .map_err(store_validation)?
+        .ok_or_else(not_found_provider_config)?;
+    let entity_id = updated.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        "secret_provider_config.updated",
+        "secret_provider_config",
+        &entity_id,
+        json!({
+            "provider": updated.provider,
+            "displayName": updated.display_name,
+            "status": updated.status,
+            "isDefault": updated.is_default,
+        }),
+    )
+    .await?;
+    json_response(StatusCode::OK, provider_config_json(&updated))
+}
+
+async fn delete_provider_config(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, id)): Path<(String, String)>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let existing = fetch_provider_config(&state, cid, &id).await?;
+    let removed = state
+        .store
+        .delete_provider_config(existing.id)
+        .await
+        .map_err(store_validation)?
+        .ok_or_else(not_found_provider_config)?;
+    let entity_id = removed.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        "secret_provider_config.removed",
+        "secret_provider_config",
+        &entity_id,
+        json!({
+            "provider": removed.provider,
+            "displayName": removed.display_name,
+            "remoteDeleted": false,
+        }),
+    )
+    .await?;
+    json_response(StatusCode::OK, provider_config_json(&removed))
+}
+
+async fn set_default_provider_config(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, id)): Path<(String, String)>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let existing = fetch_provider_config(&state, cid, &id).await?;
+    let updated = state
+        .store
+        .set_default_provider_config(existing.id)
+        .await
+        .map_err(store_validation)?
+        .ok_or_else(not_found_provider_config)?;
+    let entity_id = updated.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        "secret_provider_config.default_set",
+        "secret_provider_config",
+        &entity_id,
+        json!({
+            "provider": updated.provider,
+            "displayName": updated.display_name,
+            "isDefault": updated.is_default,
+        }),
+    )
+    .await?;
+    json_response(StatusCode::OK, provider_config_json(&updated))
+}
+
+async fn provider_config_health_check(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, id)): Path<(String, String)>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let existing = fetch_provider_config(&state, cid, &id).await?;
+    let checked_at = fmt_time(time::OffsetDateTime::now_utc());
+    let (health_status, message, details): (&str, String, Value) = if existing.status == "disabled"
+    {
+        (
+            "disabled",
+            "Provider vault is disabled.".to_owned(),
+            json!({ "code": "disabled", "message": "Provider vault is disabled." }),
+        )
+    } else if existing.status == "coming_soon" || is_coming_soon_provider(&existing.provider) {
+        (
+            "coming_soon",
+            "Provider vault runtime is locked while coming soon.".to_owned(),
+            json!({
+                "code": "runtime_locked",
+                "message": "Provider vault runtime is locked while coming soon.",
+                "guidance": ["Draft metadata may be saved, but create, rotate, and resolve stay unavailable."],
+            }),
+        )
+    } else if existing.provider == "local_encrypted" {
+        let (ok, module_message) = local_module_health(&state);
+        let status = if !ok {
+            "error"
+        } else if existing.status == "warning" {
+            "warning"
+        } else {
+            "ready"
+        };
+        let code = if ok {
+            "provider_ready"
+        } else {
+            "provider_needs_attention"
+        };
+        (
+            status,
+            module_message.clone(),
+            json!({ "code": code, "message": module_message }),
+        )
+    } else if existing.provider == "aws_secrets_manager" {
+        let stub = stub_health(&existing.provider);
+        let stub_message = stub["message"].as_str().unwrap_or_default().to_owned();
+        (
+            "warning",
+            stub_message.clone(),
+            json!({
+                "code": "provider_needs_attention",
+                "message": stub_message,
+                "guidance": stub["warnings"],
+            }),
+        )
+    } else {
+        (
+            "warning",
+            format!(
+                "{} provider is not configured in this deployment",
+                existing.provider
+            ),
+            json!({
+                "code": "provider_needs_attention",
+                "message": format!("{} provider is not configured in this deployment", existing.provider),
+            }),
+        )
+    };
+    state
+        .store
+        .update_provider_config_health(
+            existing.id,
+            health_status,
+            Some(&message),
+            Some(&details),
+            &checked_at,
+        )
+        .await
+        .map_err(store_validation)?;
+    let entity_id = existing.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        "secret_provider_config.health_checked",
+        "secret_provider_config",
+        &entity_id,
+        json!({
+            "provider": existing.provider,
+            "status": health_status,
+            "code": details.get("code").cloned().unwrap_or(Value::Null),
+        }),
+    )
+    .await?;
+    json_response(
+        StatusCode::OK,
+        json!({
+            "configId": existing.id.to_string(),
+            "provider": existing.provider,
+            "status": health_status,
+            "message": message,
+            "details": details,
+            "checkedAt": checked_at,
+        }),
+    )
+}
+
+/// Discovery preview is registered loud-422 for every provider
+/// (contract T1 pin): shape validation runs first (422 on shape
+/// errors), then the deferred refusal. No candidates, no
+/// network, no activity row, no created rows.
+async fn discovery_preview(
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    object(&body)?;
+    reject_unknown_keys(
+        &body,
+        &["provider", "config", "query", "nextToken", "pageSize"],
+    )?;
+    let provider = parse_provider(required_str(&body, "provider")?)?;
+    let config_input = match body.get("config") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) => value.clone(),
+    };
+    validate_provider_config(&provider, &config_input)?;
+    opt_bounded_text(&body, "query", 200)?;
+    if let Some(token) = opt_bounded_text(&body, "nextToken", 4096)?
+        && token.is_empty()
+    {
+        return Err(ApiError::validation(
+            "field nextToken must be 1..=4096 characters",
+        ));
+    }
+    parse_page_size(&body)?;
+    let suffix = if provider == "aws_secrets_manager" {
+        "-deferred: no AWS SDK runtime"
+    } else {
+        ""
+    };
+    Err(ApiError::validation(format!(
+        "{provider} provider does not support provider vault discovery{suffix}"
+    )))
+}
+
+async fn remote_import_config(
+    state: &AppState,
+    company_id: Uuid,
+    body: &Value,
+) -> Result<ProviderConfigRow, ApiError> {
+    let raw_id = required_str(body, "providerConfigId")?;
+    let id = Uuid::parse_str(raw_id)
+        .map_err(|_| ApiError::validation("field providerConfigId must be a UUID"))?;
+    let config = state
+        .store
+        .get_provider_config(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(not_found_provider_config)?;
+    if config.company_id != company_id {
+        return Err(not_found_provider_config());
+    }
+    if config.status == "coming_soon" {
+        return Err(ApiError::validation(
+            "Provider vault is locked while coming soon",
+        ));
+    }
+    if config.status == "disabled" {
+        return Err(ApiError::validation("Provider vault is disabled"));
+    }
+    Ok(config)
+}
+
+async fn remote_import_preview(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    object(&body)?;
+    reject_unknown_keys(
+        &body,
+        &["providerConfigId", "query", "nextToken", "pageSize"],
+    )?;
+    opt_bounded_text(&body, "query", 200)?;
+    if let Some(token) = opt_bounded_text(&body, "nextToken", 4096)?
+        && token.is_empty()
+    {
+        return Err(ApiError::validation(
+            "field nextToken must be 1..=4096 characters",
+        ));
+    }
+    parse_page_size(&body)?;
+    let config = remote_import_config(&state, cid, &body).await?;
+    Err(ApiError::validation(format!(
+        "{} remote secret import is deferred: provider runtime not available",
+        config.provider
+    )))
+}
+
+async fn remote_import(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    object(&body)?;
+    reject_unknown_keys(&body, &["providerConfigId", "secrets"])?;
+    let selections = body
+        .get("secrets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::validation("field secrets must be an array"))?;
+    if selections.is_empty() || selections.len() > 100 {
+        return Err(ApiError::validation(
+            "field secrets must contain between 1 and 100 entries",
+        ));
+    }
+    for selection in selections {
+        object(selection)?;
+        reject_unknown_keys(
+            selection,
+            &[
+                "externalRef",
+                "name",
+                "key",
+                "description",
+                "providerVersionRef",
+                "providerMetadata",
+            ],
+        )?;
+        let external_ref = required_str(selection, "externalRef")?.trim();
+        if external_ref.is_empty() || external_ref.chars().count() > 2048 {
+            return Err(ApiError::validation(
+                "field externalRef must be 1..=2048 characters",
+            ));
+        }
+        opt_bounded_text(selection, "name", 160)?;
+        if let Some(key) = opt_bounded_text(selection, "key", 120)?
+            && !key.is_empty()
+            && !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            return Err(ApiError::validation(
+                "field key must match ^[A-Za-z0-9_.-]+$",
+            ));
+        }
+        opt_bounded_text(selection, "description", 500)?;
+        opt_bounded_text(selection, "providerVersionRef", 512)?;
+        if let Some(metadata) = selection.get("providerMetadata")
+            && !metadata.is_null()
+            && !metadata.is_object()
+        {
+            return Err(ApiError::validation(
+                "field providerMetadata must be a JSON object",
+            ));
+        }
+    }
+    let config = remote_import_config(&state, cid, &body).await?;
+    Err(ApiError::validation(format!(
+        "{} remote secret import is deferred: provider runtime not available",
+        config.provider
+    )))
+}
+
+// -- Phase 13 T2 helpers ---------------------------------------------------
+
+/// Definition-admin gate (contract T2 pin): board + (local
+/// implicit | instance admin | active owner/admin membership).
+/// The implicit board passes before any store lookup (it has
+/// no DB user). Company-scoped board keys for another company
+/// keep the house 404; every other denial is the upstream
+/// 403 `Company admin access required`.
+async fn require_definition_admin(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<(), ApiError> {
+    match actor {
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        } => Ok(()),
+        Actor::Board {
+            instance_admin: true,
+            ..
+        } => {
+            actor.require_company(company_id)?;
+            Ok(())
+        }
+        Actor::Board {
+            company_scope: Some(scope),
+            ..
+        } if *scope != company_id => actor.require_company(company_id),
+        Actor::Board { user_id, .. } if *user_id != Uuid::nil() => {
+            let membership = state
+                .store
+                .find_membership(company_id, "user", &user_id.to_string())
+                .await
+                .map_err(ApiError::from)?;
+            let allowed = membership.is_some_and(|row| {
+                row.get("status").and_then(Value::as_str) == Some("active")
+                    && matches!(
+                        row.get("membershipRole").and_then(Value::as_str),
+                        Some("owner" | "admin")
+                    )
+            });
+            if allowed {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden("Company admin access required"))
+            }
+        }
+        Actor::Board { .. } => Err(ApiError::forbidden("Company admin access required")),
+        Actor::Agent { .. } => Err(ApiError::forbidden("Company admin access required")),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+fn definition_not_found() -> ApiError {
+    ApiError::not_found("User secret definition not found")
+}
+
+async fn fetch_definition(
+    state: &AppState,
+    company_id: Uuid,
+    raw_id: &str,
+) -> Result<UserSecretDefinitionRow, ApiError> {
+    let id = Uuid::parse_str(raw_id).map_err(|_| definition_not_found())?;
+    state
+        .store
+        .get_user_secret_definition(company_id, id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(definition_not_found)
+}
+
+fn validate_secret_key(raw: &str, field: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.chars().count() <= 120
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if valid {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(ApiError::validation(format!(
+            "field {field} must match ^[A-Za-z0-9_.-]{{1,120}}$"
+        )))
+    }
+}
+
+fn opt_trimmed_bounded(
+    body: &Value,
+    field: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> Result<Option<Option<String>>, ApiError> {
+    // Outer `None` = field absent; inner `None` = explicit null.
+    match body.get(field) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if (!allow_empty && trimmed.is_empty()) || trimmed.chars().count() > max_chars {
+                return Err(ApiError::validation(format!(
+                    "field {field} must be at most {max_chars} characters"
+                )));
+            }
+            Ok(Some(Some(trimmed.to_owned())))
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field {field} must be a string"
+        ))),
+    }
+}
+
+fn parse_guid_field(body: &Value, field: &str) -> Result<Option<Option<Uuid>>, ApiError> {
+    match body.get(field) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(text)) => {
+            let parsed = Uuid::parse_str(text.trim())
+                .map_err(|_| ApiError::validation(format!("field {field} must be a UUID")))?;
+            Ok(Some(Some(parsed)))
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field {field} must be a UUID string"
+        ))),
+    }
+}
+
+fn parse_managed_mode(raw: &str) -> Result<String, ApiError> {
+    match raw {
+        "paperclip_managed" | "external_reference" => Ok(raw.to_owned()),
+        _ => Err(ApiError::validation(format!(
+            "unsupported managedMode {raw:?}"
+        ))),
+    }
+}
+
+fn parse_secret_status(raw: &str) -> Result<String, ApiError> {
+    if SECRET_STATUSES.contains(&raw) {
+        Ok(raw.to_owned())
+    } else {
+        Err(ApiError::validation(format!(
+            "unsupported secret status {raw:?}"
+        )))
+    }
+}
+
+// -- Phase 13 T2 definition handlers ---------------------------------------
+
+async fn list_definitions(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_definition_admin(&state, &actor, cid).await?;
+    let rows = state
+        .store
+        .list_user_secret_definitions(cid)
+        .await
+        .map_err(ApiError::from)?;
+    let items: Vec<Value> = rows.iter().map(definition_json).collect();
+    json_response(StatusCode::OK, Value::Array(items))
+}
+
+async fn create_definition(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_definition_admin(&state, &actor, cid).await?;
+    object(&body)?;
+    reject_unknown_keys(
+        &body,
+        &[
+            "key",
+            "name",
+            "description",
+            "status",
+            "provider",
+            "providerConfigId",
+            "managedMode",
+            "providerMetadata",
+            "usageGuidance",
+        ],
+    )?;
+    let key = validate_secret_key(required_str(&body, "key")?, "key")?;
+    let name = match opt_trimmed_bounded(&body, "name", 160, false)? {
+        Some(Some(text)) => text,
+        _ => {
+            return Err(ApiError::validation(
+                "field name must be 1..=160 characters",
+            ));
+        }
+    };
+    let description = opt_trimmed_bounded(&body, "description", 500, true)?.unwrap_or_default();
+    let status = match body.get("status") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            if !matches!(raw.as_str(), "active" | "disabled" | "archived") {
+                return Err(ApiError::validation(format!(
+                    "unsupported creatable secret status {raw:?}"
+                )));
+            }
+            Some(raw.clone())
+        }
+        Some(_) => {
+            return Err(ApiError::validation("field status must be a string"));
+        }
+    };
+    let provider = match opt_str(&body, "provider")? {
+        Some(raw) => parse_provider(raw)?,
+        None => "local_encrypted".to_owned(),
+    };
+    let managed_mode = match opt_str(&body, "managedMode")? {
+        Some(raw) => Some(parse_managed_mode(raw)?),
+        None => None,
+    };
+    let provider_config_id = match parse_guid_field(&body, "providerConfigId")? {
+        Some(Some(id)) => {
+            assert_selectable_provider_config(&state, cid, &provider, &id.to_string()).await?;
+            Some(id.to_string())
+        }
+        _ => None,
+    };
+    let provider_metadata = match body.get("providerMetadata") {
+        None | Some(Value::Null) => None,
+        Some(value @ Value::Object(_)) => Some(value.clone()),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "field providerMetadata must be a JSON object",
+            ));
+        }
+    };
+    let usage_guidance =
+        opt_trimmed_bounded(&body, "usageGuidance", 1000, true)?.unwrap_or_default();
+    let created = state
+        .store
+        .create_user_secret_definition(NewUserSecretDefinition {
+            company_id: cid,
+            key,
+            name,
+            description,
+            status,
+            provider: Some(provider),
+            managed_mode,
+            provider_config_id,
+            provider_metadata,
+            usage_guidance,
+            created_by_agent_id: None,
+            created_by_user_id: Some(board_user_id(&actor)),
+        })
+        .await
+        .map_err(store_validation)?;
+    let entity_id = created.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        "user_secret_definition.created",
+        "user_secret_definition",
+        &entity_id,
+        json!({ "key": created.key, "provider": created.provider }),
+    )
+    .await?;
+    json_response(StatusCode::CREATED, definition_json(&created))
+}
+
+async fn patch_definition(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, definition_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_definition_admin(&state, &actor, cid).await?;
+    object(&body)?;
+    // `key`/`provider`/`managedMode` are absent from the
+    // upstream update schema: present fields refuse loud.
+    reject_unknown_keys(
+        &body,
+        &[
+            "name",
+            "description",
+            "status",
+            "providerConfigId",
+            "providerMetadata",
+            "usageGuidance",
+        ],
+    )?;
+    let existing = fetch_definition(&state, cid, &definition_id).await?;
+    let mut patch = json!({});
+    if let Some(Some(text)) = opt_trimmed_bounded(&body, "name", 160, false)? {
+        patch["name"] = Value::String(text);
+    } else if body.get("name").is_some() {
+        return Err(ApiError::validation(
+            "field name must be 1..=160 characters",
+        ));
+    }
+    if let Some(inner) = opt_trimmed_bounded(&body, "description", 500, true)? {
+        patch["description"] = inner.map_or(Value::Null, Value::String);
+    }
+    let status_patch = match body.get("status") {
+        None => None,
+        Some(Value::String(raw)) => Some(parse_secret_status(raw)?),
+        Some(_) => {
+            return Err(ApiError::validation("field status must be a string"));
+        }
+    };
+    if let Some(status) = &status_patch {
+        patch["status"] = Value::String(status.clone());
+    }
+    if let Some(config_ref) = parse_guid_field(&body, "providerConfigId")? {
+        match config_ref {
+            Some(id) => {
+                assert_selectable_provider_config(&state, cid, &existing.provider, &id.to_string())
+                    .await?;
+                patch["providerConfigId"] = json!(id.to_string());
+            }
+            None => {
+                patch["providerConfigId"] = Value::Null;
+            }
+        }
+    }
+    match body.get("providerMetadata") {
+        None => {}
+        Some(Value::Null) => {
+            patch["providerMetadata"] = Value::Null;
+        }
+        Some(value @ Value::Object(_)) => {
+            patch["providerMetadata"] = value.clone();
+        }
+        Some(_) => {
+            return Err(ApiError::validation(
+                "field providerMetadata must be a JSON object",
+            ));
+        }
+    }
+    if let Some(inner) = opt_trimmed_bounded(&body, "usageGuidance", 1000, true)? {
+        patch["usageGuidance"] = inner.map_or(Value::Null, Value::String);
+    }
+    patch["updatedByUserId"] = json!(board_user_id(&actor));
+    patch["updatedByAgentId"] = Value::Null;
+    let (updated, action) = if status_patch.as_deref() == Some("deleted") {
+        let deleted = state
+            .store
+            .soft_delete_user_secret_definition(
+                cid,
+                existing.id,
+                Some(&board_user_id(&actor)),
+                None,
+            )
+            .await
+            .map_err(store_validation)?
+            .ok_or_else(definition_not_found)?;
+        (deleted, "user_secret_definition.deleted")
+    } else {
+        let updated = state
+            .store
+            .update_user_secret_definition(cid, existing.id, &patch)
+            .await
+            .map_err(store_validation)?
+            .ok_or_else(definition_not_found)?;
+        (updated, "user_secret_definition.updated")
+    };
+    let entity_id = updated.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        action,
+        "user_secret_definition",
+        &entity_id,
+        json!({ "key": updated.key, "status": updated.status }),
+    )
+    .await?;
+    json_response(StatusCode::OK, definition_json(&updated))
+}
+
+async fn delete_definition(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, definition_id)): Path<(String, String)>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_definition_admin(&state, &actor, cid).await?;
+    let id = Uuid::parse_str(&definition_id).map_err(|_| definition_not_found())?;
+    let removed = state
+        .store
+        .soft_delete_user_secret_definition(cid, id, Some(&board_user_id(&actor)), None)
+        .await
+        .map_err(store_validation)?
+        .ok_or_else(definition_not_found)?;
+    let entity_id = removed.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        "user_secret_definition.deleted",
+        "user_secret_definition",
+        &entity_id,
+        json!({ "key": removed.key }),
+    )
+    .await?;
+    json_response(StatusCode::OK, json!({ "ok": true }))
+}
+
+async fn definition_coverage(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, definition_id)): Path<(String, String)>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_definition_admin(&state, &actor, cid).await?;
+    let id = Uuid::parse_str(&definition_id).map_err(|_| definition_not_found())?;
+    let coverage = state
+        .store
+        .get_user_secret_coverage(cid, id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(definition_not_found)?;
+    json_response(StatusCode::OK, coverage)
+}
+
+// -- Phase 13 T2 me/user-secret handlers -----------------------------------
+
+/// Owner identity for me routes: the board user id, with the
+/// SECRETS-A `local-board` fallback only for the implicit
+/// local board. Identity-less non-local board keys answer
+/// the upstream 401 instead of cloning a fallback principal.
+fn me_owner(actor: &Actor) -> Result<String, ApiError> {
+    match actor {
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        } => Ok("local-board".to_owned()),
+        Actor::Board { user_id, .. } if *user_id != Uuid::nil() => Ok(user_id.to_string()),
+        Actor::Board { .. } => Err(ApiError::unauthorized(
+            "User identity required for user-specific secrets",
+        )),
+        Actor::Agent { .. } => Err(ApiError::forbidden("board access required")),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+fn user_secret_not_found() -> ApiError {
+    ApiError::not_found("User secret value not found")
+}
+
+async fn fetch_own_user_secret(
+    state: &AppState,
+    company_id: Uuid,
+    owner: &str,
+    raw_id: &str,
+) -> Result<SecretRow, ApiError> {
+    let id = Uuid::parse_str(raw_id).map_err(|_| user_secret_not_found())?;
+    let secret = state
+        .store
+        .get_secret(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(user_secret_not_found)?;
+    if secret.company_id != company_id
+        || secret.scope != "user"
+        || secret.deleted_at.is_some()
+        || secret.owner_user_id.as_deref() != Some(owner)
+    {
+        return Err(user_secret_not_found());
+    }
+    Ok(secret)
+}
+
+fn nonblank_opt(body: &Value, field: &str) -> Result<Option<String>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            if text.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(text.clone()))
+            }
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field {field} must be a string"
+        ))),
+    }
+}
+
+/// Binding pin gate: values may be created/rotated only for a
+/// `local_encrypted` + `paperclip_managed` definition. Every
+/// other provider/mode answers loud 422 deferred.
+fn require_local_managed_definition(definition: &UserSecretDefinitionRow) -> Result<(), ApiError> {
+    if definition.provider == "local_encrypted" && definition.managed_mode == "paperclip_managed" {
+        Ok(())
+    } else {
+        Err(ApiError::validation(format!(
+            "user secret values for provider {:?} in mode {:?} are deferred: only local_encrypted paperclip-managed values are available",
+            definition.provider, definition.managed_mode
+        )))
+    }
+}
+
+async fn list_my_secrets(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let owner = me_owner(&actor)?;
+    let definitions = state
+        .store
+        .list_user_secret_definitions(cid)
+        .await
+        .map_err(ApiError::from)?;
+    let values = state
+        .store
+        .list_user_secret_values(cid, &owner)
+        .await
+        .map_err(ApiError::from)?;
+    let mut by_definition: HashMap<String, &SecretRow> = HashMap::new();
+    for value in &values {
+        if let Some(definition_id) = &value.user_secret_definition_id {
+            by_definition.insert(definition_id.clone(), value);
+        }
+    }
+    let items: Vec<Value> = definitions
+        .iter()
+        .map(|definition| {
+            let secret = by_definition
+                .get(&definition.id.to_string())
+                .map_or(Value::Null, |value| metadata(value));
+            json!({ "definition": definition_json(definition), "secret": secret })
+        })
+        .collect();
+    json_response(StatusCode::OK, Value::Array(items))
+}
+
+async fn create_my_secret(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let owner = me_owner(&actor)?;
+    object(&body)?;
+    reject_unknown_keys(
+        &body,
+        &[
+            "definitionKey",
+            "definitionId",
+            "value",
+            "externalRef",
+            "providerVersionRef",
+            "providerConfigId",
+        ],
+    )?;
+    let definition_id = match parse_guid_field(&body, "definitionId")? {
+        Some(Some(id)) => Some(id),
+        _ => None,
+    };
+    let definition_key = match body.get("definitionKey") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(validate_secret_key(text, "definitionKey")?),
+        Some(_) => {
+            return Err(ApiError::validation("field definitionKey must be a string"));
+        }
+    };
+    if definition_id.is_none() && definition_key.is_none() {
+        return Err(ApiError::validation(
+            "User secret value requires definitionId or definitionKey",
+        ));
+    }
+    let value = nonblank_opt(&body, "value")?;
+    let external_ref = nonblank_opt(&body, "externalRef")?;
+    // Raw present-but-blank strings still go through the
+    // non-blank checks below; a blank value is absent there.
+    if let Some(raw) = body.get("value")
+        && !raw.is_null()
+        && !raw.is_string()
+    {
+        return Err(ApiError::validation("field value must be a string"));
+    }
+    if value.is_none() && external_ref.is_none() {
+        // `providerVersionRef` alone does not satisfy create.
+        let has_version_ref = nonblank_opt(&body, "providerVersionRef")?.is_some();
+        if !has_version_ref {
+            return Err(ApiError::validation(
+                "User secret value requires value or externalRef",
+            ));
+        }
+    }
+    let definition = match (definition_id, &definition_key) {
+        (Some(id), _) => state
+            .store
+            .get_user_secret_definition(cid, id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(definition_not_found)?,
+        (None, Some(key)) => state
+            .store
+            .get_user_secret_definition_by_key(cid, key)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(definition_not_found)?,
+        (None, None) => return Err(definition_not_found()),
+    };
+    if definition.status != "active" {
+        return Err(ApiError::validation("User secret definition is not active"));
+    }
+    let existing = state
+        .store
+        .get_user_secret_value(cid, &owner, definition.id)
+        .await
+        .map_err(ApiError::from)?;
+    if existing.is_some() {
+        return Err(ApiError::conflict("User secret value already exists"));
+    }
+    if definition.managed_mode == "external_reference" && external_ref.is_none() {
+        return Err(ApiError::validation(
+            "External reference user secrets require externalRef",
+        ));
+    }
+    if definition.managed_mode == "paperclip_managed" && external_ref.is_some() {
+        return Err(ApiError::validation(
+            "Managed user secrets cannot override externalRef",
+        ));
+    }
+    if definition.managed_mode == "paperclip_managed" && value.is_none() {
+        return Err(ApiError::validation("Managed user secrets require value"));
+    }
+    require_local_managed_definition(&definition)?;
+    let effective_config_id = match parse_guid_field(&body, "providerConfigId")? {
+        Some(inner) => inner.map(|id| id.to_string()),
+        None => definition.provider_config_id.clone(),
+    };
+    if let Some(config_id) = &effective_config_id {
+        let config =
+            assert_selectable_provider_config(&state, cid, &definition.provider, config_id).await?;
+        if !matches!(config.status.as_str(), "ready" | "warning") {
+            return Err(ApiError::validation(
+                "Provider vault must be ready or warning for user secret values",
+            ));
+        }
+    }
+    let plaintext =
+        value.ok_or_else(|| ApiError::validation("Managed user secrets require value"))?;
+    validate_value(&plaintext)?;
+    let ciphertext = provider(&state)?
+        .encrypt(&cid.to_string(), &plaintext)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let secret = state
+        .store
+        .create_secret_wide(NewSecret {
+            company_id: cid,
+            name: format!("{} ({owner})", definition.name),
+            key: Some(format!("user.{}.{}", definition.key, Uuid::new_v4())),
+            scope: "user".to_owned(),
+            ciphertext: ciphertext.clone(),
+            created_by_user_id: Some(owner.clone()),
+            provider: Some("local_encrypted".to_owned()),
+            description: definition.description.clone(),
+            external_ref: None,
+            provider_config_id: effective_config_id,
+            owner_user_id: Some(owner.clone()),
+            user_secret_definition_id: Some(definition.id.to_string()),
+            owner_agent_id: None,
+            owner_project_id: None,
+            owner_plugin_id: None,
+            value_sha256: sha256_hex(&plaintext),
+            fingerprint_sha256: sha256_hex(&ciphertext),
+        })
+        .await
+        .map_err(store_validation)?;
+    let entity_id = secret.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        "user_secret_value.created",
+        "secret",
+        &entity_id,
+        json!({
+            "userSecretDefinitionId": definition.id.to_string(),
+            "ownerUserId": owner,
+            "provider": secret.provider,
+        }),
+    )
+    .await?;
+    json_response(StatusCode::CREATED, metadata(&secret))
+}
+
+struct RotateInput {
+    value: Option<String>,
+    external_ref: Option<String>,
+    provider_config_id: Option<Uuid>,
+    has_provider_config: bool,
+}
+
+fn parse_rotate_input(body: &Value) -> Result<RotateInput, ApiError> {
+    // Upstream `rotateUserSecretValueSchema` (impl-time copy):
+    // each field optional/null, strings min 1, plus the
+    // `requireSecretRotationInput` refine — at least one of
+    // value/externalRef (non-blank) or a present
+    // providerVersionRef/providerConfigId.
+    for field in ["value", "externalRef", "providerVersionRef"] {
+        if let Some(raw) = body.get(field)
+            && !raw.is_null()
+            && !raw.is_string()
+        {
+            return Err(ApiError::validation(format!(
+                "field {field} must be a string"
+            )));
+        }
+        if let Some(Value::String(text)) = body.get(field)
+            && text.is_empty()
+        {
+            return Err(ApiError::validation(format!(
+                "field {field} must not be empty"
+            )));
+        }
+    }
+    let provider_config_id = match parse_guid_field(body, "providerConfigId")? {
+        Some(inner) => {
+            let present = inner.is_some();
+            (inner, present)
+        }
+        None => (None, false),
+    };
+    let value = nonblank_opt(body, "value")?;
+    let external_ref = nonblank_opt(body, "externalRef")?;
+    // Validated for shape above; the version ref itself only
+    // feeds the refine (version-only rotation is deferred loud
+    // in `rotate_my_secret_value`).
+    let _ = nonblank_opt(body, "providerVersionRef")?;
+    // Presence for the refine counts a non-null version ref
+    // even when blank-trimmed text would collapse to None
+    // above; empty strings already refused by min-1 checks.
+    let has_version_ref = matches!(
+        body.get("providerVersionRef"),
+        Some(Value::String(text)) if !text.is_empty()
+    );
+    if value.is_none()
+        && external_ref.is_none()
+        && !has_version_ref
+        && provider_config_id.0.is_none()
+    {
+        return Err(ApiError::validation(
+            "Secret rotation requires value, externalRef, providerVersionRef, or providerConfigId",
+        ));
+    }
+    Ok(RotateInput {
+        value,
+        external_ref,
+        provider_config_id: provider_config_id.0,
+        has_provider_config: provider_config_id.1,
+    })
+}
+
+async fn rotate_my_secret_value(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    owner: &str,
+    secret: &SecretRow,
+    input: &RotateInput,
+) -> Result<SecretRow, ApiError> {
+    let definition_id = secret
+        .user_secret_definition_id
+        .as_deref()
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .ok_or_else(user_secret_not_found)?;
+    let definition = state
+        .store
+        .get_user_secret_definition(company_id, definition_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(definition_not_found)?;
+    if definition.managed_mode == "paperclip_managed" && input.external_ref.is_some() {
+        return Err(ApiError::validation(
+            "Managed user secrets cannot override externalRef",
+        ));
+    }
+    require_local_managed_definition(&definition)?;
+    if input.has_provider_config
+        && let Some(config_id) = input.provider_config_id
+    {
+        assert_selectable_provider_config(
+            state,
+            company_id,
+            &definition.provider,
+            &config_id.to_string(),
+        )
+        .await?;
+    }
+    let plaintext = input.value.clone().ok_or_else(|| {
+        ApiError::validation(
+            "Managed user secret rotation requires value: provider version/config-only rotation is deferred",
+        )
+    })?;
+    validate_value(&plaintext)?;
+    let ciphertext = provider(state)?
+        .encrypt(&company_id.to_string(), &plaintext)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let rotated = state
+        .store
+        .rotate_secret(
+            secret.id,
+            &ciphertext,
+            &sha256_hex(&plaintext),
+            &sha256_hex(&ciphertext),
+            Some(owner),
+            None,
+        )
+        .await
+        .map_err(store_validation)?;
+    let rotated = if let Some(config_id) = input.provider_config_id {
+        state
+            .store
+            .update_secret_metadata(
+                rotated.id,
+                &json!({ "providerConfigId": config_id.to_string() }),
+            )
+            .await
+            .map_err(store_validation)?
+    } else {
+        rotated
+    };
+    let entity_id = rotated.id.to_string();
+    entity_audit(
+        state,
+        company_id,
+        actor,
+        "user_secret_value.rotated",
+        "secret",
+        &entity_id,
+        json!({
+            "userSecretDefinitionId": definition.id.to_string(),
+            "ownerUserId": owner,
+            "version": rotated.version,
+        }),
+    )
+    .await?;
+    Ok(rotated)
+}
+
+async fn rotate_my_secret(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, secret_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let owner = me_owner(&actor)?;
+    object(&body)?;
+    reject_unknown_keys(
+        &body,
+        &[
+            "value",
+            "externalRef",
+            "providerVersionRef",
+            "providerConfigId",
+        ],
+    )?;
+    let input = parse_rotate_input(&body)?;
+    let secret = fetch_own_user_secret(&state, cid, &owner, &secret_id).await?;
+    let rotated = rotate_my_secret_value(&state, &actor, cid, &owner, &secret, &input).await?;
+    json_response(StatusCode::OK, metadata(&rotated))
+}
+
+async fn patch_my_secret(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, secret_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let owner = me_owner(&actor)?;
+    object(&body)?;
+    reject_unknown_keys(
+        &body,
+        &[
+            "status",
+            "value",
+            "externalRef",
+            "providerVersionRef",
+            "providerConfigId",
+        ],
+    )?;
+    let status_patch = match body.get("status") {
+        None => None,
+        Some(Value::String(raw)) => Some(parse_secret_status(raw)?),
+        Some(_) => {
+            return Err(ApiError::validation("field status must be a string"));
+        }
+    };
+    let secret = fetch_own_user_secret(&state, cid, &owner, &secret_id).await?;
+    // Value-ish fields (non-null) take the rotate path, exactly
+    // as upstream `updateCurrentUserSecretValue`.
+    let has_valueish = [
+        "value",
+        "externalRef",
+        "providerVersionRef",
+        "providerConfigId",
+    ]
+    .iter()
+    .any(|field| matches!(body.get(*field), Some(value) if !value.is_null()));
+    if has_valueish {
+        let input = parse_rotate_input(&body)?;
+        let rotated = rotate_my_secret_value(&state, &actor, cid, &owner, &secret, &input).await?;
+        return json_response(StatusCode::OK, metadata(&rotated));
+    }
+    if status_patch.as_deref() == Some("deleted") {
+        state
+            .store
+            .delete_secret(secret.id)
+            .await
+            .map_err(ApiError::from)?;
+        let entity_id = secret.id.to_string();
+        entity_audit(
+            &state,
+            cid,
+            &actor,
+            "user_secret_value.deleted",
+            "secret",
+            &entity_id,
+            json!({
+                "userSecretDefinitionId": secret.user_secret_definition_id,
+                "ownerUserId": owner,
+            }),
+        )
+        .await?;
+        return json_response(StatusCode::OK, metadata(&secret));
+    }
+    if let Some(status) = status_patch {
+        let updated = state
+            .store
+            .update_secret_metadata(secret.id, &json!({ "status": status }))
+            .await
+            .map_err(store_validation)?;
+        let entity_id = updated.id.to_string();
+        entity_audit(
+            &state,
+            cid,
+            &actor,
+            "user_secret_value.updated",
+            "secret",
+            &entity_id,
+            json!({
+                "userSecretDefinitionId": updated.user_secret_definition_id,
+                "ownerUserId": updated.owner_user_id,
+                "status": updated.status,
+            }),
+        )
+        .await?;
+        return json_response(StatusCode::OK, metadata(&updated));
+    }
+    json_response(StatusCode::OK, metadata(&secret))
+}
+
+async fn delete_my_secret(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, secret_id)): Path<(String, String)>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let owner = me_owner(&actor)?;
+    let secret = fetch_own_user_secret(&state, cid, &owner, &secret_id).await?;
+    state
+        .store
+        .delete_secret(secret.id)
+        .await
+        .map_err(ApiError::from)?;
+    let entity_id = secret.id.to_string();
+    entity_audit(
+        &state,
+        cid,
+        &actor,
+        "user_secret_value.deleted",
+        "secret",
+        &entity_id,
+        json!({
+            "userSecretDefinitionId": secret.user_secret_definition_id,
+            "ownerUserId": owner,
+        }),
+    )
+    .await?;
+    json_response(StatusCode::OK, json!({ "ok": true }))
 }

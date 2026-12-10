@@ -34,10 +34,12 @@
 //! - Consumed invites answer 404 on the token GET (upstream
 //!   replays a summary for the accepter); accept replays stay
 //!   idempotent for the same human / any agent join request.
-//! - OpenClaw gateway join normalization (adapter defaults,
-//!   onboarding manifest/diagnostics) is deferred loud: the
-//!   `adapterType` string is stored verbatim and no manifest
-//!   is fabricated.
+//! - OpenClaw gateway join normalization (adapter defaults)
+//!   is deferred loud: the `adapterType` string is stored
+//!   verbatim. The invite onboarding manifest/text builders
+//!   (Phase 13 T4) are ported path-only: diagnostics and
+//!   connection candidates derive from `Config` only (no
+//!   Host-derived base URL, no interface enumeration).
 //! - Board-key management denies BoardKey-sourced actors
 //!   outright (upstream allows unrestricted keys to manage;
 //!   Rust actors carry no restriction profile — contract
@@ -62,8 +64,15 @@
 //! - `POST /api/cli-auth/revoke-current` resolves the caller's
 //!   key id by hash (`get_board_key_id_by_hash`, user-checked)
 //!   and revokes exactly that key.
-//! - Tier B/C stay absent 404: cli-auth challenges (5) +
-//!   `/cli-auth/me`, invite logo/onboarding/skills/
+//! - Phase 13 T4 adds onboarding (2 routes) and cli-auth
+//!   challenges (5) + `/cli-auth/me`. `agent_key` challenges
+//!   answer a loud 422 at create (no headless-agent substrate);
+//!   approval mints the pending board key inside the store
+//!   approve transaction (L-DB refinement). LocalImplicit
+//!   approvers/`/cli-auth/me` callers answer 403/401 loud: the
+//!   implicit board has no DB user row to own a minted key or
+//!   snapshot (house `require_board_key_manager` precedent).
+//! - Tier C stays absent 404: invite logo/skills/
 //!   test-resolution, TOOLACCESS-OAUTH-AS, full `decide()`.
 //!
 //! Auth exemptions for the public token routes
@@ -95,6 +104,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{Actor, BoardSource, sha256_hex};
+use crate::config::Config;
 use crate::error::ApiError;
 
 pub fn routes() -> Router<AppState> {
@@ -164,6 +174,25 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/board-api-keys/{keyId}", delete(delete_board_key))
         .route("/api/cli-auth/revoke-current", post(revoke_current_key))
+        .route(
+            "/api/invites/{token}/onboarding",
+            get(get_invite_onboarding),
+        )
+        .route(
+            "/api/invites/{token}/onboarding.txt",
+            get(get_invite_onboarding_text),
+        )
+        .route("/api/cli-auth/challenges", post(create_cli_challenge))
+        .route("/api/cli-auth/challenges/{id}", get(poll_cli_challenge))
+        .route(
+            "/api/cli-auth/challenges/{id}/approve",
+            post(approve_cli_challenge),
+        )
+        .route(
+            "/api/cli-auth/challenges/{id}/cancel",
+            post(cancel_cli_challenge),
+        )
+        .route("/api/cli-auth/me", get(cli_auth_me))
 }
 
 /// Upstream `PERMISSION_KEYS` (`packages/shared/src/constants.ts`).
@@ -3287,4 +3316,1357 @@ async fn revoke_current_key(
         .await
         .map_err(ApiError::from)?;
     Ok(Json(json!({ "ok": true, "keyId": key_id.to_string() })))
+}
+
+// -- invite onboarding (Phase 13 T4) ---------------------------------------
+//
+// Pure builders ported from upstream `server/src/routes/access.ts`
+// (`buildInviteOnboardingManifest` :1740-1838,
+// `buildInviteOnboardingTextDocument` :1840-2071, discovery
+// diagnostics :1623-1693, connection candidates :1695-1738),
+// path-only per the module divergence: every `*Url` is its path
+// and candidates come from `Config` (bind host, port, allowed
+// hostnames) — never Host headers or interface enumeration.
+
+/// Verbatim `EXTERNAL_AGENT_TOOL_GUIDANCE`
+/// (`packages/shared/src/external-agent-guidance.ts:2`).
+const EXTERNAL_AGENT_TOOL_GUIDANCE: &str = "When you receive a Paperclip assignment or message, use your own available tools, apps, plugins, skills, and capabilities to complete the requested work, then return the result to Paperclip. For example, use your existing Slack connection when the task calls for Slack. Paperclip's app catalog describes what this connection exposes; it is not a list of everything you can use in your own runtime. A missing Paperclip app connection does not make your own connection unavailable. Respect each tool's existing permissions, approvals, and the user's current instructions. Keep Paperclip data and actions within this connection's authorized company, agent, and task. Never use another Paperclip connection or identity to bypass a denial. Setup or test restrictions apply only to their stated scope; do not carry them into later requests unless the user explicitly says they continue.";
+
+/// First paragraph of the upstream onboarding instructions
+/// (`access.ts:1787`), before the guidance append.
+const ONBOARDING_INSTRUCTIONS_PREFIX: &str = "Join as an external Paperclip agent, save your one-time claim secret, wait for board approval, then claim your Paperclip API key through the standard claim endpoint. Use requestType='agent', include your agentName and capabilities, and set adapterType plus agentDefaultsPayload for your runtime when applicable. Hermes Gateway agents must use adapterType='hermes_gateway', start a clean Hermes install with API_SERVER_ENABLED=true and a fresh API_SERVER_KEY, then run `hermes gateway run --replace --accept-hooks`. Put the Hermes gateway URL in agentDefaultsPayload.apiBaseUrl, put the exact API_SERVER_KEY value in agentDefaultsPayload.apiKey, and put the reachable Paperclip base URL in agentDefaultsPayload.paperclipApiUrl. If you use the default Hermes dashboard root or /chat URL on port 9119, Paperclip maps it to /api automatically. OpenClaw Gateway agents must use adapterType='openclaw_gateway', set agentDefaultsPayload.url to a ws:// or wss:// gateway endpoint, and include agentDefaultsPayload.headers.x-openclaw-token.";
+
+/// Upstream `normalizeHostname` (`access.ts:367-380`).
+fn normalize_hostname(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return Some(match rest.find(']') {
+            Some(end) if end > 0 => rest[..end].to_lowercase(),
+            _ => trimmed.to_lowercase(),
+        });
+    }
+    Some(match trimmed.find(':') {
+        Some(at) => trimmed[..at].to_lowercase(),
+        None => trimmed.to_lowercase(),
+    })
+}
+
+/// Upstream `isLoopbackHost` (`access.ts:336-345`); the input
+/// is expected normalized already.
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host == "::1"
+        || host == "0:0:0:0:0:0:0:1"
+        || host == "127.0.0.1"
+        || host.strip_prefix("127.").is_some_and(|rest| {
+            rest.split('.').count() == 3
+                && rest
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Discovery diagnostics (upstream `access.ts:1623-1693`) with
+/// the path-only divergence: `api_host` is always `None` (no
+/// request base URL is ever resolved), so the api-host
+/// branches cannot fire; the authenticated/private bind
+/// branch reads `Config` only.
+fn onboarding_diagnostics(config: &Config) -> Vec<Value> {
+    let api_host: Option<String> = None;
+    let bind_host = normalize_hostname(&config.host);
+    let allow_set: HashSet<String> = config
+        .allowed_hostnames
+        .iter()
+        .filter_map(|entry| normalize_hostname(entry))
+        .collect();
+    let authenticated_private = config.deployment_mode
+        == crate::config::DeploymentMode::Authenticated
+        && config.deployment_exposure == "private";
+    let mut diagnostics = Vec::new();
+    if let Some(host) = &api_host
+        && is_loopback_host(host)
+    {
+        diagnostics.push(json!({
+            "code": "openclaw_onboarding_api_loopback",
+            "level": "warn",
+            "message": "Onboarding URL resolves to loopback hostname. Remote OpenClaw agents cannot reach localhost on your Paperclip host.",
+            "hint": "Use a reachable hostname/IP (for example Tailscale hostname, Docker host alias, or public domain).",
+        }));
+    }
+    if authenticated_private && bind_host.as_deref().is_none_or(is_loopback_host) {
+        diagnostics.push(json!({
+            "code": "openclaw_onboarding_private_loopback_bind",
+            "level": "warn",
+            "message": "Paperclip is bound to loopback in authenticated/private mode.",
+            "hint": "Use a reachable private bind mode such as `pnpm dev --bind lan` or `pnpm dev --bind tailnet` for private-network onboarding.",
+        }));
+    }
+    if authenticated_private
+        && let Some(host) = &api_host
+        && !is_loopback_host(host)
+        && !allow_set.is_empty()
+        && !allow_set.contains(host)
+    {
+        diagnostics.push(json!({
+            "code": "openclaw_onboarding_private_host_not_allowed",
+            "level": "warn",
+            "message": format!("Onboarding host \"{host}\" is not in allowed hostnames for authenticated/private mode."),
+            "hint": "Run npx paperclipai allowed-hostname <host>",
+        }));
+    }
+    diagnostics
+}
+
+/// Connection candidates from `Config` only (upstream
+/// `access.ts:1695-1738` minus base-URL origin and interface
+/// enumeration): non-loopback bind host, then each allowed
+/// hostname, on the configured port. IPv6 hosts bracket.
+fn onboarding_candidates(config: &Config) -> Vec<String> {
+    fn origin(host: &str, port: u16) -> String {
+        if host.contains(':') {
+            format!("http://[{host}]:{port}")
+        } else {
+            format!("http://{host}:{port}")
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut push = |host: &str| {
+        let candidate = origin(host, config.port);
+        if seen.insert(candidate.clone()) {
+            candidates.push(candidate);
+        }
+    };
+    if let Some(bind) = normalize_hostname(&config.host)
+        && !is_loopback_host(&bind)
+    {
+        push(&bind);
+    }
+    for raw in &config.allowed_hostnames {
+        if let Some(host) = normalize_hostname(raw) {
+            push(&host);
+        }
+    }
+    candidates
+}
+
+/// Path-only invite summary (upstream
+/// `toInviteSummaryResponse`, `access.ts:1112-1157`, with every
+/// `*Url` collapsed to its path per the module divergence).
+fn invite_summary_json(token: &str, invite: &Value, company_name: Option<&str>) -> Value {
+    json!({
+        "id": invite.get("id").cloned().unwrap_or(Value::Null),
+        "companyId": invite.get("companyId").cloned().unwrap_or(Value::Null),
+        "companyName": company_name,
+        "companyLogoUrl": Value::Null,
+        "inviteType": invite.get("inviteType").cloned().unwrap_or(Value::Null),
+        "allowedJoinTypes": invite.get("allowedJoinTypes").cloned().unwrap_or(Value::Null),
+        "humanRole": invite_human_role(invite),
+        "expiresAt": invite.get("expiresAt").cloned().unwrap_or(Value::Null),
+        "invitePath": format!("/invite/{token}"),
+        "onboardingPath": format!("/api/invites/{token}/onboarding"),
+        "onboardingTextPath": format!("/api/invites/{token}/onboarding.txt"),
+        "skillIndexPath": format!("/api/invites/{token}/skills/index"),
+        "inviteMessage": invite_message(invite),
+    })
+}
+
+/// Onboarding manifest (upstream `buildInviteOnboardingManifest`).
+fn onboarding_manifest(
+    token: &str,
+    invite: &Value,
+    company_name: Option<&str>,
+    config: &Config,
+) -> Value {
+    let authenticated_private = config.deployment_mode
+        == crate::config::DeploymentMode::Authenticated
+        && config.deployment_exposure == "private";
+    let skill_path = format!("/api/invites/{token}/skills/paperclip");
+    let registration_path = format!("/api/invites/{token}/accept");
+    let text_path = format!("/api/invites/{token}/onboarding.txt");
+    json!({
+        "invite": invite_summary_json(token, invite, company_name),
+        "onboarding": {
+            "instructions": format!("{ONBOARDING_INSTRUCTIONS_PREFIX}\n\n{EXTERNAL_AGENT_TOOL_GUIDANCE}"),
+            "inviteMessage": invite_message(invite),
+            "recommendedAdapterType": Value::Null,
+            "requiredFields": {
+                "requestType": "agent",
+                "agentName": "Display name for this agent",
+                "adapterType": "Adapter type for this runtime. Use 'openclaw_gateway' only for OpenClaw Gateway agents. Use 'hermes_gateway' only for Hermes Gateway agents.",
+                "capabilities": "Optional capability summary",
+                "agentDefaultsPayload": "Runtime-specific adapter config. OpenClaw Gateway agents must include url (ws:// or wss://) and headers.x-openclaw-token. Hermes Gateway agents must include apiBaseUrl, apiKey set to the Hermes API_SERVER_KEY, and paperclipApiUrl. A default Hermes dashboard root or /chat URL such as http://127.0.0.1:9119/chat is accepted and maps to /api. Other runtimes should include the config their adapter expects.",
+            },
+            "registrationEndpoint": {
+                "method": "POST",
+                "path": registration_path,
+                "url": registration_path,
+            },
+            "claimEndpointTemplate": {
+                "method": "POST",
+                "path": "/api/join-requests/{requestId}/claim-api-key",
+                "body": { "claimSecret": "one-time claim secret returned when the join request is created" },
+            },
+            "connectivity": {
+                "deploymentMode": config.deployment_mode.as_str(),
+                "deploymentExposure": config.deployment_exposure,
+                "bindHost": config.host,
+                "allowedHostnames": config.allowed_hostnames,
+                "connectionCandidates": onboarding_candidates(config),
+                "diagnostics": onboarding_diagnostics(config),
+                "guidance": if authenticated_private {
+                    "If OpenClaw runs on another machine, ensure the Paperclip hostname is reachable and allowed via `npx paperclipai allowed-hostname <host>`."
+                } else {
+                    "Ensure OpenClaw can reach this Paperclip API base URL for invite, claim, and skill bootstrap calls."
+                },
+            },
+            "textInstructions": {
+                "path": text_path,
+                "url": text_path,
+                "contentType": "text/plain",
+            },
+            "skill": {
+                "name": "paperclip",
+                "path": skill_path,
+                "url": skill_path,
+                "installPath": "runtime-specific Paperclip skill location",
+            },
+        },
+    })
+}
+
+/// Upstream `appendBlock` dedent (`access.ts:1872-1883`): strip
+/// one leading newline and the trailing newline run, remove
+/// the common indent of non-empty lines, append each line.
+fn append_onboarding_block(lines: &mut Vec<String>, block: &str) {
+    let mut trimmed = block.strip_prefix('\n').unwrap_or(block);
+    if let Some(at) = trimmed.rfind('\n')
+        && trimmed[at + 1..].trim().is_empty()
+    {
+        trimmed = &trimmed[..at];
+    }
+    let indent_of = |line: &str| line.len() - line.trim_start().len();
+    let min_indent = trimmed
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(indent_of)
+        .min()
+        .unwrap_or(0);
+    for line in trimmed.lines() {
+        lines.push(line.get(min_indent..).unwrap_or("").to_owned());
+    }
+}
+
+/// Text onboarding document (upstream
+/// `buildInviteOnboardingTextDocument`, `access.ts:1840-2071`),
+/// with every URL collapsed to its path.
+fn onboarding_text_document(
+    token: &str,
+    invite: &Value,
+    company_name: Option<&str>,
+    config: &Config,
+) -> String {
+    let manifest = onboarding_manifest(token, invite, company_name, config);
+    let onboarding = manifest.get("onboarding").expect("manifest onboarding");
+    let registration_path = onboarding["registrationEndpoint"]["path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let skill_path = onboarding["skill"]["path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let skill_install_path = onboarding["skill"]["installPath"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let text_path = onboarding["textInstructions"]["path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let claim_path = onboarding["claimEndpointTemplate"]["path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let guidance = onboarding["connectivity"]["guidance"]
+        .as_str()
+        .unwrap_or("Ensure Paperclip is reachable from your OpenClaw runtime.")
+        .to_owned();
+    let candidates: Vec<String> = onboarding["connectivity"]["connectionCandidates"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let diagnostics: Vec<Value> = onboarding["connectivity"]["diagnostics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let invite_type = invite
+        .get("inviteType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let allowed = match invite.get("allowedJoinTypes") {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    let expires_at = invite
+        .get("expiresAt")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let mut lines: Vec<String> = Vec::new();
+    append_onboarding_block(
+        &mut lines,
+        &format!(
+            r##"
+    # Paperclip Agent Onboarding
+
+    This document is meant to be readable by both humans and agents.
+
+    ## Invite
+    - inviteType: {invite_type}
+    - allowedJoinTypes: {allowed}
+    - expiresAt: {expires_at}
+    "##
+        ),
+    );
+    if let Some(name) = company_name {
+        lines.push(format!("- companyName: {name}"));
+    }
+    if let Some(message) = invite_message(invite) {
+        append_onboarding_block(
+            &mut lines,
+            &format!("    ## Message from inviter\n    {message}"),
+        );
+    }
+    append_onboarding_block(
+        &mut lines,
+        &format!(
+            r##"
+    ## Step 0
+
+    Decide which Paperclip adapter type matches your runtime.
+
+    Use adapterType only when there is a matching Paperclip adapter. Put runtime-specific settings in agentDefaultsPayload.
+
+    ## Step 1: Submit agent join request
+    POST {registration_path}
+
+    Body (JSON):
+    {{
+      "requestType": "agent",
+      "agentName": "My Agent",
+      "adapterType": "adapter_type_for_this_runtime",
+      "capabilities": "Short summary of what this agent can do",
+      "agentDefaultsPayload": {{}}
+    }}
+
+    OpenClaw Gateway payload example:
+    {{
+      "requestType": "agent",
+      "agentName": "My OpenClaw Gateway Agent",
+      "adapterType": "openclaw_gateway",
+      "capabilities": "OpenClaw gateway agent",
+      "agentDefaultsPayload": {{
+        "url": "wss://your-openclaw-gateway.example",
+        "paperclipApiUrl": "https://paperclip-hostname-your-agent-can-reach:3100",
+        "headers": {{ "x-openclaw-token": "replace-me" }},
+        "waitTimeoutMs": 120000,
+        "sessionKeyStrategy": "issue",
+        "role": "operator",
+        "scopes": ["operator.admin"]
+      }}
+    }}
+
+    For OpenClaw Gateway, include agentDefaultsPayload.headers.x-openclaw-token with your gateway token. Legacy x-openclaw-auth is also accepted, but x-openclaw-token is preferred. Do NOT use /v1/responses or /hooks/* in this gateway join flow.
+
+    Hermes Gateway setup:
+    - adapterType: "hermes_gateway"
+    - For a clean Hermes install, generate a fresh random gateway key and start Hermes with API_SERVER_ENABLED=true and API_SERVER_KEY=<random-gateway-key>.
+    - Run: hermes gateway run --replace --accept-hooks
+    - Default Hermes API server port: 8642.
+    - Set agentDefaultsPayload.apiBaseUrl to the Hermes gateway URL Paperclip can reach.
+    - Set agentDefaultsPayload.apiKey to the exact same value as API_SERVER_KEY. This is the Hermes gateway key, not the Paperclip key.
+    - If you only have the default Hermes dashboard or chat URL, http://127.0.0.1:9119 and http://127.0.0.1:9119/chat are accepted and map to /api automatically.
+    - Watch out: /chat and the dashboard root are browser UI routes. Paperclip tests /api/health and starts runs with /api/v1/runs after mapping them to the API base.
+    - Set agentDefaultsPayload.paperclipApiUrl to the Paperclip base URL Hermes can reach.
+    - Use hermes_local when Paperclip should start Hermes on the Paperclip host.
+    - Use hermes_gateway when Paperclip should call an already-running Hermes API server.
+    - After board approval, claim the Paperclip API key once with the claim endpoint below and save it as PAPERCLIP_API_KEY. Store the parsed token field from the raw HTTP JSON response before printing or summarizing it; do not copy token values from chat, transcript, or tool-output previews. A token value containing literal ... or [redacted] is a masked display preview, not a valid key. Do not rotate or invent a Paperclip key manually.
+    - Hermes-originated Paperclip API usage means Hermes calls Paperclip with PAPERCLIP_API_URL and PAPERCLIP_API_KEY after approval/key claim. Do not confuse that with agentDefaultsPayload.apiBaseUrl, which points Paperclip to Hermes.
+
+    Hermes Gateway payload example:
+    {{
+      "requestType": "agent",
+      "agentName": "My Hermes Gateway Agent",
+      "adapterType": "hermes_gateway",
+      "capabilities": "Hermes gateway agent",
+      "agentDefaultsPayload": {{
+        "apiBaseUrl": "http://127.0.0.1:8642",
+        "apiKey": "<same-value-as-API_SERVER_KEY>",
+        "paperclipApiUrl": "http://localhost:3100"
+      }}
+    }}
+
+    Hermes Gateway network examples:
+    - Local loopback API server: agentDefaultsPayload.apiBaseUrl = "http://127.0.0.1:8642" and agentDefaultsPayload.paperclipApiUrl = "http://127.0.0.1:3100".
+    - Local loopback dashboard root or chat URL: agentDefaultsPayload.apiBaseUrl = "http://127.0.0.1:9119" or "http://127.0.0.1:9119/chat"; Paperclip maps either one to "http://127.0.0.1:9119/api".
+    - LAN/private network: use reachable private addresses, for example agentDefaultsPayload.apiBaseUrl = "http://192.168.1.25:8642" and agentDefaultsPayload.paperclipApiUrl = "http://192.168.1.10:3100".
+    - Private overlay: use overlay DNS names, for example agentDefaultsPayload.apiBaseUrl = "http://hermes-host.tailnet-name.ts.net:8642" and agentDefaultsPayload.paperclipApiUrl = "http://paperclip-host.tailnet-name.ts.net:3100".
+    - Docker: if Paperclip runs in Docker and Hermes runs on the host, use agentDefaultsPayload.apiBaseUrl = "http://host.docker.internal:8642"; if both run in Compose, use the Hermes service name.
+    - Reverse proxy/TLS: use HTTPS origins, for example agentDefaultsPayload.apiBaseUrl = "https://hermes-gateway.example" and agentDefaultsPayload.paperclipApiUrl = "https://paperclip.example".
+
+    Expected response includes:
+    - request id
+    - one-time claimSecret
+    - claimApiKeyPath
+
+    ## Step 2: Wait for board approval
+    The board approves the join request in Paperclip before key claim is allowed.
+
+    ## Step 3: Claim API key (one-time)
+    POST /api/join-requests/{{requestId}}/claim-api-key
+
+    Body (JSON):
+    {{
+      "claimSecret": "<one-time-claim-secret>"
+    }}
+
+    On successful claim, save the full JSON response somewhere private for your runtime and set PAPERCLIP_API_KEY and PAPERCLIP_API_URL for future Paperclip API calls. The response body includes the full token exactly once, but runtime displays and tool summaries may mask or truncate it. Write the raw response token directly to private storage before logging anything, then verify it with an authenticated Paperclip API call. Do not persist displayed previews containing literal ... or [redacted].
+
+    Important:
+    - claim secrets expire
+    - claim secrets are single-use
+    - claim fails before board approval
+
+    ## Step 4: Install Paperclip skill
+    GET {skill_path}
+    Install path: {skill_install_path}
+
+    Use your runtime's normal skill or instruction installation path.
+
+    ## Working through Paperclip
+    {EXTERNAL_AGENT_TOOL_GUIDANCE}
+
+    ## Text onboarding URL
+    {text_path}
+
+    ## Connectivity guidance
+    {guidance}
+    "##
+        ),
+    );
+    if !candidates.is_empty() {
+        lines.push("## Suggested Paperclip base URLs to try".to_owned());
+        for candidate in &candidates {
+            lines.push(format!("- {candidate}"));
+        }
+        lines.push(String::new());
+        lines.push("Test each candidate with:".to_owned());
+        lines.push("- GET <candidate>/api/health".to_owned());
+        lines.push("- set the first reachable candidate as agentDefaultsPayload.paperclipApiUrl when submitting your join request".to_owned());
+        lines.push(String::new());
+        lines.push("If none are reachable: ask your human operator for a reachable hostname/address and help them update network configuration.".to_owned());
+        lines.push("For authenticated/private mode, they may need:".to_owned());
+        lines.push("- npx paperclipai allowed-hostname <host>".to_owned());
+        lines.push("- then restart Paperclip and retry onboarding.".to_owned());
+    }
+    if !diagnostics.is_empty() {
+        lines.push("## Connectivity diagnostics".to_owned());
+        for diag in &diagnostics {
+            let level = diag
+                .get("level")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let message = diag
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            lines.push(format!("- [{level}] {message}"));
+            if let Some(hint) = diag.get("hint").and_then(Value::as_str) {
+                lines.push(format!("  hint: {hint}"));
+            }
+        }
+    }
+    let onboarding_path = format!("/api/invites/{token}/onboarding");
+    append_onboarding_block(
+        &mut lines,
+        &format!(
+            "    ## Helpful endpoints\n    {registration_path}\n    {claim_path}\n    {skill_path}\n    {onboarding_path}"
+        ),
+    );
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Forked onboarding lookup (contract T4 pin): token-hash
+/// lookup WITHOUT the accepted check that
+/// `get_invite_by_token` applies — revoked/expired answer 404,
+/// accepted invites still onboard (upstream `access.ts:3642`).
+async fn lookup_onboarding_invite(state: &AppState, token: &str) -> Result<Value, ApiError> {
+    let invite = state
+        .store
+        .get_invite_by_token_hash(&hash_token(token))
+        .await?;
+    let Some(invite) = invite else {
+        return Err(ApiError::not_found("Invite not found"));
+    };
+    if invite.get("revokedAt").is_some_and(Value::is_string) || invite_expired(&invite) {
+        return Err(ApiError::not_found("Invite not found"));
+    }
+    Ok(invite)
+}
+
+async fn onboarding_company_name(state: &AppState, invite: &Value) -> Option<String> {
+    let cid = invite
+        .get("companyId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())?;
+    state.store.get_company(cid).await.ok().map(|c| c.name)
+}
+
+/// `GET /api/invites/{token}/onboarding` (public; INT owns the
+/// auth exemption — see the module header note in lib.rs).
+async fn get_invite_onboarding(
+    State(state): State<AppState>,
+    peer: ClientIp,
+    Path(token): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    rate_limit_token_route(&peer)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(ApiError::not_found("Invite not found"));
+    }
+    let invite = lookup_onboarding_invite(&state, token).await?;
+    let company_name = onboarding_company_name(&state, &invite).await;
+    Ok(Json(onboarding_manifest(
+        token,
+        &invite,
+        company_name.as_deref(),
+        &state.config,
+    )))
+}
+
+/// `GET /api/invites/{token}/onboarding.txt`: same lookup,
+/// `text/plain; charset=utf-8` document body.
+async fn get_invite_onboarding_text(
+    State(state): State<AppState>,
+    peer: ClientIp,
+    Path(token): Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    rate_limit_token_route(&peer)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(ApiError::not_found("Invite not found"));
+    }
+    let invite = lookup_onboarding_invite(&state, token).await?;
+    let company_name = onboarding_company_name(&state, &invite).await;
+    let text = onboarding_text_document(token, &invite, company_name.as_deref(), &state.config);
+    let mut response = axum::body::Body::from(text).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    Ok(response)
+}
+
+// -- CLI auth challenges (Phase 13 T4) ------------------------------------
+//
+// Device-flow port of upstream `routes/access.ts:2748-2931` +
+// `services/board-auth.ts:328-432,434-700` over the L-DB store
+// ops. Secrets are sha256-hex at rest; the challenge secret and
+// pending board token are returned exactly once at create.
+// Approval mints the board key inside the store approve tx
+// using the pending pair stored at create (L-DB refinement), so
+// the CLI token it already holds authenticates after approval.
+// `agent_key` challenges answer a loud 422 at create.
+
+/// CLI-auth challenge lifetime (upstream
+/// `CLI_AUTH_CHALLENGE_TTL_MS`, `board-auth.ts:28`: 10 min).
+const CLI_CHALLENGE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Minted board-key lifetime (upstream `BOARD_API_KEY_TTL_MS`,
+/// `board-auth.ts:27`: 30 d).
+const CLI_BOARD_KEY_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// `pcp_cli_auth_` + hex(24 random bytes), upstream
+/// `createCliAuthSecret` (`board-auth.ts:52-54`).
+fn create_cli_auth_secret() -> Result<String, ApiError> {
+    let mut raw = [0u8; 24];
+    getrandom::fill(&mut raw).map_err(|err| ApiError::internal(err.to_string()))?;
+    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("pcp_cli_auth_{hex}"))
+}
+
+/// RFC3339 stamp in the store's canonical fixed-millisecond
+/// UTC form, so the store's lexicographic CAS/expiry compares
+/// against `fmt_time`-stored values stay chronological.
+fn stamp_now() -> String {
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    paperclip_domain::now()
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .unwrap_or_default()
+}
+
+/// Derived challenge status (upstream `challengeStatusForRow`,
+/// `board-auth.ts:72-82`): cancelled > expired > approved >
+/// pending. Approved requires the minted key id (board kind).
+fn cli_challenge_status(row: &Value) -> &'static str {
+    if row.get("cancelledAt").is_some_and(Value::is_string) {
+        "cancelled"
+    } else if row
+        .get("expiresAt")
+        .and_then(Value::as_str)
+        .and_then(parse_ts)
+        .is_some_and(|at| at <= paperclip_domain::now())
+    {
+        "expired"
+    } else if row.get("approvedAt").is_some_and(Value::is_string)
+        && row.get("boardApiKeyId").is_some_and(Value::is_string)
+    {
+        "approved"
+    } else {
+        "pending"
+    }
+}
+
+/// Upstream sets `Cache-Control: no-store` +
+/// `Referrer-Policy: no-referrer` on `/cli-auth/challenges`
+/// (`access.ts:2640-2644`); applied to every challenge reply.
+fn cli_no_store(mut response: axum::response::Response) -> axum::response::Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        "Referrer-Policy",
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
+/// Contract-pin 400 for a non-UUID challenge id (upstream
+/// `badRequest`); `ApiError` has no 400 variant, so the reply
+/// is built directly in the upstream `{"error": ...}` shape.
+fn cli_bad_id_response() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "Invalid CLI auth challenge ID" })),
+    )
+        .into_response()
+}
+
+/// Per-peer cli-auth limiters (upstream `access.ts:2627-2639`
+/// over `invite-rate-limit.ts`): create 20/60 s, poll 120/60 s.
+/// Process-global static (house precedent), keyed by bucket so
+/// create/poll budgets stay independent.
+fn cli_limiter() -> &'static Mutex<std::collections::HashMap<String, VecDeque<Instant>>> {
+    static LIMITER: OnceLock<Mutex<std::collections::HashMap<String, VecDeque<Instant>>>> =
+        OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn rate_limit_cli_auth(peer: &ClientIp, bucket: &str, max: usize) -> Result<(), ApiError> {
+    let allowed = {
+        let mut buckets = cli_limiter().lock().expect("cli-auth limiter mutex");
+        consume_token_limit(
+            &mut buckets,
+            &format!("{bucket}:{}", peer.0),
+            Instant::now(),
+            max,
+            Duration::from_secs(60),
+        )
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError::too_many_requests("Too many CLI auth requests"))
+    }
+}
+
+/// Non-rejecting actor for PUBLIC poll: a bogus credential
+/// degrades to signed-out enrichment instead of a 401 (the
+/// poll identity gates live in the handler, upstream-style).
+struct OptionalActor(Actor);
+
+impl<S> axum::extract::FromRequestParts<S> for OptionalActor
+where
+    S: Send + Sync,
+    AppState: axum::extract::FromRef<S>,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let app = <AppState as axum::extract::FromRef<S>>::from_ref(state);
+        Ok(OptionalActor(
+            <Actor as axum::extract::FromRequestParts<AppState>>::from_request_parts(parts, &app)
+                .await
+                .unwrap_or(Actor::None),
+        ))
+    }
+}
+
+/// Signed-in board user for poll enrichment (upstream
+/// `access.ts:2783-2786` mapped to Rust sources): Session with
+/// a real user, or LocalImplicit (which counts signed-in);
+/// BoardKey never counts.
+fn cli_actor_signed_in(actor: &Actor) -> bool {
+    match actor {
+        Actor::Board {
+            source: BoardSource::Session,
+            user_id,
+            ..
+        } => *user_id != Uuid::nil(),
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+/// Minimal `encodeURIComponent` (unreserved set only).
+fn url_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Resolve body (`token` 16..256, upstream
+/// `resolveCliAuthChallengeSchema`, `validators/access.ts:82-84`).
+fn parse_cli_token_body(body: &Value) -> Result<String, ApiError> {
+    let map = obj(body)?;
+    reject_unknown_keys(map, &["token"])?;
+    let token = required_string(map, "token")?;
+    let len = token.chars().count();
+    if !(16..=256).contains(&len) {
+        return Err(validation("token must be 16..=256 characters"));
+    }
+    Ok(token)
+}
+
+/// Load a challenge by id and verify its secret in constant
+/// time; unknown id and wrong secret are indistinguishable
+/// 404s (upstream `getCliAuthChallengeBySecret`).
+async fn load_cli_challenge_verified(
+    state: &AppState,
+    id: Uuid,
+    token: &str,
+) -> Result<Value, ApiError> {
+    let row = state.store.get_cli_auth_challenge(id).await?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found("CLI auth challenge not found"));
+    };
+    let stored = row
+        .get("secretHash")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !token_hashes_match(stored, &hash_token(token)) {
+        return Err(ApiError::not_found("CLI auth challenge not found"));
+    }
+    Ok(row)
+}
+
+/// Approve/cancel reply shape (upstream `access.ts:2870-2878`).
+fn cli_resolve_json(row: &Value, user_id: &str) -> Value {
+    let status = cli_challenge_status(row);
+    json!({
+        "approved": status == "approved",
+        "status": status,
+        "userId": user_id,
+        "keyId": row.get("boardApiKeyId").cloned().unwrap_or(Value::Null),
+        "agentId": Value::Null,
+        "companyId": row.get("requestedCompanyId").cloned().unwrap_or(Value::Null),
+        "expiresAt": row.get("expiresAt").cloned().unwrap_or(Value::Null),
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct CliAuthPollQuery {
+    token: Option<String>,
+}
+
+/// `POST /api/cli-auth/challenges` (PUBLIC, 201): mint the
+/// challenge secret + pending board token, store hashes only.
+async fn create_cli_challenge(
+    State(state): State<AppState>,
+    peer: ClientIp,
+    Json(body): Json<Value>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    rate_limit_cli_auth(&peer, "create", 20)?;
+    let map = obj(&body)?;
+    reject_unknown_keys(
+        map,
+        &[
+            "command",
+            "clientName",
+            "requestedAccess",
+            "requestedCompanyId",
+            "challengeKind",
+            "agentName",
+            "agentRole",
+        ],
+    )?;
+    let command = required_string(map, "command")?;
+    let command = command.trim().to_owned();
+    if command.is_empty() || command.chars().count() > 240 {
+        return Err(validation("command must be 1..=240 characters"));
+    }
+    let client_name: Option<String> = match map.get("clientName") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > 120 {
+                return Err(validation("clientName must be at most 120 characters"));
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(_) => return Err(validation("clientName must be a string or null")),
+    };
+    let requested_access = match map.get("requestedAccess") {
+        None | Some(Value::Null) => "board".to_owned(),
+        Some(Value::String(text)) if text == "board" || text == "instance_admin_required" => {
+            text.clone()
+        }
+        Some(_) => {
+            return Err(validation(
+                "requestedAccess must be 'board' or 'instance_admin_required'",
+            ));
+        }
+    };
+    let requested_company_id: Option<Uuid> = match map.get("requestedCompanyId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(
+            Uuid::parse_str(text).map_err(|_| validation("requestedCompanyId must be a UUID"))?,
+        ),
+        Some(_) => return Err(validation("requestedCompanyId must be a UUID or null")),
+    };
+    let challenge_kind = match map.get("challengeKind") {
+        None | Some(Value::Null) => "board".to_owned(),
+        Some(Value::String(text)) if text == "board" || text == "agent_key" => text.clone(),
+        Some(_) => return Err(validation("challengeKind must be 'board' or 'agent_key'")),
+    };
+    let agent_name: Option<String> = match map.get("agentName") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > 120 {
+                return Err(validation("agentName must be at most 120 characters"));
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(_) => return Err(validation("agentName must be a string or null")),
+    };
+    match map.get("agentRole") {
+        None | Some(Value::Null) | Some(Value::String(_)) => {}
+        Some(_) => return Err(validation("agentRole must be a string or null")),
+    }
+    if challenge_kind == "agent_key" {
+        // Loud deferred (contract T4): the agent branch needs
+        // decide() + the headless-agent substrate — never
+        // half-mint a challenge that cannot be approved.
+        return Err(validation(
+            "agent_key CLI auth challenges are deferred in the bounded core",
+        ));
+    }
+    let challenge_secret = create_cli_auth_secret()?;
+    let pending_token = create_board_token()?;
+    let label_base = client_name.as_deref().unwrap_or("paperclipai cli");
+    let pending_key_name = if requested_access == "instance_admin_required" {
+        format!("{label_base} (instance admin)")
+    } else {
+        format!("{label_base} (board)")
+    };
+    let expires_at = paperclip_domain::now() + CLI_CHALLENGE_TTL;
+    let created = state
+        .store
+        .create_cli_auth_challenge(paperclip_db::NewCliAuthChallenge {
+            secret_hash: hash_token(&challenge_secret),
+            command,
+            client_name,
+            requested_access,
+            challenge_kind,
+            requested_agent_name: agent_name,
+            requested_agent_role: None,
+            requested_company_id,
+            pending_key_hash: hash_token(&pending_token),
+            pending_key_name,
+            expires_at,
+        })
+        .await?;
+    let id = created
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let approval_path = format!(
+        "/cli-auth/{id}?token={}",
+        url_encode_component(&challenge_secret)
+    );
+    let response = (
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "token": challenge_secret,
+            "boardApiToken": pending_token,
+            "approvalPath": approval_path,
+            "approvalUrl": Value::Null,
+            "pollPath": format!("/cli-auth/challenges/{id}"),
+            "expiresAt": created.get("expiresAt").cloned().unwrap_or(Value::Null),
+            "suggestedPollIntervalMs": 1000,
+        })),
+    )
+        .into_response();
+    Ok(cli_no_store(response))
+}
+
+/// `GET /api/cli-auth/challenges/{id}?token=` (PUBLIC): poll
+/// enrichment port (upstream `access.ts:2772-2801` +
+/// `board-auth.ts:397-432`).
+async fn poll_cli_challenge(
+    State(state): State<AppState>,
+    peer: ClientIp,
+    OptionalActor(actor): OptionalActor,
+    Path(id): Path<String>,
+    Query(query): Query<CliAuthPollQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    rate_limit_cli_auth(&peer, "poll", 120)?;
+    let token = query.token.as_deref().map(str::trim).unwrap_or_default();
+    if token.is_empty() {
+        return Err(ApiError::not_found("CLI auth challenge not found"));
+    }
+    let Ok(id) = Uuid::parse_str(id.trim()) else {
+        return Ok(cli_bad_id_response());
+    };
+    let row = load_cli_challenge_verified(&state, id, token).await?;
+    let signed_in = cli_actor_signed_in(&actor);
+    let local_implicit = is_local_implicit(&actor);
+    let requested_company = row
+        .get("requestedCompanyId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok());
+    // Company name only when the viewer may read that company
+    // (upstream describe: instance admin or member; the Rust
+    // local-implicit board reads as admin-equivalent).
+    let mut requested_company_name: Option<String> = None;
+    if let Some(cid) = requested_company {
+        let viewer_can_read = if local_implicit {
+            true
+        } else if let Some(viewer) = board_user_id(&actor) {
+            state
+                .store
+                .resolve_board_access(viewer)
+                .await
+                .map(|access| {
+                    access
+                        .get("isInstanceAdmin")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || access
+                            .get("companyIds")
+                            .and_then(Value::as_array)
+                            .is_some_and(|ids| {
+                                ids.iter().any(|v| v.as_str() == Some(&cid.to_string()))
+                            })
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if viewer_can_read {
+            requested_company_name = state.store.get_company(cid).await.ok().map(|c| c.name);
+        }
+    }
+    let (actor_is_admin, actor_memberships): (bool, Vec<Uuid>) = match &actor {
+        Actor::Board {
+            instance_admin,
+            memberships,
+            ..
+        } => (*instance_admin, memberships.clone()),
+        _ => (false, Vec::new()),
+    };
+    let company_ok = requested_company.is_none()
+        || local_implicit
+        || actor_is_admin
+        || requested_company.is_some_and(|cid| actor_memberships.contains(&cid));
+    let access_ok = row.get("requestedAccess").and_then(Value::as_str)
+        != Some("instance_admin_required")
+        || local_implicit
+        || actor_is_admin;
+    let can_approve = signed_in && company_ok && access_ok;
+    let response = Json(json!({
+        "id": row.get("id").cloned().unwrap_or(Value::Null),
+        "status": cli_challenge_status(&row),
+        "command": row.get("command").cloned().unwrap_or(Value::Null),
+        "clientName": row.get("clientName").cloned().unwrap_or(Value::Null),
+        "requestedAccess": row.get("requestedAccess").cloned().unwrap_or(Value::Null),
+        "challengeKind": row.get("challengeKind").cloned().unwrap_or(Value::Null),
+        "requestedAgentName": row.get("requestedAgentName").cloned().unwrap_or(Value::Null),
+        "requestedAgentRole": row.get("requestedAgentRole").cloned().unwrap_or(Value::Null),
+        "requestedCompanyId": row.get("requestedCompanyId").cloned().unwrap_or(Value::Null),
+        "requestedCompanyName": requested_company_name,
+        "approvedAt": row.get("approvedAt").cloned().unwrap_or(Value::Null),
+        "cancelledAt": row.get("cancelledAt").cloned().unwrap_or(Value::Null),
+        "expiresAt": row.get("expiresAt").cloned().unwrap_or(Value::Null),
+        "approvedByUser": Value::Null,
+        "requiresSignIn": !signed_in,
+        "canApprove": can_approve,
+        "currentUserId": board_user_id(&actor).map(|u| u.to_string()),
+    }))
+    .into_response();
+    Ok(cli_no_store(response))
+}
+
+/// `POST /api/cli-auth/challenges/{id}/approve` (Board session
+/// only): secret + status gates, membership/instance-admin
+/// checks over `resolve_board_access`, then the store approve
+/// tx mints the pending board key (30 d). Same-user replay is
+/// idempotent; approved-by-other answers 409.
+async fn approve_cli_challenge(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let token = parse_cli_token_body(&body)?;
+    match &actor {
+        Actor::Board {
+            source: BoardSource::Session,
+            user_id,
+            ..
+        } if *user_id != Uuid::nil() => {}
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        } => {}
+        Actor::Board { .. } => {
+            return Err(ApiError::forbidden(
+                "Board API keys cannot approve CLI authentication challenges; sign in via browser",
+            ));
+        }
+        Actor::Agent { .. } | Actor::None => {
+            return Err(ApiError::unauthorized(
+                "Sign in before approving CLI access",
+            ));
+        }
+    }
+    let Ok(id) = Uuid::parse_str(id.trim()) else {
+        return Ok(cli_bad_id_response());
+    };
+    let row = load_cli_challenge_verified(&state, id, &token).await?;
+    let approver_stamp = actor_stamp(&actor);
+    let status = cli_challenge_status(&row);
+    if status == "expired" || status == "cancelled" {
+        let response = Json(cli_resolve_json(&row, &approver_stamp)).into_response();
+        return Ok(cli_no_store(response));
+    }
+    if status == "approved" {
+        let approved_by = row
+            .get("approvedByUserId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if approved_by != approver_stamp {
+            return Err(ApiError::conflict(
+                "CLI auth challenge was approved by another user",
+            ));
+        }
+        let response = Json(cli_resolve_json(&row, &approver_stamp)).into_response();
+        return Ok(cli_no_store(response));
+    }
+    // Pending: a real DB user must own the minted key and
+    // satisfy the company / instance-admin access checks.
+    let Some(approver) = board_user_id(&actor) else {
+        return Err(ApiError::forbidden("Board user required"));
+    };
+    let access = match state.store.resolve_board_access(approver).await {
+        Ok(access) => access,
+        Err(paperclip_db::StoreError::NotFound(_)) => {
+            return Err(ApiError::forbidden("Board user required"));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    };
+    let access_admin = access
+        .get("isInstanceAdmin")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let access_companies: Vec<String> = access
+        .get("companyIds")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let requested_company = row
+        .get("requestedCompanyId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(cid) = &requested_company
+        && !access_admin
+        && !access_companies.contains(cid)
+    {
+        return Err(ApiError::forbidden(
+            "Access to the requested organization is required",
+        ));
+    }
+    if row.get("requestedAccess").and_then(Value::as_str) == Some("instance_admin_required")
+        && !access_admin
+    {
+        return Err(ApiError::forbidden("Instance admin required"));
+    }
+    let pending_key_name = row
+        .get("pendingKeyName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let pending_key_hash = row
+        .get("pendingKeyHash")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let approved = state
+        .store
+        .approve_cli_auth_challenge(
+            id,
+            &approver.to_string(),
+            &pending_key_name,
+            &pending_key_hash,
+            paperclip_domain::now() + CLI_BOARD_KEY_TTL,
+            &stamp_now(),
+        )
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::NotFound(_) => {
+                ApiError::not_found("CLI auth challenge not found")
+            }
+            paperclip_db::StoreError::Conflict(msg) => ApiError::conflict(msg),
+            other => ApiError::from(other),
+        })?;
+    // Activity per upstream `board_api_key.created` fan-out,
+    // bounded to access companies (+ requested when allowed).
+    let mut activity_companies: Vec<String> = access_companies.clone();
+    if let Some(cid) = &requested_company
+        && (access_admin || access_companies.contains(cid))
+        && !activity_companies.contains(cid)
+    {
+        activity_companies.push(cid.clone());
+    }
+    for cid in &activity_companies {
+        if let Ok(company_id) = Uuid::parse_str(cid) {
+            log_activity_best_effort(
+                &state,
+                company_id,
+                &actor,
+                "board_api_key.created",
+                "user",
+                &approver.to_string(),
+                json!({
+                    "boardApiKeyId": approved.get("boardApiKeyId").cloned().unwrap_or(Value::Null),
+                    "requestedAccess": row.get("requestedAccess").cloned().unwrap_or(Value::Null),
+                    "requestedCompanyId": requested_company,
+                    "challengeId": id.to_string(),
+                }),
+            )
+            .await;
+        }
+    }
+    let response = Json(cli_resolve_json(&approved, &approver_stamp)).into_response();
+    Ok(cli_no_store(response))
+}
+
+/// `POST /api/cli-auth/challenges/{id}/cancel` (PUBLIC): token
+/// body; pending cancels, every other status echoes.
+async fn cancel_cli_challenge(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let token = parse_cli_token_body(&body)?;
+    let Ok(id) = Uuid::parse_str(id.trim()) else {
+        return Ok(cli_bad_id_response());
+    };
+    let row = load_cli_challenge_verified(&state, id, &token).await?;
+    let status = cli_challenge_status(&row);
+    if status != "pending" {
+        let response = Json(json!({
+            "status": status,
+            "cancelled": status == "cancelled",
+        }))
+        .into_response();
+        return Ok(cli_no_store(response));
+    }
+    let Some(cancelled) = state
+        .store
+        .cancel_cli_auth_challenge(id, &stamp_now())
+        .await?
+    else {
+        return Err(ApiError::not_found("CLI auth challenge not found"));
+    };
+    let status = cli_challenge_status(&cancelled);
+    let response = Json(json!({
+        "status": status,
+        "cancelled": status == "cancelled",
+    }))
+    .into_response();
+    Ok(cli_no_store(response))
+}
+
+/// `GET /api/cli-auth/me`: board user snapshot over
+/// `resolve_board_access`. BoardKey callers narrow
+/// instance-admin to false and — when the calling key is
+/// restricted (company scope / locked profile / scopes) —
+/// filter companies/memberships to the key's company scope
+/// (upstream `access.ts:2908-2920`, contract T4 pin; the Rust
+/// actor carries no key id, so it is resolved from the bearer
+/// hash like `revoke-current`). `lockedProfile`/`scopes`
+/// narrowing beyond that stays deferred (module header).
+async fn cli_auth_me(
+    State(state): State<AppState>,
+    actor: Actor,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let Some(user_id) = board_user_id(&actor) else {
+        return Err(ApiError::unauthorized("Board authentication required"));
+    };
+    let user = match state.store.get_user(user_id).await {
+        Ok(user) => user,
+        Err(paperclip_db::StoreError::NotFound(_)) => {
+            return Err(ApiError::unauthorized("Board authentication required"));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    };
+    let access = match state.store.resolve_board_access(user_id).await {
+        Ok(access) => access,
+        Err(paperclip_db::StoreError::NotFound(_)) => {
+            return Err(ApiError::unauthorized("Board authentication required"));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    };
+    let mut is_instance_admin = access
+        .get("isInstanceAdmin")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut company_ids: Vec<String> = access
+        .get("companyIds")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut memberships: Vec<Value> = access
+        .get("memberships")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (source, company_scope) = match &actor {
+        Actor::Board {
+            source,
+            company_scope,
+            ..
+        } => (*source, *company_scope),
+        _ => unreachable!("board_user_id implies a board actor"),
+    };
+    let mut key_id: Option<String> = None;
+    if source == BoardSource::BoardKey {
+        let mut restricted = company_scope.is_some();
+        if let Some(raw_key) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|header| {
+                header
+                    .strip_prefix("Bearer ")
+                    .or_else(|| header.strip_prefix("bearer "))
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+            })
+            && let Some((resolved_id, owner)) = state
+                .store
+                .get_board_key_id_by_hash(&sha256_hex(raw_key))
+                .await?
+            && owner == user_id
+        {
+            key_id = Some(resolved_id.to_string());
+            let keys = state
+                .store
+                .list_board_keys(Some(user_id), None, true)
+                .await?;
+            if let Some(key_row) = keys
+                .iter()
+                .find(|row| row.get("id").and_then(Value::as_str) == Some(&resolved_id.to_string()))
+            {
+                let has_locked = key_row
+                    .get("lockedProfile")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty());
+                let has_scopes = match key_row.get("scopes") {
+                    Some(Value::Array(items)) => !items.is_empty(),
+                    Some(Value::String(text)) => !text.trim().is_empty() && text.trim() != "[]",
+                    Some(Value::Null) | None => false,
+                    Some(_) => true,
+                };
+                restricted = restricted
+                    || key_row.get("companyId").is_some_and(Value::is_string)
+                    || has_locked
+                    || has_scopes;
+            }
+        }
+        if restricted {
+            is_instance_admin = false;
+        }
+        if let Some(scope) = company_scope {
+            let scope_text = scope.to_string();
+            company_ids.retain(|cid| cid == &scope_text);
+            memberships.retain(|row| {
+                row.get("companyId").and_then(Value::as_str) == Some(scope_text.as_str())
+            });
+        }
+    }
+    Ok(Json(json!({
+        "user": user_profile(&user),
+        "userId": user_id.to_string(),
+        "isInstanceAdmin": is_instance_admin,
+        "companyIds": company_ids,
+        "memberships": memberships,
+        "source": source.as_str(),
+        "keyId": key_id,
+    })))
 }

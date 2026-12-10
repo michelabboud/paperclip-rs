@@ -175,6 +175,12 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   7 routes), import wave-2 projects, skills writes subset,
   decisions assign_issue. 894 workspace tests; scenarios
   still 10/10. Remaining long tail stays deferred loud.
+- **Phase 13 (done):** secrets providers+configs (0038) and
+  user secrets (0039), issues diagnostics/activity/presence/
+  verdicts (0040), access onboarding + cli-auth (0041), chat
+  fail-closed mention gate + limiter eviction, decisions
+  resolve_blocker. 948 workspace tests; scenarios still
+  10/10. Remaining long tail stays deferred loud.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

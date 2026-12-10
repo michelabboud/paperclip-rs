@@ -555,6 +555,19 @@ async fn slack_ingress_admits_threads_and_dedupes() {
             .is_some_and(|s| s.ends_with('Z'))
     );
 
+    // Contract ADJ-3 flip (§11.1): with no verified bot id the
+    // mention gate now fails closed, so this admission-focused
+    // test turns the knob off; the fail-closed pin itself
+    // lives in routes_phase13_chat_decisions.rs.
+    let (status, patched) = send_json(
+        app_router.clone(),
+        "PATCH",
+        &format!("/api/chat-endpoints/{endpoint_id}"),
+        json!({ "requireAtMention": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+
     // First message opens issue + conversation + comment.
     let first = slack_message_event("Ev1", "111.1", None, "hello agent");
     let (status, headers, bytes) =
@@ -1390,6 +1403,16 @@ async fn deferred_providers_and_publications_are_loud() {
     let endpoint_id = created["id"].as_str().expect("endpoint id").to_owned();
     let public_id = created["publicId"].as_str().expect("publicId").to_owned();
     let _ = activate_slack(&app_router, &endpoint_id, &public_id, "slack-test-secret").await;
+    // ADJ-3 fail-closed mention gate (see above): this test
+    // needs an admitted conversation, so the knob is off.
+    let (status, patched) = send_json(
+        app_router.clone(),
+        "PATCH",
+        &format!("/api/chat-endpoints/{endpoint_id}"),
+        json!({ "requireAtMention": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
     let message = slack_message_event("EvP1", "444.1", None, "hi");
     let (status, _, bytes) =
         slack_post(&app_router, &public_id, "slack-test-secret", &message).await;

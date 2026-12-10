@@ -1,0 +1,2162 @@
+//! Phase 13 DB-half store tests (contract
+//! `docs/plans/2026-12-09-phase13-contract.md` T1-T5;
+//! migrations 0038-0041).
+//!
+//! In-memory SQLite only (`Store::connect_memory`), created
+//! by each test itself. Route-level gates are server-lane
+//! tests; these pin store semantics: provider-config
+//! CRUD/default/health + delete nulling, user-secret
+//! definitions + coverage + soft-delete cascade, issue
+//! presence, diagnostics/activity/comment windows, verdict
+//! merge + replay, cli-auth CAS lifecycle, and the
+//! `resolve_blocker` decision executor.
+
+use std::future::Future;
+
+use paperclip_db::{
+    NewCliAuthChallenge, NewIssue, NewProviderConfig, NewSecret, NewUserSecretDefinition, Store,
+    StoreError,
+};
+use paperclip_domain::{AdapterType, Agent, AgentRole, Company, Issue, IssuePriority};
+use serde_json::{Value, json};
+use sqlx::Row as _;
+use uuid::Uuid;
+
+fn run<F: Future>(f: F) -> F::Output {
+    sqlx::test_block_on(f)
+}
+
+const STAMP: &str = "2026-06-01T12:00:00.000Z";
+
+fn stamp_of(value: time::OffsetDateTime) -> String {
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    value
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .expect("canonical stamp")
+}
+
+async fn make_company(store: &Store, prefix: &str) -> Company {
+    store
+        .create_company(&format!("Company {prefix}"), prefix)
+        .await
+        .expect("create company")
+}
+
+async fn make_agent(store: &Store, company_id: Uuid, name: &str) -> Agent {
+    store
+        .create_agent(
+            company_id,
+            name,
+            AgentRole::Engineer,
+            &AdapterType::new("process").expect("adapter type"),
+            &json!({}),
+            Some("user-1"),
+            false,
+        )
+        .await
+        .expect("create agent")
+}
+
+async fn make_issue(store: &Store, company_id: Uuid, title: &str, agent: Option<Uuid>) -> Issue {
+    store
+        .create_issue(
+            company_id,
+            NewIssue {
+                project_id: None,
+                goal_id: None,
+                parent_id: None,
+                title: title.to_owned(),
+                description: None,
+                priority: IssuePriority::Medium,
+                assignee_agent_id: agent,
+                assignee_user_id: None,
+            },
+        )
+        .await
+        .expect("create issue")
+}
+
+async fn seed_relation(store: &Store, company_id: Uuid, issue_id: Uuid, related_issue_id: Uuid) {
+    sqlx::query(
+        "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, type, \
+         created_at, updated_at) VALUES (?, ?, ?, ?, 'blocks', ?, ?)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(company_id.to_string())
+    .bind(issue_id.to_string())
+    .bind(related_issue_id.to_string())
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("seed relation");
+}
+
+async fn seed_blockers(store: &Store, company_id: Uuid, target: Uuid, count: i64) {
+    for index in 0..count {
+        let blocker = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO issues (id, company_id, title, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(blocker.to_string())
+        .bind(company_id.to_string())
+        .bind(format!("Blocker {index:03}"))
+        .bind(STAMP)
+        .bind(STAMP)
+        .execute(store.pool())
+        .await
+        .expect("seed blocker issue");
+        seed_relation(store, company_id, blocker, target).await;
+    }
+}
+
+async fn seed_run(
+    store: &Store,
+    company_id: Uuid,
+    agent_id: Uuid,
+    issue_id: Option<Uuid>,
+    created_at: &str,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, \
+         status, context_snapshot, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(agent_id.to_string())
+    .bind(if issue_id.is_some() {
+        "issue"
+    } else {
+        "company"
+    })
+    .bind(issue_id.map(|u| u.to_string()))
+    .bind(json!({ "origin": "test" }).to_string())
+    .bind(created_at)
+    .bind(created_at)
+    .execute(store.pool())
+    .await
+    .expect("seed run");
+    id
+}
+
+async fn seed_comment(
+    store: &Store,
+    company_id: Uuid,
+    issue_id: Uuid,
+    author_agent: Option<Uuid>,
+    author_user: Option<&str>,
+    body: &str,
+    created_at: &str,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, \
+         author_user_id, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(issue_id.to_string())
+    .bind(author_agent.map(|u| u.to_string()))
+    .bind(author_user)
+    .bind(body)
+    .bind(created_at)
+    .bind(created_at)
+    .execute(store.pool())
+    .await
+    .expect("seed comment");
+    id
+}
+
+async fn seed_interaction(
+    store: &Store,
+    company_id: Uuid,
+    issue_id: Uuid,
+    kind: &str,
+    status: &str,
+    payload: &Value,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, status, \
+         payload, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(issue_id.to_string())
+    .bind(kind)
+    .bind(status)
+    .bind(payload.to_string())
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("seed interaction");
+    id
+}
+
+fn new_secret(
+    company_id: Uuid,
+    name: &str,
+    scope: &str,
+    owner: Option<&str>,
+    definition_id: Option<Uuid>,
+    provider_config_id: Option<String>,
+) -> NewSecret {
+    NewSecret {
+        company_id,
+        name: name.to_owned(),
+        key: None,
+        scope: scope.to_owned(),
+        ciphertext: "ct-fake".to_owned(),
+        created_by_user_id: owner.map(str::to_owned),
+        provider: None,
+        description: None,
+        external_ref: None,
+        provider_config_id,
+        owner_user_id: owner.map(str::to_owned),
+        user_secret_definition_id: definition_id.map(|u| u.to_string()),
+        owner_agent_id: None,
+        owner_project_id: None,
+        owner_plugin_id: None,
+        value_sha256: "a".repeat(64),
+        fingerprint_sha256: "b".repeat(64),
+    }
+}
+
+fn new_definition(company_id: Uuid, key: &str, name: &str) -> NewUserSecretDefinition {
+    NewUserSecretDefinition {
+        company_id,
+        key: key.to_owned(),
+        name: name.to_owned(),
+        description: None,
+        status: None,
+        provider: None,
+        managed_mode: None,
+        provider_config_id: None,
+        provider_metadata: None,
+        usage_guidance: None,
+        created_by_agent_id: None,
+        created_by_user_id: Some("admin-1".to_owned()),
+    }
+}
+
+fn new_provider_config(
+    company_id: Uuid,
+    provider: &str,
+    display_name: &str,
+    is_default: bool,
+) -> NewProviderConfig {
+    NewProviderConfig {
+        company_id,
+        provider: provider.to_owned(),
+        display_name: display_name.to_owned(),
+        status: None,
+        is_default,
+        config: json!({}),
+        created_by_agent_id: None,
+        created_by_user_id: Some("admin-1".to_owned()),
+    }
+}
+
+// -- migration chain ---------------------------------------------------
+
+#[test]
+fn fresh_migrate_applies_0001_through_0041_in_order() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let versions: Vec<String> =
+            sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .fetch_all(store.pool())
+                .await
+                .expect("ledger");
+        assert_eq!(versions.len(), 41);
+        for (index, version) in versions.iter().enumerate() {
+            assert!(
+                version.starts_with(&format!("{:04}", index + 1)),
+                "ledger[{index}] = {version}"
+            );
+        }
+        assert_eq!(versions[37], "0038_secrets_provider_configs");
+        assert_eq!(versions[38], "0039_user_secret_definitions");
+        assert_eq!(versions[39], "0040_issue_presence");
+        assert_eq!(versions[40], "0041_cli_auth_challenges");
+    });
+}
+
+// -- T1 provider configs ------------------------------------------------
+
+#[test]
+fn provider_config_crud_default_exclusivity_and_health() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "P1").await;
+        let other = make_company(&store, "P2").await;
+        let first = store
+            .create_provider_config(new_provider_config(
+                company.id,
+                "aws_secrets_manager",
+                "AWS A",
+                true,
+            ))
+            .await
+            .expect("create first");
+        assert!(first.is_default);
+        assert_eq!(first.status, "ready");
+        // Second default for same (company, provider) clears the first.
+        let second = store
+            .create_provider_config(new_provider_config(
+                company.id,
+                "aws_secrets_manager",
+                "AWS B",
+                true,
+            ))
+            .await
+            .expect("create second");
+        assert!(second.is_default);
+        let first_after = store
+            .get_provider_config(first.id)
+            .await
+            .expect("get first")
+            .expect("row");
+        assert!(!first_after.is_default);
+        // Different provider keeps its own default.
+        let local_cfg = store
+            .create_provider_config(new_provider_config(
+                company.id,
+                "local_encrypted",
+                "Local",
+                true,
+            ))
+            .await
+            .expect("create local");
+        assert!(local_cfg.is_default);
+        assert!(
+            store
+                .get_provider_config(second.id)
+                .await
+                .expect("get second")
+                .expect("row")
+                .is_default
+        );
+        // set_default flips back in one op.
+        let flipped = store
+            .set_default_provider_config(first.id)
+            .await
+            .expect("set default")
+            .expect("row");
+        assert!(flipped.is_default);
+        assert!(
+            !store
+                .get_provider_config(second.id)
+                .await
+                .expect("get second")
+                .expect("row")
+                .is_default
+        );
+        // List is company-scoped.
+        let listed = store.list_provider_configs(company.id).await.expect("list");
+        assert_eq!(listed.len(), 3);
+        assert_eq!(
+            store
+                .list_provider_configs(other.id)
+                .await
+                .expect("list other")
+                .len(),
+            0
+        );
+        // Update: config + display name; locked status clears default.
+        let patched = store
+            .update_provider_config(
+                first.id,
+                &json!({ "displayName": "Renamed", "config": { "region": "us-east-1" } }),
+            )
+            .await
+            .expect("patch")
+            .expect("row");
+        assert_eq!(patched.display_name, "Renamed");
+        assert_eq!(patched.config, json!({ "region": "us-east-1" }));
+        assert!(patched.is_default);
+        let locked = store
+            .update_provider_config(first.id, &json!({ "status": "disabled" }))
+            .await
+            .expect("lock")
+            .expect("row");
+        assert!(!locked.is_default);
+        // set_default on a locked config refuses.
+        let refused = store
+            .set_default_provider_config(first.id)
+            .await
+            .expect_err("locked default");
+        assert!(
+            matches!(refused, StoreError::InvalidData(_, _)),
+            "{refused:?}"
+        );
+        // Create with locked status + isDefault stores not-default.
+        let mut locked_new = new_provider_config(company.id, "vault", "Vault", true);
+        locked_new.status = Some("coming_soon".to_owned());
+        let created_locked = store
+            .create_provider_config(locked_new)
+            .await
+            .expect("create locked");
+        assert!(!created_locked.is_default);
+        // Health persist + clear.
+        store
+            .update_provider_config_health(
+                second.id,
+                "warning",
+                Some("degraded"),
+                Some(&json!({ "probe": "fake" })),
+                "2026-06-01T12:30:00Z",
+            )
+            .await
+            .expect("health");
+        let healthy = store
+            .get_provider_config(second.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(healthy.health_status.as_deref(), Some("warning"));
+        assert_eq!(healthy.health_message.as_deref(), Some("degraded"));
+        assert_eq!(healthy.health_details, Some(json!({ "probe": "fake" })));
+        assert_eq!(
+            healthy.health_checked_at.map(stamp_of).as_deref(),
+            Some("2026-06-01T12:30:00.000Z")
+        );
+        // Negatives: blank name, unknown company, missing health target.
+        let blank = store
+            .create_provider_config(new_provider_config(company.id, "vault", "  ", false))
+            .await
+            .expect_err("blank display name");
+        assert!(matches!(blank, StoreError::InvalidData(_, _)), "{blank:?}");
+        let ghost = store
+            .create_provider_config(new_provider_config(Uuid::now_v7(), "vault", "V", false))
+            .await
+            .expect_err("unknown company");
+        assert!(matches!(ghost, StoreError::Conflict(_)), "{ghost:?}");
+        let missing_health = store
+            .update_provider_config_health(Uuid::now_v7(), "ok", None, None, STAMP)
+            .await
+            .expect_err("missing health target");
+        assert!(
+            matches!(missing_health, StoreError::NotFound(_)),
+            "{missing_health:?}"
+        );
+        assert!(
+            store
+                .get_provider_config(Uuid::now_v7())
+                .await
+                .expect("absent")
+                .is_none()
+        );
+        assert!(
+            store
+                .update_provider_config(Uuid::now_v7(), &json!({ "status": "ready" }))
+                .await
+                .expect("absent patch")
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn provider_config_delete_nulls_secret_and_definition_refs() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "P3").await;
+        let config = store
+            .create_provider_config(new_provider_config(
+                company.id,
+                "aws_secrets_manager",
+                "AWS",
+                false,
+            ))
+            .await
+            .expect("config");
+        let secret = store
+            .create_secret_wide(new_secret(
+                company.id,
+                "company-key",
+                "company",
+                None,
+                None,
+                Some(config.id.to_string()),
+            ))
+            .await
+            .expect("secret");
+        let mut def_new = new_definition(company.id, "api.key", "API key");
+        def_new.provider_config_id = Some(config.id.to_string());
+        def_new.provider = Some("aws_secrets_manager".to_owned());
+        let definition = store
+            .create_user_secret_definition(def_new)
+            .await
+            .expect("definition");
+        assert_eq!(
+            definition.provider_config_id.as_deref(),
+            Some(config.id.to_string().as_str())
+        );
+        let deleted = store
+            .delete_provider_config(config.id)
+            .await
+            .expect("delete")
+            .expect("row");
+        assert_eq!(deleted.id, config.id);
+        assert!(
+            store
+                .get_provider_config(config.id)
+                .await
+                .expect("get deleted")
+                .is_none()
+        );
+        let secret_after = store
+            .get_secret(secret.id)
+            .await
+            .expect("secret")
+            .expect("row");
+        assert_eq!(secret_after.provider_config_id, None);
+        let def_after = store
+            .get_user_secret_definition(company.id, definition.id)
+            .await
+            .expect("definition")
+            .expect("row");
+        assert_eq!(def_after.provider_config_id, None);
+        // Second delete is a clean None.
+        assert!(
+            store
+                .delete_provider_config(config.id)
+                .await
+                .expect("re-delete")
+                .is_none()
+        );
+    });
+}
+
+// -- T2 definitions + user-secret values --------------------------------
+
+#[test]
+fn user_secret_definitions_crud_soft_delete_and_coverage() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "D1").await;
+        let other = make_company(&store, "D2").await;
+        let definition = store
+            .create_user_secret_definition(new_definition(company.id, "deploy.key", "Deploy key"))
+            .await
+            .expect("create definition");
+        assert_eq!(definition.status, "active");
+        assert_eq!(definition.provider, "local_encrypted");
+        assert_eq!(definition.managed_mode, "paperclip_managed");
+        // Duplicate live key -> Conflict; other company unaffected.
+        let dup = store
+            .create_user_secret_definition(new_definition(company.id, "deploy.key", "Dup"))
+            .await
+            .expect_err("duplicate key");
+        assert!(matches!(dup, StoreError::Conflict(_)), "{dup:?}");
+        let other_def = store
+            .create_user_secret_definition(new_definition(other.id, "deploy.key", "Other co"))
+            .await
+            .expect("other company definition");
+        assert_ne!(other_def.id, definition.id);
+        // by-key + get are company-scoped.
+        assert_eq!(
+            store
+                .get_user_secret_definition_by_key(company.id, "deploy.key")
+                .await
+                .expect("by key")
+                .expect("row")
+                .id,
+            definition.id
+        );
+        assert!(
+            store
+                .get_user_secret_definition(other.id, definition.id)
+                .await
+                .expect("cross-company get")
+                .is_none()
+        );
+        // Forbidden patch fields refuse.
+        for field in ["key", "provider", "managedMode"] {
+            let refused = store
+                .update_user_secret_definition(company.id, definition.id, &json!({ field: "x" }))
+                .await
+                .expect_err("forbidden patch field");
+            assert!(
+                matches!(refused, StoreError::InvalidData(_, _)),
+                "{field}: {refused:?}"
+            );
+        }
+        // Ordinary patch applies.
+        let patched = store
+            .update_user_secret_definition(
+                company.id,
+                definition.id,
+                &json!({ "name": "Deploy key v2", "usageGuidance": "rotates weekly" }),
+            )
+            .await
+            .expect("patch")
+            .expect("row");
+        assert_eq!(patched.name, "Deploy key v2");
+        assert_eq!(patched.usage_guidance.as_deref(), Some("rotates weekly"));
+        // Members A/B/C active; value owners A(active) B(inactive) D(non-member).
+        for member in ["user-a", "user-b", "user-c"] {
+            store
+                .ensure_membership(company.id, "user", member, None)
+                .await
+                .expect("membership");
+        }
+        let members = store
+            .list_active_user_member_ids(company.id)
+            .await
+            .expect("members");
+        assert_eq!(members, vec!["user-a", "user-b", "user-c"]);
+        let value_a = store
+            .create_secret_wide(new_secret(
+                company.id,
+                "user value a",
+                "user",
+                Some("user-a"),
+                Some(definition.id),
+                None,
+            ))
+            .await
+            .expect("value a");
+        let value_b = store
+            .create_secret_wide(new_secret(
+                company.id,
+                "user value b",
+                "user",
+                Some("user-b"),
+                Some(definition.id),
+                None,
+            ))
+            .await
+            .expect("value b");
+        store
+            .update_secret_metadata(value_b.id, &json!({ "status": "suspended" }))
+            .await
+            .expect("suspend b");
+        store
+            .create_secret_wide(new_secret(
+                company.id,
+                "user value d",
+                "user",
+                Some("user-d"),
+                Some(definition.id),
+                None,
+            ))
+            .await
+            .expect("value d non-member");
+        // Owner-scoped reads.
+        assert_eq!(
+            store
+                .get_user_secret_value(company.id, "user-a", definition.id)
+                .await
+                .expect("get a")
+                .expect("row")
+                .id,
+            value_a.id
+        );
+        assert!(
+            store
+                .get_user_secret_value(company.id, "user-c", definition.id)
+                .await
+                .expect("get c")
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .list_user_secret_values(company.id, "user-b")
+                .await
+                .expect("list b")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_user_secret_values(company.id, "user-a")
+                .await
+                .expect("list a")[0]
+                .id,
+            value_a.id
+        );
+        // Coverage: configured=1 (a), inactive=1 (b), missing=1 (c); d excluded.
+        let coverage = store
+            .get_user_secret_coverage(company.id, definition.id)
+            .await
+            .expect("coverage")
+            .expect("row");
+        assert_eq!(coverage["definitionId"], json!(definition.id.to_string()));
+        assert_eq!(coverage["configuredCount"], json!(1));
+        assert_eq!(coverage["inactiveCount"], json!(1));
+        assert_eq!(coverage["missingCount"], json!(1));
+        assert!(
+            store
+                .get_user_secret_coverage(other.id, definition.id)
+                .await
+                .expect("cross coverage")
+                .is_none()
+        );
+        // Soft delete via patch status=deleted: values + versions cascade,
+        // key tombstoned, live reads empty, key slot freed.
+        let deleted = store
+            .update_user_secret_definition(
+                company.id,
+                definition.id,
+                &json!({ "status": "deleted", "updatedByUserId": "admin-9" }),
+            )
+            .await
+            .expect("soft delete via patch")
+            .expect("row");
+        assert_eq!(deleted.status, "deleted");
+        assert!(deleted.deleted_at.is_some());
+        assert_eq!(
+            deleted.key,
+            format!("deploy.key__deleted__{}", definition.id)
+        );
+        assert_eq!(deleted.updated_by_user_id.as_deref(), Some("admin-9"));
+        assert!(
+            store
+                .get_user_secret_definition(company.id, definition.id)
+                .await
+                .expect("get deleted")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_user_secret_definition_by_key(company.id, "deploy.key")
+                .await
+                .expect("by key deleted")
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .list_user_secret_definitions(company.id)
+                .await
+                .expect("list after delete")
+                .len(),
+            0
+        );
+        assert!(
+            store
+                .get_user_secret_value(company.id, "user-a", definition.id)
+                .await
+                .expect("value cascaded")
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .list_secret_versions(value_a.id)
+                .await
+                .expect("versions")
+                .len(),
+            0
+        );
+        assert!(
+            store
+                .get_user_secret_coverage(company.id, definition.id)
+                .await
+                .expect("coverage deleted")
+                .is_none()
+        );
+        // Freed key can be created again; direct soft-delete op on
+        // the new row returns None on second call.
+        let recreated = store
+            .create_user_secret_definition(new_definition(company.id, "deploy.key", "Back"))
+            .await
+            .expect("recreate freed key");
+        let gone = store
+            .soft_delete_user_secret_definition(company.id, recreated.id, Some("admin-1"), None)
+            .await
+            .expect("direct soft delete")
+            .expect("row");
+        assert_eq!(gone.status, "deleted");
+        assert!(
+            store
+                .soft_delete_user_secret_definition(company.id, recreated.id, None, None)
+                .await
+                .expect("re-delete")
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn user_secret_value_backstop_one_live_per_owner_definition() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "D3").await;
+        let definition = store
+            .create_user_secret_definition(new_definition(company.id, "token", "Token"))
+            .await
+            .expect("definition");
+        store
+            .create_secret_wide(new_secret(
+                company.id,
+                "first value",
+                "user",
+                Some("owner-1"),
+                Some(definition.id),
+                None,
+            ))
+            .await
+            .expect("first");
+        // Same (company, definition, owner), different name: the 0038
+        // backstop fires -> Conflict.
+        let dup = store
+            .create_secret_wide(new_secret(
+                company.id,
+                "second value",
+                "user",
+                Some("owner-1"),
+                Some(definition.id),
+                None,
+            ))
+            .await
+            .expect_err("backstop duplicate");
+        assert!(matches!(dup, StoreError::Conflict(_)), "{dup:?}");
+        // A different owner is fine.
+        store
+            .create_secret_wide(new_secret(
+                company.id,
+                "other owner value",
+                "user",
+                Some("owner-2"),
+                Some(definition.id),
+                None,
+            ))
+            .await
+            .expect("other owner");
+    });
+}
+
+// -- T3 presence ----------------------------------------------------------
+
+#[test]
+fn issue_presence_read_monotonic_and_inbox_archive_shapes() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "R1").await;
+        let other = make_company(&store, "R2").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let issue = make_issue(&store, company.id, "Inbox item", Some(agent.id)).await;
+        // mark_read upserts; an older stamp never rewinds.
+        let first = store
+            .mark_read(company.id, issue.id, "user-1", "2026-06-02T00:00:00Z")
+            .await
+            .expect("mark read");
+        assert_eq!(first["lastReadAt"], json!("2026-06-02T00:00:00.000Z"));
+        assert_eq!(first["userId"], json!("user-1"));
+        let older = store
+            .mark_read(company.id, issue.id, "user-1", "2026-06-01T00:00:00Z")
+            .await
+            .expect("older mark");
+        assert_eq!(older["lastReadAt"], json!("2026-06-02T00:00:00.000Z"));
+        assert_eq!(older["id"], first["id"]);
+        let newer = store
+            .mark_read(company.id, issue.id, "user-1", "2026-06-03T00:00:00Z")
+            .await
+            .expect("newer mark");
+        assert_eq!(newer["lastReadAt"], json!("2026-06-03T00:00:00.000Z"));
+        // Per-user rows are independent.
+        let other_user = store
+            .mark_read(company.id, issue.id, "user-2", "2026-06-01T00:00:00Z")
+            .await
+            .expect("other user mark");
+        assert_ne!(other_user["id"], first["id"]);
+        // Bad stamp + cross-company issue refuse.
+        let bad = store
+            .mark_read(company.id, issue.id, "user-1", "not-a-time")
+            .await
+            .expect_err("bad stamp");
+        assert!(matches!(bad, StoreError::InvalidData(_, _)), "{bad:?}");
+        let cross = store
+            .mark_read(other.id, issue.id, "user-1", STAMP)
+            .await
+            .expect_err("cross-company mark");
+        assert!(matches!(cross, StoreError::NotFound(_)), "{cross:?}");
+        // mark_unread: Some once, then None.
+        let removed = store
+            .mark_unread(company.id, issue.id, "user-1")
+            .await
+            .expect("unread")
+            .expect("row");
+        assert_eq!(removed["userId"], json!("user-1"));
+        assert!(
+            store
+                .mark_unread(company.id, issue.id, "user-1")
+                .await
+                .expect("unread again")
+                .is_none()
+        );
+        // Archive actor shapes.
+        let bad_actor = store
+            .archive_inbox(
+                company.id,
+                issue.id,
+                "user-1",
+                "agent",
+                Some(agent.id),
+                None,
+            )
+            .await
+            .expect_err("agent archive without run");
+        assert!(
+            matches!(bad_actor, StoreError::InvalidData(_, _)),
+            "{bad_actor:?}"
+        );
+        let archived = store
+            .archive_inbox(company.id, issue.id, "user-1", "user", None, None)
+            .await
+            .expect("archive user");
+        assert_eq!(archived["archivedByActorType"], json!("user"));
+        assert_eq!(archived["archivedByAgentId"], Value::Null);
+        let run_id = seed_run(&store, company.id, agent.id, Some(issue.id), STAMP).await;
+        let rearchived = store
+            .archive_inbox(
+                company.id,
+                issue.id,
+                "user-1",
+                "agent",
+                Some(agent.id),
+                Some(run_id),
+            )
+            .await
+            .expect("re-archive agent");
+        assert_eq!(rearchived["id"], archived["id"]);
+        assert_eq!(rearchived["archivedByActorType"], json!("agent"));
+        assert_eq!(rearchived["archivedByAgentId"], json!(agent.id.to_string()));
+        assert_eq!(rearchived["archivedByRunId"], json!(run_id.to_string()));
+        let unarchived = store
+            .unarchive_inbox(company.id, issue.id, "user-1")
+            .await
+            .expect("unarchive")
+            .expect("row");
+        assert_eq!(unarchived["id"], archived["id"]);
+        assert!(
+            store
+                .unarchive_inbox(company.id, issue.id, "user-1")
+                .await
+                .expect("unarchive again")
+                .is_none()
+        );
+        // Presence activity landed in-issue (details-bearing read).
+        let activity = store
+            .list_issue_activity(company.id, issue.id, 50)
+            .await
+            .expect("activity");
+        let actions: Vec<&str> = activity
+            .iter()
+            .filter_map(|row| row["action"].as_str())
+            .collect();
+        assert!(actions.contains(&"issue.read_marked"), "{actions:?}");
+        assert!(actions.contains(&"issue.read_unmarked"), "{actions:?}");
+        assert!(actions.contains(&"issue.inbox_archived"), "{actions:?}");
+        assert!(actions.contains(&"issue.inbox_unarchived"), "{actions:?}");
+        let read_rows: Vec<&Value> = activity
+            .iter()
+            .filter(|row| row["action"] == "issue.read_marked")
+            .collect();
+        // Three user-1 marks (upsert monotonic) + one user-2 mark.
+        assert_eq!(read_rows.len(), 4);
+        assert!(
+            read_rows
+                .iter()
+                .any(|row| row["details"]["userId"] == "user-1")
+        );
+        // Old projection unchanged: no details key.
+        let plain = store.list_activity(company.id, 50).await.expect("plain");
+        assert!(plain.iter().all(|row| row.get("details").is_none()));
+    });
+}
+
+// -- T3 diagnostics / activity / comments / runs ------------------------
+
+#[test]
+fn blocker_wake_and_subtree_diagnostics() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "G1").await;
+        let agent = make_agent(&store, company.id, "Diag").await;
+        let target = make_issue(&store, company.id, "Target", Some(agent.id)).await;
+        let done_blocker = make_issue(&store, company.id, "A done blocker", None).await;
+        let open_blocker = make_issue(&store, company.id, "B open blocker", None).await;
+        let grand = make_issue(&store, company.id, "Grand blocker", None).await;
+        sqlx::query("UPDATE issues SET status = 'done' WHERE id = ?")
+            .bind(done_blocker.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("mark done");
+        seed_relation(&store, company.id, done_blocker.id, target.id).await;
+        seed_relation(&store, company.id, open_blocker.id, target.id).await;
+        seed_relation(&store, company.id, grand.id, open_blocker.id).await;
+        let diagnostics = store
+            .get_blocker_diagnostics(company.id, target.id)
+            .await
+            .expect("blocker diagnostics");
+        assert_eq!(diagnostics["truncated"], json!(false));
+        assert_eq!(diagnostics["omittedCount"], json!(0));
+        let blockers = diagnostics["blockers"].as_array().expect("blockers");
+        assert_eq!(blockers.len(), 2);
+        assert_eq!(blockers[0]["id"], json!(done_blocker.id.to_string()));
+        assert_eq!(blockers[1]["id"], json!(open_blocker.id.to_string()));
+        let readiness = &diagnostics["dependencyReadiness"];
+        assert_eq!(readiness[done_blocker.id.to_string()]["ready"], json!(true));
+        assert_eq!(
+            readiness[open_blocker.id.to_string()]["ready"],
+            json!(false)
+        );
+        assert_eq!(
+            readiness[open_blocker.id.to_string()]["blockedBy"][0],
+            json!(grand.id.to_string())
+        );
+        // Truncation at 100: seed 101 more blockers on a fresh target.
+        let big_target = make_issue(&store, company.id, "Big target", None).await;
+        seed_blockers(&store, company.id, big_target.id, 101).await;
+        let big = store
+            .get_blocker_diagnostics(company.id, big_target.id)
+            .await
+            .expect("big diagnostics");
+        assert_eq!(big["blockers"].as_array().expect("many").len(), 100);
+        assert_eq!(big["truncated"], json!(true));
+        assert_eq!(big["omittedCount"], json!(1));
+        // Wakes: run + linked wakeup + activity merge, since-filtered.
+        let run_id = seed_run(
+            &store,
+            company.id,
+            agent.id,
+            Some(target.id),
+            "2026-06-10T00:00:00.000Z",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, status, \
+             run_id, requested_at, created_at, updated_at) \
+             VALUES (?, ?, ?, 'timer', 'claimed', ?, ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(company.id.to_string())
+        .bind(agent.id.to_string())
+        .bind(run_id.to_string())
+        .bind("2026-06-10T00:01:00.000Z")
+        .bind("2026-06-10T00:01:00.000Z")
+        .bind("2026-06-10T00:01:00.000Z")
+        .execute(store.pool())
+        .await
+        .expect("seed wakeup");
+        sqlx::query(
+            "UPDATE heartbeat_runs SET wakeup_request_id = \
+             (SELECT id FROM agent_wakeup_requests WHERE run_id = ?) WHERE id = ?",
+        )
+        .bind(run_id.to_string())
+        .bind(run_id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("link wakeup");
+        store
+            .log_activity(
+                company.id,
+                "agent",
+                &agent.id.to_string(),
+                "issue.woke",
+                "issue",
+                &target.id.to_string(),
+                Some(agent.id),
+                Some(run_id),
+                &json!({ "k": "v" }),
+            )
+            .await
+            .expect("activity row");
+        let wakes = store
+            .get_wake_diagnostics(company.id, target.id, "2026-06-09T00:00:00Z")
+            .await
+            .expect("wakes");
+        let kinds: Vec<&str> = wakes["wakes"]
+            .as_array()
+            .expect("wakes array")
+            .iter()
+            .filter_map(|wake| wake["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"run"), "{kinds:?}");
+        assert!(kinds.contains(&"wakeup"), "{kinds:?}");
+        assert!(kinds.contains(&"activity"), "{kinds:?}");
+        let filtered = store
+            .get_wake_diagnostics(company.id, target.id, "2999-01-01T00:00:00Z")
+            .await
+            .expect("future wakes");
+        assert_eq!(filtered["wakes"].as_array().expect("empty").len(), 0);
+        // Subtree: depth + node caps, cross-company child suppressed.
+        let root = make_issue(&store, company.id, "Root", None).await;
+        let child_a = store
+            .create_issue(
+                company.id,
+                NewIssue {
+                    project_id: None,
+                    goal_id: None,
+                    parent_id: Some(root.id),
+                    title: "Child A".to_owned(),
+                    description: None,
+                    priority: IssuePriority::Medium,
+                    assignee_agent_id: None,
+                    assignee_user_id: None,
+                },
+            )
+            .await
+            .expect("child a");
+        let _child_b = store
+            .create_issue(
+                company.id,
+                NewIssue {
+                    project_id: None,
+                    goal_id: None,
+                    parent_id: Some(root.id),
+                    title: "Child B".to_owned(),
+                    description: None,
+                    priority: IssuePriority::Medium,
+                    assignee_agent_id: None,
+                    assignee_user_id: None,
+                },
+            )
+            .await
+            .expect("child b");
+        let _grandchild = store
+            .create_issue(
+                company.id,
+                NewIssue {
+                    project_id: None,
+                    goal_id: None,
+                    parent_id: Some(child_a.id),
+                    title: "Grandchild".to_owned(),
+                    description: None,
+                    priority: IssuePriority::Medium,
+                    assignee_agent_id: None,
+                    assignee_user_id: None,
+                },
+            )
+            .await
+            .expect("grandchild");
+        let foreign = make_company(&store, "G2").await;
+        sqlx::query(
+            "INSERT INTO issues (id, company_id, parent_id, title, created_at, updated_at) \
+             VALUES (?, ?, ?, 'Foreign child', ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(foreign.id.to_string())
+        .bind(root.id.to_string())
+        .bind(STAMP)
+        .bind(STAMP)
+        .execute(store.pool())
+        .await
+        .expect("foreign child");
+        let shallow = store
+            .get_subtree_diagnostics(company.id, root.id, 1, 100)
+            .await
+            .expect("shallow subtree");
+        assert_eq!(shallow["nodes"].as_array().expect("nodes").len(), 2);
+        assert_eq!(shallow["truncated"], json!(false));
+        let capped = store
+            .get_subtree_diagnostics(company.id, root.id, 8, 1)
+            .await
+            .expect("capped subtree");
+        assert_eq!(capped["nodes"].as_array().expect("nodes").len(), 1);
+        assert_eq!(capped["truncated"], json!(true));
+        let full = store
+            .get_subtree_diagnostics(company.id, root.id, 8, 100)
+            .await
+            .expect("full subtree");
+        assert_eq!(full["nodes"].as_array().expect("nodes").len(), 3);
+        assert_eq!(full["edges"].as_array().expect("edges").len(), 3);
+        let bad_caps = store
+            .get_subtree_diagnostics(company.id, root.id, 0, 100)
+            .await
+            .expect_err("bad caps");
+        assert!(
+            matches!(bad_caps, StoreError::InvalidData(_, _)),
+            "{bad_caps:?}"
+        );
+    });
+}
+
+#[test]
+fn comment_windows_input_facts_runs_and_context_usage() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "C1").await;
+        let agent = make_agent(&store, company.id, "Talker").await;
+        let issue = make_issue(&store, company.id, "Discussed", Some(agent.id)).await;
+        let user_first = seed_comment(
+            &store,
+            company.id,
+            issue.id,
+            None,
+            Some("user-1"),
+            "first human",
+            "2026-06-01T00:00:00.000Z",
+        )
+        .await;
+        seed_comment(
+            &store,
+            company.id,
+            issue.id,
+            Some(agent.id),
+            None,
+            "agent reply",
+            "2026-06-01T01:00:00.000Z",
+        )
+        .await;
+        let user_last = seed_comment(
+            &store,
+            company.id,
+            issue.id,
+            None,
+            Some("user-2"),
+            "last human",
+            "2026-06-01T02:00:00.000Z",
+        )
+        .await;
+        let desc = store
+            .list_comments_window(company.id, issue.id, true, 2, false)
+            .await
+            .expect("desc window");
+        assert_eq!(desc.len(), 2);
+        assert_eq!(desc[0]["id"], json!(user_last.to_string()));
+        let humans = store
+            .list_comments_window(company.id, issue.id, false, 10, true)
+            .await
+            .expect("human window");
+        assert_eq!(humans.len(), 2);
+        assert_eq!(humans[0]["id"], json!(user_first.to_string()));
+        let cross = store
+            .list_comments_window(Uuid::now_v7(), issue.id, false, 10, false)
+            .await
+            .expect("cross window");
+        assert_eq!(cross.len(), 0);
+        let bad_limit = store
+            .list_comments_window(company.id, issue.id, false, 0, false)
+            .await
+            .expect_err("bad limit");
+        assert!(
+            matches!(bad_limit, StoreError::InvalidData(_, _)),
+            "{bad_limit:?}"
+        );
+        // input facts: matched comments in input order + activity.
+        store
+            .log_activity(
+                company.id,
+                "user",
+                "user-1",
+                "issue.commented",
+                "issue",
+                &issue.id.to_string(),
+                None,
+                None,
+                &json!({ "commentId": user_first.to_string() }),
+            )
+            .await
+            .expect("comment activity");
+        let facts = store
+            .input_facts_for_issue(
+                company.id,
+                issue.id,
+                &[user_last, Uuid::now_v7(), user_first],
+            )
+            .await
+            .expect("facts");
+        let fact_comments = facts["comments"].as_array().expect("fact comments");
+        assert_eq!(fact_comments.len(), 2);
+        assert_eq!(fact_comments[0]["id"], json!(user_last.to_string()));
+        assert_eq!(fact_comments[1]["id"], json!(user_first.to_string()));
+        assert!(
+            facts["activity"]
+                .as_array()
+                .expect("fact activity")
+                .iter()
+                .any(|row| row["action"] == "issue.commented")
+        );
+        // Runs: direct issue run + activity-only run union; selected filter.
+        let direct_run = seed_run(
+            &store,
+            company.id,
+            agent.id,
+            Some(issue.id),
+            "2026-06-01T03:00:00.000Z",
+        )
+        .await;
+        let activity_run = seed_run(
+            &store,
+            company.id,
+            agent.id,
+            None,
+            "2026-06-01T04:00:00.000Z",
+        )
+        .await;
+        store
+            .log_activity(
+                company.id,
+                "agent",
+                &agent.id.to_string(),
+                "issue.touched",
+                "issue",
+                &issue.id.to_string(),
+                Some(agent.id),
+                Some(activity_run),
+                &json!({}),
+            )
+            .await
+            .expect("activity run link");
+        let runs = store
+            .runs_for_issue(company.id, issue.id, 10, &[])
+            .await
+            .expect("runs");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["id"], json!(activity_run.to_string()));
+        let selected = store
+            .runs_for_issue(company.id, issue.id, 10, &[direct_run])
+            .await
+            .expect("selected runs");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0]["id"], json!(direct_run.to_string()));
+        // issues_for_run oracle inputs.
+        let for_run = store
+            .issues_for_run(direct_run)
+            .await
+            .expect("issues for run");
+        assert_eq!(for_run.len(), 1);
+        assert_eq!(for_run[0]["id"], json!(issue.id.to_string()));
+        assert_eq!(
+            store
+                .issues_for_run(Uuid::now_v7())
+                .await
+                .expect("missing run issues")
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .issues_for_run(activity_run)
+                .await
+                .expect("issue-less run")
+                .len(),
+            0
+        );
+        // Context usage: latest run snapshot parsed; empty issue nulls.
+        let usage = store
+            .context_usage(company.id, issue.id)
+            .await
+            .expect("context usage");
+        assert_eq!(usage["assigneeAgentId"], json!(agent.id.to_string()));
+        assert_eq!(
+            usage["latestRun"]["contextSnapshot"]["origin"],
+            json!("test")
+        );
+        let bare = make_issue(&store, company.id, "Bare", None).await;
+        let bare_usage = store
+            .context_usage(company.id, bare.id)
+            .await
+            .expect("bare usage");
+        assert_eq!(bare_usage["latestRun"], Value::Null);
+    });
+}
+
+// -- T3 verdicts -----------------------------------------------------------
+
+#[test]
+fn interaction_verdicts_partial_complete_replay_and_refusals() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "V1").await;
+        let agent = make_agent(&store, company.id, "Reviewer").await;
+        let issue = make_issue(&store, company.id, "Review me", Some(agent.id)).await;
+        let payload = json!({
+            "version": 1,
+            "prompt": "Review items",
+            "items": [
+                { "id": "item-a", "label": "A" },
+                { "id": "item-b", "label": "B" },
+            ],
+        });
+        let interaction_id = seed_interaction(
+            &store,
+            company.id,
+            issue.id,
+            "request_item_verdicts",
+            "pending",
+            &payload,
+        )
+        .await;
+        let stamp = "2026-06-05T00:00:00.000Z";
+        // Partial: approve item-a stays pending with merged result.
+        let partial = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                interaction_id,
+                &json!({ "verdicts": [{ "id": "item-a", "verdict": "approve" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect("partial verdicts");
+        assert_eq!(partial["newlyResolvedItemIds"], json!(["item-a"]));
+        assert_eq!(partial["complete"], json!(false));
+        assert_eq!(partial["interaction"]["status"], json!("pending"));
+        assert_eq!(partial["interaction"]["result"]["complete"], json!(false));
+        assert_eq!(
+            partial["interaction"]["result"]["items"][0]["id"],
+            json!("item-a")
+        );
+        assert_eq!(partial["interaction"]["resolvedAt"], Value::Null);
+        // Replay of the same id: newly empty, still pending.
+        let replay = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                interaction_id,
+                &json!({ "verdicts": [{ "id": "item-a", "verdict": "approve" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect("replay verdicts");
+        assert_eq!(replay["newlyResolvedItemIds"], json!([]));
+        assert_eq!(replay["interaction"]["status"], json!("pending"));
+        // Reject without required reason refuses; bad shapes refuse.
+        let no_reason = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                interaction_id,
+                &json!({ "verdicts": [{ "id": "item-b", "verdict": "reject" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect_err("reason required");
+        assert!(
+            matches!(no_reason, StoreError::InvalidData(_, _)),
+            "{no_reason:?}"
+        );
+        let unknown = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                interaction_id,
+                &json!({ "verdicts": [{ "id": "nope", "verdict": "approve" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect_err("unknown item");
+        assert!(
+            matches!(unknown, StoreError::InvalidData(_, _)),
+            "{unknown:?}"
+        );
+        let duplicate = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                interaction_id,
+                &json!({ "verdicts": [
+                    { "id": "item-b", "verdict": "approve" },
+                    { "id": "item-b", "verdict": "approve" },
+                ] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect_err("duplicate ids");
+        assert!(
+            matches!(duplicate, StoreError::InvalidData(_, _)),
+            "{duplicate:?}"
+        );
+        let bad_enum = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                interaction_id,
+                &json!({ "verdicts": [{ "id": "item-b", "verdict": "maybe" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect_err("bad verdict enum");
+        assert!(
+            matches!(bad_enum, StoreError::InvalidData(_, _)),
+            "{bad_enum:?}"
+        );
+        // Complete: reject item-b with reason flips to answered + stamps.
+        let complete = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                interaction_id,
+                &json!({ "verdicts": [{ "id": "item-b", "verdict": "reject", "reason": "unsafe" }] }),
+                Some(agent.id),
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect("completing verdicts");
+        assert_eq!(complete["newlyResolvedItemIds"], json!(["item-b"]));
+        assert_eq!(complete["complete"], json!(true));
+        assert_eq!(complete["interaction"]["status"], json!("answered"));
+        assert_eq!(complete["interaction"]["resolvedByUserId"], json!("user-1"));
+        assert_eq!(complete["interaction"]["resolvedAt"], json!(stamp));
+        assert_eq!(
+            complete["interaction"]["result"]["items"]
+                .as_array()
+                .expect("items")
+                .len(),
+            2
+        );
+        // Answered replay: newly empty; unknown id still 422-shaped.
+        let answered_replay = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                interaction_id,
+                &json!({ "verdicts": [{ "id": "item-a", "verdict": "approve" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect("answered replay");
+        assert_eq!(answered_replay["newlyResolvedItemIds"], json!([]));
+        // Wrong kind, terminal issue, expired row, missing row.
+        let wrong_kind = seed_interaction(
+            &store,
+            company.id,
+            issue.id,
+            "request_confirmation",
+            "pending",
+            &payload,
+        )
+        .await;
+        let kind_err = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                wrong_kind,
+                &json!({ "verdicts": [{ "id": "item-a", "verdict": "approve" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect_err("wrong kind");
+        assert!(
+            matches!(kind_err, StoreError::InvalidData(_, _)),
+            "{kind_err:?}"
+        );
+        let expired_id = seed_interaction(
+            &store,
+            company.id,
+            issue.id,
+            "request_item_verdicts",
+            "expired",
+            &payload,
+        )
+        .await;
+        let expired = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                expired_id,
+                &json!({ "verdicts": [{ "id": "item-a", "verdict": "approve" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect("expired returns row");
+        assert_eq!(expired["newlyResolvedItemIds"], json!([]));
+        assert_eq!(expired["interaction"]["status"], json!("expired"));
+        let missing = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                Uuid::now_v7(),
+                &json!({ "verdicts": [{ "id": "item-a", "verdict": "approve" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect_err("missing interaction");
+        assert!(matches!(missing, StoreError::NotFound(_)), "{missing:?}");
+        sqlx::query("UPDATE issues SET status = 'done' WHERE id = ?")
+            .bind(issue.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("close issue");
+        let closed = store
+            .apply_interaction_verdicts(
+                company.id,
+                issue.id,
+                interaction_id,
+                &json!({ "verdicts": [{ "id": "item-a", "verdict": "approve" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect_err("closed issue");
+        assert!(matches!(closed, StoreError::Conflict(_)), "{closed:?}");
+        // Disabled verdict value on a fresh pending row refuses.
+        let narrow_issue = make_issue(&store, company.id, "Narrow", None).await;
+        let narrow_payload = json!({
+            "version": 1,
+            "prompt": "Approve only",
+            "verdicts": ["approve"],
+            "items": [{ "id": "only", "label": "Only" }],
+        });
+        let narrow_id = seed_interaction(
+            &store,
+            company.id,
+            narrow_issue.id,
+            "request_item_verdicts",
+            "pending",
+            &narrow_payload,
+        )
+        .await;
+        let disabled = store
+            .apply_interaction_verdicts(
+                company.id,
+                narrow_issue.id,
+                narrow_id,
+                &json!({ "verdicts": [{ "id": "only", "verdict": "defer" }] }),
+                None,
+                None,
+                Some("user-1".to_owned()),
+                stamp,
+            )
+            .await
+            .expect_err("disabled verdict");
+        assert!(
+            matches!(disabled, StoreError::InvalidData(_, _)),
+            "{disabled:?}"
+        );
+    });
+}
+
+// -- T4 cli-auth -----------------------------------------------------------
+
+#[test]
+fn cli_auth_challenge_lifecycle_cas_and_board_access() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "A1").await;
+        let approver = store
+            .create_user("Approver", "approver@example.com", None)
+            .await
+            .expect("approver");
+        let other_user = store
+            .create_user("Other", "other@example.com", None)
+            .await
+            .expect("other user");
+        store
+            .ensure_membership(company.id, "user", &approver.id.to_string(), Some("owner"))
+            .await
+            .expect("membership");
+        let expires = paperclip_domain::now() + time::Duration::minutes(10);
+        let stamp = stamp_of(paperclip_domain::now());
+        let challenge = store
+            .create_cli_auth_challenge(NewCliAuthChallenge {
+                secret_hash: "secret-hash-1".to_owned(),
+                command: "paperclip login".to_owned(),
+                client_name: Some("cli".to_owned()),
+                requested_access: "board".to_owned(),
+                challenge_kind: "board".to_owned(),
+                requested_agent_name: None,
+                requested_agent_role: None,
+                requested_company_id: Some(company.id),
+                pending_key_hash: "pending-hash-0".to_owned(),
+                pending_key_name: "cli-auth".to_owned(),
+                expires_at: expires,
+            })
+            .await
+            .expect("create challenge");
+        assert_eq!(challenge["approvedAt"], Value::Null);
+        let challenge_id: Uuid =
+            Uuid::parse_str(challenge["id"].as_str().expect("id")).expect("uuid");
+        assert_eq!(
+            store
+                .get_cli_auth_challenge_by_secret_hash("secret-hash-1")
+                .await
+                .expect("by secret")
+                .expect("row")["id"],
+            challenge["id"]
+        );
+        assert!(
+            store
+                .get_cli_auth_challenge_by_secret_hash("wrong")
+                .await
+                .expect("wrong secret")
+                .is_none()
+        );
+        // Approve mints the board key atomically.
+        let approved = store
+            .approve_cli_auth_challenge(
+                challenge_id,
+                &approver.id.to_string(),
+                "cli-auth key",
+                "minted-hash-1",
+                expires,
+                &stamp,
+            )
+            .await
+            .expect("approve");
+        assert_eq!(approved["approvedByUserId"], json!(approver.id.to_string()));
+        assert_eq!(approved["approvedAt"], json!(stamp));
+        assert_eq!(approved["pendingKeyHash"], json!("minted-hash-1"));
+        let key_id = approved["boardApiKeyId"]
+            .as_str()
+            .expect("key id")
+            .to_owned();
+        assert!(!key_id.is_empty());
+        let key_row = store
+            .get_board_key_by_hash("minted-hash-1")
+            .await
+            .expect("key by hash")
+            .expect("live key");
+        assert_eq!(key_row.0, approver.id);
+        assert_eq!(key_row.1, Some(company.id));
+        // Same-user replay: same key id, no second key.
+        let replay = store
+            .approve_cli_auth_challenge(
+                challenge_id,
+                &approver.id.to_string(),
+                "cli-auth key",
+                "minted-hash-2",
+                expires,
+                &stamp,
+            )
+            .await
+            .expect("approve replay");
+        assert_eq!(replay["boardApiKeyId"], json!(key_id));
+        assert_eq!(
+            store
+                .list_board_keys(Some(approver.id), None, false)
+                .await
+                .expect("keys")
+                .len(),
+            1
+        );
+        // Other-user approve conflicts; non-uuid approver refuses.
+        let conflict = store
+            .approve_cli_auth_challenge(
+                challenge_id,
+                &other_user.id.to_string(),
+                "cli-auth key",
+                "minted-hash-3",
+                expires,
+                &stamp,
+            )
+            .await
+            .expect_err("other approver");
+        assert!(matches!(conflict, StoreError::Conflict(_)), "{conflict:?}");
+        let bad_approver = store
+            .approve_cli_auth_challenge(challenge_id, "local-board", "k", "h", expires, &stamp)
+            .await
+            .expect_err("non-uuid approver");
+        assert!(
+            matches!(bad_approver, StoreError::InvalidData(_, _)),
+            "{bad_approver:?}"
+        );
+        // Cancel blocks later approval (status echo, no mint).
+        let second = store
+            .create_cli_auth_challenge(NewCliAuthChallenge {
+                secret_hash: "secret-hash-2".to_owned(),
+                command: "paperclip login".to_owned(),
+                client_name: None,
+                requested_access: "board".to_owned(),
+                challenge_kind: "board".to_owned(),
+                requested_agent_name: None,
+                requested_agent_role: None,
+                requested_company_id: None,
+                pending_key_hash: "pending-hash-2".to_owned(),
+                pending_key_name: "cli-auth".to_owned(),
+                expires_at: expires,
+            })
+            .await
+            .expect("second challenge");
+        let second_id: Uuid = Uuid::parse_str(second["id"].as_str().expect("id")).expect("uuid");
+        let cancelled = store
+            .cancel_cli_auth_challenge(second_id, &stamp)
+            .await
+            .expect("cancel")
+            .expect("row");
+        assert_eq!(cancelled["cancelledAt"], json!(stamp));
+        let after_cancel = store
+            .approve_cli_auth_challenge(
+                second_id,
+                &approver.id.to_string(),
+                "cli-auth key",
+                "minted-hash-9",
+                expires,
+                &stamp,
+            )
+            .await
+            .expect("approve after cancel echoes");
+        assert_eq!(after_cancel["approvedAt"], Value::Null);
+        assert_eq!(after_cancel["boardApiKeyId"], Value::Null);
+        // Expired challenge echoes unchanged.
+        let third = store
+            .create_cli_auth_challenge(NewCliAuthChallenge {
+                secret_hash: "secret-hash-3".to_owned(),
+                command: "paperclip login".to_owned(),
+                client_name: None,
+                requested_access: "board".to_owned(),
+                challenge_kind: "board".to_owned(),
+                requested_agent_name: None,
+                requested_agent_role: None,
+                requested_company_id: None,
+                pending_key_hash: "pending-hash-3".to_owned(),
+                pending_key_name: "cli-auth".to_owned(),
+                expires_at: paperclip_domain::now() - time::Duration::minutes(1),
+            })
+            .await
+            .expect("third challenge");
+        let third_id: Uuid = Uuid::parse_str(third["id"].as_str().expect("id")).expect("uuid");
+        let expired_echo = store
+            .approve_cli_auth_challenge(
+                third_id,
+                &approver.id.to_string(),
+                "cli-auth key",
+                "minted-hash-8",
+                expires,
+                &stamp,
+            )
+            .await
+            .expect("expired echo");
+        assert_eq!(expired_echo["approvedAt"], Value::Null);
+        assert_eq!(
+            store
+                .list_board_keys(Some(approver.id), None, false)
+                .await
+                .expect("keys after echoes")
+                .len(),
+            1
+        );
+        // Unknown company on create -> Conflict (FK).
+        let ghost = store
+            .create_cli_auth_challenge(NewCliAuthChallenge {
+                secret_hash: "secret-hash-4".to_owned(),
+                command: "paperclip login".to_owned(),
+                client_name: None,
+                requested_access: "board".to_owned(),
+                challenge_kind: "board".to_owned(),
+                requested_agent_name: None,
+                requested_agent_role: None,
+                requested_company_id: Some(Uuid::now_v7()),
+                pending_key_hash: "pending-hash-4".to_owned(),
+                pending_key_name: "cli-auth".to_owned(),
+                expires_at: expires,
+            })
+            .await
+            .expect_err("ghost company");
+        assert!(matches!(ghost, StoreError::Conflict(_)), "{ghost:?}");
+        // Board-access snapshot.
+        let access = store
+            .resolve_board_access(approver.id)
+            .await
+            .expect("board access");
+        assert_eq!(access["isInstanceAdmin"], json!(false));
+        assert_eq!(access["companyIds"], json!([company.id.to_string()]));
+        assert_eq!(
+            access["memberships"].as_array().expect("memberships").len(),
+            1
+        );
+        let missing_user = store
+            .resolve_board_access(Uuid::now_v7())
+            .await
+            .expect_err("missing user");
+        assert!(
+            matches!(missing_user, StoreError::NotFound(_)),
+            "{missing_user:?}"
+        );
+        assert!(
+            store
+                .get_cli_auth_challenge(Uuid::now_v7())
+                .await
+                .expect("absent challenge")
+                .is_none()
+        );
+        assert!(
+            store
+                .cancel_cli_auth_challenge(Uuid::now_v7(), &stamp)
+                .await
+                .expect("cancel absent")
+                .is_none()
+        );
+        let absent_approve = store
+            .approve_cli_auth_challenge(
+                Uuid::now_v7(),
+                &approver.id.to_string(),
+                "k",
+                "h",
+                expires,
+                &stamp,
+            )
+            .await
+            .expect_err("approve absent");
+        assert!(
+            matches!(absent_approve, StoreError::NotFound(_)),
+            "{absent_approve:?}"
+        );
+    });
+}
+
+// -- T5 resolve_blocker ----------------------------------------------------
+
+async fn make_decision(
+    store: &Store,
+    company_id: Uuid,
+    agent_id: Uuid,
+    issue_id: Uuid,
+    run_id: Uuid,
+    targets: &[Uuid],
+) -> Uuid {
+    let decision = store
+        .create_decision(
+            paperclip_domain::new_id(),
+            company_id,
+            None,
+            agent_id,
+            issue_id,
+            run_id,
+            Some("rule-1"),
+            "Choose",
+            "body",
+            &json!([{ "id": "approve", "label": "Approve", "effects": [] }]),
+            None,
+            "2999-01-01T00:00:00Z",
+            None,
+            "decision-spec-v1.deadbeef",
+            &json!({}),
+            "none",
+            &json!({ "source": "test" }),
+            targets,
+        )
+        .await
+        .expect("create decision");
+    Uuid::parse_str(decision["id"].as_str().expect("id")).expect("uuid")
+}
+
+async fn incoming_blockers(
+    store: &Store,
+    company_id: Uuid,
+    target: Uuid,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    let rows = sqlx::query(
+        "SELECT issue_id, created_by_agent_id, created_by_user_id FROM issue_relations \
+         WHERE company_id = ? AND related_issue_id = ? AND type = 'blocks' \
+         ORDER BY issue_id ASC",
+    )
+    .bind(company_id.to_string())
+    .bind(target.to_string())
+    .fetch_all(store.pool())
+    .await
+    .expect("incoming blockers");
+    rows.iter()
+        .map(|row| {
+            (
+                row.try_get::<String, _>("issue_id").expect("issue_id"),
+                row.try_get::<Option<String>, _>("created_by_agent_id")
+                    .expect("agent"),
+                row.try_get::<Option<String>, _>("created_by_user_id")
+                    .expect("user"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn resolve_blocker_effect_subset_stale_missing_and_replay() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "B1").await;
+        let other_company = make_company(&store, "B2").await;
+        let agent = make_agent(&store, company.id, "Decider").await;
+        let origin = make_issue(&store, company.id, "Origin", Some(agent.id)).await;
+        let target = make_issue(&store, company.id, "Blocked target", None).await;
+        let blocker_one = make_issue(&store, company.id, "Blocker one", None).await;
+        let blocker_two = make_issue(&store, company.id, "Blocker two", None).await;
+        let foreign = make_issue(&store, other_company.id, "Foreign", None).await;
+        let run_id = seed_run(&store, company.id, agent.id, Some(origin.id), STAMP).await;
+        let decision_id = make_decision(
+            &store,
+            company.id,
+            agent.id,
+            origin.id,
+            run_id,
+            &[target.id],
+        )
+        .await;
+        store
+            .claim_decision_decide(
+                decision_id,
+                "approve",
+                &json!({}),
+                "user-1",
+                Some("decide-rb-1"),
+                false,
+                None,
+                &json!({ "source": "test" }),
+            )
+            .await
+            .expect("claim decide");
+        seed_relation(&store, company.id, blocker_one.id, target.id).await;
+        seed_relation(&store, company.id, blocker_two.id, target.id).await;
+        let details = json!({ "source": "test" });
+        // Subset removal incl. an absent (foreign) id: verbatim result,
+        // remaining edge reinserted with decided_by stamp.
+        let executed = store
+            .execute_decision_resolve_blocker_effect(
+                decision_id,
+                0,
+                company.id,
+                target.id,
+                &[blocker_one.id, foreign.id],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("resolve blocker");
+        assert_eq!(executed["status"], json!("executed"));
+        assert_eq!(executed["effectType"], json!("resolve_blocker"));
+        assert_eq!(
+            executed["result"]["removedBlockedByIssueIds"],
+            json!([blocker_one.id.to_string(), foreign.id.to_string()])
+        );
+        let remaining = incoming_blockers(&store, company.id, target.id).await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, blocker_two.id.to_string());
+        assert_eq!(remaining[0].1, None);
+        assert_eq!(remaining[0].2.as_deref(), Some("user-9"));
+        // Claim-once replay: same index returns the terminal row and
+        // does not re-apply a different removal list.
+        let replay = store
+            .execute_decision_resolve_blocker_effect(
+                decision_id,
+                0,
+                company.id,
+                target.id,
+                &[blocker_two.id],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("replay");
+        assert_eq!(replay["status"], json!("executed"));
+        assert_eq!(replay["id"], executed["id"]);
+        assert_eq!(
+            incoming_blockers(&store, company.id, target.id).await.len(),
+            1
+        );
+        // Strict-stale expected stamp: skipped, relations untouched.
+        let skipped = store
+            .execute_decision_resolve_blocker_effect(
+                decision_id,
+                1,
+                company.id,
+                target.id,
+                &[blocker_two.id],
+                "user-9",
+                run_id,
+                Some("2000-01-01T00:00:00Z"),
+                &details,
+            )
+            .await
+            .expect("stale skip");
+        assert_eq!(skipped["status"], json!("skipped"));
+        assert_eq!(skipped["error"], json!("target_changed"));
+        assert_eq!(
+            incoming_blockers(&store, company.id, target.id).await.len(),
+            1
+        );
+        // Missing target: failed/invalid_effect_reference.
+        let failed = store
+            .execute_decision_resolve_blocker_effect(
+                decision_id,
+                2,
+                company.id,
+                Uuid::now_v7(),
+                &[blocker_two.id],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("missing target");
+        assert_eq!(failed["status"], json!("failed"));
+        assert_eq!(failed["error"], json!("invalid_effect_reference"));
+        // Remove-all on a fresh index empties the incoming set.
+        let cleared = store
+            .execute_decision_resolve_blocker_effect(
+                decision_id,
+                3,
+                company.id,
+                target.id,
+                &[blocker_two.id],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("remove all");
+        assert_eq!(cleared["status"], json!("executed"));
+        assert_eq!(
+            incoming_blockers(&store, company.id, target.id).await.len(),
+            0
+        );
+        // Missing decision -> NotFound.
+        let missing_decision = store
+            .execute_decision_resolve_blocker_effect(
+                Uuid::now_v7(),
+                0,
+                company.id,
+                target.id,
+                &[],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect_err("missing decision");
+        assert!(
+            matches!(missing_decision, StoreError::NotFound(_)),
+            "{missing_decision:?}"
+        );
+    });
+}

@@ -2229,3 +2229,14 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 | skills-crud-widening / skills-files | 4 writes | PRESENT subset; remainder ABSENT-FEASIBLE unchanged |
 | decisions effects | assign_issue | DIVERGENT-BOUNDED (board-only authority, D12-4); 3 types deferred loud |
 
+### 10. Phase 13 addendum (2026-12-09-phase13-contract)
+
+| Slice id | Routes | Phase-13 classification |
+|---|---|---|
+| secrets-widening (providers, T1) | 12 | PRESENT descriptors/configs CRUD+health DIVERGENT-BOUNDED (company-prefixed ids, aws configured=false honest-for-Rust ADJ-5); discovery-preview + remote-import×2 REGISTERED 422 loud deferred |
+| secrets-widening (definitions+me, T2) | 10 | PRESENT definitions+coverage+me/user-secrets DIVERGENT-BOUNDED (store membership-role gate, board_user_id owner with nil-key 401); declarations mediation ABSENT-FEASIBLE unchanged |
+| secrets-widening (remainder) | 12 of 34 | ABSENT-FEASIBLE unchanged (proposals 6, agent-me 2, access-events 1, +3) |
+| issues-long-tail (T3 waves A+B+C) | 13 of 29 | PRESENT diagnostics/activity/runs/context-usage/recent (DIVERGENT-BOUNDED: identity filter, no finalize barrier, no conversation branch), presence (0040), verdicts; resolve-from-comment + heartbeat audit pair ABSENT-FEASIBLE deferred loud (ADJ-2); remainder 16 ABSENT-FEASIBLE unchanged |
+| access (Tier B cheap, T4) | 7 added (33 of 40 incl. Tier A) | PRESENT onboarding×2 (path-only) + cli-auth×4 + /cli-auth/me (0041) DIVERGENT-BOUNDED (agent_key 422, lockedProfile/scopes narrowing deferred); logo/test-resolution/invite-skills ABSENT-FEASIBLE unchanged; OAuth-AS ABSENT-FEASIBLE unchanged |
+| chat-channels-management-core (T5) | 0 new (10 of 58) | PRESENT unchanged; mention gate fail-closed + limiter eviction DIVERGENT-BOUNDED hardening (ADJ-3/ADJ-4); publications/other×4/48 mgmt ABSENT-FEASIBLE unchanged |
+| decisions effects (T5) | resolve_blocker | PRESENT DIVERGENT-BOUNDED (board-only authority carry D12-4); create_issue/cancel_issue_tree deferred loud unchanged |

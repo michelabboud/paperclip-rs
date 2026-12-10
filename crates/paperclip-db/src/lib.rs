@@ -168,6 +168,22 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0037_case_annotations",
         include_str!("../migrations/0037_case_annotations.sql"),
     ),
+    (
+        "0038_secrets_provider_configs",
+        include_str!("../migrations/0038_secrets_provider_configs.sql"),
+    ),
+    (
+        "0039_user_secret_definitions",
+        include_str!("../migrations/0039_user_secret_definitions.sql"),
+    ),
+    (
+        "0040_issue_presence",
+        include_str!("../migrations/0040_issue_presence.sql"),
+    ),
+    (
+        "0041_cli_auth_challenges",
+        include_str!("../migrations/0041_cli_auth_challenges.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -4661,6 +4677,336 @@ fn secret_version_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     }))
 }
 
+/// One company secret-provider-config row (Phase 13 T1,
+/// migration 0038). `config` / `health_details` are parsed
+/// JSON payloads (strict: bad stored text -> `InvalidJson`).
+/// No `Serialize` derive (house row rule); lanes project
+/// explicitly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderConfigRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub provider: String,
+    pub display_name: String,
+    pub status: String,
+    pub is_default: bool,
+    pub config: Value,
+    pub health_status: Option<String>,
+    pub health_checked_at: Option<OffsetDateTime>,
+    pub health_message: Option<String>,
+    pub health_details: Option<Value>,
+    pub disabled_at: Option<OffsetDateTime>,
+    pub created_by_agent_id: Option<String>,
+    pub created_by_user_id: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+/// Parameters for `create_provider_config` (Phase 13 T1).
+/// `status: None` means `ready`; `config` is stored as given
+/// (route lanes pass validated per-provider objects).
+pub struct NewProviderConfig {
+    pub company_id: Uuid,
+    pub provider: String,
+    pub display_name: String,
+    pub status: Option<String>,
+    pub is_default: bool,
+    pub config: Value,
+    pub created_by_agent_id: Option<String>,
+    pub created_by_user_id: Option<String>,
+}
+
+/// One user-secret-definition row (Phase 13 T2, migration
+/// 0039). Soft-deleted rows carry `deleted_at` + tombstone
+/// key and read back only through the delete op's return.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserSecretDefinitionRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub provider: String,
+    pub managed_mode: String,
+    pub provider_config_id: Option<String>,
+    pub provider_metadata: Option<Value>,
+    pub usage_guidance: Option<String>,
+    pub created_by_agent_id: Option<String>,
+    pub created_by_user_id: Option<String>,
+    pub updated_by_agent_id: Option<String>,
+    pub updated_by_user_id: Option<String>,
+    pub deleted_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+/// Parameters for `create_user_secret_definition` (Phase 13
+/// T2). `status`/`provider`/`managed_mode` `None` take the
+/// 0039 defaults (`active` / `local_encrypted` /
+/// `paperclip_managed`).
+pub struct NewUserSecretDefinition {
+    pub company_id: Uuid,
+    pub key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub provider: Option<String>,
+    pub managed_mode: Option<String>,
+    pub provider_config_id: Option<String>,
+    pub provider_metadata: Option<Value>,
+    pub usage_guidance: Option<String>,
+    pub created_by_agent_id: Option<String>,
+    pub created_by_user_id: Option<String>,
+}
+
+/// Parameters for `create_cli_auth_challenge` (Phase 13 T4).
+/// `secret_hash` / `pending_key_hash` are sha256 hex computed
+/// by the route lane (the store never sees plaintext).
+pub struct NewCliAuthChallenge {
+    pub secret_hash: String,
+    pub command: String,
+    pub client_name: Option<String>,
+    pub requested_access: String,
+    pub challenge_kind: String,
+    pub requested_agent_name: Option<String>,
+    pub requested_agent_role: Option<String>,
+    pub requested_company_id: Option<Uuid>,
+    pub pending_key_hash: String,
+    pub pending_key_name: String,
+    pub expires_at: OffsetDateTime,
+}
+
+fn p13_invalid(what: &str, message: impl Into<String>) -> StoreError {
+    StoreError::InvalidData(what.to_owned(), message.into())
+}
+
+/// Locked provider-config statuses (contract T1): `disabled`
+/// and `coming_soon` can never hold or take the default.
+fn p13_locked_status(status: &str) -> bool {
+    status == "disabled" || status == "coming_soon"
+}
+
+fn provider_config_from(row: &sqlx::any::AnyRow) -> StoreResult<ProviderConfigRow> {
+    Ok(ProviderConfigRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        provider: text(row, "provider")?,
+        display_name: text(row, "display_name")?,
+        status: text(row, "status")?,
+        is_default: int(row, "is_default")? != 0,
+        config: json_text(row, "config")?,
+        health_status: opt_text(row, "health_status")?,
+        health_checked_at: opt_time(row, "health_checked_at")?,
+        health_message: opt_text(row, "health_message")?,
+        health_details: opt_json(row, "health_details")?,
+        disabled_at: opt_time(row, "disabled_at")?,
+        created_by_agent_id: opt_text(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+fn user_secret_definition_from(row: &sqlx::any::AnyRow) -> StoreResult<UserSecretDefinitionRow> {
+    Ok(UserSecretDefinitionRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        key: text(row, "key")?,
+        name: text(row, "name")?,
+        description: opt_text(row, "description")?,
+        status: text(row, "status")?,
+        provider: text(row, "provider")?,
+        managed_mode: text(row, "managed_mode")?,
+        provider_config_id: opt_text(row, "provider_config_id")?,
+        provider_metadata: opt_json(row, "provider_metadata")?,
+        usage_guidance: opt_text(row, "usage_guidance")?,
+        created_by_agent_id: opt_text(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        updated_by_agent_id: opt_text(row, "updated_by_agent_id")?,
+        updated_by_user_id: opt_text(row, "updated_by_user_id")?,
+        deleted_at: opt_time(row, "deleted_at")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+fn cli_challenge_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    // Carries `secretHash` / `pendingKeyHash` for server-side
+    // verification only — never serialize to the wire.
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "secretHash": text(row, "secret_hash")?,
+        "command": text(row, "command")?,
+        "clientName": opt_text(row, "client_name")?,
+        "requestedAccess": text(row, "requested_access")?,
+        "challengeKind": text(row, "challenge_kind")?,
+        "requestedAgentName": opt_text(row, "requested_agent_name")?,
+        "requestedAgentRole": opt_text(row, "requested_agent_role")?,
+        "requestedCompanyId": opt_text(row, "requested_company_id")?,
+        "pendingKeyHash": text(row, "pending_key_hash")?,
+        "pendingKeyName": text(row, "pending_key_name")?,
+        "approvedByUserId": opt_text(row, "approved_by_user_id")?,
+        "boardApiKeyId": opt_text(row, "board_api_key_id")?,
+        "approvedAgentId": opt_text(row, "approved_agent_id")?,
+        "approvedAt": opt_text(row, "approved_at")?,
+        "cancelledAt": opt_text(row, "cancelled_at")?,
+        "expiresAt": text(row, "expires_at")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn read_state_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "issueId": text(row, "issue_id")?,
+        "userId": text(row, "user_id")?,
+        "lastReadAt": text(row, "last_read_at")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn inbox_archive_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "issueId": text(row, "issue_id")?,
+        "userId": text(row, "user_id")?,
+        "archivedByActorType": text(row, "archived_by_actor_type")?,
+        "archivedByAgentId": opt_text(row, "archived_by_agent_id")?,
+        "archivedByRunId": opt_text(row, "archived_by_run_id")?,
+        "archivedAt": text(row, "archived_at")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn issue_summary_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "identifier": opt_text(row, "identifier")?,
+        "title": text(row, "title")?,
+        "status": text(row, "status")?,
+        "priority": text(row, "priority")?,
+        "assigneeAgentId": opt_text(row, "assignee_agent_id")?,
+        "assigneeUserId": opt_text(row, "assignee_user_id")?,
+    }))
+}
+
+fn comment_value_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(paperclip_domain::redaction::redact_value(
+        &serde_json::json!({
+            "id": text(row, "id")?,
+            "companyId": text(row, "company_id")?,
+            "issueId": text(row, "issue_id")?,
+            "authorAgentId": opt_text(row, "author_agent_id")?,
+            "authorUserId": opt_text(row, "author_user_id")?,
+            "body": text(row, "body")?,
+            "sourceTrust": opt_json_or_null(row, "source_trust")?,
+            "createdAt": text(row, "created_at")?,
+        }),
+    ))
+}
+
+fn activity_value_with_details(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    // `activity_value` projection PLUS parsed details
+    // (Phase 13 T3). `activity_value` itself is unchanged.
+    Ok(paperclip_domain::redaction::redact_value(
+        &serde_json::json!({
+            "id": text(row, "id")?,
+            "actorType": text(row, "actor_type")?,
+            "actorId": text(row, "actor_id")?,
+            "action": text(row, "action")?,
+            "entityType": text(row, "entity_type")?,
+            "entityId": text(row, "entity_id")?,
+            "agentId": opt_text(row, "agent_id")?,
+            "runId": opt_text(row, "run_id")?,
+            "details": opt_json_or_null(row, "details")?,
+            "createdAt": text(row, "created_at")?,
+        }),
+    ))
+}
+
+struct P13VerdictEntry {
+    id: String,
+    verdict: String,
+    reason: String,
+}
+
+/// Parse + shape-check a verdicts request value (upstream
+/// `submitIssueThreadInteractionVerdictsSchema` copied at
+/// impl time): object with `verdicts` array, 1..=200
+/// entries `{id (trimmed 1..=120), verdict
+/// (approve|reject|defer), reason? (trimmed <= 4000,
+/// null/absent = empty)}`, unique ids. Any violation ->
+/// `InvalidData` (route 422).
+fn p13_parse_verdicts(value: &Value) -> StoreResult<Vec<P13VerdictEntry>> {
+    let items = value
+        .get("verdicts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| p13_invalid("verdicts", "verdicts must be an array"))?;
+    if items.is_empty() || items.len() > 200 {
+        return Err(p13_invalid(
+            "verdicts",
+            "verdicts must contain between 1 and 200 entries",
+        ));
+    }
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let id_raw = item
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| p13_invalid("verdicts", "each verdict requires a string id"))?;
+        let id = id_raw.trim().to_owned();
+        if id.is_empty() || id.chars().count() > 120 {
+            return Err(p13_invalid(
+                "verdicts",
+                "verdict id must be 1..=120 chars after trim",
+            ));
+        }
+        if !seen.insert(id.clone()) {
+            return Err(p13_invalid("verdicts", "verdict item ids must be unique"));
+        }
+        let verdict = item
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !matches!(verdict.as_str(), "approve" | "reject" | "defer") {
+            return Err(p13_invalid(
+                "verdicts",
+                format!("unknown verdict value {verdict:?}"),
+            ));
+        }
+        let reason = match item.get("reason") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => text.clone(),
+            Some(_) => {
+                return Err(p13_invalid(
+                    "verdicts",
+                    "verdict reason must be a string or null",
+                ));
+            }
+        };
+        if reason.trim().chars().count() > 4000 {
+            return Err(p13_invalid(
+                "verdicts",
+                "verdict reason exceeds 4000 chars after trim",
+            ));
+        }
+        out.push(P13VerdictEntry {
+            id,
+            verdict,
+            reason,
+        });
+    }
+    Ok(out)
+}
+
 // -- Phase 12 S2 access projections (migration 0035) -----------------
 // Invite projections NEVER carry `token_hash` (hashed at rest;
 // callers resolve by hash and act by id). Join-request
@@ -6512,6 +6858,2358 @@ impl Store {
         self.get_secret(id)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("secret {id}")))
+    }
+
+    // -- Phase 13 store ops (migrations 0038-0041) ---------------------
+    //
+    // L-DB lane landed FIRST (phase13 contract section 2): every
+    // signature below is the pin server lanes S/I/A/C code
+    // against. Store ops enforce DB shapes + transactions only;
+    // HTTP gates, per-provider config validation, and envelope
+    // mapping stay in the server lanes (InvalidData -> 422,
+    // Conflict -> 409, NotFound/None -> 404 at the route).
+
+    /// List provider configs for one company, oldest first
+    /// (`created_at ASC, id ASC`). Company-scoped in SQL.
+    pub async fn list_provider_configs(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ProviderConfigRow>> {
+        let rows = sqlx::query(
+            "SELECT * FROM company_secret_provider_configs WHERE company_id = ? \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(provider_config_from).collect()
+    }
+
+    /// One provider config by id (any company); `None` when
+    /// absent. Callers scope by company (cross-company -> 404).
+    pub async fn get_provider_config(&self, id: Uuid) -> StoreResult<Option<ProviderConfigRow>> {
+        let row = sqlx::query("SELECT * FROM company_secret_provider_configs WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(provider_config_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Insert a provider config in one transaction: when
+    /// `is_default` is effective, same-(company, provider)
+    /// defaults are cleared first, so the 0038 partial-unique
+    /// can never fire. Effective `disabled`/`coming_soon`
+    /// statuses force `is_default = false` (store backstop for
+    /// the contract T1 rule; the route still 422s). `status:
+    /// None` means `ready`. Blank provider/display name ->
+    /// `InvalidData`. Unknown company -> `Conflict` (FK).
+    pub async fn create_provider_config(
+        &self,
+        new: NewProviderConfig,
+    ) -> StoreResult<ProviderConfigRow> {
+        if new.provider.trim().is_empty() {
+            return Err(p13_invalid(
+                "provider",
+                "provider must be a non-empty string",
+            ));
+        }
+        if new.display_name.trim().is_empty() {
+            return Err(p13_invalid(
+                "displayName",
+                "display name must be a non-empty string",
+            ));
+        }
+        let status = new
+            .status
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| "ready".to_owned());
+        let is_default = new.is_default && !p13_locked_status(&status);
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        if is_default {
+            sqlx::query(
+                "UPDATE company_secret_provider_configs SET is_default = 0, updated_at = ? \
+                 WHERE company_id = ? AND provider = ? AND is_default = 1",
+            )
+            .bind(&stamp)
+            .bind(new.company_id.to_string())
+            .bind(&new.provider)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO company_secret_provider_configs (id, company_id, provider, \
+             display_name, status, is_default, config, health_status, health_checked_at, \
+             health_message, health_details, disabled_at, created_by_agent_id, \
+             created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(&new.provider)
+        .bind(&new.display_name)
+        .bind(&status)
+        .bind(i64::from(is_default))
+        .bind(new.config.to_string())
+        .bind(&new.created_by_agent_id)
+        .bind(&new.created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| constraint_conflict(e, "provider config conflicts".to_owned()))?;
+        tx.commit().await?;
+        self.get_provider_config(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("provider config {id}")))
+    }
+
+    /// Patch one provider config; `None` when absent. Supported
+    /// keys (camelCase): `displayName`, `status`, `isDefault`,
+    /// `config`. Unknown keys are ignored (house precedent).
+    /// Null/blank `displayName`/`status` -> `InvalidData`; null
+    /// `config` stores `{}`; non-bool `isDefault` ->
+    /// `InvalidData`. Effective `disabled`/`coming_soon`
+    /// clears `isDefault`; effective `isDefault = true` clears
+    /// same-(company, provider) defaults in the same
+    /// transaction. Route lanes still enforce the coming-soon
+    /// unlock lock with 422 (contract T1).
+    pub async fn update_provider_config(
+        &self,
+        id: Uuid,
+        patch: &Value,
+    ) -> StoreResult<Option<ProviderConfigRow>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query("SELECT * FROM company_secret_provider_configs WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let current = provider_config_from(&row)?;
+        let display_name = match patch.get("displayName") {
+            None => current.display_name.clone(),
+            Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+            Some(_) => {
+                return Err(p13_invalid("displayName", "must be a non-empty string"));
+            }
+        };
+        let status = match patch.get("status") {
+            None => current.status.clone(),
+            Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+            Some(_) => {
+                return Err(p13_invalid("status", "must be a non-empty string"));
+            }
+        };
+        let is_default_requested = match patch.get("isDefault") {
+            None => current.is_default,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(p13_invalid("isDefault", "must be a boolean"));
+            }
+        };
+        let is_default = is_default_requested && !p13_locked_status(&status);
+        let config_text = match patch.get("config") {
+            None => current.config.to_string(),
+            Some(Value::Null) => "{}".to_owned(),
+            Some(value) => value.to_string(),
+        };
+        let stamp = fmt_time(now());
+        if is_default {
+            sqlx::query(
+                "UPDATE company_secret_provider_configs SET is_default = 0, updated_at = ? \
+                 WHERE company_id = ? AND provider = ? AND is_default = 1 AND id != ?",
+            )
+            .bind(&stamp)
+            .bind(current.company_id.to_string())
+            .bind(&current.provider)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE company_secret_provider_configs SET display_name = ?, status = ?, \
+             is_default = ?, config = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&display_name)
+        .bind(&status)
+        .bind(i64::from(is_default))
+        .bind(&config_text)
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_provider_config(id).await
+    }
+
+    /// Hard-delete one provider config and null every
+    /// reference in the same transaction: `company_secrets.
+    /// provider_config_id` (T1) and `user_secret_definitions.
+    /// provider_config_id` (T2 extension, contract ADJ-1).
+    /// Nulled rows get a fresh `updated_at`. Returns the
+    /// deleted row; `None` when absent.
+    pub async fn delete_provider_config(&self, id: Uuid) -> StoreResult<Option<ProviderConfigRow>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query("SELECT * FROM company_secret_provider_configs WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let deleted = provider_config_from(&row)?;
+        let stamp = fmt_time(now());
+        sqlx::query("DELETE FROM company_secret_provider_configs WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE company_secrets SET provider_config_id = NULL, updated_at = ? \
+             WHERE provider_config_id = ?",
+        )
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE user_secret_definitions SET provider_config_id = NULL, updated_at = ? \
+             WHERE provider_config_id = ?",
+        )
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(deleted))
+    }
+
+    /// Make one config the (company, provider) default in one
+    /// transaction (siblings cleared first). `None` when
+    /// absent. A `disabled`/`coming_soon` config ->
+    /// `InvalidData` (route maps to 422; mirrors the create
+    /// lock).
+    pub async fn set_default_provider_config(
+        &self,
+        id: Uuid,
+    ) -> StoreResult<Option<ProviderConfigRow>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query("SELECT * FROM company_secret_provider_configs WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let current = provider_config_from(&row)?;
+        if p13_locked_status(&current.status) {
+            return Err(p13_invalid(
+                "status",
+                "locked provider configs cannot become default",
+            ));
+        }
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE company_secret_provider_configs SET is_default = 0, updated_at = ? \
+             WHERE company_id = ? AND provider = ? AND is_default = 1 AND id != ?",
+        )
+        .bind(&stamp)
+        .bind(current.company_id.to_string())
+        .bind(&current.provider)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE company_secret_provider_configs SET is_default = 1, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_provider_config(id).await
+    }
+
+    /// Persist one per-config health result: `health_status`,
+    /// `health_message`, `health_details` (JSON text, null
+    /// clears), `health_checked_at`, and `updated_at` all
+    /// move to the checked stamp. `checked_at` must parse as
+    /// RFC3339 (`InvalidData` otherwise) and is stored
+    /// canonically. Missing config -> `NotFound`.
+    pub async fn update_provider_config_health(
+        &self,
+        id: Uuid,
+        status: &str,
+        message: Option<&str>,
+        details_json: Option<&Value>,
+        checked_at: &str,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(parse_time("checked_at", checked_at)?);
+        let res = sqlx::query(
+            "UPDATE company_secret_provider_configs SET health_status = ?, \
+             health_message = ?, health_details = ?, health_checked_at = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(message)
+        .bind(details_json.map(Value::to_string))
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("provider config {id}")));
+        }
+        Ok(())
+    }
+
+    /// Create a user-secret definition (migration 0039).
+    /// `key`/`name` are trimmed; blank -> `InvalidData`.
+    /// Defaults: `status = active`, `provider =
+    /// local_encrypted`, `managed_mode = paperclip_managed`.
+    /// Duplicate live `(company, key)` -> `Conflict` (the 0039
+    /// partial-unique backstop). Unknown company -> `Conflict`
+    /// (FK). Provider-config selectability is the route lane's
+    /// gate (contract T2); the store keeps the plain-TEXT ref.
+    pub async fn create_user_secret_definition(
+        &self,
+        new: NewUserSecretDefinition,
+    ) -> StoreResult<UserSecretDefinitionRow> {
+        let key = new.key.trim().to_owned();
+        let name = new.name.trim().to_owned();
+        if key.is_empty() {
+            return Err(p13_invalid("key", "key must be a non-empty string"));
+        }
+        if name.is_empty() {
+            return Err(p13_invalid("name", "name must be a non-empty string"));
+        }
+        let status = new
+            .status
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| "active".to_owned());
+        let provider = new
+            .provider
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| "local_encrypted".to_owned());
+        let managed_mode = new
+            .managed_mode
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| "paperclip_managed".to_owned());
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO user_secret_definitions (id, company_id, key, name, description, \
+             status, provider, managed_mode, provider_config_id, provider_metadata, \
+             usage_guidance, created_by_agent_id, created_by_user_id, updated_by_agent_id, \
+             updated_by_user_id, deleted_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(&key)
+        .bind(&name)
+        .bind(&new.description)
+        .bind(&status)
+        .bind(&provider)
+        .bind(&managed_mode)
+        .bind(&new.provider_config_id)
+        .bind(new.provider_metadata.as_ref().map(Value::to_string))
+        .bind(&new.usage_guidance)
+        .bind(&new.created_by_agent_id)
+        .bind(&new.created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                format!("user secret definition {key} already exists for this company"),
+            )
+        })?;
+        self.get_user_secret_definition(new.company_id, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("user secret definition {id}")))
+    }
+
+    /// One live definition by `(company, id)`; soft-deleted
+    /// rows read as `None` (callers 404). Cross-company ->
+    /// `None`.
+    pub async fn get_user_secret_definition(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<UserSecretDefinitionRow>> {
+        let row = sqlx::query(
+            "SELECT * FROM user_secret_definitions \
+             WHERE company_id = ? AND id = ? AND deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(user_secret_definition_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// One live definition by `(company, key)` (exact key,
+    /// `deleted_at IS NULL`); inactive rows still resolve —
+    /// the caller gates on `status`. `None` when absent,
+    /// deleted, or cross-company.
+    pub async fn get_user_secret_definition_by_key(
+        &self,
+        company_id: Uuid,
+        key: &str,
+    ) -> StoreResult<Option<UserSecretDefinitionRow>> {
+        let row = sqlx::query(
+            "SELECT * FROM user_secret_definitions \
+             WHERE company_id = ? AND key = ? AND deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(user_secret_definition_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Live definitions for one company, newest first
+    /// (`created_at DESC, id DESC`; contract "desc" pin).
+    pub async fn list_user_secret_definitions(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<UserSecretDefinitionRow>> {
+        let rows = sqlx::query(
+            "SELECT * FROM user_secret_definitions \
+             WHERE company_id = ? AND deleted_at IS NULL \
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(user_secret_definition_from).collect()
+    }
+
+    /// Patch one live definition; `None` when absent/deleted
+    /// or cross-company. Supported keys: `name`,
+    /// `description`, `status`, `providerConfigId`,
+    /// `providerMetadata`, `usageGuidance`,
+    /// `updatedByAgentId`, `updatedByUserId`. Present
+    /// `key`/`provider`/`managedMode` -> `InvalidData` (the
+    /// upstream update schema excludes them; contract T2 —
+    /// the store backstops the route's 422). `status =
+    /// "deleted"` delegates to
+    /// `soft_delete_user_secret_definition` with the patch's
+    /// `updatedBy*` actor. Null clears nullable fields;
+    /// blank `name`/`status` -> `InvalidData`.
+    pub async fn update_user_secret_definition(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        patch: &Value,
+    ) -> StoreResult<Option<UserSecretDefinitionRow>> {
+        for forbidden in ["key", "provider", "managedMode"] {
+            if patch.get(forbidden).is_some() {
+                let bad = p13_invalid(forbidden, "field is not updatable");
+                return Err(bad);
+            }
+        }
+        if patch.get("status").and_then(Value::as_str) == Some("deleted") {
+            let updated_by_user = patch.get("updatedByUserId").and_then(Value::as_str);
+            let updated_by_agent = patch.get("updatedByAgentId").and_then(Value::as_str);
+            return self
+                .soft_delete_user_secret_definition(
+                    company_id,
+                    id,
+                    updated_by_user,
+                    updated_by_agent,
+                )
+                .await;
+        }
+        let Some(current) = self.get_user_secret_definition(company_id, id).await? else {
+            return Ok(None);
+        };
+        fn patched_text(patch: &Value, key: &str) -> StoreResult<Option<Option<String>>> {
+            match patch.get(key) {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(None)),
+                Some(Value::String(text)) => Ok(Some(Some(text.clone()))),
+                Some(_) => Err(p13_invalid(key, "must be a string or null")),
+            }
+        }
+        let name = match patched_text(patch, "name")? {
+            None => current.name.clone(),
+            Some(Some(text)) if !text.trim().is_empty() => text,
+            Some(_) => return Err(p13_invalid("name", "must be a non-empty string")),
+        };
+        let status = match patched_text(patch, "status")? {
+            None => current.status.clone(),
+            Some(Some(text)) if !text.trim().is_empty() => text,
+            Some(_) => return Err(p13_invalid("status", "must be a non-empty string")),
+        };
+        let description = match patched_text(patch, "description")? {
+            None => current.description.clone(),
+            Some(cleared) => cleared,
+        };
+        let provider_config_id = match patched_text(patch, "providerConfigId")? {
+            None => current.provider_config_id.clone(),
+            Some(cleared) => cleared,
+        };
+        let usage_guidance = match patched_text(patch, "usageGuidance")? {
+            None => current.usage_guidance.clone(),
+            Some(cleared) => cleared,
+        };
+        let updated_by_agent = match patched_text(patch, "updatedByAgentId")? {
+            None => current.updated_by_agent_id.clone(),
+            Some(cleared) => cleared,
+        };
+        let updated_by_user = match patched_text(patch, "updatedByUserId")? {
+            None => current.updated_by_user_id.clone(),
+            Some(cleared) => cleared,
+        };
+        let provider_metadata = match patch.get("providerMetadata") {
+            None => current.provider_metadata.clone(),
+            Some(Value::Null) => None,
+            Some(value) => Some(value.clone()),
+        };
+        sqlx::query(
+            "UPDATE user_secret_definitions SET name = ?, description = ?, status = ?, \
+             provider_config_id = ?, provider_metadata = ?, usage_guidance = ?, \
+             updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ? AND deleted_at IS NULL",
+        )
+        .bind(&name)
+        .bind(&description)
+        .bind(&status)
+        .bind(&provider_config_id)
+        .bind(provider_metadata.as_ref().map(Value::to_string))
+        .bind(&usage_guidance)
+        .bind(&updated_by_agent)
+        .bind(&updated_by_user)
+        .bind(fmt_time(now()))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_user_secret_definition(company_id, id).await
+    }
+
+    /// Soft-delete one definition atomically (contract T2):
+    /// every user-scope value of the definition is removed
+    /// with its version rows, then the definition row is kept
+    /// with `status = deleted`, `deleted_at = now`, and
+    /// `key = '{key}__deleted__{id}'` (frees the live key
+    /// slot). Returns the deleted row (read back including
+    /// the tombstone); `None` when absent/already deleted or
+    /// cross-company. Either actor param may be `None`; both
+    /// are stamped as given.
+    pub async fn soft_delete_user_secret_definition(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        updated_by_user_id: Option<&str>,
+        updated_by_agent_id: Option<&str>,
+    ) -> StoreResult<Option<UserSecretDefinitionRow>> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let Some(row) = sqlx::query(
+            "SELECT * FROM user_secret_definitions \
+             WHERE company_id = ? AND id = ? AND deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let current = user_secret_definition_from(&row)?;
+        sqlx::query(
+            "DELETE FROM company_secret_versions WHERE secret_id IN \
+             (SELECT id FROM company_secrets \
+              WHERE company_id = ? AND user_secret_definition_id = ? AND scope = 'user')",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "DELETE FROM company_secrets \
+             WHERE company_id = ? AND user_secret_definition_id = ? AND scope = 'user'",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        let stamp = fmt_time(now());
+        let tombstone_key = format!("{}__deleted__{}", current.key, current.id);
+        sqlx::query(
+            "UPDATE user_secret_definitions SET key = ?, status = 'deleted', \
+             deleted_at = ?, updated_by_user_id = ?, updated_by_agent_id = ?, \
+             updated_at = ? WHERE company_id = ? AND id = ?",
+        )
+        .bind(&tombstone_key)
+        .bind(&stamp)
+        .bind(updated_by_user_id)
+        .bind(updated_by_agent_id)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        tx.commit().await?;
+        let row = sqlx::query("SELECT * FROM user_secret_definitions WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(user_secret_definition_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The owner's live user-scope value for one definition
+    /// (`scope = user`, owner + definition match,
+    /// `deleted_at IS NULL`); `None` otherwise. Composes the
+    /// 0036 wide rows — creation/rotation stay on
+    /// `create_secret_wide` / `rotate_secret`.
+    pub async fn get_user_secret_value(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+        definition_id: Uuid,
+    ) -> StoreResult<Option<SecretRow>> {
+        let row = sqlx::query(
+            "SELECT * FROM company_secrets \
+             WHERE company_id = ? AND scope = 'user' AND owner_user_id = ? \
+             AND user_secret_definition_id = ? AND deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .bind(definition_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(secret_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// All live user-scope values owned by one user in one
+    /// company, oldest first (`created_at ASC, id ASC`).
+    pub async fn list_user_secret_values(
+        &self,
+        company_id: Uuid,
+        owner_user_id: &str,
+    ) -> StoreResult<Vec<SecretRow>> {
+        let rows = sqlx::query(
+            "SELECT * FROM company_secrets \
+             WHERE company_id = ? AND scope = 'user' AND owner_user_id = ? \
+             AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(secret_from).collect()
+    }
+
+    /// Active user-member principal ids for one company,
+    /// ordered by principal id (coverage input, contract T2).
+    pub async fn list_active_user_member_ids(&self, company_id: Uuid) -> StoreResult<Vec<String>> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT principal_id FROM company_memberships \
+             WHERE company_id = ? AND principal_type = 'user' AND status = 'active' \
+             ORDER BY principal_id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Coverage counts for one live definition (contract T2
+    /// exact formula): members are active user memberships;
+    /// values are live user-scope rows for the definition;
+    /// `configuredCount` counts members owning an `active`
+    /// value, `inactiveCount` counts members owning a
+    /// non-active value, `missingCount = max(0, members -
+    /// configured - inactive)`; values owned by non-members
+    /// count nowhere. Returns `{definitionId,
+    /// configuredCount, inactiveCount, missingCount}` or
+    /// `None` when the definition is absent/deleted/
+    /// cross-company.
+    pub async fn get_user_secret_coverage(
+        &self,
+        company_id: Uuid,
+        definition_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        if self
+            .get_user_secret_definition(company_id, definition_id)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let members = self.list_active_user_member_ids(company_id).await?;
+        let member_set: std::collections::BTreeSet<&str> =
+            members.iter().map(String::as_str).collect();
+        let rows = sqlx::query(
+            "SELECT owner_user_id, status FROM company_secrets \
+             WHERE company_id = ? AND scope = 'user' \
+             AND user_secret_definition_id = ? AND deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(definition_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut configured: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut inactive: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for row in &rows {
+            let owner = opt_text(row, "owner_user_id")?.unwrap_or_default();
+            if !member_set.contains(owner.as_str()) {
+                continue;
+            }
+            if text(row, "status")? == "active" {
+                configured.insert(owner);
+            } else {
+                inactive.insert(owner);
+            }
+        }
+        // An owner with both shapes (impossible under the 0038
+        // backstop, defensive): configured wins.
+        let configured_count = configured.len() as i64;
+        let inactive_count = inactive.difference(&configured).count() as i64;
+        let missing = (members.len() as i64 - configured_count - inactive_count).max(0);
+        Ok(Some(serde_json::json!({
+            "definitionId": definition_id.to_string(),
+            "configuredCount": configured_count,
+            "inactiveCount": inactive_count,
+            "missingCount": missing,
+        })))
+    }
+
+    // -- issue presence (Phase 13 T3 wave B, migration 0040) ---------
+    //
+    // Activity rows are written in the same transaction as the
+    // presence write (actor_type `user`, entity `issue`):
+    // `issue.read_marked` / `issue.read_unmarked` /
+    // `issue.inbox_archived` / `issue.inbox_unarchived`.
+    // Unread/unarchive log only when a row actually existed.
+
+    /// Upsert the read state keeping the GREATEST `last_read_at`
+    /// (monotonic; an older stamp never rewinds). `last_read_at`
+    /// must parse as RFC3339 (`InvalidData` otherwise) and is
+    /// stored canonically. Returns the row projection
+    /// `{id, companyId, issueId, userId, lastReadAt, createdAt,
+    /// updatedAt}`. Missing/cross-company issue ->
+    /// `NotFound`; missing company -> `Conflict` (FK).
+    pub async fn mark_read(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        user_id: &str,
+        last_read_at: &str,
+    ) -> StoreResult<Value> {
+        let read_stamp = fmt_time(parse_time("lastReadAt", last_read_at)?);
+        self.p13_require_issue_company(company_id, issue_id).await?;
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        sqlx::query(
+            "INSERT INTO issue_read_states \
+             (id, company_id, issue_id, user_id, last_read_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, issue_id, user_id) DO UPDATE SET \
+             last_read_at = CASE WHEN excluded.last_read_at > issue_read_states.last_read_at \
+                                 THEN excluded.last_read_at \
+                                 ELSE issue_read_states.last_read_at END, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(user_id)
+        .bind(&read_stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| constraint_conflict(e, "issue or company does not exist".to_owned()))?;
+        let row = sqlx::query(
+            "SELECT * FROM issue_read_states \
+             WHERE company_id = ? AND issue_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("read state vanished".to_owned()))?;
+        let value = read_state_from(&row)?;
+        Self::p13_log_presence(
+            conn,
+            company_id,
+            user_id,
+            "issue.read_marked",
+            issue_id,
+            &serde_json::json!({ "userId": user_id, "lastReadAt": read_stamp }),
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    /// Delete the read state; returns the deleted row
+    /// projection, or `None` when no row existed (route maps
+    /// to `{id, removed: false}`).
+    pub async fn mark_unread(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Option<Value>> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let Some(row) = sqlx::query(
+            "SELECT * FROM issue_read_states \
+             WHERE company_id = ? AND issue_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let value = read_state_from(&row)?;
+        sqlx::query(
+            "DELETE FROM issue_read_states \
+             WHERE company_id = ? AND issue_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+        let stamp = fmt_time(now());
+        Self::p13_log_presence(
+            conn,
+            company_id,
+            user_id,
+            "issue.read_unmarked",
+            issue_id,
+            &serde_json::json!({ "userId": user_id }),
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(value))
+    }
+
+    /// Upsert an inbox archive for `(company, issue, user)`:
+    /// re-archiving refreshes actor + `archived_at`. Actor
+    /// shape: `user` requires both ids `None`; `agent`
+    /// requires BOTH `actor_agent_id` and `actor_run_id`
+    /// (upstream invariant, migration 0040 header) — violations
+    /// -> `InvalidData`. Returns `{id, companyId, issueId,
+    /// userId, archivedByActorType, archivedByAgentId,
+    /// archivedByRunId, archivedAt, createdAt, updatedAt}`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn archive_inbox(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        user_id: &str,
+        actor_type: &str,
+        actor_agent_id: Option<Uuid>,
+        actor_run_id: Option<Uuid>,
+    ) -> StoreResult<Value> {
+        match actor_type {
+            "user" if actor_agent_id.is_none() && actor_run_id.is_none() => {}
+            "agent" if actor_agent_id.is_some() && actor_run_id.is_some() => {}
+            _ => {
+                return Err(p13_invalid(
+                    "archivedByActorType",
+                    "user archives carry no agent/run ids; agent archives require both",
+                ));
+            }
+        }
+        self.p13_require_issue_company(company_id, issue_id).await?;
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        sqlx::query(
+            "INSERT INTO issue_inbox_archives \
+             (id, company_id, issue_id, user_id, archived_by_actor_type, \
+              archived_by_agent_id, archived_by_run_id, archived_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, issue_id, user_id) DO UPDATE SET \
+             archived_by_actor_type = excluded.archived_by_actor_type, \
+             archived_by_agent_id = excluded.archived_by_agent_id, \
+             archived_by_run_id = excluded.archived_by_run_id, \
+             archived_at = excluded.archived_at, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(user_id)
+        .bind(actor_type)
+        .bind(actor_agent_id.map(|u| u.to_string()))
+        .bind(actor_run_id.map(|u| u.to_string()))
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| constraint_conflict(e, "issue or company does not exist".to_owned()))?;
+        let row = sqlx::query(
+            "SELECT * FROM issue_inbox_archives \
+             WHERE company_id = ? AND issue_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("inbox archive vanished".to_owned()))?;
+        let value = inbox_archive_from(&row)?;
+        Self::p13_log_presence(
+            conn,
+            company_id,
+            user_id,
+            "issue.inbox_archived",
+            issue_id,
+            &serde_json::json!({
+                "userId": user_id,
+                "archivedByActorType": actor_type,
+            }),
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    /// Delete the inbox archive; returns the deleted row
+    /// projection, or `None` when no row existed (route maps
+    /// to the `{ok: true, userId}` fallback).
+    pub async fn unarchive_inbox(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Option<Value>> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let Some(row) = sqlx::query(
+            "SELECT * FROM issue_inbox_archives \
+             WHERE company_id = ? AND issue_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let value = inbox_archive_from(&row)?;
+        sqlx::query(
+            "DELETE FROM issue_inbox_archives \
+             WHERE company_id = ? AND issue_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+        let stamp = fmt_time(now());
+        Self::p13_log_presence(
+            conn,
+            company_id,
+            user_id,
+            "issue.inbox_unarchived",
+            issue_id,
+            &serde_json::json!({ "userId": user_id }),
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(value))
+    }
+
+    /// Presence writes require the issue to live in the
+    /// claimed company (the 0040 FKs alone cannot express the
+    /// composite); mismatch/missing -> `NotFound` (no oracle).
+    async fn p13_require_issue_company(&self, company_id: Uuid, issue_id: Uuid) -> StoreResult<()> {
+        let found = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM issues WHERE id = ? AND company_id = ?",
+        )
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        if found == 0 {
+            return Err(StoreError::NotFound(format!("issue {issue_id}")));
+        }
+        Ok(())
+    }
+
+    async fn p13_log_presence(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        user_id: &str,
+        action: &str,
+        issue_id: Uuid,
+        details: &Value,
+        stamp: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO activity_log (id, company_id, actor_type, actor_id, action, \
+             entity_type, entity_id, agent_id, run_id, details, created_at) \
+             VALUES (?, ?, 'user', ?, ?, 'issue', ?, NULL, NULL, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(action)
+        .bind(issue_id.to_string())
+        .bind(paperclip_domain::redaction::redact_value(details).to_string())
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    // -- issue diagnostics/activity reads (Phase 13 T3 waves A/C) ----
+    //
+    // Company-bound in SQL throughout. Lane I maps these
+    // projections onto the upstream builder shapes (contract
+    // T3); the store pins the raw row semantics below.
+
+    /// Blocker diagnostics for one issue: every issue whose
+    /// `blocks` edge points at this issue (same company,
+    /// ordered `title, id`), capped at 100 rows, plus the
+    /// dependency-readiness map for the shown blockers.
+    /// Returns `{issueId, blockers: [{id, identifier, title,
+    /// status, priority, assigneeAgentId, assigneeUserId}],
+    /// truncated, omittedCount, dependencyReadiness}` where
+    /// `omittedCount` is `total - 100` when truncated else 0,
+    /// and `dependencyReadiness` is the
+    /// `dependency_readiness_map` object for the shown ids.
+    /// A missing/cross-company issue reads as empty lists
+    /// (the caller loads the issue first, 404).
+    pub async fn get_blocker_diagnostics(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Value> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM issue_relations r \
+             JOIN issues i ON i.id = r.issue_id AND i.company_id = r.company_id \
+             WHERE r.type = 'blocks' AND r.related_issue_id = ? AND r.company_id = ?",
+        )
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        let rows = sqlx::query(
+            "SELECT i.id, i.identifier, i.title, i.status, i.priority, \
+                    i.assignee_agent_id, i.assignee_user_id \
+             FROM issue_relations r JOIN issues i ON i.id = r.issue_id \
+             WHERE r.type = 'blocks' AND r.related_issue_id = ? AND r.company_id = ? \
+               AND i.company_id = r.company_id \
+             ORDER BY i.title ASC, i.id ASC LIMIT 100",
+        )
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut blockers = Vec::with_capacity(rows.len());
+        let mut blocker_ids = Vec::with_capacity(rows.len());
+        for row in &rows {
+            blockers.push(issue_summary_from(row)?);
+            blocker_ids.push(parse_uuid("id", &text(row, "id")?)?);
+        }
+        let readiness = self
+            .dependency_readiness_map(company_id, &blocker_ids)
+            .await?;
+        let truncated = total > 100;
+        Ok(serde_json::json!({
+            "issueId": issue_id.to_string(),
+            "blockers": blockers,
+            "truncated": truncated,
+            "omittedCount": if truncated { total - 100 } else { 0 },
+            "dependencyReadiness": readiness,
+        }))
+    }
+
+    /// Dependency readiness per issue id (same company only;
+    /// missing/cross-company ids are OMITTED from the map):
+    /// `{ "<id>": { "ready": bool, "blockedBy": [ids] } }`
+    /// where `blockedBy` lists same-company issues whose
+    /// `blocks` edge points at the id and whose status is NOT
+    /// terminal (`done`/`cancelled`), ordered by id. `ready`
+    /// is `blockedBy` empty. Duplicate input ids collapse.
+    pub async fn dependency_readiness_map(
+        &self,
+        company_id: Uuid,
+        issue_ids: &[Uuid],
+    ) -> StoreResult<Value> {
+        let mut map = serde_json::Map::new();
+        let mut seen: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+        for issue_id in issue_ids {
+            if !seen.insert(*issue_id) {
+                continue;
+            }
+            let exists: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE id = ? AND company_id = ?")
+                    .bind(issue_id.to_string())
+                    .bind(company_id.to_string())
+                    .fetch_one(&self.pool)
+                    .await?;
+            if exists == 0 {
+                continue;
+            }
+            let rows = sqlx::query(
+                "SELECT r.issue_id FROM issue_relations r \
+                 JOIN issues i ON i.id = r.issue_id AND i.company_id = r.company_id \
+                 WHERE r.type = 'blocks' AND r.related_issue_id = ? AND r.company_id = ? \
+                   AND i.status NOT IN ('done', 'cancelled') \
+                 ORDER BY r.issue_id ASC",
+            )
+            .bind(issue_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+            let mut blocked_by = Vec::with_capacity(rows.len());
+            for row in &rows {
+                blocked_by.push(Value::String(text(row, "issue_id")?));
+            }
+            map.insert(
+                issue_id.to_string(),
+                serde_json::json!({
+                    "ready": blocked_by.is_empty(),
+                    "blockedBy": blocked_by,
+                }),
+            );
+        }
+        Ok(Value::Object(map))
+    }
+
+    /// Wake diagnostics merged from three same-company
+    /// sources since `since` (RFC3339, validated + stored
+    /// canonically; `InvalidData` on bad input): heartbeat
+    /// runs for the issue, wakeup requests linked to those
+    /// runs, and issue activity rows. Returns `{issueId,
+    /// wakes: [{kind, id, createdAt, status, source, agentId,
+    /// runId, action}]}` sorted `(createdAt, id)` ascending,
+    /// capped at the 200 most recent entries. `kind` is
+    /// `run` | `wakeup` | `activity`; fields outside a kind
+    /// are null. Internal-id suppression for agents is the
+    /// route lane's builder gate, not the store's.
+    pub async fn get_wake_diagnostics(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        since: &str,
+    ) -> StoreResult<Value> {
+        let since_stamp = fmt_time(parse_time("since", since)?);
+        let mut wakes: Vec<Value> = Vec::new();
+        let runs = sqlx::query(
+            "SELECT id, agent_id, status, invocation_source, wakeup_request_id, created_at \
+             FROM heartbeat_runs \
+             WHERE company_id = ? AND issue_id = ? AND created_at >= ? \
+             ORDER BY created_at DESC, id DESC LIMIT 200",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(&since_stamp)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &runs {
+            wakes.push(serde_json::json!({
+                "kind": "run",
+                "id": text(row, "id")?,
+                "createdAt": text(row, "created_at")?,
+                "status": text(row, "status")?,
+                "source": text(row, "invocation_source")?,
+                "agentId": text(row, "agent_id")?,
+                "runId": text(row, "id")?,
+                "action": Value::Null,
+            }));
+        }
+        let wakeups = sqlx::query(
+            "SELECT w.id, w.agent_id, w.status, w.source, w.run_id, w.requested_at \
+             FROM agent_wakeup_requests w \
+             JOIN heartbeat_runs r ON r.wakeup_request_id = w.id \
+             WHERE w.company_id = ? AND r.company_id = ? AND r.issue_id = ? \
+               AND w.requested_at >= ? \
+             ORDER BY w.requested_at DESC, w.id DESC LIMIT 200",
+        )
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(&since_stamp)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &wakeups {
+            wakes.push(serde_json::json!({
+                "kind": "wakeup",
+                "id": text(row, "id")?,
+                "createdAt": text(row, "requested_at")?,
+                "status": text(row, "status")?,
+                "source": opt_text(row, "source")?,
+                "agentId": text(row, "agent_id")?,
+                "runId": opt_text(row, "run_id")?,
+                "action": Value::Null,
+            }));
+        }
+        let activity = sqlx::query(
+            "SELECT id, action, created_at FROM activity_log \
+             WHERE company_id = ? AND entity_type = 'issue' AND entity_id = ? \
+               AND created_at >= ? \
+             ORDER BY created_at DESC, id DESC LIMIT 200",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(&since_stamp)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &activity {
+            wakes.push(serde_json::json!({
+                "kind": "activity",
+                "id": text(row, "id")?,
+                "createdAt": text(row, "created_at")?,
+                "status": Value::Null,
+                "source": Value::Null,
+                "agentId": Value::Null,
+                "runId": Value::Null,
+                "action": text(row, "action")?,
+            }));
+        }
+        wakes.sort_by(|a, b| {
+            let ka = (
+                a.get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                a.get("id").and_then(Value::as_str).unwrap_or_default(),
+            );
+            let kb = (
+                b.get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                b.get("id").and_then(Value::as_str).unwrap_or_default(),
+            );
+            ka.cmp(&kb)
+        });
+        if wakes.len() > 200 {
+            let excess = wakes.len() - 200;
+            wakes.drain(..excess);
+        }
+        Ok(serde_json::json!({
+            "issueId": issue_id.to_string(),
+            "wakes": wakes,
+        }))
+    }
+
+    /// Subtree diagnostics via `WITH RECURSIVE` over
+    /// `parent_id` (chosen pin: SQL recursion, company-bound
+    /// at every step — a cross-company parent stops the walk).
+    /// `max_depth`/`max_nodes` are the route caps (contract
+    /// 8/100); either < 1 -> `InvalidData`. Returns
+    /// `{issueId, nodes: [{id, identifier, title, status,
+    /// priority, parentId, depth}], edges: [{parentId,
+    /// childId}], truncated}`; the root is excluded from
+    /// `nodes` (depths start at 1). `truncated` is true when
+    /// more nodes existed beyond `max_nodes` (one extra row
+    /// is probed; `nodes` still caps at `max_nodes`).
+    pub async fn get_subtree_diagnostics(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        max_depth: i64,
+        max_nodes: i64,
+    ) -> StoreResult<Value> {
+        if max_depth < 1 || max_nodes < 1 {
+            return Err(p13_invalid(
+                "caps",
+                "max_depth and max_nodes must be at least 1",
+            ));
+        }
+        let probe_limit = max_nodes + 1;
+        let rows = sqlx::query(
+            "WITH RECURSIVE sub AS ( \
+                 SELECT i.id, i.parent_id, i.identifier, i.title, \
+                        i.status, i.priority, 0 AS depth \
+                 FROM issues i WHERE i.id = ? AND i.company_id = ? \
+                 UNION ALL \
+                 SELECT c.id, c.parent_id, c.identifier, c.title, \
+                        c.status, c.priority, sub.depth + 1 \
+                 FROM sub JOIN issues c ON c.parent_id = sub.id \
+                 WHERE c.company_id = ? AND sub.depth < ? \
+             ) \
+             SELECT id, parent_id, identifier, title, status, priority, depth \
+             FROM sub WHERE depth > 0 ORDER BY depth ASC, title ASC, id ASC LIMIT ?",
+        )
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(max_depth)
+        .bind(probe_limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let truncated = (rows.len() as i64) > max_nodes;
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        for row in rows.iter().take(max_nodes.max(0) as usize) {
+            let id = text(row, "id")?;
+            let parent_id = opt_text(row, "parent_id")?;
+            nodes.push(serde_json::json!({
+                "id": id,
+                "identifier": opt_text(row, "identifier")?,
+                "title": text(row, "title")?,
+                "status": text(row, "status")?,
+                "priority": text(row, "priority")?,
+                "parentId": parent_id,
+                "depth": int(row, "depth")?,
+            }));
+            if let Some(parent) = &parent_id {
+                edges.push(serde_json::json!({
+                    "parentId": parent,
+                    "childId": id,
+                }));
+            }
+        }
+        Ok(serde_json::json!({
+            "issueId": issue_id.to_string(),
+            "nodes": nodes,
+            "edges": edges,
+            "truncated": truncated,
+        }))
+    }
+
+    /// Details-bearing issue activity, newest first, capped
+    /// at `limit` (`limit < 1` -> `InvalidData`). Each row is
+    /// the `activity_value` projection PLUS parsed, redacted
+    /// `details` (null when the stored column is null; bad
+    /// stored JSON -> `InvalidJson`). Existing
+    /// `activity_value` / `list_activity` projections are
+    /// unchanged for existing callers.
+    pub async fn list_issue_activity(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        limit: i64,
+    ) -> StoreResult<Vec<Value>> {
+        if limit < 1 {
+            return Err(p13_invalid("limit", "limit must be at least 1"));
+        }
+        let rows = sqlx::query(
+            "SELECT id, actor_type, actor_id, action, entity_type, entity_id, \
+                    agent_id, run_id, details, created_at \
+             FROM activity_log \
+             WHERE company_id = ? AND entity_type = 'issue' AND entity_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(activity_value_with_details).collect()
+    }
+
+    /// Comment-input facts for the activity `comment-inputs`
+    /// view: `{comments: [...], activity: [...]}` where
+    /// `comments` are the live comments matching
+    /// `comment_ids` (same company + issue, redacted like
+    /// `list_comments`, input order preserved, missing ids
+    /// skipped) and `activity` is the 200 most recent
+    /// details-bearing activity rows for the issue (same
+    /// projection as `list_issue_activity`). The upstream
+    /// wake/inputFacts predicates over `details` are the
+    /// route lane's port (contract T3); this op pins the raw
+    /// inputs only.
+    pub async fn input_facts_for_issue(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        comment_ids: &[Uuid],
+    ) -> StoreResult<Value> {
+        let mut comments = Vec::with_capacity(comment_ids.len());
+        for comment_id in comment_ids {
+            let row = sqlx::query(
+                "SELECT id, company_id, issue_id, author_agent_id, author_user_id, \
+                        body, source_trust, created_at \
+                 FROM issue_comments \
+                 WHERE id = ? AND company_id = ? AND issue_id = ? AND deleted_at IS NULL",
+            )
+            .bind(comment_id.to_string())
+            .bind(company_id.to_string())
+            .bind(issue_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(row) = row {
+                comments.push(comment_value_from(&row)?);
+            }
+        }
+        let activity = self.list_issue_activity(company_id, issue_id, 200).await?;
+        Ok(serde_json::json!({
+            "comments": comments,
+            "activity": activity,
+        }))
+    }
+
+    /// Runs for one issue (company-bound), newest first.
+    /// Union of `heartbeat_runs.issue_id = issue` and runs
+    /// referenced by issue activity (`activity_log.run_id`).
+    /// When `selected_run_ids` is non-empty the result is the
+    /// union restricted to those ids; empty means recent
+    /// `limit` rows (`limit < 1` -> `InvalidData`). Each row:
+    /// `{id, agentId, status, invocationSource, issueId,
+    /// createdAt, startedAt, finishedAt, error}`.
+    pub async fn runs_for_issue(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        limit: i64,
+        selected_run_ids: &[Uuid],
+    ) -> StoreResult<Vec<Value>> {
+        if limit < 1 {
+            return Err(p13_invalid("limit", "limit must be at least 1"));
+        }
+        let selected_text: Vec<String> = selected_run_ids.iter().map(Uuid::to_string).collect();
+        // sqlx rejects dynamic SQL strings: the selected-set
+        // restriction is applied in Rust over the union rows
+        // (bounded by the 200-row candidate cap below) rather
+        // than interpolated into the query text.
+        let rows = sqlx::query(
+            "SELECT r.id, r.agent_id, r.status, r.invocation_source, r.issue_id, \
+                    r.created_at, r.started_at, r.finished_at, r.error \
+             FROM heartbeat_runs r \
+             WHERE r.company_id = ? AND (r.issue_id = ? OR r.id IN \
+               (SELECT run_id FROM activity_log \
+                WHERE company_id = ? AND entity_type = 'issue' AND entity_id = ? \
+                  AND run_id IS NOT NULL)) \
+             ORDER BY r.created_at DESC, r.id DESC LIMIT 200",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let selected: std::collections::BTreeSet<String> = selected_text.into_iter().collect();
+        let mut out = Vec::new();
+        for row in &rows {
+            let id = text(row, "id")?;
+            if !selected.is_empty() && !selected.contains(&id) {
+                continue;
+            }
+            out.push(serde_json::json!({
+                "id": id,
+                "agentId": text(row, "agent_id")?,
+                "status": text(row, "status")?,
+                "invocationSource": text(row, "invocation_source")?,
+                "issueId": opt_text(row, "issue_id")?,
+                "createdAt": text(row, "created_at")?,
+                "startedAt": opt_text(row, "started_at")?,
+                "finishedAt": opt_text(row, "finished_at")?,
+                "error": opt_text(row, "error")?,
+            }));
+            if (out.len() as i64) >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Issues linked to one run (the run's `issue_id`, joined
+    /// same-company in SQL), as summary projections. Missing
+    /// run, issue-less run, or cross-company link -> empty
+    /// vec (indistinguishable; the route's 200-`[]` oracle
+    /// closure composes on this).
+    pub async fn issues_for_run(&self, run_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT i.id, i.identifier, i.title, i.status, i.priority, \
+                    i.assignee_agent_id, i.assignee_user_id \
+             FROM heartbeat_runs r \
+             JOIN issues i ON i.id = r.issue_id AND i.company_id = r.company_id \
+             WHERE r.id = ?",
+        )
+        .bind(run_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(issue_summary_from).collect()
+    }
+
+    /// Context-usage raw inputs for one issue (same company):
+    /// `{issueId, companyId, assigneeAgentId, assigneeUserId,
+    /// latestRun: {id, agentId, status, createdAt,
+    /// contextSnapshot, usageJson, resultJson} | null}`.
+    /// `contextSnapshot` / `usageJson` / `resultJson` are the
+    /// parsed stored JSON (null when absent). The upstream
+    /// JSON-path mapping + compaction availability shape are
+    /// the route lane's port-copy (contract T3 section 13).
+    /// Missing/cross-company issue -> all-null shape with the
+    /// requested ids (caller loads first, 404).
+    pub async fn context_usage(&self, company_id: Uuid, issue_id: Uuid) -> StoreResult<Value> {
+        let issue_row = sqlx::query(
+            "SELECT assignee_agent_id, assignee_user_id FROM issues \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let (assignee_agent, assignee_user) = match &issue_row {
+            Some(row) => (
+                opt_text(row, "assignee_agent_id")?,
+                opt_text(row, "assignee_user_id")?,
+            ),
+            None => (None, None),
+        };
+        let run_row = sqlx::query(
+            "SELECT id, agent_id, status, created_at, context_snapshot, \
+                    usage_json, result_json \
+             FROM heartbeat_runs \
+             WHERE company_id = ? AND issue_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let latest_run = match &run_row {
+            None => Value::Null,
+            Some(row) => serde_json::json!({
+                "id": text(row, "id")?,
+                "agentId": text(row, "agent_id")?,
+                "status": text(row, "status")?,
+                "createdAt": text(row, "created_at")?,
+                "contextSnapshot": opt_json_or_null(row, "context_snapshot")?,
+                "usageJson": opt_json_or_null(row, "usage_json")?,
+                "resultJson": opt_json_or_null(row, "result_json")?,
+            }),
+        };
+        Ok(serde_json::json!({
+            "issueId": issue_id.to_string(),
+            "companyId": company_id.to_string(),
+            "assigneeAgentId": assignee_agent,
+            "assigneeUserId": assignee_user,
+            "latestRun": latest_run,
+        }))
+    }
+
+    /// Bounded comment window (company + issue bound, live
+    /// rows only, redacted like `list_comments`). `descending`
+    /// true = newest first (`created_at DESC, id DESC`),
+    /// false = oldest first. `limit < 1` -> `InvalidData`.
+    /// `human_only` keeps rows with `author_user_id` set and
+    /// `author_agent_id` null (L-DB pin; Lane I re-verifies
+    /// the upstream `listComments` humanOnly predicate,
+    /// contract section 13). Existing unbounded
+    /// `list_comments` is untouched.
+    pub async fn list_comments_window(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        descending: bool,
+        limit: i64,
+        human_only: bool,
+    ) -> StoreResult<Vec<Value>> {
+        if limit < 1 {
+            return Err(p13_invalid("limit", "limit must be at least 1"));
+        }
+        let rows = if descending {
+            sqlx::query(
+                "SELECT id, company_id, issue_id, author_agent_id, author_user_id, \
+                        body, source_trust, created_at \
+                 FROM issue_comments \
+                 WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
+                   AND (? = 0 OR (author_user_id IS NOT NULL AND author_agent_id IS NULL)) \
+                 ORDER BY created_at DESC, id DESC LIMIT ?",
+            )
+            .bind(company_id.to_string())
+            .bind(issue_id.to_string())
+            .bind(i64::from(human_only))
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, company_id, issue_id, author_agent_id, author_user_id, \
+                        body, source_trust, created_at \
+                 FROM issue_comments \
+                 WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
+                   AND (? = 0 OR (author_user_id IS NOT NULL AND author_agent_id IS NULL)) \
+                 ORDER BY created_at ASC, id ASC LIMIT ?",
+            )
+            .bind(company_id.to_string())
+            .bind(issue_id.to_string())
+            .bind(i64::from(human_only))
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        rows.iter().map(comment_value_from).collect()
+    }
+
+    /// Apply partial item verdicts in ONE transaction
+    /// (contract T3 wave C; upstream
+    /// `submitItemVerdicts` semantics copied at impl time:
+    /// kind gate, enabled-verdict + require-reason rules,
+    /// first-write-wins per item, payload-order merge).
+    /// `verdicts` is the validated `{verdicts: [{id, verdict,
+    /// reason?}]}` request value (route re-validates; the
+    /// store re-checks every rule it enforces): verdict enum
+    /// is `approve|reject|defer`, max 200 entries, unique ids;
+    /// violations and unknown item ids -> `InvalidData`
+    /// (route 422). Wrong kind (not `request_item_verdicts`)
+    /// -> `InvalidData`. Missing scoped interaction ->
+    /// `NotFound`. Terminal issue (`done`/`cancelled`) ->
+    /// `Conflict` (route 409). Status handling: `pending` ->
+    /// merge + guarded update; `answered` replay where every
+    /// submitted id is already resolved returns the current
+    /// row (`newlyResolvedItemIds: []`), an unanswered id in
+    /// an answered row -> `Conflict`; `expired` returns the
+    /// row unchanged (newly empty — the stale-target expiry
+    /// WRITE needs target-snapshot substrate Rust lacks, so
+    /// pending rows are never expired here; recorded
+    /// divergence); any other terminal status -> `Conflict`.
+    /// Already-resolved ids in a pending row are skipped
+    /// (no enabled/reason re-check, upstream order). Merge
+    /// stores `{version: 1, outcome: "resolved", complete,
+    /// items}` in payload order; complete flips status to
+    /// `answered` + resolved stamps, partial stays `pending`
+    /// with null resolved stamps. The issue `updated_at` is
+    /// touched only when at least one item was newly
+    /// resolved. Returns `{interaction: <projection>,
+    /// newlyResolvedItemIds: [string], complete: bool}` —
+    /// the route wakes ONLY when `newlyResolvedItemIds` is
+    /// non-empty (source `issue.interaction.verdicts`, key
+    /// `request_item_verdicts:{issueId}:{interactionId}:`
+    /// `{bucket}` with a 2000 ms bucket, upstream
+    /// `routes/issues.ts:2654-2664`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_interaction_verdicts(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+        verdicts: &Value,
+        resolved_by_agent_id: Option<Uuid>,
+        resolved_by_run_id: Option<Uuid>,
+        resolved_by_user_id: Option<String>,
+        stamp: &str,
+    ) -> StoreResult<Value> {
+        let submitted = p13_parse_verdicts(verdicts)?;
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let issue = sqlx::query("SELECT status FROM issues WHERE id = ? AND company_id = ?")
+            .bind(issue_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("issue {issue_id}")))?;
+        let issue_status = text(&issue, "status")?;
+        if issue_status == "done" || issue_status == "cancelled" {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} is closed for interaction resolution"
+            )));
+        }
+        let Some(row) = sqlx::query(
+            "SELECT * FROM issue_thread_interactions \
+             WHERE company_id = ? AND issue_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            return Err(StoreError::NotFound(format!(
+                "interaction {interaction_id}"
+            )));
+        };
+        let current = interaction_value(&row)?;
+        let kind = text(&row, "kind")?;
+        if kind != "request_item_verdicts" {
+            return Err(p13_invalid(
+                "kind",
+                "Only request_item_verdicts interactions can receive item verdicts",
+            ));
+        }
+        let payload = json_text(&row, "payload")?;
+        let payload_items = payload
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                p13_invalid("payload", "request_item_verdicts payload carries no items")
+            })?;
+        let payload_ids: Vec<String> = payload_items
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        if payload_ids.is_empty() {
+            return Err(p13_invalid(
+                "payload",
+                "request_item_verdicts payload carries no items",
+            ));
+        }
+        let payload_id_set: std::collections::BTreeSet<&str> =
+            payload_ids.iter().map(String::as_str).collect();
+        for entry in &submitted {
+            if !payload_id_set.contains(entry.id.as_str()) {
+                return Err(p13_invalid(
+                    "verdicts",
+                    format!("Unknown item verdict id: {}", entry.id),
+                ));
+            }
+        }
+        let existing = current
+            .get("result")
+            .and_then(|result| result.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let existing_by_id: std::collections::BTreeMap<String, Value> = existing
+            .iter()
+            .filter_map(|item| {
+                item.get("id")
+                    .and_then(Value::as_str)
+                    .map(|id| (id.to_owned(), item.clone()))
+            })
+            .collect();
+        let status_text = text(&row, "status")?;
+        if status_text == "expired" {
+            return Ok(serde_json::json!({
+                "interaction": current,
+                "newlyResolvedItemIds": [],
+                "complete": false,
+            }));
+        }
+        if status_text == "answered" {
+            for entry in &submitted {
+                if !existing_by_id.contains_key(&entry.id) {
+                    return Err(StoreError::Conflict(format!(
+                        "interaction {interaction_id} is already resolved"
+                    )));
+                }
+            }
+            return Ok(serde_json::json!({
+                "interaction": current,
+                "newlyResolvedItemIds": [],
+                "complete": true,
+            }));
+        }
+        if status_text != "pending" {
+            return Err(StoreError::Conflict(format!(
+                "interaction {interaction_id} is {status_text}"
+            )));
+        }
+        let enabled: std::collections::BTreeSet<String> = payload
+            .get("verdicts")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                ["approve".to_owned(), "reject".to_owned()]
+                    .into_iter()
+                    .collect()
+            });
+        let require_reason_on: std::collections::BTreeSet<String> = payload
+            .get("requireReasonOn")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| ["reject".to_owned()].into_iter().collect());
+        let mut newly_ids: Vec<String> = Vec::new();
+        let mut newly_by_id: std::collections::BTreeMap<String, Value> =
+            std::collections::BTreeMap::new();
+        for entry in &submitted {
+            if existing_by_id.contains_key(&entry.id) || newly_by_id.contains_key(&entry.id) {
+                continue;
+            }
+            if !enabled.contains(&entry.verdict) {
+                return Err(p13_invalid(
+                    "verdicts",
+                    format!(
+                        "Verdict {} is not enabled for this item verdict request",
+                        entry.verdict
+                    ),
+                ));
+            }
+            let reason = entry.reason.trim();
+            if require_reason_on.contains(&entry.verdict) && reason.is_empty() {
+                return Err(p13_invalid(
+                    "verdicts",
+                    format!("A reason is required when verdict is {}", entry.verdict),
+                ));
+            }
+            let mut item = serde_json::json!({
+                "id": entry.id,
+                "verdict": entry.verdict,
+            });
+            if !reason.is_empty() {
+                item["reason"] = Value::String(reason.to_owned());
+            }
+            if let Some(user) = &resolved_by_user_id {
+                item["resolvedByUserId"] = Value::String(user.clone());
+            }
+            if let Some(agent) = resolved_by_agent_id {
+                item["resolvedByAgentId"] = Value::String(agent.to_string());
+            }
+            if let Some(run) = resolved_by_run_id {
+                item["resolvedByRunId"] = Value::String(run.to_string());
+            }
+            item["resolvedAt"] = Value::String(stamp.to_owned());
+            newly_by_id.insert(entry.id.clone(), item);
+            newly_ids.push(entry.id.clone());
+        }
+        if newly_ids.is_empty() {
+            return Ok(serde_json::json!({
+                "interaction": current,
+                "newlyResolvedItemIds": [],
+                "complete": existing_by_id.len() >= payload_ids.len(),
+            }));
+        }
+        let mut merged_by_id = existing_by_id.clone();
+        for (id, item) in &newly_by_id {
+            merged_by_id.insert(id.clone(), item.clone());
+        }
+        let items: Vec<Value> = payload_ids
+            .iter()
+            .filter_map(|id| merged_by_id.get(id).cloned())
+            .collect();
+        let complete = items.len() == payload_ids.len();
+        let result = serde_json::json!({
+            "version": 1,
+            "outcome": "resolved",
+            "complete": complete,
+            "items": items,
+        });
+        let fetched_updated_at = text(&row, "updated_at")?;
+        let updated = sqlx::query(
+            "UPDATE issue_thread_interactions SET status = ?, result = ?, \
+                 resolved_by_agent_id = ?, resolved_by_run_id = ?, \
+                 resolved_by_user_id = ?, resolved_at = ?, updated_at = ? \
+             WHERE company_id = ? AND issue_id = ? AND id = ? \
+               AND status = 'pending' AND updated_at = ?",
+        )
+        .bind(if complete { "answered" } else { "pending" })
+        .bind(result.to_string())
+        .bind(if complete {
+            resolved_by_agent_id.map(|u| u.to_string())
+        } else {
+            None
+        })
+        .bind(if complete {
+            resolved_by_run_id.map(|u| u.to_string())
+        } else {
+            None
+        })
+        .bind(if complete {
+            resolved_by_user_id.clone()
+        } else {
+            None
+        })
+        .bind(if complete { Some(stamp) } else { None })
+        .bind(stamp)
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .bind(&fetched_updated_at)
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(StoreError::Conflict(format!(
+                "interaction {interaction_id} changed concurrently"
+            )));
+        }
+        sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ? AND company_id = ?")
+            .bind(stamp)
+            .bind(issue_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        let refreshed = sqlx::query(
+            "SELECT * FROM issue_thread_interactions \
+             WHERE company_id = ? AND issue_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("interaction {interaction_id}")))?;
+        let projection = interaction_value(&refreshed)?;
+        tx.commit().await?;
+        Ok(serde_json::json!({
+            "interaction": projection,
+            "newlyResolvedItemIds": newly_ids,
+            "complete": complete,
+        }))
+    }
+
+    // -- cli-auth challenges (Phase 13 T4, migration 0041) ----------
+    //
+    // Secrets live only as sha256 hex (`secret_hash`,
+    // `pending_key_hash`). Projections carry the hashes for
+    // server-side verification (house precedent:
+    // `get_board_claim` codeHash) — route lanes must never
+    // serialize them to the wire. Status is derived by
+    // callers: cancelled > expired > approved > pending.
+
+    /// Insert a challenge row; returns its projection.
+    /// Unknown `requested_company_id` -> `Conflict` (FK).
+    /// `challenge_kind` CHECK violations -> `Conflict`;
+    /// route lanes reject `agent_key` with 422 before calling
+    /// (contract T4), so this op never half-mints agent keys.
+    pub async fn create_cli_auth_challenge(&self, new: NewCliAuthChallenge) -> StoreResult<Value> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO cli_auth_challenges (id, secret_hash, command, client_name, \
+             requested_access, challenge_kind, requested_agent_name, \
+             requested_agent_role, requested_company_id, pending_key_hash, \
+             pending_key_name, approved_by_user_id, board_api_key_id, \
+             approved_agent_id, approved_at, cancelled_at, expires_at, \
+             created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(&new.secret_hash)
+        .bind(&new.command)
+        .bind(&new.client_name)
+        .bind(&new.requested_access)
+        .bind(&new.challenge_kind)
+        .bind(&new.requested_agent_name)
+        .bind(&new.requested_agent_role)
+        .bind(new.requested_company_id.map(|u| u.to_string()))
+        .bind(&new.pending_key_hash)
+        .bind(&new.pending_key_name)
+        .bind(fmt_time(new.expires_at))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| constraint_conflict(e, "cli-auth challenge conflicts".to_owned()))?;
+        self.get_cli_auth_challenge(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("cli-auth challenge {id}")))
+    }
+
+    /// One challenge by id; `None` when absent.
+    pub async fn get_cli_auth_challenge(&self, id: Uuid) -> StoreResult<Option<Value>> {
+        let row = sqlx::query("SELECT * FROM cli_auth_challenges WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(cli_challenge_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// One challenge by stored secret hash; `None` when
+    /// absent (unknown hash and wrong secret are
+    /// indistinguishable to poll callers).
+    pub async fn get_cli_auth_challenge_by_secret_hash(
+        &self,
+        secret_hash: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query("SELECT * FROM cli_auth_challenges WHERE secret_hash = ?")
+            .bind(secret_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(cli_challenge_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Approve a challenge and mint its board key in ONE
+    /// transaction (L-DB refinement of the contract T4 flow:
+    /// the pinned `key_name`/`key_hash`/`expires_at` params
+    /// are the minted key's inputs, so approval can never
+    /// strand an orphan key or lose the key id). Semantics
+    /// inside the tx, row locked by the guarded updates:
+    /// missing -> `NotFound`; cancelled or expired (`expires_at
+    /// <= stamp`) -> current projection unchanged (status
+    /// echo); approved by another user -> `Conflict`;
+    /// approved by the same user -> current projection
+    /// (idempotent replay, no second key minted). Pending:
+    /// inserts the `board_api_keys` row (user = approver,
+    /// company = `requested_company_id`, unscoped), stamps
+    /// `pending_key_name`/`pending_key_hash` to the minted
+    /// pair, approval fields, and `board_api_key_id`. The
+    /// guarded `UPDATE` (still pending + unexpired +
+    /// uncancelled) is the CAS: a lost race surfaces as
+    /// `Conflict`. `approver_user_id` must be a UUID user id
+    /// (`InvalidData` otherwise — route lanes map the local
+    /// implicit board identity before calling). `stamp` is
+    /// the caller's RFC3339 clock reading.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn approve_cli_auth_challenge(
+        &self,
+        id: Uuid,
+        approver_user_id: &str,
+        key_name: &str,
+        key_hash: &str,
+        expires_at: OffsetDateTime,
+        stamp: &str,
+    ) -> StoreResult<Value> {
+        let approver = Uuid::parse_str(approver_user_id).map_err(|_| {
+            p13_invalid("approverUserId", "approver must be a user uuid".to_owned())
+        })?;
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let Some(row) = sqlx::query("SELECT * FROM cli_auth_challenges WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+        else {
+            return Err(StoreError::NotFound(format!("cli-auth challenge {id}")));
+        };
+        let cancelled_at = opt_text(&row, "cancelled_at")?;
+        let approved_at = opt_text(&row, "approved_at")?;
+        let approved_by = opt_text(&row, "approved_by_user_id")?;
+        let expires_text = text(&row, "expires_at")?;
+        if cancelled_at.is_some() || expires_text.as_str() <= stamp {
+            return cli_challenge_from(&row);
+        }
+        if approved_at.is_some() {
+            if approved_by.as_deref() == Some(approver_user_id) {
+                return cli_challenge_from(&row);
+            }
+            return Err(StoreError::Conflict(format!(
+                "cli-auth challenge {id} was already approved"
+            )));
+        }
+        let requested_company = opt_uuid(&row, "requested_company_id")?;
+        let key_id = new_id();
+        sqlx::query(
+            "INSERT INTO board_api_keys (id, user_id, company_id, name, key_hash, \
+             scopes, locked_profile, expires_at, created_at, last_used_at, \
+             revoked_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, NULL)",
+        )
+        .bind(key_id.to_string())
+        .bind(approver.to_string())
+        .bind(requested_company.map(|u| u.to_string()))
+        .bind(key_name)
+        .bind(key_hash)
+        .bind(fmt_time(expires_at))
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| constraint_conflict(e, "board key hash already exists".to_owned()))?;
+        let updated = sqlx::query(
+            "UPDATE cli_auth_challenges SET approved_by_user_id = ?, \
+             pending_key_name = ?, pending_key_hash = ?, board_api_key_id = ?, \
+             approved_at = ?, updated_at = ? \
+             WHERE id = ? AND approved_at IS NULL AND cancelled_at IS NULL \
+               AND expires_at > ?",
+        )
+        .bind(approver_user_id)
+        .bind(key_name)
+        .bind(key_hash)
+        .bind(key_id.to_string())
+        .bind(stamp)
+        .bind(stamp)
+        .bind(id.to_string())
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() == 0 {
+            // Lost a concurrent approve/cancel race: the key
+            // insert above rolls back with the transaction.
+            return Err(StoreError::Conflict(format!(
+                "cli-auth challenge {id} changed concurrently"
+            )));
+        }
+        let refreshed = sqlx::query("SELECT * FROM cli_auth_challenges WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("cli-auth challenge {id}")))?;
+        let value = cli_challenge_from(&refreshed)?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    /// Cancel a pending challenge: stamps `cancelled_at`
+    /// only while unapproved and uncancelled (expired-but-
+    /// pending rows may still cancel; derived status prefers
+    /// cancelled). Returns the current projection (echo for
+    /// already-approved/cancelled rows); `None` when absent.
+    /// `stamp` is the caller's RFC3339 clock reading.
+    pub async fn cancel_cli_auth_challenge(
+        &self,
+        id: Uuid,
+        stamp: &str,
+    ) -> StoreResult<Option<Value>> {
+        sqlx::query(
+            "UPDATE cli_auth_challenges SET cancelled_at = ?, updated_at = ? \
+             WHERE id = ? AND cancelled_at IS NULL AND approved_at IS NULL",
+        )
+        .bind(stamp)
+        .bind(stamp)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_cli_auth_challenge(id).await
+    }
+
+    /// Board-access snapshot for one user (contract T4
+    /// `/cli-auth/me` input; ports upstream `board-auth`
+    /// resolve): `{userId, isInstanceAdmin, companyIds:
+    /// [active user-membership companies], memberships:
+    /// [membership projections for those companies]}`.
+    /// Missing user -> `NotFound`. BoardKey company narrowing
+    /// is the route lane's filter over this snapshot.
+    pub async fn resolve_board_access(&self, user_id: Uuid) -> StoreResult<Value> {
+        let user = self.get_user(user_id).await?;
+        let company_ids = self.list_user_company_ids(user_id).await?;
+        let mut memberships = Vec::new();
+        for company_id in &company_ids {
+            let members = self
+                .list_company_members(*company_id, Some("active"), 10_000, 0)
+                .await?;
+            for member in members {
+                if member.get("principalType").and_then(Value::as_str) == Some("user")
+                    && member.get("principalId").and_then(Value::as_str)
+                        == Some(user_id.to_string().as_str())
+                {
+                    memberships.push(member);
+                }
+            }
+        }
+        Ok(serde_json::json!({
+            "userId": user_id.to_string(),
+            "isInstanceAdmin": user.is_instance_admin,
+            "companyIds": company_ids
+                .iter()
+                .map(|u| Value::String(u.to_string()))
+                .collect::<Vec<_>>(),
+            "memberships": memberships,
+        }))
+    }
+
+    /// `resolve_blocker` decision effect executor (contract
+    /// T5-D): mirrors `execute_decision_assign_effect`
+    /// (claim-once / existence / strict-staleness / finish).
+    /// Claim-once: a terminal execution row replays as-is
+    /// (`resolve_blocker` effect type). Missing target issue
+    /// (absent or cross-company) finishes `failed` /
+    /// `invalid_effect_reference`. Strict-stale
+    /// `expected_updated_at` (seconds-normalized compare,
+    /// house rule) finishes `skipped` / `target_changed`
+    /// with relations untouched. Apply (one tx): read current
+    /// `blocks` related ids for `(company, issue)`, compute
+    /// `remaining = current - remove_blocked_by` (absent ids
+    /// are no-ops; the remainder inherits same-company rows,
+    /// so no fresh cycle check — contract reasoning), DELETE
+    /// all incoming `blocks` rows (`related_issue_id` =
+    /// target), INSERT the remainder as fresh incoming edges
+    /// with fresh ids (`created_by_user_id` =
+    /// `decided_by_user_id`, `created_by_agent_id` NULL,
+    /// current stamp), touch `issues.updated_at`, and finish
+    /// `executed` with result
+    /// `{"removedBlockedByIssueIds": [verbatim strings in
+    /// input order]}`. Generic `IssueUpdate` deliberately
+    /// gains no relation field (contract T5-D); this op is
+    /// the only writer. Missing decision -> `NotFound`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_decision_resolve_blocker_effect(
+        &self,
+        decision_id: Uuid,
+        effect_index: i64,
+        company_id: Uuid,
+        issue_id: Uuid,
+        remove_blocked_by: &[Uuid],
+        decided_by_user_id: &str,
+        origin_run_id: Uuid,
+        expected_updated_at: Option<&str>,
+        activity_details: &Value,
+    ) -> StoreResult<Value> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let decision = sqlx::query(
+            "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
+             FROM decisions WHERE id = ? AND company_id = ?",
+        )
+        .bind(decision_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("decision {decision_id}")))?;
+        let origin_agent = parse_uuid("origin_agent_id", &text(&decision, "origin_agent_id")?)?;
+        let origin_issue = parse_uuid("origin_issue_id", &text(&decision, "origin_issue_id")?)?;
+        let chosen = opt_text(&decision, "chosen_option_id")?;
+        let stamp = fmt_time(now());
+        let exec_id = match Self::decision_execution_claim(
+            conn,
+            decision_id,
+            effect_index,
+            "resolve_blocker",
+            issue_id,
+        )
+        .await?
+        {
+            Ok(id) => id,
+            Err(terminal) => return Ok(terminal),
+        };
+        let Some(issue) = Self::decision_effect_issue(conn, company_id, issue_id).await? else {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "failed",
+                Some("invalid_effect_reference"),
+                &serde_json::json!({ "reason": "invalid_effect_reference" }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "resolve_blocker",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        };
+        if let Some(expected) = expected_updated_at
+            && Self::decision_norm_ts(expected)
+                != Self::decision_norm_ts(&text(&issue, "updated_at")?)
+        {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "skipped",
+                Some("target_changed"),
+                &serde_json::json!({ "reason": "target_changed" }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "resolve_blocker",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
+        let current_rows = sqlx::query(
+            "SELECT issue_id FROM issue_relations \
+             WHERE company_id = ? AND related_issue_id = ? AND type = 'blocks' \
+             ORDER BY issue_id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        let remove_set: std::collections::BTreeSet<Uuid> =
+            remove_blocked_by.iter().copied().collect();
+        let mut remaining: Vec<Uuid> = Vec::new();
+        for row in &current_rows {
+            let blocker = parse_uuid("issue_id", &text(row, "issue_id")?)?;
+            if !remove_set.contains(&blocker) {
+                remaining.push(blocker);
+            }
+        }
+        sqlx::query(
+            "DELETE FROM issue_relations \
+             WHERE company_id = ? AND related_issue_id = ? AND type = 'blocks'",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        for blocker in &remaining {
+            sqlx::query(
+                "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, \
+                 type, created_by_agent_id, created_by_user_id, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, 'blocks', NULL, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(blocker.to_string())
+            .bind(issue_id.to_string())
+            .bind(decided_by_user_id)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *conn)
+            .await?;
+        }
+        sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ? AND company_id = ?")
+            .bind(&stamp)
+            .bind(issue_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        let row = Self::decision_effect_finish(
+            conn,
+            &exec_id,
+            "executed",
+            None,
+            &serde_json::json!({
+                "removedBlockedByIssueIds": remove_blocked_by
+                    .iter()
+                    .map(|u| Value::String(u.to_string()))
+                    .collect::<Vec<_>>(),
+            }),
+            company_id,
+            decision_id,
+            origin_agent,
+            origin_issue,
+            chosen.as_deref(),
+            origin_run_id,
+            "resolve_blocker",
+            issue_id,
+            activity_details,
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
     }
 
     // -- run tokens ------------------------------------------------------------

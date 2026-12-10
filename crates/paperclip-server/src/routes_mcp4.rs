@@ -29,8 +29,11 @@
 //! details. `sourceTrust` is column-only, always NULL. Phase 8:
 //! resolve endpoints run the server evaluator, a terminal-once
 //! claim op, and a post-commit wake enqueue (sections 4.1–4.3);
-//! deferred verbs/kinds (verdicts, suggest-tasks effects, governed
-//! branches) stay loud 422s, never stubbed. Document DELETE is
+//! deferred verbs/kinds (suggest-tasks effects, governed
+//! branches) stay loud 422s, never stubbed. Phase 13 T3 added
+//! `request_item_verdicts` submission (partial merges stay
+//! pending; resolve-from-comment stays absent 404, ADJ-2).
+//! Document DELETE is
 //! board-only; an agent PUT on a locked document without
 //! `baseRevisionId` redirects to the next free key (section 5).
 
@@ -137,6 +140,10 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/issues/{id}/interactions/{interactionId}/cancel",
             post(cancel_interaction),
+        )
+        .route(
+            "/api/issues/{id}/interactions/{interactionId}/verdicts",
+            post(submit_interaction_verdicts),
         )
 }
 
@@ -4721,6 +4728,166 @@ async fn cancel_interaction(
     ok(updated.to_value(false))
 }
 
+/// Verdict store errors → wire: validation-grade `InvalidData`
+/// (wrong kind, unknown item, bad shape, reason rules) is a 422
+/// here, not a 500; NotFound/Conflict pass through.
+fn p13_verdict_store_error(err: paperclip_db::StoreError) -> ApiError {
+    match err {
+        paperclip_db::StoreError::InvalidData(field, message) => {
+            ApiError::validation(format!("{field}: {message}"))
+        }
+        other => ApiError::from(other),
+    }
+}
+
+/// Post-commit verdict wake (upstream
+/// `queueResolvedInteractionContinuationWakeup` verdicts arm):
+/// same continuation-policy gate as `wake_after_resolution`,
+/// source `issue.interaction.verdicts`, idempotency key
+/// `request_item_verdicts:{issueId}:{interactionId}:{bucket}`
+/// with a 2000 ms bucket (`buildRequestItemVerdictsWakeIdempotencyKey`).
+/// Called only when at least one item was newly resolved.
+async fn wake_after_verdicts(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    row: &InteractionRow,
+    newly_resolved_item_ids: &[String],
+) {
+    if issue.status.is_terminal() {
+        return;
+    }
+    let Some(assignee) = issue.assignee_agent_id else {
+        return;
+    };
+    let policy_allows = row.continuation_policy == "wake_assignee"
+        || (row.continuation_policy == "wake_assignee_on_accept"
+            && (row.status == "accepted" || row.status == "answered"));
+    if !policy_allows {
+        return;
+    }
+    let (actor_type, actor_id) = match actor {
+        Actor::Agent { agent_id, .. } => ("agent", agent_id.to_string()),
+        Actor::Board { .. } => ("user", board_user_id(actor)),
+        Actor::None => return,
+    };
+    let bucket = (now().unix_timestamp_nanos() / 1_000_000) / 2_000;
+    let idempotency_key = format!("request_item_verdicts:{}:{}:{}", issue.id, row.id, bucket);
+    let payload = json!({
+        "issueId": issue.id,
+        "interactionId": row.id,
+        "interactionKind": row.kind,
+        "interactionStatus": row.status,
+        "sourceCommentId": row.source_comment_id,
+        "sourceRunId": row.source_run_id,
+        "itemVerdicts": {
+            "newlyResolvedItemIds": newly_resolved_item_ids,
+            "coalesceWindowMs": 2_000,
+        },
+        "newlyResolvedItemIds": newly_resolved_item_ids,
+        "mutation": "interaction",
+    });
+    if let Err(err) = state
+        .store
+        .enqueue_wakeup(
+            issue.company_id,
+            assignee,
+            Some(issue.id),
+            "issue.interaction.verdicts",
+            None,
+            &payload,
+            Some(&idempotency_key),
+            Some(actor_type),
+            Some(&actor_id),
+        )
+        .await
+    {
+        tracing::error!(%err, interaction_id=%row.id, "verdict wake enqueue failed after commit");
+    }
+}
+
+/// `POST /interactions/{id}/verdicts` (Phase 13 T3 wave C):
+/// partial item verdicts merge in ONE store tx; the response is
+/// the interaction projection. Wrong kind / unknown item / bad
+/// shape → 422; closed issue → 409; answered replay returns the
+/// current row with no wake. Resolve-from-comment stays absent
+/// (ADJ-2 deferred 404 — no such route is registered).
+async fn submit_interaction_verdicts(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, interaction_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
+    evaluate_resolver_audience(&actor, &row, false, None)?;
+    require_issue_open_for_resolve(&issue)?;
+    require_json_object(&body)?;
+    let (resolved_agent, resolved_run, resolved_user) = resolver_stamp(&actor);
+    let stamp = fmt_time(now());
+    let applied = state
+        .store
+        .apply_interaction_verdicts(
+            issue.company_id,
+            issue.id,
+            row.id,
+            &body,
+            resolved_agent,
+            resolved_run,
+            resolved_user,
+            &stamp,
+        )
+        .await
+        .map_err(p13_verdict_store_error)?;
+    let newly_resolved_item_ids: Vec<String> = applied
+        .get("newlyResolvedItemIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let complete = applied
+        .get("complete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let updated = fetch_interaction_scoped(&state, &issue, row.id).await?;
+    let submitted_count = body
+        .get("verdicts")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let action = if updated.status == "expired" {
+        "issue.thread_interaction_expired"
+    } else {
+        "issue.thread_interaction_item_verdicts_submitted"
+    };
+    log_activity_best_effort(
+        &state,
+        &actor,
+        issue.company_id,
+        action,
+        "issue",
+        issue.id,
+        json!({
+            "interactionId": updated.id,
+            "interactionKind": updated.kind,
+            "interactionStatus": updated.status,
+            "submittedVerdictCount": submitted_count,
+            "newlyResolvedItemCount": newly_resolved_item_ids.len(),
+            "newlyResolvedItemIds": newly_resolved_item_ids,
+            "complete": complete,
+        }),
+    )
+    .await;
+    if !newly_resolved_item_ids.is_empty() {
+        wake_after_verdicts(&state, &actor, &issue, &updated, &newly_resolved_item_ids).await;
+    }
+    ok(updated.to_value(false))
+}
+
 // -- tests -----------------------------------------------------------------
 //
 // Direct router assembly (no lib.rs wiring yet — INT owns that):
@@ -6870,7 +7037,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-        // Verdicts route is absent entirely -> 404.
+        // Phase 13 T3: verdicts route exists; an empty body is a
+        // loud 422 (store shape validation), never a stubbed 200.
         let (status, _) = send(
             router.clone(),
             board_request(
@@ -6880,7 +7048,7 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
         // Cross-company agent resolve -> 404 at the issue load.
         let (status, _) = send(

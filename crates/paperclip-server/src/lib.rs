@@ -254,7 +254,11 @@ async fn require_auth(
 /// (whose handler self-authenticates per signing mode). The claim
 /// pair is method- and shape-exact: `GET /api/board-claim/{token}` and
 /// `POST /api/board-claim/{token}/claim` with a single-segment token;
-/// anything deeper stays authenticated.
+/// anything deeper stays authenticated. Phase 13 adds the public
+/// invite-onboarding token GETs and the CLI-auth challenge
+/// create/poll/cancel forms (the handlers self-authenticate by
+/// token hash or body/query secret); approve and `/cli-auth/me`
+/// stay authenticated.
 fn is_auth_exempt(method: &Method, path: &str) -> bool {
     match path {
         "/api/liveness"
@@ -319,6 +323,19 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             // claim-secret compare for key claim), so these
             // shape-exact single-segment forms are exempt; the
             // host-origin guard still applies above them.
+            // Phase 13 onboarding GETs come first: their suffixes
+            // contain a slash, so the single-segment form below
+            // would answer false before they could match.
+            if *method == Method::GET
+                && let Some(rest) = path.strip_prefix("/api/invites/")
+            {
+                if let Some(token) = rest.strip_suffix("/onboarding.txt") {
+                    return !token.is_empty() && !token.contains('/');
+                }
+                if let Some(token) = rest.strip_suffix("/onboarding") {
+                    return !token.is_empty() && !token.contains('/');
+                }
+            }
             if *method == Method::GET
                 && let Some(rest) = path.strip_prefix("/api/invites/")
             {
@@ -335,6 +352,26 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
                 && let Some(id) = rest.strip_suffix("/claim-api-key")
             {
                 return !id.is_empty() && !id.contains('/');
+            }
+            // CLI-auth challenges (Phase 13 T4): create, poll, and
+            // cancel are public (the handlers verify the challenge
+            // secret by hash from the body or `?token=` query and
+            // answer indistinguishable 404s), so these shape-exact
+            // forms are exempt; approve and `/cli-auth/me` stay
+            // authenticated. The host guard still applies.
+            if *method == Method::POST && path == "/api/cli-auth/challenges" {
+                return true;
+            }
+            if *method == Method::GET
+                && let Some(id) = path.strip_prefix("/api/cli-auth/challenges/")
+            {
+                return !id.is_empty() && !id.contains('/') && uuid::Uuid::parse_str(id).is_ok();
+            }
+            if *method == Method::POST
+                && let Some(rest) = path.strip_prefix("/api/cli-auth/challenges/")
+                && let Some(id) = rest.strip_suffix("/cancel")
+            {
+                return !id.is_empty() && !id.contains('/') && uuid::Uuid::parse_str(id).is_ok();
             }
             let Some(rest) = path.strip_prefix("/api/board-claim/") else {
                 return false;
@@ -1211,7 +1248,7 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Link a responsibility to a target",
     ),
     (
-        "/api/responsibilities/{id}/links/{linkId}",
+        "/api/responsibilities/{id}/links/{link_id}",
         &["delete"],
         "Unlink a responsibility link",
     ),
@@ -1291,7 +1328,7 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     ("/api/labels/{id}", &["delete"], "Delete a label"),
     (
-        "/api/issues/{issueId}/cases",
+        "/api/issues/{issue_id}/cases",
         &["get"],
         "List cases linked to an issue",
     ),
@@ -1519,6 +1556,174 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["post"],
         "Revoke the current board API key",
     ),
+    // Phase 13 (INT integration): secret providers/configs and
+    // user-secret definitions + me values (Lane S), issue
+    // diagnostics/activity/presence and interaction verdicts
+    // (Lane I), invite onboarding and CLI-auth challenges
+    // (Lane A). Chat (Lane C) adds no new route or method;
+    // resolve-from-comment stays unregistered (deferred loud
+    // 404), so it has no catalog row.
+    (
+        "/api/companies/{cid}/secret-providers",
+        &["get"],
+        "List secret provider descriptors",
+    ),
+    (
+        "/api/companies/{cid}/secret-providers/health",
+        &["get"],
+        "Global secret provider health",
+    ),
+    (
+        "/api/companies/{cid}/secret-provider-configs",
+        &["get", "post"],
+        "List or create secret provider configs",
+    ),
+    (
+        "/api/companies/{cid}/secret-provider-configs/discovery/preview",
+        &["post"],
+        "Preview provider secret discovery (deferred loud)",
+    ),
+    (
+        "/api/companies/{cid}/secret-provider-configs/{id}",
+        &["get", "patch", "delete"],
+        "Get, update, or delete a secret provider config",
+    ),
+    (
+        "/api/companies/{cid}/secret-provider-configs/{id}/default",
+        &["post"],
+        "Set the default secret provider config",
+    ),
+    (
+        "/api/companies/{cid}/secret-provider-configs/{id}/health",
+        &["post"],
+        "Check a secret provider config's health",
+    ),
+    (
+        "/api/companies/{cid}/secrets/remote-import/preview",
+        &["post"],
+        "Preview a remote secret import (deferred loud)",
+    ),
+    (
+        "/api/companies/{cid}/secrets/remote-import",
+        &["post"],
+        "Import remote secrets (deferred loud)",
+    ),
+    (
+        "/api/companies/{cid}/user-secret-definitions",
+        &["get", "post"],
+        "List or create user secret definitions",
+    ),
+    (
+        "/api/companies/{cid}/user-secret-definitions/{definitionId}",
+        &["patch", "delete"],
+        "Update or delete a user secret definition",
+    ),
+    (
+        "/api/companies/{cid}/user-secret-definitions/{definitionId}/coverage",
+        &["get"],
+        "Get user secret definition coverage",
+    ),
+    (
+        "/api/companies/{cid}/me/user-secrets",
+        &["get", "post"],
+        "List or create the current user's secrets",
+    ),
+    (
+        "/api/companies/{cid}/me/user-secrets/{secretId}",
+        &["patch", "delete"],
+        "Update or delete the current user's secret",
+    ),
+    (
+        "/api/companies/{cid}/me/user-secrets/{secretId}/rotate",
+        &["post"],
+        "Rotate the current user's secret value",
+    ),
+    (
+        "/api/issues/{ref}/diagnostics/blockers",
+        &["get"],
+        "Blocker diagnostics for an issue",
+    ),
+    (
+        "/api/issues/{ref}/diagnostics/wakes",
+        &["get"],
+        "Wake diagnostics for an issue",
+    ),
+    (
+        "/api/issues/{ref}/diagnostics/subtree",
+        &["get"],
+        "Subtree diagnostics for an issue",
+    ),
+    (
+        "/api/issues/{ref}/activity",
+        &["get"],
+        "Activity views for an issue",
+    ),
+    ("/api/issues/{ref}/runs", &["get"], "Runs for an issue"),
+    (
+        "/api/issues/{ref}/context-usage",
+        &["get"],
+        "Context usage for an issue",
+    ),
+    (
+        "/api/heartbeat-runs/{runId}/issues",
+        &["get"],
+        "Issues for a heartbeat run",
+    ),
+    (
+        "/api/issues/{ref}/recent-comments",
+        &["get"],
+        "Recent comments for an issue",
+    ),
+    (
+        "/api/issues/{id}/read",
+        &["post", "delete"],
+        "Mark an issue read or unread",
+    ),
+    (
+        "/api/issues/{id}/inbox-archive",
+        &["post", "delete"],
+        "Archive or unarchive an issue from the inbox",
+    ),
+    (
+        "/api/issues/{id}/interactions/{interactionId}/verdicts",
+        &["post"],
+        "Submit interaction item verdicts",
+    ),
+    (
+        "/api/invites/{token}/onboarding",
+        &["get"],
+        "Get the invite onboarding manifest (public token)",
+    ),
+    (
+        "/api/invites/{token}/onboarding.txt",
+        &["get"],
+        "Get the invite onboarding document (public token)",
+    ),
+    (
+        "/api/cli-auth/challenges",
+        &["post"],
+        "Create a CLI auth challenge (public)",
+    ),
+    (
+        "/api/cli-auth/challenges/{id}",
+        &["get"],
+        "Poll a CLI auth challenge (public)",
+    ),
+    (
+        "/api/cli-auth/challenges/{id}/approve",
+        &["post"],
+        "Approve a CLI auth challenge (board)",
+    ),
+    (
+        "/api/cli-auth/challenges/{id}/cancel",
+        &["post"],
+        "Cancel a CLI auth challenge (public)",
+    ),
+    (
+        "/api/cli-auth/me",
+        &["get"],
+        "Current board user snapshot for CLI auth",
+    ),
 ];
 
 /// `GET /api/openapi.json`: the static OpenAPI 3.1 document generated
@@ -1569,5 +1774,67 @@ async fn auth_me(actor: Actor) -> Result<Json<Value>, ApiError> {
             "responsibleUserId": responsible_user_id,
         }))),
         Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Phase 13 exemption shapes (Lane A/T4 pin): onboarding token
+    // GETs, CLI-auth create/poll/cancel public; approve and
+    // `/cli-auth/me` stay authenticated.
+    #[test]
+    fn phase13_public_shapes_are_auth_exempt() {
+        let uuid = "3f6b2a1e-8c4d-4e5f-9a0b-1c2d3e4f5a6b";
+        assert!(is_auth_exempt(
+            &Method::GET,
+            "/api/invites/some-token/onboarding"
+        ));
+        assert!(is_auth_exempt(
+            &Method::GET,
+            "/api/invites/some-token/onboarding.txt"
+        ));
+        assert!(is_auth_exempt(&Method::POST, "/api/cli-auth/challenges"));
+        assert!(is_auth_exempt(
+            &Method::GET,
+            &format!("/api/cli-auth/challenges/{uuid}")
+        ));
+        assert!(is_auth_exempt(
+            &Method::POST,
+            &format!("/api/cli-auth/challenges/{uuid}/cancel")
+        ));
+    }
+
+    #[test]
+    fn phase13_authenticated_shapes_are_not_exempt() {
+        let uuid = "3f6b2a1e-8c4d-4e5f-9a0b-1c2d3e4f5a6b";
+        // Method and suffix must match exactly.
+        assert!(!is_auth_exempt(
+            &Method::POST,
+            "/api/invites/some-token/onboarding"
+        ));
+        assert!(!is_auth_exempt(&Method::GET, "/api/cli-auth/challenges"));
+        assert!(!is_auth_exempt(&Method::GET, "/api/invites/a/b/onboarding"));
+        assert!(!is_auth_exempt(&Method::GET, "/api/invites//onboarding"));
+        assert!(!is_auth_exempt(
+            &Method::GET,
+            "/api/invites/some-token/onboarding/extra"
+        ));
+        // Poll/cancel ids must be a single UUID segment.
+        assert!(!is_auth_exempt(
+            &Method::GET,
+            "/api/cli-auth/challenges/not-a-uuid"
+        ));
+        assert!(!is_auth_exempt(
+            &Method::POST,
+            "/api/cli-auth/challenges/not-a-uuid/cancel"
+        ));
+        // Approve and the board snapshot stay authenticated.
+        assert!(!is_auth_exempt(
+            &Method::POST,
+            &format!("/api/cli-auth/challenges/{uuid}/approve")
+        ));
+        assert!(!is_auth_exempt(&Method::GET, "/api/cli-auth/me"));
     }
 }

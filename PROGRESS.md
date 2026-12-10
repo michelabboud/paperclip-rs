@@ -260,3 +260,18 @@
   clippy/fmt clean, audit 1 allowed; both smokes PASS;
   scenarios 10/10 at 0.1.14. See
   docs/reviews/2026-12-09-phase12-review.md.
+- 2026-12-09 — Phase 13 built (13-agent workflow, DB lane
+  first alone): secrets providers+configs (0038; discovery/
+  remote-import loud 422), user-secret definitions+me values
+  (0039), issues diagnostics/activity/recent/presence/
+  verdicts (0040; resolve-from-comment deferred loud),
+  access onboarding + cli-auth (0041), chat fail-closed
+  mention gate + limiter eviction (ADJ-3/ADJ-4 reverted to
+  contract pins by gap-fix after Lane C brief-override),
+  decisions resolve_blocker. Identity guards (nil-user board
+  actor 401 on decide + presence) fixed in gap-fix with
+  mutation counterfactuals. 948 tests enumerated, 0 failed
+  (one flake, clean reruns); fmt/clippy clean, audit 1
+  allowed; both smokes PASS; scenarios 10/10 at 0.1.15.
+  Per-phase cleanup adopted (cargo clean + /tmp sweep after
+  commit). See docs/reviews/2026-12-09-phase13-review.md.

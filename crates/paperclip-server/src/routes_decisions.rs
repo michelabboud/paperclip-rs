@@ -8,9 +8,12 @@
 //! with per-effect execution rows (migration 0033); Phase 12
 //! S6 adds `assign_issue` under the same claim/staleness/
 //! finish discipline (board-only authority divergence D12-4
-//! recorded: no origin-intersection substrate). The remaining
-//! three record loud `failed`/`deferred_effect_type` rows and
-//! never fake success (full parity NO-GO, contract S3.2).
+//! recorded: no origin-intersection substrate). Phase 13 adds
+//! `resolve_blocker` under the same discipline via the
+//! dedicated store op. The remaining two (`create_issue`,
+//! `cancel_issue_tree`) record loud
+//! `failed`/`deferred_effect_type` rows and never fake
+//! success (full parity NO-GO, contract S3.2).
 //! Continuation delivery is attempted after settle/dismiss/
 //! cancel/lazy-expire when policy wakes the origin agent.
 //! Origin-intersection + interaction policy stay DEFERRED
@@ -102,13 +105,22 @@ fn now() -> OffsetDateTime {
 
 /// Decided-by identity: the board user id string, with the
 /// upstream `local-implicit-board` literal for LocalImplicit.
+/// Identity-less non-local board actors (nil user id, e.g. a
+/// legacy board key) answer 401 instead of stamping the nil
+/// UUID as decider: decide/dismiss/cancel execute destructive
+/// effects (`resolve_blocker` deletes dependency edges), so
+/// they must never run under a shared anonymous identity
+/// (secrets `me_owner` / cli-auth precedent).
 fn board_user_id(actor: &Actor) -> Result<String, ApiError> {
     match actor {
         Actor::Board {
             source: BoardSource::LocalImplicit,
             ..
         } => Ok("local-implicit-board".to_owned()),
-        Actor::Board { user_id, .. } => Ok(user_id.to_string()),
+        Actor::Board { user_id, .. } if *user_id != Uuid::nil() => Ok(user_id.to_string()),
+        Actor::Board { .. } => Err(ApiError::unauthorized(
+            "User identity required for board decisions",
+        )),
         Actor::Agent { .. } => Err(ApiError::forbidden("board access required")),
         Actor::None => Err(ApiError::unauthorized("authentication required")),
     }
@@ -1516,6 +1528,68 @@ async fn execute_decision_effects(
                             &activity_details,
                         )
                         .await?
+                }
+            }
+            "resolve_blocker" => {
+                // Phase 13: mirror the assign arm. The signed
+                // spec was create-validated (1..=100 UUIDs), so
+                // the executor parses `removeBlockedByIssueIds`
+                // leniently and any drift records the same loud
+                // deferred row assign uses instead of guessing.
+                // The store op owns claim-once, existence,
+                // strict-staleness, and the finish rows.
+                let remove_ids: Option<Vec<Uuid>> = match effect.get("removeBlockedByIssueIds") {
+                    Some(Value::Array(items)) if !items.is_empty() && items.len() <= 100 => {
+                        let mut parsed = Vec::with_capacity(items.len());
+                        let mut valid = true;
+                        for item in items {
+                            match item {
+                                Value::String(raw) => match Uuid::parse_str(raw) {
+                                    Ok(id) => parsed.push(id),
+                                    Err(_) => {
+                                        valid = false;
+                                        break;
+                                    }
+                                },
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        valid.then_some(parsed)
+                    }
+                    _ => None,
+                };
+                match remove_ids {
+                    Some(ids) => {
+                        state
+                            .store
+                            .execute_decision_resolve_blocker_effect(
+                                decision_id,
+                                idx,
+                                company_id,
+                                target_issue_id,
+                                &ids,
+                                decided_by,
+                                origin_run_id,
+                                expected_updated_at.as_deref(),
+                                &activity_details,
+                            )
+                            .await?
+                    }
+                    None => {
+                        state
+                            .store
+                            .record_deferred_decision_effect(
+                                decision_id,
+                                idx,
+                                "resolve_blocker",
+                                target_issue_id,
+                                &activity_details,
+                            )
+                            .await?
+                    }
                 }
             }
             other => {

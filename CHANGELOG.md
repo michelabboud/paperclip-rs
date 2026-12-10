@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.15 — 2026-12-09
+
+- Secrets providers (0038): descriptors + health, provider-
+  config CRUD/default/health; discovery/remote-import loud
+  422 zero rows (no SDK, zero-dep rule).
+- User secrets (0039): definitions CRUD + coverage (admin
+  gate), me/user-secrets local-managed only, owner isolation.
+- Issues wave (0040 presence): diagnostics, activity reads,
+  recent-comments, read/archive presence, verdicts submit.
+- Access Tier B (0041): invite onboarding manifest/.txt,
+  cli-auth challenges + /cli-auth/me (CAS mint in-tx).
+- Chat hardening (fail-closed mention gate, limiter eviction;
+  ADJ-3/ADJ-4 pins restored by gap-fix) and decisions
+  resolve_blocker execution; nil-identity decide/presence
+  401 guards.
+- 948 tests enumerated, 0 failed (one parallel-load flake
+  observed once, clean on rerun); scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase13-review.md.
+
 ## 0.1.14 — 2026-12-09
 
 - Chat ingress bounded core (0034): management subset +

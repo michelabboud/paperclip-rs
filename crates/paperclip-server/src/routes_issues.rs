@@ -112,6 +112,31 @@ pub fn routes() -> axum::Router<AppState> {
             get(list_activity).post(create_activity),
         )
         .route("/api/companies/{cid}/dashboard", get(dashboard))
+        // Phase 13 T3 waves A+B (contract
+        // `2026-12-09-phase13-contract.md`): diagnostics, activity
+        // reads, recent-comments, presence.
+        .route(
+            "/api/issues/{ref}/diagnostics/blockers",
+            get(blocker_diagnostics),
+        )
+        .route("/api/issues/{ref}/diagnostics/wakes", get(wake_diagnostics))
+        .route(
+            "/api/issues/{ref}/diagnostics/subtree",
+            get(subtree_diagnostics),
+        )
+        .route("/api/issues/{ref}/activity", get(issue_activity))
+        .route("/api/issues/{ref}/runs", get(issue_runs))
+        .route("/api/issues/{ref}/context-usage", get(issue_context_usage))
+        .route("/api/heartbeat-runs/{runId}/issues", get(issues_for_run))
+        .route("/api/issues/{ref}/recent-comments", get(recent_comments))
+        .route(
+            "/api/issues/{id}/read",
+            post(mark_issue_read).delete(mark_issue_unread),
+        )
+        .route(
+            "/api/issues/{id}/inbox-archive",
+            post(archive_issue_inbox).delete(unarchive_issue_inbox),
+        )
 }
 
 // -- helpers ---------------------------------------------------------------
@@ -1942,6 +1967,1558 @@ async fn dashboard(
             "budgetMonthlyCents": company.budget_monthly_cents,
         }),
     ))
+}
+
+// -- Phase 13 T3: diagnostics/activity/recent/presence -------------------
+//
+// Contract `docs/plans/2026-12-09-phase13-contract.md` T3 (waves
+// A+B here; verdicts live in `routes_mcp4`). Recorded divergences
+// (all loud, never silent): identity filter = same-company rows
+// only (`omitted*=0`, upstream `decideIssueAccess` has no Rust
+// substrate); dependency readiness ported MINUS the
+// workspace-finalize barrier (`pendingFinalize` always `[]`);
+// conversation branch of recent-comments always false (no
+// conversation columns); wake events mapped from the store
+// merged projection (reason/coalesced/claimed/finished/error and
+// run-kind rows have no upstream event counterpart — see
+// `p13_map_wakes`); subtree edge timestamps null (store nodes
+// carry no `createdAt`).
+
+const P13_MAX_BLOCKERS: usize = 100;
+const P13_WAKE_MAX_REQUESTS: usize = 50;
+const P13_WAKE_MAX_ACTIVITY: usize = 50;
+const P13_WAKE_LOOKBACK_DAYS: i64 = 14;
+const P13_SUBTREE_MAX_DEPTH: i64 = 8;
+const P13_SUBTREE_MAX_NODES: i64 = 100;
+const P13_SUBTREE_MAX_BLOCKERS_PER_NODE: usize = 20;
+const P13_SUBTREE_MAX_WAKES_PER_NODE: usize = 5;
+const P13_SUBTREE_MAX_ACTIVITY_PER_NODE: usize = 5;
+
+/// T3 store errors → wire: validation-grade `InvalidData` is a
+/// 422 here (the store validated client input), not a 500.
+fn p13_store_error(err: paperclip_db::StoreError) -> ApiError {
+    match err {
+        paperclip_db::StoreError::InvalidData(field, message) => {
+            ApiError::validation(format!("{field}: {message}"))
+        }
+        other => ApiError::from(other),
+    }
+}
+
+fn p13_bad_request(message: impl Into<String>) -> Response {
+    json_response(StatusCode::BAD_REQUEST, json!({ "error": message.into() }))
+}
+
+/// Upstream `includeInternalIds`: Board && (instance-admin ||
+/// LocalImplicit || unscoped BoardKey); agents false.
+fn p13_include_internal_ids(actor: &Actor) -> bool {
+    match actor {
+        Actor::Board {
+            source,
+            company_scope,
+            instance_admin,
+            ..
+        } => {
+            *instance_admin
+                || matches!(source, crate::auth::BoardSource::LocalImplicit)
+                || (matches!(source, crate::auth::BoardSource::BoardKey) && company_scope.is_none())
+        }
+        _ => false,
+    }
+}
+
+/// Diagnostic summary shape (`toIssueBlockerDiagnosticSummary`).
+fn p13_issue_summary(issue: &Issue) -> Value {
+    json!({
+        "id": issue.id,
+        "identifier": issue.identifier,
+        "title": issue.title,
+        "status": issue.status.as_str(),
+        "priority": issue.priority.as_str(),
+        "assigneeAgentId": issue.assignee_agent_id,
+        "assigneeUserId": issue.assignee_user_id,
+    })
+}
+
+fn p13_label(summary: &Value) -> String {
+    match summary.get("identifier").and_then(Value::as_str) {
+        Some(identifier) if !identifier.is_empty() => identifier.to_owned(),
+        _ => summary
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
+/// Blocker diagnosis text (upstream `buildIssueBlockerDiagnosis`,
+/// `pendingFinalize` always empty per the recorded divergence).
+fn p13_blocker_diagnosis(
+    issue: &Value,
+    blockers: &[Value],
+    readiness: Option<&Value>,
+    truncated: bool,
+    max_blockers: usize,
+) -> Option<String> {
+    let label = p13_label(issue);
+    if truncated {
+        return Some(format!(
+            "Blocker diagnostics for {label} are truncated at {max_blockers} blockers, so readiness is not reported."
+        ));
+    }
+    if blockers.is_empty() {
+        return if issue.get("status").and_then(Value::as_str) == Some("blocked") {
+            Some(format!(
+                "{label} is blocked but has no first-class blocker relations."
+            ))
+        } else {
+            None
+        };
+    }
+    if let Some(cancelled) = blockers
+        .iter()
+        .find(|b| b.get("status").and_then(Value::as_str) == Some("cancelled"))
+    {
+        return Some(format!(
+            "{label} is blocked by {}, which is cancelled; cancelled blockers do not resolve until the blocker relation is removed or replaced.",
+            p13_label(cancelled)
+        ));
+    }
+    if let Some(unresolved) = blockers
+        .iter()
+        .find(|b| b.get("isUnresolved").and_then(Value::as_bool) == Some(true))
+    {
+        let status = unresolved
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Some(format!(
+            "{label} is blocked by {}, which is {status}.",
+            p13_label(unresolved)
+        ));
+    }
+    let ready = readiness
+        .and_then(|r| r.get("isDependencyReady"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if ready && issue.get("status").and_then(Value::as_str) == Some("blocked") {
+        return Some(format!(
+            "All blockers for {label} are resolved, but the issue is still blocked; this is likely a stale blocker hold."
+        ));
+    }
+    if ready {
+        return Some(format!("All blockers for {label} are resolved."));
+    }
+    None
+}
+
+/// Full blocker-diagnostics response (upstream
+/// `buildIssueBlockerDiagnosticsResponse`): readiness is null
+/// unless the visible set is complete; the omitted count is null
+/// when truncated. Visible set = same-company rows (identity
+/// filter divergence), so omitted is 0 when not truncated.
+fn p13_blocker_response(
+    issue: &Value,
+    rows: &[Value],
+    truncated: bool,
+    max_blockers: usize,
+) -> Value {
+    let issue_status = issue
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut unresolved_ids: Vec<Value> = Vec::new();
+    let mut blockers: Vec<Value> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let status = row
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let is_unresolved = status != "done";
+        if is_unresolved {
+            unresolved_ids.push(row.get("id").cloned().unwrap_or(Value::Null));
+        }
+        let mut flags: Vec<Value> = Vec::new();
+        if issue_status == "blocked" && status == "done" {
+            flags.push(json!("done_but_blocking"));
+        }
+        if status == "cancelled" {
+            flags.push(json!("cancelled_blocker_in_set"));
+        }
+        blockers.push(json!({
+            "id": row.get("id").cloned().unwrap_or(Value::Null),
+            "identifier": row.get("identifier").cloned().unwrap_or(Value::Null),
+            "title": row.get("title").cloned().unwrap_or(Value::Null),
+            "status": row.get("status").cloned().unwrap_or(Value::Null),
+            "priority": row.get("priority").cloned().unwrap_or(Value::Null),
+            "assigneeAgentId": row.get("assigneeAgentId").cloned().unwrap_or(Value::Null),
+            "assigneeUserId": row.get("assigneeUserId").cloned().unwrap_or(Value::Null),
+            "isUnresolved": is_unresolved,
+            "isPendingFinalize": false,
+            "isDependencyReady": status == "done",
+            "flags": flags,
+        }));
+    }
+    let readiness = if truncated {
+        Value::Null
+    } else {
+        json!({
+            "allBlockersDone": unresolved_ids.is_empty(),
+            "isDependencyReady": unresolved_ids.is_empty(),
+            "unresolvedBlockerCount": unresolved_ids.len(),
+            "pendingFinalizeBlockerCount": 0,
+        })
+    };
+    let omitted: Value = if truncated { Value::Null } else { json!(0) };
+    let diagnosis =
+        p13_blocker_diagnosis(issue, &blockers, Some(&readiness), truncated, max_blockers);
+    json!({
+        "issue": issue.clone(),
+        "diagnosis": diagnosis,
+        "readiness": readiness,
+        "blockers": blockers,
+        "omittedUnauthorizedBlockerCount": omitted,
+        "truncated": truncated,
+        "caps": { "maxBlockers": max_blockers },
+    })
+}
+
+/// Store blocker diagnostics for one issue mapped onto the
+/// upstream builder (per-node cap for subtree rows).
+async fn p13_blocker_response_for(
+    state: &AppState,
+    company_id: Uuid,
+    summary: &Value,
+    issue_id: Uuid,
+    max_blockers: usize,
+) -> Result<Value, ApiError> {
+    let raw = state
+        .store
+        .get_blocker_diagnostics(company_id, issue_id)
+        .await
+        .map_err(p13_store_error)?;
+    let rows = raw
+        .get("blockers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let omitted = raw.get("omittedCount").and_then(Value::as_i64).unwrap_or(0);
+    let shown_total = rows.len() as i64 + omitted;
+    let truncated = shown_total > max_blockers as i64;
+    let shown: Vec<Value> = rows.into_iter().take(max_blockers).collect();
+    Ok(p13_blocker_response(
+        summary,
+        &shown,
+        truncated,
+        max_blockers,
+    ))
+}
+
+fn p13_project_source(value: Option<&str>) -> Value {
+    match value {
+        Some(source) if matches!(source, "timer" | "assignment" | "on_demand" | "automation") => {
+            json!(source)
+        }
+        Some(_) => json!("other"),
+        None => Value::Null,
+    }
+}
+
+fn p13_project_status(status: &str) -> &'static str {
+    match status {
+        "queued" => "queued",
+        "claimed" => "claimed",
+        "coalesced" => "coalesced",
+        "skipped" => "skipped",
+        "completed" => "completed",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        "deferred_issue_execution" => "deferred_issue_execution",
+        _ => "other",
+    }
+}
+
+fn p13_failure_class(status: &str) -> Value {
+    // Store wakes carry no raw error text, so only the status
+    // arm is reachable (upstream: failed || rawError -> failed).
+    match status {
+        "failed" => json!("failed"),
+        "cancelled" => json!("cancelled"),
+        "skipped" => json!("skipped"),
+        _ => Value::Null,
+    }
+}
+
+/// Map store merged wakes onto upstream wake events. Store kinds
+/// `run` have no upstream counterpart and are dropped; store
+/// `activity` rows surface only for the upstream wake-action
+/// (`issue.tree_hold_wakeup_deferred`); wakeup rows carry no
+/// reason/coalesced/claimed/finished in the store projection, so
+/// those fields are null/0 (recorded divergence). Returns
+/// `(wake_events ascending, activity_events ascending)` capped
+/// per kind at the newest entries.
+fn p13_map_wakes(
+    wakes: &[Value],
+    include_internal_ids: bool,
+    issue_id: &str,
+    max_wakes: usize,
+    max_activity: usize,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut wake_events: Vec<Value> = Vec::new();
+    let mut activity_events: Vec<Value> = Vec::new();
+    for wake in wakes {
+        match wake.get("kind").and_then(Value::as_str) {
+            Some("wakeup") => {
+                let status = p13_project_status(
+                    wake.get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
+                wake_events.push(json!({
+                    "kind": "wake_request",
+                    "agentId": if include_internal_ids { wake.get("agentId").cloned().unwrap_or(Value::Null) } else { Value::Null },
+                    "source": p13_project_source(wake.get("source").and_then(Value::as_str)),
+                    "reason": Value::Null,
+                    "status": status,
+                    "coalescedCount": 0,
+                    "runId": if include_internal_ids { wake.get("runId").cloned().unwrap_or(Value::Null) } else { Value::Null },
+                    "requestedAt": wake.get("createdAt").cloned().unwrap_or(Value::Null),
+                    "claimedAt": Value::Null,
+                    "finishedAt": Value::Null,
+                    "failureClass": p13_failure_class(status),
+                }));
+            }
+            Some("activity")
+                if wake.get("action").and_then(Value::as_str)
+                    == Some("issue.tree_hold_wakeup_deferred") =>
+            {
+                activity_events.push(json!({
+                    "kind": "activity",
+                    "action": "issue.tree_hold_wakeup_deferred",
+                    "entityType": "issue",
+                    "agentId": Value::Null,
+                    "runId": Value::Null,
+                    "createdAt": wake.get("createdAt").cloned().unwrap_or(Value::Null),
+                    "source": Value::Null,
+                    "requestedReason": Value::Null,
+                    "previousReason": Value::Null,
+                    "rootIssueId": issue_id,
+                    "holdId": Value::Null,
+                    "summary": "Wake was deferred because an active issue-tree hold was present.",
+                }));
+            }
+            _ => {}
+        }
+    }
+    let cap = |events: Vec<Value>, max: usize| -> Vec<Value> {
+        if events.len() > max {
+            events[events.len() - max..].to_vec()
+        } else {
+            events
+        }
+    };
+    (
+        cap(wake_events, max_wakes.max(1)),
+        cap(activity_events, max_activity.max(1)),
+    )
+}
+
+fn p13_event_ts(event: &Value) -> &str {
+    if event.get("kind").and_then(Value::as_str) == Some("wake_request") {
+        event
+            .get("requestedAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    } else {
+        event
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+}
+
+/// Wake diagnosis text (upstream `buildIssueWakeDiagnosis`).
+#[allow(clippy::too_many_arguments)]
+fn p13_wake_diagnosis(
+    issue: &Value,
+    events: &[Value],
+    blocker_response: &Value,
+    truncated: bool,
+    max_wakes: usize,
+    max_activity: usize,
+    lookback_days: i64,
+) -> Option<String> {
+    let label = p13_label(issue);
+    if truncated {
+        return Some(format!(
+            "Wake diagnostics for {label} are truncated to {max_wakes} wake requests and {max_activity} activity records over {lookback_days} days, so the diagnosis only covers returned records."
+        ));
+    }
+    let latest = events.first();
+    if let Some(first) = latest
+        && first.get("kind").and_then(Value::as_str) == Some("activity")
+        && first.get("action").and_then(Value::as_str) == Some("issue.tree_hold_wakeup_deferred")
+    {
+        return Some(format!(
+            "The most recent wake-related activity for {label} was deferred by an active issue-tree hold."
+        ));
+    }
+    if let Some(first) = latest
+        && first.get("kind").and_then(Value::as_str) == Some("wake_request")
+    {
+        let status = first
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let phrase = match first.get("reason").and_then(Value::as_str) {
+            Some(reason) if !reason.is_empty() => format!(" for {reason}"),
+            _ => String::new(),
+        };
+        return Some(match status {
+            "deferred_issue_execution" => {
+                format!("The most recent wake for {label} is deferred{phrase}.")
+            }
+            "failed" => format!(
+                "The most recent wake for {label} failed{phrase}; raw error text is withheld."
+            ),
+            "skipped" | "cancelled" | "coalesced" => {
+                let coalesced = first
+                    .get("coalescedCount")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let extra = if coalesced > 0 {
+                    format!(" and coalesced {coalesced} additional request(s)")
+                } else {
+                    String::new()
+                };
+                format!("The most recent wake for {label} was {status}{phrase}{extra}.")
+            }
+            "queued" | "claimed" => {
+                format!("The most recent wake for {label} is currently {status}{phrase}.")
+            }
+            "completed" => format!("The most recent wake for {label} completed{phrase}."),
+            _ => return None,
+        });
+    }
+    if !events.is_empty() {
+        return None;
+    }
+    if blocker_response.get("truncated").and_then(Value::as_bool) == Some(true) {
+        return Some(format!(
+            "No wake rows are visible for {label} in the bounded window, and blocker diagnostics are truncated, so no wake cause is inferred."
+        ));
+    }
+    let blockers = blocker_response
+        .get("blockers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if issue.get("status").and_then(Value::as_str) != Some("blocked") || blockers.is_empty() {
+        return None;
+    }
+    if let Some(cancelled) = blockers
+        .iter()
+        .find(|b| b.get("status").and_then(Value::as_str) == Some("cancelled"))
+    {
+        return Some(format!(
+            "No wake row exists for {label} in the bounded window. {label} is blocked by {}, which is cancelled; cancelled blockers do not fire issue_blockers_resolved.",
+            p13_label(cancelled)
+        ));
+    }
+    if let Some(unresolved) = blockers
+        .iter()
+        .find(|b| b.get("isUnresolved").and_then(Value::as_bool) == Some(true))
+    {
+        let status = unresolved
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Some(format!(
+            "No wake row exists for {label} in the bounded window. {label} is blocked by {}, which is {status}, so issue_blockers_resolved has not fired.",
+            p13_label(unresolved)
+        ));
+    }
+    let ready = blocker_response
+        .get("readiness")
+        .and_then(|r| r.get("isDependencyReady"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if ready {
+        return Some(format!(
+            "No wake row exists for {label} in the bounded window. All visible blockers are resolved, but the issue is still blocked; this is likely a stale blocker hold or an older wake outside the lookback window."
+        ));
+    }
+    None
+}
+
+/// Wake diagnostics response for one issue (upstream
+/// `buildIssueWakeDiagnosticsResponse`) composed from the store
+/// merged wakes + a blocker response for the diagnosis fallback.
+#[allow(clippy::too_many_arguments)]
+async fn p13_wake_response_for(
+    state: &AppState,
+    company_id: Uuid,
+    summary: &Value,
+    issue_id: Uuid,
+    blocker_response: &Value,
+    include_internal_ids: bool,
+    max_wakes: usize,
+    max_activity: usize,
+) -> Result<Value, ApiError> {
+    let since = fmt_cost_ts(now() - time::Duration::days(P13_WAKE_LOOKBACK_DAYS));
+    let raw = state
+        .store
+        .get_wake_diagnostics(company_id, issue_id, &since)
+        .await
+        .map_err(p13_store_error)?;
+    let wakes = raw
+        .get("wakes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let wake_total = wakes
+        .iter()
+        .filter(|w| w.get("kind").and_then(Value::as_str) == Some("wakeup"))
+        .count();
+    let activity_total = wakes
+        .iter()
+        .filter(|w| {
+            w.get("kind").and_then(Value::as_str) == Some("activity")
+                && w.get("action").and_then(Value::as_str)
+                    == Some("issue.tree_hold_wakeup_deferred")
+        })
+        .count();
+    let (wake_events, activity_events) = p13_map_wakes(
+        &wakes,
+        include_internal_ids,
+        &issue_id.to_string(),
+        max_wakes,
+        max_activity,
+    );
+    let truncated_wakes = wake_total > max_wakes;
+    let truncated_activity = activity_total > max_activity;
+    let mut events: Vec<Value> = Vec::with_capacity(wake_events.len() + activity_events.len());
+    events.extend(wake_events);
+    events.extend(activity_events);
+    events.sort_by(|a, b| p13_event_ts(b).cmp(p13_event_ts(a)));
+    let truncated = truncated_wakes || truncated_activity;
+    let diagnosis = p13_wake_diagnosis(
+        summary,
+        &events,
+        blocker_response,
+        truncated,
+        max_wakes,
+        max_activity,
+        P13_WAKE_LOOKBACK_DAYS,
+    );
+    Ok(json!({
+        "issue": summary.clone(),
+        "diagnosis": diagnosis.clone(),
+        "likelyReason": diagnosis,
+        "events": events,
+        "wakeRequestCount": wake_total.min(max_wakes),
+        "activityRecordCount": activity_total.min(max_activity),
+        "truncated": truncated,
+        "truncatedSections": {
+            "wakeRequests": truncated_wakes,
+            "activityRecords": truncated_activity,
+        },
+        "caps": {
+            "maxWakeRequests": max_wakes,
+            "maxActivityRecords": max_activity,
+            "lookbackDays": P13_WAKE_LOOKBACK_DAYS,
+        },
+    }))
+}
+
+async fn blocker_diagnostics(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+) -> HandlerResult {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    let summary = p13_issue_summary(&issue);
+    let response = p13_blocker_response_for(
+        &state,
+        issue.company_id,
+        &summary,
+        issue.id,
+        P13_MAX_BLOCKERS,
+    )
+    .await?;
+    Ok(json_response(StatusCode::OK, response))
+}
+
+async fn wake_diagnostics(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+) -> HandlerResult {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    let summary = p13_issue_summary(&issue);
+    let blockers = p13_blocker_response_for(
+        &state,
+        issue.company_id,
+        &summary,
+        issue.id,
+        P13_MAX_BLOCKERS,
+    )
+    .await?;
+    let response = p13_wake_response_for(
+        &state,
+        issue.company_id,
+        &summary,
+        issue.id,
+        &blockers,
+        p13_include_internal_ids(&actor),
+        P13_WAKE_MAX_REQUESTS,
+        P13_WAKE_MAX_ACTIVITY,
+    )
+    .await?;
+    Ok(json_response(StatusCode::OK, response))
+}
+
+async fn subtree_diagnostics(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+) -> HandlerResult {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    let root_summary = p13_issue_summary(&issue);
+    let raw = state
+        .store
+        .get_subtree_diagnostics(
+            issue.company_id,
+            issue.id,
+            P13_SUBTREE_MAX_DEPTH,
+            P13_SUBTREE_MAX_NODES,
+        )
+        .await
+        .map_err(p13_store_error)?;
+    let node_rows = raw
+        .get("nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let truncated_nodes = raw.get("truncated").and_then(Value::as_bool) == Some(true);
+    let include_internal = p13_include_internal_ids(&actor);
+    let visible_ids: std::collections::BTreeSet<String> = node_rows
+        .iter()
+        .filter_map(|n| n.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let mut nodes: Vec<Value> = Vec::with_capacity(node_rows.len());
+    let mut edges: Vec<Value> = Vec::new();
+    let mut any_blocker_trunc = false;
+    let mut any_wake_trunc = false;
+    let mut any_activity_trunc = false;
+    for node in &node_rows {
+        let node_id: Uuid = node
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .ok_or_else(|| ApiError::internal("subtree node id is not a uuid"))?;
+        // Store subtree nodes carry no assignees; load each node
+        // for the full summary shape (bounded by the 100 cap).
+        let node_issue = state
+            .store
+            .get_issue(node_id)
+            .await
+            .map_err(p13_store_error)?;
+        let summary = p13_issue_summary(&node_issue);
+        let blocker_response = p13_blocker_response_for(
+            &state,
+            issue.company_id,
+            &summary,
+            node_id,
+            P13_SUBTREE_MAX_BLOCKERS_PER_NODE,
+        )
+        .await?;
+        let wake_response = p13_wake_response_for(
+            &state,
+            issue.company_id,
+            &summary,
+            node_id,
+            &blocker_response,
+            include_internal,
+            P13_SUBTREE_MAX_WAKES_PER_NODE,
+            P13_SUBTREE_MAX_ACTIVITY_PER_NODE,
+        )
+        .await?;
+        let blockers_trunc =
+            blocker_response.get("truncated").and_then(Value::as_bool) == Some(true);
+        let wake_trunc = wake_response
+            .get("truncatedSections")
+            .and_then(|s| s.get("wakeRequests"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let activity_trunc = wake_response
+            .get("truncatedSections")
+            .and_then(|s| s.get("activityRecords"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        any_blocker_trunc |= blockers_trunc;
+        any_wake_trunc |= wake_trunc;
+        any_activity_trunc |= activity_trunc;
+        let diagnosis = wake_response
+            .get("diagnosis")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .or_else(|| blocker_response.get("diagnosis").cloned());
+        let parent_id = node.get("parentId").cloned().unwrap_or(Value::Null);
+        let parent_visible = parent_id
+            .as_str()
+            .is_some_and(|parent| visible_ids.contains(parent));
+        if parent_visible {
+            edges.push(json!({
+                "kind": "parent",
+                "fromIssueId": parent_id,
+                "toIssueId": node.get("id").cloned().unwrap_or(Value::Null),
+                "timestamp": Value::Null,
+            }));
+        }
+        if let Some(blockers) = blocker_response.get("blockers").and_then(Value::as_array) {
+            for blocker in blockers {
+                edges.push(json!({
+                    "kind": "blocks",
+                    "fromIssueId": blocker.get("id").cloned().unwrap_or(Value::Null),
+                    "toIssueId": node.get("id").cloned().unwrap_or(Value::Null),
+                    "timestamp": Value::Null,
+                }));
+            }
+        }
+        if let Some(events) = wake_response.get("events").and_then(Value::as_array) {
+            for event in events {
+                if event.get("kind").and_then(Value::as_str) == Some("wake_request") {
+                    edges.push(json!({
+                        "kind": "wake_request",
+                        "issueId": node.get("id").cloned().unwrap_or(Value::Null),
+                        "agentId": event.get("agentId").cloned().unwrap_or(Value::Null),
+                        "reason": event.get("reason").cloned().unwrap_or(Value::Null),
+                        "status": event.get("status").cloned().unwrap_or(Value::Null),
+                        "timestamp": event.get("requestedAt").cloned().unwrap_or(Value::Null),
+                    }));
+                } else {
+                    edges.push(json!({
+                        "kind": "activity",
+                        "issueId": node.get("id").cloned().unwrap_or(Value::Null),
+                        "action": event.get("action").cloned().unwrap_or(Value::Null),
+                        "timestamp": event.get("createdAt").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+            }
+        }
+        nodes.push(json!({
+            "issue": summary,
+            "parentId": if parent_visible { parent_id } else { Value::Null },
+            "depth": node.get("depth").cloned().unwrap_or(Value::Null),
+            "diagnosis": diagnosis.clone(),
+            "likelyReason": diagnosis,
+            "blockers": blocker_response.get("blockers").cloned().unwrap_or(json!([])),
+            "blockerReadiness": blocker_response.get("readiness").cloned().unwrap_or(Value::Null),
+            "omittedUnauthorizedBlockerCount": blocker_response.get("omittedUnauthorizedBlockerCount").cloned().unwrap_or(Value::Null),
+            "wakeEvents": wake_response.get("events").cloned().unwrap_or(json!([])),
+            "wakeRequestCount": wake_response.get("wakeRequestCount").cloned().unwrap_or(json!(0)),
+            "activityRecordCount": wake_response.get("activityRecordCount").cloned().unwrap_or(json!(0)),
+            "truncated": blockers_trunc || wake_trunc || activity_trunc,
+            "truncatedSections": {
+                "blockers": blockers_trunc,
+                "wakeRequests": wake_trunc,
+                "activityRecords": activity_trunc,
+            },
+        }));
+    }
+    // Upstream sorts edges by timestamp desc (nulls first at 0);
+    // a stable sort keeps parent/block insertion order within a
+    // timestamp bucket.
+    let edge_ts = |edge: &Value| {
+        edge.get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    edges.sort_by_key(|edge| std::cmp::Reverse(edge_ts(edge)));
+    let truncated_sections = json!({
+        "nodes": truncated_nodes,
+        "depth": false,
+        "blockers": any_blocker_trunc,
+        "wakeRequests": any_wake_trunc,
+        "activityRecords": any_activity_trunc,
+    });
+    let truncated = truncated_nodes || any_blocker_trunc || any_wake_trunc || any_activity_trunc;
+    let diagnosis = if truncated {
+        Some(format!(
+            "Subtree diagnostics for {} are bounded to depth {P13_SUBTREE_MAX_DEPTH} and {P13_SUBTREE_MAX_NODES} nodes, so the diagnosis only covers returned visible nodes.",
+            p13_label(&root_summary)
+        ))
+    } else {
+        nodes
+            .iter()
+            .filter(|n| {
+                n.get("issue")
+                    .and_then(|i| i.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("blocked")
+                    && !n.get("diagnosis").is_none_or(Value::is_null)
+            })
+            .chain(nodes.iter().filter(|n| {
+                n.get("issue")
+                    .and_then(|i| i.get("status"))
+                    .and_then(Value::as_str)
+                    != Some("blocked")
+                    && !n.get("diagnosis").is_none_or(Value::is_null)
+            }))
+            .next()
+            .map(|node| {
+                format!(
+                    "{} appears to be the subtree stall point: {}",
+                    p13_label(&node["issue"]),
+                    node["diagnosis"].as_str().unwrap_or_default()
+                )
+            })
+    };
+    Ok(json_response(
+        StatusCode::OK,
+        json!({
+            "issue": root_summary,
+            "diagnosis": diagnosis.clone(),
+            "likelyReason": diagnosis,
+            "nodes": nodes,
+            "edges": edges,
+            "nodeCount": node_rows.len(),
+            "omittedUnauthorizedNodeCount": 0,
+            "truncated": truncated,
+            "truncatedSections": truncated_sections,
+            "caps": {
+                "maxDepth": P13_SUBTREE_MAX_DEPTH,
+                "maxNodes": P13_SUBTREE_MAX_NODES,
+                "maxBlockersPerNode": P13_SUBTREE_MAX_BLOCKERS_PER_NODE,
+                "maxWakeRequestsPerNode": P13_SUBTREE_MAX_WAKES_PER_NODE,
+                "maxActivityRecordsPerNode": P13_SUBTREE_MAX_ACTIVITY_PER_NODE,
+                "lookbackDays": P13_WAKE_LOOKBACK_DAYS,
+            },
+        }),
+    ))
+}
+
+fn p13_actor_fallback_name(actor_type: &str, actor_id: &str) -> &'static str {
+    match actor_type {
+        "user" if actor_id == "local-board" => "Board",
+        "user" => "A board member",
+        "agent" => "An agent",
+        "plugin" => "A plugin",
+        _ => "Paperclip",
+    }
+}
+
+/// Upstream `withActorNames`: agent/user display names with the
+/// fallback ladder. Rows gain `companyId` (upstream DB rows carry
+/// it; the details projection omits it).
+async fn p13_with_actor_names(
+    state: &AppState,
+    issue: &Issue,
+    rows: Vec<Value>,
+) -> Result<Vec<Value>, ApiError> {
+    let mut cache: HashMap<String, String> = HashMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let actor_type = row
+            .get("actorType")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let actor_id = row
+            .get("actorId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let cache_key = format!("{actor_type}:{actor_id}");
+        let name = match cache.get(&cache_key) {
+            Some(cached) => cached.clone(),
+            None => {
+                let resolved = match actor_type.as_str() {
+                    "agent" => match Uuid::parse_str(&actor_id) {
+                        Ok(agent_id) => match state.store.get_agent(agent_id).await {
+                            Ok(agent) if agent.company_id == issue.company_id => Some(agent.name),
+                            _ => None,
+                        },
+                        Err(_) => None,
+                    },
+                    "user" if actor_id != "local-board" => match Uuid::parse_str(&actor_id) {
+                        Ok(user_id) => match state.store.get_user(user_id).await {
+                            Ok(user) => {
+                                let trimmed = user.name.trim();
+                                if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed.to_owned())
+                                }
+                            }
+                            Err(_) => None,
+                        },
+                        Err(_) => None,
+                    },
+                    _ => None,
+                };
+                let name = resolved
+                    .unwrap_or_else(|| p13_actor_fallback_name(&actor_type, &actor_id).to_owned());
+                cache.insert(cache_key, name.clone());
+                name
+            }
+        };
+        if let Some(map) = row.as_object_mut() {
+            map.insert("companyId".to_owned(), json!(issue.company_id));
+            map.insert("actorName".to_owned(), json!(name));
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+fn p13_parse_uuid_list(raw: &str, field: &str) -> Result<Vec<Uuid>, Response> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        match Uuid::parse_str(trimmed) {
+            Ok(id) => out.push(id),
+            Err(_) => {
+                return Err(p13_bad_request(format!(
+                    "{field} must contain 1 to 100 UUIDs"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn issue_activity(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    if query.get("view").map(String::as_str) == Some("comment-inputs") {
+        let raw_ids: Vec<Uuid> = match query.get("commentIds") {
+            Some(raw) if !raw.trim().is_empty() => {
+                let parsed = match p13_parse_uuid_list(raw, "commentIds") {
+                    Ok(parsed) => parsed,
+                    Err(response) => return Ok(response),
+                };
+                if parsed.len() > 100 {
+                    return Ok(p13_bad_request("commentIds must contain at most 100 UUIDs"));
+                }
+                parsed
+            }
+            _ => Vec::new(),
+        };
+        if raw_ids.is_empty() {
+            return Ok(json_response(StatusCode::OK, json!([])));
+        }
+        let facts = state
+            .store
+            .input_facts_for_issue(issue.company_id, issue.id, &raw_ids)
+            .await
+            .map_err(p13_store_error)?;
+        let activity = facts
+            .get("activity")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let wanted: std::collections::BTreeSet<String> =
+            raw_ids.iter().map(Uuid::to_string).collect();
+        // Upstream `inputFactsForIssue`: actions
+        // queued_comment_steered/comment_added, details.commentId
+        // in the requested set, duplicate != true, distinct on
+        // (commentId, action) keeping the earliest row.
+        let mut picked: std::collections::BTreeMap<(String, String), Value> =
+            std::collections::BTreeMap::new();
+        for row in activity {
+            let action = row
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if action != "issue.queued_comment_steered" && action != "issue.comment_added" {
+                continue;
+            }
+            let details = row.get("details").cloned().unwrap_or(Value::Null);
+            let comment_id = details
+                .get("commentId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if !wanted.contains(&comment_id) {
+                continue;
+            }
+            let duplicate = details.get("duplicate").cloned().unwrap_or(Value::Null);
+            if duplicate == json!(true) || duplicate == json!("true") {
+                continue;
+            }
+            let key = (comment_id, action.to_owned());
+            let created = row
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let replace = match picked.get(&key) {
+                None => true,
+                Some(existing) => {
+                    let existing_created = existing
+                        .get("createdAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    created.as_str() < existing_created
+                        || (created == existing_created
+                            && row.get("id").and_then(Value::as_str).unwrap_or_default()
+                                < existing
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default())
+                }
+            };
+            if replace {
+                picked.insert(key, row);
+            }
+        }
+        let mut rows: Vec<Value> = picked.into_values().collect();
+        rows.sort_by(|a, b| {
+            let ka = (
+                a.get("details")
+                    .and_then(|d| d.get("commentId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                a.get("action").and_then(Value::as_str).unwrap_or_default(),
+                a.get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                a.get("id").and_then(Value::as_str).unwrap_or_default(),
+            );
+            let kb = (
+                b.get("details")
+                    .and_then(|d| d.get("commentId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                b.get("action").and_then(Value::as_str).unwrap_or_default(),
+                b.get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                b.get("id").and_then(Value::as_str).unwrap_or_default(),
+            );
+            ka.cmp(&kb)
+        });
+        return Ok(json_response(StatusCode::OK, Value::Array(rows)));
+    }
+    // Upstream default view is unbounded; the store pins a cap
+    // (recorded divergence: 1000-row ceiling, recent = 50).
+    let limit: i64 = if query.get("view").map(String::as_str) == Some("recent") {
+        50
+    } else {
+        1000
+    };
+    let rows = state
+        .store
+        .list_issue_activity(issue.company_id, issue.id, limit)
+        .await
+        .map_err(p13_store_error)?;
+    let rows = p13_with_actor_names(&state, &issue, rows).await?;
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
+}
+
+async fn issue_runs(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    // Store projection is the narrow runs union (recorded
+    // divergence: upstream carries work-preview/liveness fields
+    // with no Rust substrate; no liveness-backfill write here).
+    let (limit, selected): (i64, Vec<Uuid>) = match query.get("runIds") {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(p13_bad_request("runIds must contain 1 to 100 UUIDs"));
+            }
+            let parsed = match p13_parse_uuid_list(raw, "runIds") {
+                Ok(parsed) => parsed,
+                Err(response) => return Ok(response),
+            };
+            if parsed.is_empty() || parsed.len() > 100 {
+                return Ok(p13_bad_request("runIds must contain 1 to 100 UUIDs"));
+            }
+            (100, parsed)
+        }
+        None => {
+            let limit = if query.get("view").map(String::as_str) == Some("recent") {
+                2
+            } else {
+                200
+            };
+            (limit, Vec::new())
+        }
+    };
+    let rows = state
+        .store
+        .runs_for_issue(issue.company_id, issue.id, limit, &selected)
+        .await
+        .map_err(p13_store_error)?;
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
+}
+
+fn p13_count(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|parsed| parsed.is_finite() && *parsed >= 0.0),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|parsed| parsed.is_finite() && *parsed >= 0.0),
+        _ => None,
+    }
+}
+
+/// Context-usage mapping over the store latest-run projection
+/// (upstream reads run-event usage items; the Rust substrate is
+/// the settled run's `usageJson`/`resultJson` — recorded
+/// divergence). Returns the upstream usage object or `None`
+/// (route answers JSON null, upstream parity).
+fn p13_context_usage_value(raw: &Value) -> Option<Value> {
+    let run = raw.get("latestRun")?;
+    if run.is_null() {
+        return None;
+    }
+    let usage = run.get("usageJson").cloned().unwrap_or(Value::Null);
+    let result = run.get("resultJson").cloned().unwrap_or(Value::Null);
+    let context = usage
+        .get("context")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| result.get("context").filter(|v| v.is_object()).cloned())
+        .unwrap_or(Value::Null);
+    let used =
+        p13_count(context.get("usedTokens")).or_else(|| p13_count(usage.get("usedTokens")))?;
+    let window =
+        p13_count(context.get("windowTokens")).or_else(|| p13_count(usage.get("windowTokens")))?;
+    if window < 1.0 {
+        return None;
+    }
+    let total = usage.get("total").cloned().unwrap_or(Value::Null);
+    let input_tokens = p13_count(total.get("inputTokens"))
+        .or_else(|| p13_count(usage.get("inputTokens")))
+        .unwrap_or(0.0);
+    let cached = p13_count(total.get("cacheReadTokens"))
+        .or_else(|| p13_count(total.get("cachedInputTokens")))
+        .or_else(|| p13_count(usage.get("cachedInputTokens")))
+        .or_else(|| p13_count(usage.get("cacheReadTokens")))
+        .unwrap_or(0.0);
+    let output_tokens = p13_count(total.get("outputTokens"))
+        .or_else(|| p13_count(usage.get("outputTokens")))
+        .unwrap_or(0.0);
+    let cost = p13_count(total.get("providerCostUsd"))
+        .or_else(|| p13_count(usage.get("providerCostUsd")))
+        .or_else(|| p13_count(usage.get("costUsd")));
+    let snapshot = run.get("contextSnapshot").cloned().unwrap_or(Value::Null);
+    let session_id = snapshot
+        .get("sessionId")
+        .or_else(|| snapshot.get("session_id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let totals = if input_tokens + output_tokens > 0.0 {
+        json!({
+            "inputTokens": input_tokens,
+            "cachedInputTokens": cached,
+            "outputTokens": output_tokens,
+        })
+    } else {
+        Value::Null
+    };
+    Some(json!({
+        "runId": run.get("id").cloned().unwrap_or(Value::Null),
+        "agentId": run.get("agentId").cloned().unwrap_or(Value::Null),
+        "sessionId": session_id,
+        "usedTokens": used,
+        "windowTokens": window,
+        "observedAt": run.get("createdAt").cloned().unwrap_or(Value::Null),
+        "totals": totals,
+        "costUsd": cost.filter(|amount| *amount > 0.0).map(|amount| json!(amount)).unwrap_or(Value::Null),
+        // Compaction count needs run-event substrate the store
+        // projection lacks (recorded divergence).
+        "compactions": 0,
+    }))
+}
+
+/// Compaction availability (upstream `availability()` shape).
+/// The `pending` arm needs the active run's context snapshot,
+/// which the runs projection lacks (recorded divergence: an
+/// active assignee run reads `agent_busy`).
+async fn p13_compaction_availability(state: &AppState, issue: &Issue) -> Result<Value, ApiError> {
+    if issue.status.is_terminal() {
+        return Ok(json!({
+            "status": "unavailable",
+            "reasonCode": "task_closed",
+            "reason": "Available while the task is open.",
+        }));
+    }
+    let Some(assignee) = issue.assignee_agent_id else {
+        return Ok(json!({
+            "status": "unavailable",
+            "reasonCode": "no_assignee",
+            "reason": "Assign an agent to compact its context.",
+        }));
+    };
+    let agent = match state.store.get_agent(assignee).await {
+        Ok(agent) if agent.company_id == issue.company_id => agent,
+        _ => {
+            return Ok(json!({
+                "status": "unavailable",
+                "reasonCode": "no_assignee",
+                "reason": "Assign an agent to compact its context.",
+            }));
+        }
+    };
+    let provider = agent
+        .adapter_config
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("codex");
+    let supported = agent.adapter_type.as_str() == "paperclip_runner"
+        && (provider == "codex"
+            || (provider == "acpx"
+                && agent
+                    .adapter_config
+                    .get("acpxAgent")
+                    .and_then(Value::as_str)
+                    == Some("claude")));
+    if !supported {
+        return Ok(json!({
+            "status": "unavailable",
+            "reasonCode": "unsupported",
+            "reason": "This agent's harness can't compact on request.",
+        }));
+    }
+    let runs = state
+        .store
+        .runs_for_issue(issue.company_id, issue.id, 200, &[])
+        .await
+        .map_err(p13_store_error)?;
+    let busy = runs.iter().any(|run| {
+        run.get("agentId").and_then(Value::as_str) == Some(assignee.to_string().as_str())
+            && matches!(
+                run.get("status").and_then(Value::as_str),
+                Some("queued" | "scheduled_retry" | "running")
+            )
+    });
+    if busy {
+        return Ok(json!({
+            "status": "unavailable",
+            "reasonCode": "agent_busy",
+            "reason": "Available when the agent finishes its current run.",
+        }));
+    }
+    Ok(json!({
+        "status": "available",
+        "reasonCode": Value::Null,
+        "reason": Value::Null,
+    }))
+}
+
+async fn issue_context_usage(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+) -> HandlerResult {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    if issue.assignee_agent_id.is_none() {
+        return Ok(json_response(StatusCode::OK, Value::Null));
+    }
+    let raw = state
+        .store
+        .context_usage(issue.company_id, issue.id)
+        .await
+        .map_err(p13_store_error)?;
+    let Some(mut usage) = p13_context_usage_value(&raw) else {
+        return Ok(json_response(StatusCode::OK, Value::Null));
+    };
+    let compaction = p13_compaction_availability(&state, &issue).await?;
+    if let Some(map) = usage.as_object_mut() {
+        map.insert("compaction".to_owned(), compaction);
+    }
+    Ok(json_response(StatusCode::OK, usage))
+}
+
+async fn issues_for_run(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(run_id): Path<String>,
+) -> HandlerResult {
+    // Oracle closure (binding): anon 401; every miss/deny
+    // answers 200 [] indistinguishable (recorded divergence:
+    // company membership is the read gate; upstream adds an
+    // issue:read decide with no Rust substrate).
+    if matches!(actor, Actor::None) {
+        return Err(ApiError::unauthorized("authentication required"));
+    }
+    let empty = || json_response(StatusCode::OK, json!([]));
+    let Ok(run_uuid) = Uuid::parse_str(&run_id) else {
+        return Ok(empty());
+    };
+    let run = match state.store.get_run(run_uuid).await {
+        Ok(run) => run,
+        Err(_) => return Ok(empty()),
+    };
+    if actor.require_company(run.company_id).is_err() {
+        return Ok(empty());
+    }
+    let rows = match state.store.issues_for_run(run_uuid).await {
+        Ok(rows) => rows,
+        Err(_) => return Ok(empty()),
+    };
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
+}
+
+async fn recent_comments(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+) -> HandlerResult {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    let exposure = comment_exposure(&state, &actor, &issue).await?;
+    // Non-conversation branch only (upstream
+    // `readRecentComments`): recent desc 7 + latest human +
+    // first human when no description; dedupe order
+    // [first, human, recent…4]; conversation always false.
+    let recent = state
+        .store
+        .list_comments_window(issue.company_id, issue.id, true, 7, false)
+        .await
+        .map_err(p13_store_error)?;
+    let human = state
+        .store
+        .list_comments_window(issue.company_id, issue.id, true, 1, true)
+        .await
+        .map_err(p13_store_error)?;
+    let first_instruction: Vec<Value> = if issue
+        .description
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        state
+            .store
+            .list_comments_window(issue.company_id, issue.id, false, 1, true)
+            .await
+            .map_err(p13_store_error)?
+    } else {
+        Vec::new()
+    };
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut comments: Vec<Value> = Vec::new();
+    let mut push = |comment: Value, comments: &mut Vec<Value>| {
+        let id = comment
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if seen.insert(id) {
+            comments.push(comment);
+        }
+    };
+    for comment in first_instruction {
+        push(comment, &mut comments);
+    }
+    for comment in human {
+        push(comment, &mut comments);
+    }
+    for comment in recent.iter().take(4).cloned() {
+        push(comment, &mut comments);
+    }
+    let included: std::collections::BTreeSet<String> = comments
+        .iter()
+        .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let has_more = recent
+        .iter()
+        .skip(4)
+        .filter_map(|c| c.get("id").and_then(Value::as_str))
+        .any(|id| !included.contains(id));
+    let latest_comment_id = recent
+        .first()
+        .and_then(|c| c.get("id").cloned())
+        .unwrap_or(Value::Null);
+    let comments = redact_comment_values(comments, exposure);
+    Ok(json_response(
+        StatusCode::OK,
+        json!({
+            "comments": comments,
+            "latestCommentId": latest_comment_id,
+            "hasMore": has_more,
+        }),
+    ))
+}
+
+/// Presence board gate: agents 403, anon already 401s at load.
+/// User id is the actor's own id, with the `local-board`
+/// fallback ONLY for the implicit local board. Identity-less
+/// non-local board actors (nil user id) answer 401 instead of
+/// sharing/mutating the local-board principal's read/archive
+/// state (secrets `me_owner` precedent).
+fn p13_presence_user(actor: &Actor) -> Result<String, ApiError> {
+    match actor {
+        Actor::Board {
+            source: crate::auth::BoardSource::LocalImplicit,
+            ..
+        } => Ok("local-board".to_owned()),
+        Actor::Board { user_id, .. } if *user_id != Uuid::nil() => Ok(user_id.to_string()),
+        Actor::Board { .. } => Err(ApiError::unauthorized(
+            "User identity required for issue presence",
+        )),
+        Actor::Agent { .. } => Err(ApiError::forbidden("Board authentication required")),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+/// Strict `{throughCommentId?}` body (upstream
+/// `markIssueReadSchema`); a present id is the deferred
+/// conversation path and answers loud 422 (contract T3).
+fn p13_read_body(body: Option<Value>) -> Result<(), ApiError> {
+    let Some(body) = body else {
+        return Ok(());
+    };
+    let Some(map) = body.as_object() else {
+        return Err(validation("request body must be a JSON object"));
+    };
+    for key in map.keys() {
+        if key != "throughCommentId" {
+            return Err(validation(format!("unknown field {key}")));
+        }
+    }
+    match map.get("throughCommentId") {
+        None => Ok(()),
+        Some(Value::String(_)) => Err(validation(
+            "throughCommentId is not supported (deferred): conversation read receipts are unavailable",
+        )),
+        Some(_) => Err(validation("throughCommentId must be a uuid")),
+    }
+}
+
+/// Strict `{userId?}` inbox-archive body (upstream
+/// `inboxArchiveBodySchema`); returns the trimmed userId.
+fn p13_archive_body(body: Option<Value>) -> Result<Option<String>, ApiError> {
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    let Some(map) = body.as_object() else {
+        return Err(validation("request body must be a JSON object"));
+    };
+    for key in map.keys() {
+        if key != "userId" {
+            return Err(validation(format!("unknown field {key}")));
+        }
+    }
+    match map.get("userId") {
+        None => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(validation("userId must not be empty"));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(validation("userId must be a string")),
+    }
+}
+
+/// Inbox target: board archives for self (body userId ignored);
+/// agents are deferred loud 403 (no `inbox:manage` decide
+/// substrate, contract T3).
+fn p13_archive_target(actor: &Actor) -> Result<String, ApiError> {
+    match actor {
+        Actor::Board { .. } => p13_presence_user(actor),
+        Actor::Agent { .. } => Err(ApiError::forbidden(
+            "inbox archive by agents is not supported",
+        )),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+async fn mark_issue_read(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HandlerResult {
+    let id = path_uuid(&id)?;
+    let issue = load_issue(&state, &actor, id).await?;
+    let user_id = p13_presence_user(&actor)?;
+    p13_read_body(body.map(|Json(value)| value))?;
+    let stamp = fmt_cost_ts(now());
+    let row = state
+        .store
+        .mark_read(issue.company_id, issue.id, &user_id, &stamp)
+        .await
+        .map_err(p13_store_error)?;
+    Ok(json_response(StatusCode::OK, row))
+}
+
+async fn mark_issue_unread(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    let id = path_uuid(&id)?;
+    let issue = load_issue(&state, &actor, id).await?;
+    let user_id = p13_presence_user(&actor)?;
+    let removed = state
+        .store
+        .mark_unread(issue.company_id, issue.id, &user_id)
+        .await
+        .map_err(p13_store_error)?;
+    Ok(json_response(
+        StatusCode::OK,
+        json!({ "id": issue.id, "removed": removed.is_some() }),
+    ))
+}
+
+async fn archive_issue_inbox(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HandlerResult {
+    let id = path_uuid(&id)?;
+    let issue = load_issue(&state, &actor, id).await?;
+    // Body schema validates first (upstream `validate(...)`
+    // middleware), then the target resolves; board ignores any
+    // body userId.
+    let _body_user_id = p13_archive_body(body.map(|Json(value)| value))?;
+    let user_id = p13_archive_target(&actor)?;
+    let row = state
+        .store
+        .archive_inbox(issue.company_id, issue.id, &user_id, "user", None, None)
+        .await
+        .map_err(p13_store_error)?;
+    Ok(json_response(StatusCode::OK, row))
+}
+
+async fn unarchive_issue_inbox(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HandlerResult {
+    let id = path_uuid(&id)?;
+    let issue = load_issue(&state, &actor, id).await?;
+    let _body_user_id = p13_archive_body(body.map(|Json(value)| value))?;
+    let user_id = p13_archive_target(&actor)?;
+    let removed = state
+        .store
+        .unarchive_inbox(issue.company_id, issue.id, &user_id)
+        .await
+        .map_err(p13_store_error)?;
+    let response = removed.unwrap_or_else(|| json!({ "ok": true, "userId": user_id }));
+    Ok(json_response(StatusCode::OK, response))
 }
 
 #[cfg(test)]

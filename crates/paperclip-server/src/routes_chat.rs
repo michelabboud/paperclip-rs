@@ -52,6 +52,15 @@
 //! - Rate limiting mirrors upstream bounds (600/min per
 //!   publicId + TCP peer, 1 MiB body) with the house `{error}`
 //!   body plus upstream `code`/`details` on 413/429 only.
+//! - Phase 13 (contract ADJ-3/ADJ-4 pins): `botExternalId`
+//!   and `providerAccountId` are server-written identity
+//!   (upstream create/update schemas exclude them, so
+//!   create/PATCH answer 422 unknown-field), and the mention
+//!   gate fails closed when no verified bot id is known. The
+//!   paused fence keeps the upstream pre-verification 200
+//!   parity: paused traffic is acknowledged irrespective of
+//!   signature. The rate-limiter map sweeps expired buckets
+//!   on consume.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -926,31 +935,57 @@ struct RateWindow {
     count: u32,
 }
 
-fn rate_limiter() -> &'static Mutex<HashMap<String, RateWindow>> {
-    static LIMITER: OnceLock<Mutex<HashMap<String, RateWindow>>> = OnceLock::new();
-    LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
+/// Bucket map plus sweep stamp (Phase 13 C3): without the
+/// sweep, the `publicId:peer` key space grew without bound
+/// (every distinct sprayed publicId left a permanent entry).
+struct RateLimiter {
+    last_sweep: Instant,
+    buckets: HashMap<String, RateWindow>,
 }
 
-/// Fixed-window consume. Returns (allowed, remaining, retry_after_secs).
+fn rate_limiter() -> &'static Mutex<RateLimiter> {
+    static LIMITER: OnceLock<Mutex<RateLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        Mutex::new(RateLimiter {
+            last_sweep: Instant::now(),
+            buckets: HashMap::new(),
+        })
+    })
+}
+
+fn elapsed_since(now: Instant, then: Instant) -> Duration {
+    now.checked_duration_since(then).unwrap_or_default()
+}
+
+/// Fixed-window consume. Returns (allowed, remaining,
+/// retry_after_secs). When the sweep window has elapsed,
+/// buckets whose current window expired are evicted before
+/// consuming, bounding the map under key spray.
 fn consume_rate_limit(
-    buckets: &mut HashMap<String, RateWindow>,
+    limiter: &mut RateLimiter,
     key: &str,
     now: Instant,
     max: u32,
     window: Duration,
 ) -> (bool, u32, u64) {
-    let entry = buckets.entry(key.to_owned()).or_insert(RateWindow {
+    if elapsed_since(now, limiter.last_sweep) >= window {
+        limiter
+            .buckets
+            .retain(|_, entry| elapsed_since(now, entry.start) < window);
+        limiter.last_sweep = now;
+    }
+    let entry = limiter.buckets.entry(key.to_owned()).or_insert(RateWindow {
         start: now,
         count: 0,
     });
-    if now.duration_since(entry.start) >= window {
+    if elapsed_since(now, entry.start) >= window {
         entry.start = now;
         entry.count = 0;
     }
     entry.count = entry.count.saturating_add(1);
     let allowed = entry.count <= max;
     let remaining = max.saturating_sub(entry.count);
-    let elapsed = now.duration_since(entry.start).as_secs();
+    let elapsed = elapsed_since(now, entry.start).as_secs();
     let retry_after = window.as_secs().saturating_sub(elapsed).max(1);
     (allowed, remaining, retry_after)
 }
@@ -1456,13 +1491,18 @@ async fn handle_slack(
                 );
             }
             // Bounded mention gate (only knob enforced at admission):
-            // when required and the bot id is known, non-DM text must
-            // mention the bot. DM/group/unlinked gates are deferred.
-            if endpoint.require_at_mention
-                && !is_dm
-                && let Some(bot) = &endpoint.bot_external_id
-                && !text.contains(&format!("<@{bot}>"))
-            {
+            // when required, non-DM text must mention the bot.
+            // Fail-closed (contract ADJ-3): an unknown bot id
+            // filters exactly like a known bot that was not
+            // mentioned -- the id is server-written identity
+            // with no HTTP writer, so admitting on `None` would
+            // silently disable the knob. DM/group/unlinked
+            // gates are deferred.
+            let mention_satisfied = endpoint
+                .bot_external_id
+                .as_ref()
+                .is_some_and(|bot| text.contains(&format!("<@{bot}>")));
+            if endpoint.require_at_mention && !is_dm && !mention_satisfied {
                 let _ = state
                     .store
                     .complete_chat_delivery(delivery_id, None, "filtered", None)
@@ -1711,9 +1751,9 @@ async fn chat_webhook_ingress(
     }
     let peer_key = peer.0;
     let (allowed, remaining, retry_after) = {
-        let mut buckets = rate_limiter().lock().expect("rate limiter mutex");
+        let mut limiter = rate_limiter().lock().expect("rate limiter mutex");
         consume_rate_limit(
-            &mut buckets,
+            &mut limiter,
             &format!("{public_id}:{peer_key}"),
             Instant::now(),
             CHAT_WEBHOOK_RATE_LIMIT_MAX,
@@ -1783,6 +1823,12 @@ async fn ingress_dispatch(
     if matches!(endpoint.status.as_str(), "archived" | "revoked") {
         return error_reply(StatusCode::NOT_FOUND, "Chat endpoint not found");
     }
+    // Paused fence (contract ADJ-4 parity): upstream answers
+    // paused endpoints pre-verification with 200 ignored (a
+    // durable fence against provider retry storms,
+    // `services/chat-channels.ts:3011-3017`), regardless of
+    // signature or provider. The verify-first variant is
+    // decision D13-6 only, not landed here.
     if endpoint.status == "paused" {
         return ignored_reply();
     }
@@ -1800,40 +1846,95 @@ async fn ingress_dispatch(
 mod tests {
     use super::*;
 
+    fn test_limiter(start: Instant) -> RateLimiter {
+        RateLimiter {
+            last_sweep: start,
+            buckets: HashMap::new(),
+        }
+    }
+
     #[test]
     fn rate_limit_window_and_retry() {
-        let mut buckets: HashMap<String, RateWindow> = HashMap::new();
         let start = Instant::now();
-        let (allowed, remaining, retry) =
-            consume_rate_limit(&mut buckets, "k", start, 1, Duration::from_secs(60));
+        let window = Duration::from_secs(60);
+        let mut limiter = test_limiter(start);
+        let (allowed, remaining, retry) = consume_rate_limit(&mut limiter, "k", start, 1, window);
         assert!(allowed);
         assert_eq!(remaining, 0);
         assert_eq!(retry, 60);
-        let (allowed, _, retry) = consume_rate_limit(
-            &mut buckets,
-            "k",
-            start + Duration::from_secs(1),
-            1,
-            Duration::from_secs(60),
-        );
+        let (allowed, _, retry) =
+            consume_rate_limit(&mut limiter, "k", start + Duration::from_secs(1), 1, window);
         assert!(!allowed);
         assert_eq!(retry, 59);
         let (allowed, _, _) = consume_rate_limit(
-            &mut buckets,
-            "k",
-            start + Duration::from_secs(60),
-            1,
-            Duration::from_secs(60),
-        );
-        assert!(allowed);
-        let (allowed, _, _) = consume_rate_limit(
-            &mut buckets,
+            &mut limiter,
             "other",
             start + Duration::from_secs(1),
             1,
-            Duration::from_secs(60),
+            window,
         );
         assert!(allowed);
+        let (allowed, _, _) = consume_rate_limit(
+            &mut limiter,
+            "k",
+            start + Duration::from_secs(60),
+            1,
+            window,
+        );
+        assert!(allowed);
+    }
+
+    #[test]
+    fn rate_limit_evicts_aged_buckets_on_sweep() {
+        let start = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut limiter = test_limiter(start);
+        // Aged key at t0, hot key at t0+50s.
+        let _ = consume_rate_limit(&mut limiter, "old", start, 10, window);
+        let _ = consume_rate_limit(
+            &mut limiter,
+            "hot",
+            start + Duration::from_secs(50),
+            10,
+            window,
+        );
+        assert_eq!(limiter.buckets.len(), 2);
+        // First consume at/after the sweep window evicts the
+        // expired `old` bucket but retains the still-live `hot`
+        // one (its count continues instead of resetting).
+        let (allowed, remaining, _) = consume_rate_limit(
+            &mut limiter,
+            "hot",
+            start + Duration::from_secs(61),
+            10,
+            window,
+        );
+        assert!(allowed);
+        assert_eq!(remaining, 8);
+        assert!(!limiter.buckets.contains_key("old"));
+        assert_eq!(limiter.buckets.len(), 1);
+        // Sprayed one-window keys stay bounded: a burst of fresh
+        // keys, then a consume past the next window, leaves only
+        // live buckets behind.
+        for index in 0..50 {
+            let _ = consume_rate_limit(
+                &mut limiter,
+                &format!("spray{index}"),
+                start + Duration::from_secs(61),
+                10,
+                window,
+            );
+        }
+        assert_eq!(limiter.buckets.len(), 51);
+        let _ = consume_rate_limit(
+            &mut limiter,
+            "fresh",
+            start + Duration::from_secs(122),
+            10,
+            window,
+        );
+        assert_eq!(limiter.buckets.len(), 1);
+        assert!(limiter.buckets.contains_key("fresh"));
     }
 
     #[test]
