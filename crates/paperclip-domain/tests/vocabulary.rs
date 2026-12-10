@@ -34,6 +34,12 @@ fn sample_issue() -> Issue {
         started_at: None,
         completed_at: None,
         cancelled_at: None,
+        source_trust: None,
+        conversation_agent_id: None,
+        conversation_user_id: None,
+        conversation_state: None,
+        conversation_boundary_comment_id: None,
+        conversation_session_generation: 0,
         created_at: stamp,
         updated_at: stamp,
     }

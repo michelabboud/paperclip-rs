@@ -509,11 +509,46 @@ async fn create_issue_inner(
             Err(err) => return Err(ApiError::from(err)),
         }
     }
+    // Z1 issue stamp (Phase 18 contract pin 3a): mint the id
+    // first so the trust resolver reads this (not-yet-inserted)
+    // issue's context; stamp + row land in one INSERT via
+    // `create_issue_stamped`. Agent actors only — board stamps
+    // NULL with no resolver call. A denied preset answers 403
+    // before any row exists. Client-supplied `sourceTrust` has
+    // no body field and is ignored. Known bound (recorded, not
+    // fixed): the resolver reads issue policy from the DB, so
+    // the absent prealloc row resolves policy None — identical
+    // today because `CreateIssueBody` has no `executionPolicy`.
+    let stamp_id = Uuid::new_v4();
+    let source_trust = match actor {
+        Actor::Agent {
+            agent_id, run_id, ..
+        } => {
+            let trust_state = crate::services::trust_preset::resolve_actor_source_trust_state(
+                &state.store,
+                &crate::services::trust_preset::IssueTrustContext {
+                    issue_id: stamp_id,
+                    company_id,
+                    project_id,
+                },
+                &crate::services::trust_preset::SourceTrustActor {
+                    agent_id: Some(*agent_id),
+                    run_id: *run_id,
+                },
+            )
+            .await
+            .map_err(|deny| ApiError::forbidden(deny.detail))?;
+            trust_state.stamp()
+        }
+        _ => None,
+    };
     let issue = state
         .store
-        .create_issue(
+        .create_issue_stamped(
             company_id,
-            NewIssue {
+            stamp_id,
+            source_trust.as_ref(),
+            &NewIssue {
                 project_id,
                 goal_id,
                 parent_id,
@@ -994,9 +1029,27 @@ async fn create_comment(
         Actor::None => return Err(ApiError::unauthorized("authentication required")),
     };
     let author_user_ref = author_user_id.as_deref();
+    // Z1 on-behalf attribution (contract pin 3d): agent actors
+    // stamp their responsible user (trimmed-nonempty else
+    // None); board stamps None. `author_type` is store-derived
+    // inside the attributed INSERT — the route passes nothing.
+    let on_behalf_of_user_id: Option<&str> = match &actor {
+        Actor::Agent {
+            responsible_user_id,
+            ..
+        } => {
+            let trimmed = responsible_user_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        _ => None,
+    };
     let comment_id = state
         .store
-        .create_comment(
+        .create_comment_attributed(
             issue.company_id,
             issue.id,
             author_agent_id,
@@ -1005,6 +1058,7 @@ async fn create_comment(
             &text,
             body.client_request_id.as_deref(),
             write_trust.source_trust.as_ref(),
+            on_behalf_of_user_id,
         )
         .await
         .map_err(ApiError::from)?;
@@ -3285,10 +3339,69 @@ async fn recent_comments(
 ) -> HandlerResult {
     let issue = load_issue_by_ref(&state, &actor, &reference).await?;
     let exposure = comment_exposure(&state, &actor, &issue).await?;
-    // Non-conversation branch only (upstream
-    // `readRecentComments`): recent desc 7 + latest human +
-    // first human when no description; dedupe order
-    // [first, human, recent…4]; conversation always false.
+    // Conversation branch (contract pin 5; upstream
+    // `readRecentComments`): desc 21, answer the newest 20
+    // with `oldestCommentId` + `hasMore = fetched.len() > 20`.
+    // Live code, never taken until a conversation creator
+    // lands — no writer stamps `conversation_agent_id` yet.
+    if issue.conversation_agent_id.is_some() {
+        // Participant gate (Phase 18 review MEDIUM): the
+        // conversation transcript is a user<->agent DM, so
+        // same-company alone must not disclose it. Board and
+        // the two conversation participants may read; any
+        // other actor answers 404 (no existence oracle,
+        // matching the cross-company gate in
+        // `load_issue_by_ref`).
+        let participant = match &actor {
+            Actor::Board { .. } => true,
+            Actor::Agent {
+                agent_id,
+                responsible_user_id,
+                ..
+            } => {
+                Some(*agent_id) == issue.conversation_agent_id
+                    || issue
+                        .conversation_user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|user| !user.is_empty())
+                        .is_some_and(|user| user == responsible_user_id.trim())
+            }
+            Actor::None => false,
+        };
+        if !participant {
+            return Err(ApiError::not_found("issue not found"));
+        }
+        let fetched = state
+            .store
+            .list_comments_window(issue.company_id, issue.id, true, 21, false)
+            .await
+            .map_err(p13_store_error)?;
+        let has_more = fetched.len() > 20;
+        let comments: Vec<Value> = fetched.into_iter().take(20).collect();
+        let latest_comment_id = comments
+            .first()
+            .and_then(|c| c.get("id").cloned())
+            .unwrap_or(Value::Null);
+        let oldest_comment_id = comments
+            .last()
+            .and_then(|c| c.get("id").cloned())
+            .unwrap_or(Value::Null);
+        let comments = redact_comment_values(comments, exposure);
+        return Ok(json_response(
+            StatusCode::OK,
+            json!({
+                "comments": comments,
+                "latestCommentId": latest_comment_id,
+                "oldestCommentId": oldest_comment_id,
+                "hasMore": has_more,
+            }),
+        ));
+    }
+    // Non-conversation branch (upstream `readRecentComments`):
+    // recent desc 7 + latest human + first human when no
+    // description; dedupe order [first, human, recent…4]. Must
+    // NOT emit an `oldestCommentId` key (upstream omits it).
     let recent = state
         .store
         .list_comments_window(issue.company_id, issue.id, true, 7, false)

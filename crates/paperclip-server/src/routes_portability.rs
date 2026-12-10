@@ -8,7 +8,11 @@
 //! writes, recorded divergence). Phase 12 S5 wave 2 plans and
 //! applies projects inside the same preview/apply routes via
 //! `import_apply_atomic` (import-only; export projects stays
-//! deferred loud; goals are a later wave).
+//! deferred loud). Phase 18 Z2 adds the Rust-invented goals
+//! import wave on the same preview/apply routes (`goals[]`
+//! manifest extension, preview `goalPlans`, single-tx apply via
+//! `import_apply_atomic` goal inputs; export goals stays
+//! deferred loud 422).
 //!
 //! Gate for every route: board (after `require_company`) or a
 //! same-company CEO agent (upstream `assertSameCompanyCeoAgentOrBoard`,
@@ -749,6 +753,7 @@ fn parse_export_request(body: &Value) -> Result<ExportRequest, ApiError> {
         "agents",
         "skills",
         "projects",
+        "goals",
         "issues",
         "projectIssues",
         "selectedFiles",
@@ -762,7 +767,7 @@ fn parse_export_request(body: &Value) -> Result<ExportRequest, ApiError> {
             )));
         }
     }
-    for key in ["projects", "issues", "skills"] {
+    for key in ["projects", "goals", "issues", "skills"] {
         if object
             .get(key)
             .and_then(Value::as_array)
@@ -813,7 +818,7 @@ fn parse_export_request(body: &Value) -> Result<ExportRequest, ApiError> {
             match key.as_str() {
                 "company" => include_company = flag,
                 "agents" => include_agents = flag,
-                "projects" | "issues" | "skills" => {
+                "projects" | "goals" | "issues" | "skills" => {
                     if flag {
                         return Err(ApiError::validation(format!(
                             "include.{key} export is deferred in the bounded portability slice"
@@ -1141,6 +1146,7 @@ struct ImportValidation {
     selected_slugs: Vec<String>,
     agent_plans: Vec<Value>,
     project_plans: Vec<Value>,
+    goal_plans: Vec<Value>,
 }
 
 async fn validate_import(
@@ -1194,13 +1200,14 @@ async fn validate_import(
         "company": true,
         "agents": true,
         "projects": false,
+        "goals": false,
         "issues": false,
         "skills": false,
     });
     if let Some(requested) = object.get("include").and_then(Value::as_object) {
         for (key, value) in requested {
             match key.as_str() {
-                "company" | "agents" | "projects" => match value.as_bool() {
+                "company" | "agents" | "projects" | "goals" => match value.as_bool() {
                     Some(flag) => {
                         include[key.as_str()] = json!(flag);
                     }
@@ -1563,6 +1570,185 @@ async fn validate_import(
             }
         }
     }
+    // Goal plans (Phase 18 Z2, Rust-invented extension: upstream
+    // portability has no goals): agent-safe NEVER updates.
+    // Identity is the manifest `slug` if present/nonempty else
+    // slugify(title); collision is by slugify(title) against
+    // existing goal titles, mirroring projects above (skip ->
+    // existing id; rename -> uniqueProjectName). Goals carry no
+    // slug column, so the plan slug is the manifest slug.
+    let mut goal_plans: Vec<Value> = Vec::new();
+    if include["goals"].as_bool() == Some(true) {
+        let manifest_goals: Vec<Value> = manifest_value
+            .get("goals")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let existing_goals = state
+            .store
+            .list_goals(company_id)
+            .await
+            .map_err(ApiError::from)?;
+        let mut existing_goal_by_slug: HashMap<String, (Uuid, String)> = HashMap::new();
+        let mut taken_goal_slugs: HashSet<String> = HashSet::new();
+        for goal in &existing_goals {
+            let slug = slugify(&goal.title);
+            taken_goal_slugs.insert(slug.clone());
+            existing_goal_by_slug
+                .entry(slug)
+                .or_insert((goal.id, goal.title.clone()));
+        }
+        for entry in &manifest_goals {
+            let title = entry
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            let slug = entry
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| slugify(title.as_deref().unwrap_or_default()));
+            let Some(title) = title.filter(|_| !slug.is_empty()) else {
+                errors.push("Goal title is required".to_owned());
+                continue;
+            };
+            if let Some(level) = entry.get("level").filter(|v| !v.is_null()) {
+                let known = level
+                    .as_str()
+                    .is_some_and(|text| matches!(text, "company" | "team" | "agent" | "task"));
+                if !known {
+                    let shown = level
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| level.to_string());
+                    errors.push(format!("Goal \"{slug}\" has unknown level \"{shown}\""));
+                }
+            }
+            if let Some(status) = entry.get("status").filter(|v| !v.is_null()) {
+                let known = status.as_str().is_some_and(|text| {
+                    matches!(text, "planned" | "active" | "achieved" | "cancelled")
+                });
+                if !known {
+                    let shown = status
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| status.to_string());
+                    errors.push(format!("Goal \"{slug}\" has unknown status \"{shown}\""));
+                }
+            }
+            let collision_slug = slugify(&title);
+            let collision_slug = if collision_slug.is_empty() {
+                slug.clone()
+            } else {
+                collision_slug
+            };
+            let (action, planned_title, existing_id, reason): (&str, String, Value, Value) =
+                match existing_goal_by_slug.get(&collision_slug) {
+                    Some((existing_id, existing_title)) if collision_strategy == "skip" => (
+                        "skip",
+                        existing_title.clone(),
+                        json!(existing_id.to_string()),
+                        json!("Existing slug matched; skip strategy."),
+                    ),
+                    Some((existing_id, _existing_title)) => {
+                        let renamed = unique_project_name(&title, &mut taken_goal_slugs);
+                        (
+                            "create",
+                            renamed,
+                            json!(existing_id.to_string()),
+                            json!("Existing slug matched; rename strategy."),
+                        )
+                    }
+                    None => ("create", title, Value::Null, Value::Null),
+                };
+            goal_plans.push(json!({
+                "slug": slug,
+                "action": action,
+                "plannedTitle": planned_title,
+                "existingGoalId": existing_id,
+                "reason": reason,
+            }));
+        }
+        // Parent-cycle validation (Phase 18 review MEDIUM): a
+        // manifest cycle (A parent B, B parent A, any length)
+        // is a loud validation error here, mirroring the level/
+        // status errors above. Self-parent stays the pinned
+        // warn-and-continue case in `prepare_import`, so it is
+        // excluded from the graph. The store parent pass
+        // re-checks defensively for direct store callers.
+        {
+            let slug_of = |entry: &Value| -> String {
+                entry
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        slugify(
+                            entry
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        )
+                    })
+            };
+            let mut parent_by_slug: HashMap<String, String> = HashMap::new();
+            for entry in &manifest_goals {
+                let slug = slug_of(entry);
+                if slug.is_empty() {
+                    continue;
+                }
+                if let Some(parent) = entry
+                    .get("parentSlug")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    && parent != slug
+                {
+                    parent_by_slug
+                        .entry(slug)
+                        .or_insert_with(|| parent.to_owned());
+                }
+            }
+            let mut cycle_reported: HashSet<String> = HashSet::new();
+            for entry in &manifest_goals {
+                let start = slug_of(entry);
+                if start.is_empty() || cycle_reported.contains(&start) {
+                    continue;
+                }
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut cursor = start.clone();
+                loop {
+                    if !seen.insert(cursor.clone()) {
+                        errors.push(format!("Goal \"{start}\" parent chain contains a cycle"));
+                        cycle_reported.extend(seen);
+                        break;
+                    }
+                    match parent_by_slug.get(&cursor) {
+                        Some(parent) => cursor = parent.clone(),
+                        None => break,
+                    }
+                }
+            }
+        }
+        for plan in &mut goal_plans {
+            let plan_slug = plan
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(override_title) = name_overrides.get(&plan_slug)
+                && let Some(object) = plan.as_object_mut()
+            {
+                object.insert("plannedTitle".to_owned(), json!(override_title));
+            }
+        }
+    }
     if !for_apply {
         warnings.push(
             "Import apply is deferred in the bounded portability slice; this preview writes nothing."
@@ -1580,6 +1766,7 @@ async fn validate_import(
         selected_slugs,
         agent_plans,
         project_plans,
+        goal_plans,
     })
 }
 
@@ -1608,6 +1795,7 @@ async fn post_import_preview(
             "companyAction": "none",
             "agentPlans": validation.agent_plans,
             "projectPlans": validation.project_plans,
+            "goalPlans": validation.goal_plans,
             "issuePlans": [],
         },
         "manifest": validation.manifest,
@@ -1726,6 +1914,7 @@ fn apply_extra_errors(manifest: &Value, overrides: &Value, selected: &[String]) 
 struct PreparedImport {
     inputs: Vec<Value>,
     project_inputs: Vec<Value>,
+    goal_inputs: Vec<Value>,
     ciphertexts: BTreeMap<String, String>,
     warnings: Vec<String>,
     missing_required: Vec<String>,
@@ -1748,6 +1937,8 @@ async fn prepare_import(
     existing_slugs: &HashSet<String>,
     include_projects: bool,
     project_plans: &[Value],
+    include_goals: bool,
+    goal_plans: &[Value],
 ) -> Result<PreparedImport, ApiError> {
     let mut warnings: Vec<String> = Vec::new();
     let mut missing_required: Vec<String> = Vec::new();
@@ -1957,8 +2148,10 @@ async fn prepare_import(
     // secret minting complete in-tx in `import_apply_atomic`;
     // here the handler resolves values, encrypts secrets
     // pre-tx under `project:{slug}\x1f{key}` slots, validates
-    // status/icon, and records lead warnings. Manifest has NO
-    // goal field: `goal_id` stays NULL in the store op.
+    // status/icon, and records lead warnings. Project inputs
+    // carry no goal field of their own: the goals section below
+    // may set `projects.goal_id` (first-link set-if-NULL) when
+    // goal links resolve.
     let mut project_inputs: Vec<Value> = Vec::new();
     if include_projects {
         let manifest_projects: Vec<Value> = manifest
@@ -2021,6 +2214,7 @@ async fn prepare_import(
             else {
                 project_inputs.push(json!({
                     "slug": store_slug,
+                    "manifest_slug": slug,
                     "action": action,
                     "existing_project_id": existing_project_id,
                     "name": planned_name,
@@ -2183,6 +2377,7 @@ async fn prepare_import(
                 .unwrap_or_default();
             project_inputs.push(json!({
                 "slug": store_slug,
+                "manifest_slug": slug,
                 "action": action,
                 "existing_project_id": existing_project_id,
                 "created_by_user_id": created_by,
@@ -2202,9 +2397,200 @@ async fn prepare_import(
             }));
         }
     }
+    // Goal inputs (Phase 18 Z2): built from the preview goal
+    // plans joined back to their manifest entries by manifest
+    // slug. Unknown owner/project/parent refs warn-and-continue
+    // (mirroring the lead warning above); the store op resolves
+    // imported (by manifest slug, renamed included) ∪ existing
+    // slugs in-tx and silently leaves unknown refs unset.
+    let mut goal_inputs: Vec<Value> = Vec::new();
+    if include_goals {
+        let manifest_goals: Vec<Value> = manifest
+            .get("goals")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let manifest_goal_slug_of = |entry: &Value| -> String {
+            entry
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    slugify(
+                        entry
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    )
+                })
+        };
+        // Known project refs: imported project plan slugs
+        // (manifest slugs, renamed plans included) + slugify of
+        // planned names + existing project name slugs — the same
+        // union the store resolves (manifest map first, then the
+        // slugify(name) fallback over post-section rows).
+        let mut known_project_slugs: HashSet<String> = HashSet::new();
+        for plan in project_plans {
+            if let Some(plan_slug) = plan.get("slug").and_then(Value::as_str) {
+                known_project_slugs.insert(plan_slug.to_owned());
+            }
+            if let Some(planned) = plan.get("plannedName").and_then(Value::as_str) {
+                known_project_slugs.insert(slugify(planned));
+            }
+        }
+        for project in state
+            .store
+            .list_projects(company.id)
+            .await
+            .map_err(ApiError::from)?
+        {
+            known_project_slugs.insert(slugify(&project.name));
+        }
+        let mut known_goal_slugs: HashSet<String> = HashSet::new();
+        for plan in goal_plans {
+            if let Some(plan_slug) = plan.get("slug").and_then(Value::as_str) {
+                known_goal_slugs.insert(plan_slug.to_owned());
+            }
+        }
+        for goal in state
+            .store
+            .list_goals(company.id)
+            .await
+            .map_err(ApiError::from)?
+        {
+            known_goal_slugs.insert(slugify(&goal.title));
+        }
+        for plan in goal_plans {
+            let slug = plan
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let action = plan
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("create")
+                .to_owned();
+            let planned_title = plan
+                .get("plannedTitle")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let existing_goal_id = plan.get("existingGoalId").cloned().unwrap_or(Value::Null);
+            let Some(entry) = manifest_goals
+                .iter()
+                .find(|entry| manifest_goal_slug_of(entry) == slug)
+            else {
+                let mut input = json!({
+                    "slug": slug,
+                    "title": planned_title,
+                    "action": action,
+                });
+                if existing_goal_id.is_string() {
+                    input["existing_goal_id"] = existing_goal_id;
+                }
+                goal_inputs.push(input);
+                continue;
+            };
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            let level = entry
+                .get("level")
+                .and_then(Value::as_str)
+                .unwrap_or("task")
+                .to_owned();
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("planned")
+                .to_owned();
+            let parent_slug = entry
+                .get("parentSlug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            let owner_agent_slug = entry
+                .get("ownerAgentSlug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            // Folded deduped project refs: `projectSlugs` in
+            // listed order, then the singular `projectSlug`
+            // alias when not already present.
+            let mut project_refs: Vec<String> = Vec::new();
+            if let Some(list) = entry.get("projectSlugs").and_then(Value::as_array) {
+                for item in list {
+                    if let Some(reference) =
+                        item.as_str().map(str::trim).filter(|text| !text.is_empty())
+                        && !project_refs.iter().any(|seen| seen.as_str() == reference)
+                    {
+                        project_refs.push(reference.to_owned());
+                    }
+                }
+            }
+            if let Some(reference) = entry
+                .get("projectSlug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                && !project_refs.iter().any(|seen| seen.as_str() == reference)
+            {
+                project_refs.push(reference.to_owned());
+            }
+            if let Some(owner) = &owner_agent_slug
+                && !selected.iter().any(|want| want == owner)
+                && !existing_slugs.contains(owner)
+            {
+                warnings.push(format!(
+                    "Goal \"{slug}\" owner agent \"{owner}\" was not found among imported or existing agents; owner left unset."
+                ));
+            }
+            for reference in &project_refs {
+                if !known_project_slugs.contains(reference) {
+                    warnings.push(format!(
+                        "Goal \"{slug}\" references project \"{reference}\", which was not imported or does not exist; goal was created without that project link."
+                    ));
+                }
+            }
+            if let Some(parent) = &parent_slug {
+                if parent == &slug {
+                    warnings.push(format!(
+                        "Goal \"{slug}\" cannot be its own parent; parent left unset."
+                    ));
+                } else if !known_goal_slugs.contains(parent) {
+                    warnings.push(format!(
+                        "Goal \"{slug}\" parent goal \"{parent}\" was not found among imported or existing goals; parent left unset."
+                    ));
+                }
+            }
+            let mut input = json!({
+                "slug": slug,
+                "title": planned_title,
+                "action": action,
+                "description": description.map(Value::String).unwrap_or(Value::Null),
+                "level": level,
+                "status": status,
+                "parent_slug": parent_slug.map(Value::String).unwrap_or(Value::Null),
+                "owner_agent_slug": owner_agent_slug.map(Value::String).unwrap_or(Value::Null),
+                "project_manifest_slugs": project_refs,
+            });
+            if existing_goal_id.is_string() {
+                input["existing_goal_id"] = existing_goal_id;
+            }
+            goal_inputs.push(input);
+        }
+    }
     Ok(PreparedImport {
         inputs,
         project_inputs,
+        goal_inputs,
         ciphertexts,
         warnings,
         missing_required,
@@ -2334,6 +2720,8 @@ async fn post_import_apply(
         &existing_slugs,
         validation.include["projects"].as_bool() == Some(true),
         &validation.project_plans,
+        validation.include["goals"].as_bool() == Some(true),
+        &validation.goal_plans,
     )
     .await?;
     if !prepared.missing_required.is_empty() {
@@ -2352,6 +2740,7 @@ async fn post_import_apply(
             company_id,
             &prepared.inputs,
             &prepared.project_inputs,
+            &prepared.goal_inputs,
             &prepared.ciphertexts,
         )
         .await
@@ -2363,6 +2752,11 @@ async fn post_import_apply(
         .unwrap_or_default();
     let project_results: Vec<Value> = applied
         .get("projects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let goal_results: Vec<Value> = applied
+        .get("goals")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -2412,10 +2806,21 @@ async fn post_import_apply(
             })
         })
         .collect();
+    let goals_out: Vec<Value> = goal_results
+        .iter()
+        .map(|result| {
+            json!({
+                "id": result.get("id").cloned().unwrap_or(Value::Null),
+                "title": result.get("title").cloned().unwrap_or(Value::Null),
+                "action": result.get("action").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
     ok(json!({
         "companyId": company_id.to_string(),
         "agents": agents_out,
         "projects": projects_out,
+        "goals": goals_out,
         "warnings": warnings,
     }))
 }

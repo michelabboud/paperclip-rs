@@ -1,13 +1,14 @@
 # Handoff
 
-Current seam: migration Phases 8-17 done + live scenarios 10/10.
+Current seam: migration Phases 8-18 done + live scenarios 10/10.
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.19 (see VERSION). 1061 workspace tests
-enumerated (two known parallel-load flakes, isolated-green).
+HEAD: checkpoint/0.1.20 (see VERSION). 1096 workspace tests
+enumerated (known flakes isolated-green, incl. phase8
+SELECT* race under triage).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
-phase17-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
+phase18-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
 (script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
 
 Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;
@@ -21,7 +22,7 @@ in tests; workflow max fan-out per phase; commit + tag
 checkpoint/<VERSION> + push each phase (solo main); cargo
 clean after each phase commit (disk discipline).
 
-Next: Phase 18+ in SMALLER chunks from BACKLOG.md
+Next: Phase 19+ in SMALLER chunks from BACKLOG.md
 (2-3 slices each; cleanup after every phase: cargo clean +
 /tmp sweep + df check). Method per phase:
 6 research lanes -> contract docs/plans/<date>-phaseN-contract.md

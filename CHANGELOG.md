@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.20 — 2026-12-09
+
+- Issues substrate (0044): source_trust + conversation
+  columns, author_type backfill/stamps, widened projections,
+  conversation recent-comments branch with participant gate.
+  Resolve-from-comment stays loud 404 (Blockers A-D named).
+- Import goals wave (Rust-invented manifest): preview
+  goalPlans + single-tx apply (goal_id first-link + join
+  rows, cycle-safe); export goals loud 422.
+- 1096 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase18-review.md.
+
 ## 0.1.19 — 2026-12-09
 
 - Decisions create_issue origin alignment (positive

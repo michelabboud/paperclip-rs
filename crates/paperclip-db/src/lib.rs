@@ -192,6 +192,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0043_company_secret_proposals",
         include_str!("../migrations/0043_company_secret_proposals.sql"),
     ),
+    (
+        "0044_issue_conversation_trust",
+        include_str!("../migrations/0044_issue_conversation_trust.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -855,6 +859,13 @@ fn issue_from(row: &sqlx::any::AnyRow) -> StoreResult<Issue> {
         started_at: opt_time(row, "started_at")?,
         completed_at: opt_time(row, "completed_at")?,
         cancelled_at: opt_time(row, "cancelled_at")?,
+        source_trust: opt_json(row, "source_trust")?,
+        conversation_agent_id: opt_uuid(row, "conversation_agent_id")?,
+        conversation_user_id: opt_text(row, "conversation_user_id")?,
+        conversation_state: opt_text(row, "conversation_state")?,
+        conversation_boundary_comment_id: opt_uuid(row, "conversation_boundary_comment_id")?,
+        conversation_session_generation: opt_int(row, "conversation_session_generation")?
+            .unwrap_or(0),
         created_at: parse_time("created_at", &text(row, "created_at")?)?,
         updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
     })
@@ -1018,7 +1029,7 @@ impl Store {
         secret_ciphertexts: &std::collections::BTreeMap<String, String>,
     ) -> StoreResult<Vec<Value>> {
         let out = self
-            .import_apply_atomic(company_id, inputs, &[], secret_ciphertexts)
+            .import_apply_atomic(company_id, inputs, &[], &[], secret_ciphertexts)
             .await?;
         Ok(out
             .get("agents")
@@ -1027,38 +1038,76 @@ impl Store {
             .unwrap_or_default())
     }
 
-    /// Atomic import apply (Phase 12 S5): agents section →
-    /// projects section → reportsTo second pass, ONE transaction
-    /// when projects are present (with `project_inputs` empty the
-    /// behavior is exactly the former `import_agents_atomic`).
-    /// Returns `{"agents": [{slug,id,name,action}], "projects":
-    /// [{slug,id,name,action,leadAgentId,leadWarning?}]}`.
+    /// Atomic import apply (Phase 12 S5; goals extension Phase
+    /// 18 Z2): agents section → projects section → goals section
+    /// (create → links → parent second pass) → reportsTo second
+    /// pass, ONE transaction (with `project_inputs` and
+    /// `goal_inputs` empty the behavior is exactly the former
+    /// `import_agents_atomic`). Returns `{"agents":
+    /// [{slug,id,name,action}], "projects":
+    /// [{slug,id,name,action,leadAgentId,leadWarning?}],
+    /// "goals": [{slug,id,title,action}]}` with goal action
+    /// `created` | `skipped`.
     ///
     /// Project input element shape (lane-internal JSON):
     /// `{slug, name, action? ("create"|"skip"|"rename", alias
     /// `collision_strategy`), existing_project_id?,
-    /// description?, color?, icon?, status?, visibility?,
-    /// lead_agent_slug?, lead_agent_id?, env? (plain KEY->string
-    /// object), env_bindings? (KEY -> {kind:"plain",value} |
-    /// {kind:"secret",secret_key:<slot>}),
+    /// manifest_slug?, description?, color?, icon?, status?,
+    /// visibility?, lead_agent_slug?, lead_agent_id?, env?
+    /// (plain KEY->string object), env_bindings? (KEY ->
+    /// {kind:"plain",value} | {kind:"secret",secret_key:<slot>}),
     /// execution_workspace_policy? (Value; string values exactly
     /// matching a workspace `key` hydrate to minted ids in-tx),
     /// workspaces? ([{key?, name, source_type?, cwd?, repo_url?,
     /// repo_ref?, default_ref?, visibility?, setup_command?,
     /// cleanup_command?, metadata?, is_primary?}]),
-    /// created_by_user_id?}`. `goal_id` is always NULL (the
-    /// manifest carries no goal field). In-tx revalidation is
-    /// binding (contract S5): slugs/lead/secret slots/workspace
-    /// keys are rechecked inside the transaction — a bad project
-    /// FK or env aborts the WHOLE apply including agents
-    /// (recorded stronger-than-upstream divergence). The one
-    /// soft case is an unresolved `lead_agent_slug`, which maps
-    /// to a null lead plus a `leadWarning` on the result row.
+    /// created_by_user_id?}`. A project's own `goal_id` starts
+    /// NULL; the goals section may set it (first-link set-if-
+    /// NULL). `manifest_slug` records the manifest plan slug so
+    /// goal links resolve renamed projects to their NEW ids.
+    /// In-tx revalidation is binding (contract S5): slugs/lead/
+    /// secret slots/workspace keys are rechecked inside the
+    /// transaction — a bad project FK or env aborts the WHOLE
+    /// apply including agents (recorded stronger-than-upstream
+    /// divergence). The one soft case is an unresolved
+    /// `lead_agent_slug`, which maps to a null lead plus a
+    /// `leadWarning` on the result row.
+    ///
+    /// Goal input element shape (Phase 18 Z2 pin 4, lane-internal
+    /// JSON; Rust-invented extension — upstream portability has
+    /// no goals): `{slug, title, action? ("create"|"skip"|
+    /// "rename", alias `collision_strategy`; `rename` creates
+    /// under the already-renamed `title`), existing_goal_id?,
+    /// description?, level? (default `task`), status? (default
+    /// `planned`), parent_slug?, parent_id?, owner_agent_slug?,
+    /// owner_agent_id?, project_manifest_slugs? ([string],
+    /// aliases `project_slugs` / singular `project_slug`)}`.
+    /// Pre-validation (before the tx, whole-apply abort on
+    /// violation): slug/title nonempty, action in the enum set,
+    /// level/status in the goal enums when present. In-tx:
+    /// `skip` resolves `existing_goal_id` in-company else
+    /// `InvalidData` abort, then STILL inserts links; `create`/
+    /// `rename` INSERTs the goal row INCLUDING `description`/
+    /// `status` (never the pool-bound `create_goal`, which omits
+    /// them) with parent starting NULL (the parent pass below
+    /// fills it); owner resolves at insert from
+    /// `owner_agent_slug`/`owner_agent_id`, unknown refs left
+    /// NULL silently (the route already warned). Links:
+    /// `project_goals` INSERT … ON CONFLICT DO NOTHING per
+    /// resolved project (deduped, listed order) + first resolved
+    /// link per goal sets `projects.goal_id` only where NULL
+    /// (skip-goals too). Resolution order for project refs:
+    /// imported-by-manifest-slug FIRST, then the pre-existing
+    /// `slugify(name)` map. Parent pass (created goals only):
+    /// `parent_slug` resolves manifest-slug FIRST, then
+    /// `slugify(title)`; self-parent and unknown parents stay
+    /// NULL.
     pub async fn import_apply_atomic(
         &self,
         company_id: Uuid,
         inputs: &[Value],
         project_inputs: &[Value],
+        goal_inputs: &[Value],
         secret_ciphertexts: &std::collections::BTreeMap<String, String>,
     ) -> StoreResult<Value> {
         fn slugify(input: &str) -> String {
@@ -1156,6 +1205,76 @@ impl Store {
                         return Err(invalid(format!(
                             "project_inputs[{index}].workspaces[{w_index}].name is required"
                         )));
+                    }
+                }
+            }
+        }
+        // Goal elements pre-validate the same way (Phase 18 Z2
+        // pin 4): slug/title nonempty, action in create|skip|
+        // rename, level/status in their enums when present
+        // (absent/null defaults to task/planned at insert).
+        for (index, input) in goal_inputs.iter().enumerate() {
+            if input
+                .get("slug")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(invalid(format!("goal_inputs[{index}].slug is required")));
+            }
+            if input
+                .get("title")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(invalid(format!("goal_inputs[{index}].title is required")));
+            }
+            let action = input
+                .get("action")
+                .or_else(|| input.get("collision_strategy"))
+                .and_then(Value::as_str)
+                .unwrap_or("create");
+            if !matches!(action, "create" | "skip" | "rename") {
+                return Err(invalid(format!(
+                    "goal_inputs[{index}].action \"{action}\" is not create, skip, or rename"
+                )));
+            }
+            if let Some(level) = input.get("level").filter(|v| !v.is_null()) {
+                let Some(level_raw) = level.as_str() else {
+                    return Err(invalid(format!(
+                        "goal_inputs[{index}].level must be a string"
+                    )));
+                };
+                if GoalLevel::from_str(level_raw).is_err() {
+                    return Err(invalid(format!(
+                        "goal_inputs[{index}].level \"{level_raw}\" is not a known goal level"
+                    )));
+                }
+            }
+            if let Some(status) = input.get("status").filter(|v| !v.is_null()) {
+                let Some(status_raw) = status.as_str() else {
+                    return Err(invalid(format!(
+                        "goal_inputs[{index}].status must be a string"
+                    )));
+                };
+                if GoalStatus::from_str(status_raw).is_err() {
+                    return Err(invalid(format!(
+                        "goal_inputs[{index}].status \"{status_raw}\" is not a known goal status"
+                    )));
+                }
+            }
+            for key in ["project_manifest_slugs", "project_slugs"] {
+                if let Some(list) = input.get(key).filter(|v| !v.is_null()) {
+                    let Some(items) = list.as_array() else {
+                        return Err(invalid(format!(
+                            "goal_inputs[{index}].{key} must be an array"
+                        )));
+                    };
+                    for item in items {
+                        if !item.is_string() {
+                            return Err(invalid(format!(
+                                "goal_inputs[{index}].{key} entries must be strings"
+                            )));
+                        }
                     }
                 }
             }
@@ -1395,7 +1514,13 @@ impl Store {
         // Projects section (Phase 12 S5): ids minted before any
         // workspace/policy row references them; every FK/env
         // revalidated in-tx (bad input aborts the whole apply).
+        // `projects_by_manifest_slug` (Phase 18 Z2) records each
+        // imported project's MANIFEST plan slug -> resolved id
+        // (created new id, or skipped existing id) so the goals
+        // section links renamed projects to their NEW rows.
         let mut project_results: Vec<Value> = Vec::with_capacity(project_inputs.len());
+        let mut projects_by_manifest_slug: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         if !project_inputs.is_empty() {
             fn hydrate_workspace_keys(
                 value: &mut Value,
@@ -1471,6 +1596,12 @@ impl Store {
                             "project_inputs[{index}] skip target for slug {slug} does not exist in this company"
                         )));
                     };
+                    let manifest_slug = input
+                        .get("manifest_slug")
+                        .and_then(Value::as_str)
+                        .unwrap_or(slug.as_str())
+                        .to_owned();
+                    projects_by_manifest_slug.insert(manifest_slug, existing_id.clone());
                     project_results.push(serde_json::json!({
                         "slug": slug, "id": existing_id, "name": existing_name, "action": "skipped",
                     }));
@@ -1727,6 +1858,12 @@ impl Store {
                 projects_by_slug
                     .entry(slug.clone())
                     .or_insert_with(|| (project_id.clone(), planned_name.clone()));
+                let manifest_slug = input
+                    .get("manifest_slug")
+                    .and_then(Value::as_str)
+                    .unwrap_or(slug.as_str())
+                    .to_owned();
+                projects_by_manifest_slug.insert(manifest_slug, project_id.clone());
                 let mut result = serde_json::json!({
                     "slug": slug, "id": project_id, "name": planned_name,
                     "action": "created", "leadAgentId": lead_agent_id,
@@ -1735,6 +1872,277 @@ impl Store {
                     result["leadWarning"] = Value::String(warning);
                 }
                 project_results.push(result);
+            }
+        }
+
+        // Goals section (Phase 18 Z2 pin 4): agents/projects are
+        // already in-tx, so goal rows, `project_goals` links, and
+        // the parent pass below land in the SAME transaction — a
+        // bad skip target aborts the WHOLE apply (`InvalidData`),
+        // while unknown project/parent/owner refs stay silent
+        // here (the route already warned warn-and-continue).
+        let mut goal_results: Vec<Value> = Vec::with_capacity(goal_inputs.len());
+        if !goal_inputs.is_empty() {
+            let existing_goals = sqlx::query("SELECT id, title FROM goals WHERE company_id = ?")
+                .bind(company_id.to_string())
+                .fetch_all(&mut *tx)
+                .await?;
+            let mut goals_by_slug: std::collections::HashMap<String, (String, String)> =
+                std::collections::HashMap::new();
+            let mut goals_by_id: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for row in &existing_goals {
+                let id = text(row, "id")?;
+                let title = text(row, "title")?;
+                let slug = {
+                    let candidate = slugify(&title);
+                    if candidate.is_empty() {
+                        id.clone()
+                    } else {
+                        candidate
+                    }
+                };
+                goals_by_id.insert(id.clone(), title.clone());
+                goals_by_slug.entry(slug).or_insert((id, title));
+            }
+            // Pre-existing project fallback map (post-projects-
+            // section state, so it also covers goals-only applies
+            // where `project_inputs` was empty).
+            let existing_projects_for_goals =
+                sqlx::query("SELECT id, name FROM projects WHERE company_id = ?")
+                    .bind(company_id.to_string())
+                    .fetch_all(&mut *tx)
+                    .await?;
+            let mut projects_fallback_by_slug: std::collections::HashMap<String, (String, String)> =
+                std::collections::HashMap::new();
+            for row in &existing_projects_for_goals {
+                let id = text(row, "id")?;
+                let name = text(row, "name")?;
+                let slug = {
+                    let candidate = slugify(&name);
+                    if candidate.is_empty() {
+                        id.clone()
+                    } else {
+                        candidate
+                    }
+                };
+                projects_fallback_by_slug.entry(slug).or_insert((id, name));
+            }
+            // Manifest plan slug -> goal id (created new id or
+            // skipped existing id), for the parent pass.
+            let mut goal_ids_by_manifest_slug: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut created_goals: Vec<(String, usize)> = Vec::new();
+            for (index, input) in goal_inputs.iter().enumerate() {
+                let slug = input
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let planned_title = input
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let action = input
+                    .get("action")
+                    .or_else(|| input.get("collision_strategy"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("create");
+                let (goal_id, goal_title, result_action) = if action == "skip" {
+                    let resolved = match input.get("existing_goal_id").and_then(Value::as_str) {
+                        Some(want) => goals_by_id
+                            .get(want)
+                            .map(|title| (want.to_owned(), title.clone())),
+                        None => goals_by_slug.get(&slug).cloned(),
+                    };
+                    let Some((existing_id, existing_title)) = resolved else {
+                        return Err(invalid(format!(
+                            "goal_inputs[{index}] skip target for slug {slug} does not exist in this company"
+                        )));
+                    };
+                    // First duplicate wins (matches the route
+                    // manifest join, which finds the first entry).
+                    goal_ids_by_manifest_slug
+                        .entry(slug.clone())
+                        .or_insert(existing_id.clone());
+                    (existing_id, existing_title, "skipped")
+                } else {
+                    let level = input.get("level").and_then(Value::as_str).unwrap_or("task");
+                    let status = input
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("planned");
+                    let owner_agent_id: Option<String> =
+                        match input.get("owner_agent_id").and_then(Value::as_str) {
+                            Some(want) => {
+                                if by_slug.values().any(|(id, _)| id == want) {
+                                    Some(want.to_owned())
+                                } else {
+                                    None
+                                }
+                            }
+                            None => input
+                                .get("owner_agent_slug")
+                                .and_then(Value::as_str)
+                                .and_then(|want| by_slug.get(want))
+                                .map(|(id, _)| id.clone()),
+                        };
+                    let goal_id = new_id().to_string();
+                    sqlx::query(
+                        "INSERT INTO goals (id, company_id, title, description, level, status, \
+                         parent_id, owner_agent_id, created_at, updated_at) \
+                         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                    )
+                    .bind(&goal_id)
+                    .bind(company_id.to_string())
+                    .bind(&planned_title)
+                    .bind(input.get("description").and_then(Value::as_str))
+                    .bind(level)
+                    .bind(status)
+                    .bind(&owner_agent_id)
+                    .bind(&stamp)
+                    .bind(&stamp)
+                    .execute(&mut *tx)
+                    .await?;
+                    goals_by_id.insert(goal_id.clone(), planned_title.clone());
+                    goals_by_slug
+                        .entry(slug.clone())
+                        .or_insert_with(|| (goal_id.clone(), planned_title.clone()));
+                    goal_ids_by_manifest_slug
+                        .entry(slug.clone())
+                        .or_insert(goal_id.clone());
+                    created_goals.push((goal_id.clone(), index));
+                    (goal_id, planned_title, "created")
+                };
+                // Project links (deduped, listed order): manifest
+                // slug resolves FIRST (renamed projects link to
+                // their NEW ids), then the slugify(name) fallback.
+                let mut refs: Vec<String> = Vec::new();
+                for key in ["project_manifest_slugs", "project_slugs"] {
+                    if let Some(list) = input.get(key).and_then(Value::as_array) {
+                        for item in list {
+                            if let Some(reference) = item.as_str()
+                                && !refs.iter().any(|seen| seen == reference)
+                            {
+                                refs.push(reference.to_owned());
+                            }
+                        }
+                    }
+                }
+                if let Some(reference) = input.get("project_slug").and_then(Value::as_str)
+                    && !refs.iter().any(|seen| seen == reference)
+                {
+                    refs.push(reference.to_owned());
+                }
+                let mut first_link = true;
+                let mut linked_project_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for reference in &refs {
+                    let resolved =
+                        projects_by_manifest_slug
+                            .get(reference)
+                            .cloned()
+                            .or_else(|| {
+                                projects_fallback_by_slug
+                                    .get(reference)
+                                    .map(|(id, _)| id.clone())
+                            });
+                    let Some(project_id) = resolved else {
+                        continue;
+                    };
+                    if !linked_project_ids.insert(project_id.clone()) {
+                        continue;
+                    }
+                    sqlx::query(
+                        "INSERT INTO project_goals (project_id, goal_id, company_id, created_at, updated_at) \
+                         VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id, goal_id) DO NOTHING",
+                    )
+                    .bind(&project_id)
+                    .bind(&goal_id)
+                    .bind(company_id.to_string())
+                    .bind(&stamp)
+                    .bind(&stamp)
+                    .execute(&mut *tx)
+                    .await?;
+                    if first_link {
+                        first_link = false;
+                        sqlx::query(
+                            "UPDATE projects SET goal_id = ?, updated_at = ? \
+                             WHERE id = ? AND company_id = ? AND goal_id IS NULL",
+                        )
+                        .bind(&goal_id)
+                        .bind(&stamp)
+                        .bind(&project_id)
+                        .bind(company_id.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+                goal_results.push(serde_json::json!({
+                    "slug": slug, "id": goal_id, "title": goal_title, "action": result_action,
+                }));
+            }
+            // Parent pass (created goals only, mirror reportsTo):
+            // manifest slug FIRST, then slugify(title); self-
+            // parent and unknown parents stay NULL.
+            //
+            // Resolve every edge before writing any, then reject
+            // a parent cycle (Phase 18 review MEDIUM) loudly: a
+            // manifest cycle (A parent B, B parent A, any length)
+            // aborts the whole import tx instead of persisting a
+            // corrupt goal tree. Self-parent stays the pinned
+            // warn-and-continue NULL case, never a cycle abort.
+            // A new cycle can only run through created goals:
+            // a pre-existing goal's stored parent chain cannot
+            // name a just-minted goal id.
+            let mut parent_edges: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for (goal_id, index) in &created_goals {
+                let input = &goal_inputs[*index];
+                let target: Option<String> = match input.get("parent_slug").and_then(Value::as_str)
+                {
+                    Some(want) => goal_ids_by_manifest_slug
+                        .get(want)
+                        .cloned()
+                        .or_else(|| goals_by_slug.get(want).map(|(id, _)| id.clone())),
+                    None => match input.get("parent_id").and_then(Value::as_str) {
+                        Some(want) if goals_by_id.contains_key(want) => Some(want.to_owned()),
+                        _ => None,
+                    },
+                };
+                let Some(target) = target else { continue };
+                if &target == goal_id {
+                    continue;
+                }
+                parent_edges.insert(goal_id.clone(), target);
+            }
+            for (goal_id, index) in &created_goals {
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut cursor: Option<String> = Some((*goal_id).clone());
+                while let Some(node) = cursor {
+                    if !seen.insert(node.clone()) {
+                        let slug = goal_inputs[*index]
+                            .get("slug")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        return Err(invalid(format!(
+                            "goal import parent cycle detected involving goal slug {slug}"
+                        )));
+                    }
+                    cursor = parent_edges.get(&node).cloned();
+                }
+            }
+            for (goal_id, target) in &parent_edges {
+                sqlx::query(
+                    "UPDATE goals SET parent_id = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+                )
+                .bind(target)
+                .bind(&stamp)
+                .bind(goal_id)
+                .bind(company_id.to_string())
+                .execute(&mut *tx)
+                .await?;
             }
         }
 
@@ -1766,7 +2174,7 @@ impl Store {
         }
         tx.commit().await?;
         Ok(serde_json::json!({
-            "agents": results, "projects": project_results,
+            "agents": results, "projects": project_results, "goals": goal_results,
         }))
     }
 
@@ -1930,6 +2338,12 @@ impl Store {
     /// blocker with `created_by_agent_id` NULL and
     /// `created_by_user_id = created_by_user_id` (the decider on
     /// the decision-effect path, `None` on the plain create path).
+    /// `source_trust` (Phase 18 Z1, migration 0044) lands in
+    /// the SAME INSERT when `Some` (stamp + issue are atomic);
+    /// `None` stores NULL — the plain `create_issue` path, the
+    /// decision-effect executor, and internal creators stay
+    /// unstamped (upstream parity; the HTTP-create stamp goes
+    /// through `create_issue_stamped` with a preallocated id).
     /// Returns the new issue id (the caller-supplied `id`).
     async fn create_issue_in_tx(
         conn: &mut sqlx::AnyConnection,
@@ -1937,6 +2351,7 @@ impl Store {
         id: Uuid,
         new: &NewIssue,
         created_by_user_id: Option<&str>,
+        source_trust: Option<&Value>,
     ) -> StoreResult<Uuid> {
         if new.assignee_agent_id.is_some() && new.assignee_user_id.is_some() {
             return Err(StoreError::Conflict(
@@ -2038,8 +2453,8 @@ impl Store {
             .map_err(|e| StoreError::InvalidData("issue_prefix".to_owned(), e.to_string()))?;
         sqlx::query(
             "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
-             priority, assignee_agent_id, assignee_user_id, issue_number, identifier, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -2053,6 +2468,7 @@ impl Store {
         .bind(new.assignee_user_id.clone())
         .bind(number)
         .bind(&identifier)
+        .bind(source_trust.map(p10_encode).transpose()?)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *conn)
@@ -2107,7 +2523,39 @@ impl Store {
         let id = new_id();
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
-        Self::create_issue_in_tx(conn, company_id, id, &new, None).await?;
+        Self::create_issue_in_tx(conn, company_id, id, &new, None, None).await?;
+        tx.commit().await?;
+        self.get_issue(id).await
+    }
+
+    /// Create an issue under a CALLER-PREALLOCATED `id` with a
+    /// server-derived `source_trust` stamp in the same INSERT
+    /// (Phase 18 Z1): the route mints `id` first so the trust
+    /// resolver can read the (not-yet-inserted) issue's context
+    /// before the row exists, then this op stores stamp + row
+    /// atomically. Signature:
+    /// `create_issue_stamped(company_id, id, source_trust:
+    /// Option<&Value>, new: &NewIssue) -> StoreResult<Issue>`.
+    /// `source_trust: None` stores NULL (board creators).
+    /// Both-assignees is a `Conflict`; missing/cross-company
+    /// references are `Conflict`; missing company is
+    /// `NotFound` — identical to `create_issue` (which is this
+    /// op with a store-minted id and a NULL stamp).
+    pub async fn create_issue_stamped(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        source_trust: Option<&Value>,
+        new: &NewIssue,
+    ) -> StoreResult<Issue> {
+        if new.assignee_agent_id.is_some() && new.assignee_user_id.is_some() {
+            return Err(StoreError::Conflict(
+                "issue can only have one assignee".to_owned(),
+            ));
+        }
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        Self::create_issue_in_tx(conn, company_id, id, new, None, source_trust).await?;
         tx.commit().await?;
         self.get_issue(id).await
     }
@@ -2275,6 +2723,11 @@ impl Store {
 
     // -- comments ----------------------------------------------------------
 
+    /// Create a comment. Delegates to `create_comment_attributed`
+    /// with `on_behalf_of_user_id = None` (Phase 18 Z1 pin 2 —
+    /// signature and behavior preserved for every existing
+    /// caller; the only new write is the store-derived
+    /// `author_type` stamp inside the attributed INSERT).
     pub async fn create_comment(
         &self,
         company_id: Uuid,
@@ -2286,22 +2739,76 @@ impl Store {
         client_request_id: Option<&str>,
         source_trust: Option<&Value>,
     ) -> StoreResult<uuid::Uuid> {
+        self.create_comment_attributed(
+            company_id,
+            issue_id,
+            author_agent_id,
+            author_user_id,
+            created_by_run_id,
+            body,
+            client_request_id,
+            source_trust,
+            None,
+        )
+        .await
+    }
+
+    /// Create a comment WITH attribution (Phase 18 Z1 pin 2).
+    /// Signature: `create_comment_attributed(company_id,
+    /// issue_id, author_agent_id: Option<Uuid>,
+    /// author_user_id: Option<&str>, created_by_run_id:
+    /// Option<Uuid>, body: &str, client_request_id:
+    /// Option<&str>, source_trust: Option<&Value>,
+    /// on_behalf_of_user_id: Option<&str>) -> StoreResult<Uuid>`.
+    /// `author_type` is derived inside the INSERT (no caller
+    /// passes it): `agent` when `author_agent_id` is set, else
+    /// `user` when `author_user_id` is set, else `system`
+    /// (upstream derivation). `on_behalf_of_user_id` is the
+    /// responsible user for agent actors (route-resolved;
+    /// plain TEXT, FK-less per Z18-2) and `None` otherwise.
+    /// `conversation_session_generation` is always NULL this
+    /// slice (no writer stamps it — conversation writers are
+    /// deferred loud). Duplicate `(issue, author,
+    /// client_request_id)` is a `Conflict`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_comment_attributed(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        author_agent_id: Option<Uuid>,
+        author_user_id: Option<&str>,
+        created_by_run_id: Option<Uuid>,
+        body: &str,
+        client_request_id: Option<&str>,
+        source_trust: Option<&Value>,
+        on_behalf_of_user_id: Option<&str>,
+    ) -> StoreResult<uuid::Uuid> {
+        let author_type = if author_agent_id.is_some() {
+            "agent"
+        } else if author_user_id.is_some() {
+            "user"
+        } else {
+            "system"
+        };
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
-             created_by_run_id, client_request_id, body, source_trust, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             author_type, created_by_run_id, client_request_id, body, source_trust, \
+             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
         .bind(issue_id.to_string())
         .bind(author_agent_id.map(|u| u.to_string()))
         .bind(author_user_id)
+        .bind(author_type)
         .bind(created_by_run_id.map(|u| u.to_string()))
         .bind(client_request_id)
         .bind(body)
         .bind(source_trust.map(p10_encode).transpose()?)
+        .bind(on_behalf_of_user_id)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
@@ -2317,7 +2824,8 @@ impl Store {
 
     pub async fn list_comments(&self, issue_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, source_trust, created_at \
+            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, source_trust, \
+                    author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, created_at \
              FROM issue_comments WHERE issue_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
         )
         .bind(issue_id.to_string())
@@ -2338,6 +2846,13 @@ impl Store {
                     "authorUserId": opt_text(row, "author_user_id")?,
                     "body": text(row, "body")?,
                     "sourceTrust": opt_json_or_null(row, "source_trust")?,
+                    "authorType": opt_text(row, "author_type")?,
+                    "createdByRunId": opt_text(row, "created_by_run_id")?,
+                    "conversationSessionGeneration": opt_int(
+                        row,
+                        "conversation_session_generation",
+                    )?,
+                    "onBehalfOfUserId": opt_text(row, "on_behalf_of_user_id")?,
                     "createdAt": text(row, "created_at")?,
                 }),
             ));
@@ -2356,7 +2871,8 @@ impl Store {
     /// corrupt cross-company comment row never surfaces at all.
     pub async fn get_issue_comment(&self, comment_id: Uuid) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, source_trust, created_at \
+            "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, source_trust, \
+                    author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, created_at \
              FROM issue_comments WHERE id = ? AND deleted_at IS NULL \
              AND EXISTS (SELECT 1 FROM issues \
                          WHERE issues.id = issue_comments.issue_id \
@@ -2375,6 +2891,13 @@ impl Store {
                     "authorUserId": opt_text(&row, "author_user_id")?,
                     "body": text(&row, "body")?,
                     "sourceTrust": opt_json_or_null(&row, "source_trust")?,
+                    "authorType": opt_text(&row, "author_type")?,
+                    "createdByRunId": opt_text(&row, "created_by_run_id")?,
+                    "conversationSessionGeneration": opt_int(
+                        &row,
+                        "conversation_session_generation",
+                    )?,
+                    "onBehalfOfUserId": opt_text(&row, "on_behalf_of_user_id")?,
                     "createdAt": text(&row, "created_at")?,
                 }),
             ))),
@@ -5373,6 +5896,10 @@ fn comment_value_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
             "authorUserId": opt_text(row, "author_user_id")?,
             "body": text(row, "body")?,
             "sourceTrust": opt_json_or_null(row, "source_trust")?,
+            "authorType": opt_text(row, "author_type")?,
+            "createdByRunId": opt_text(row, "created_by_run_id")?,
+            "conversationSessionGeneration": opt_int(row, "conversation_session_generation")?,
+            "onBehalfOfUserId": opt_text(row, "on_behalf_of_user_id")?,
             "createdAt": text(row, "created_at")?,
         }),
     ))
@@ -8727,7 +9254,8 @@ impl Store {
         for comment_id in comment_ids {
             let row = sqlx::query(
                 "SELECT id, company_id, issue_id, author_agent_id, author_user_id, \
-                        body, source_trust, created_at \
+                        body, source_trust, author_type, created_by_run_id, \
+                        conversation_session_generation, on_behalf_of_user_id, created_at \
                  FROM issue_comments \
                  WHERE id = ? AND company_id = ? AND issue_id = ? AND deleted_at IS NULL",
             )
@@ -8892,11 +9420,12 @@ impl Store {
     /// rows only, redacted like `list_comments`). `descending`
     /// true = newest first (`created_at DESC, id DESC`),
     /// false = oldest first. `limit < 1` -> `InvalidData`.
-    /// `human_only` keeps rows with `author_user_id` set and
-    /// `author_agent_id` null (L-DB pin; Lane I re-verifies
-    /// the upstream `listComments` humanOnly predicate,
-    /// contract section 13). Existing unbounded
-    /// `list_comments` is untouched.
+    /// `human_only` keeps rows with `author_type = 'user'`,
+    /// plus pre-0044 NULL-type rows that carry an
+    /// `author_user_id` (upstream predicate form, Phase 18
+    /// Z1 pin 4): `(author_type = 'user' OR (author_type IS
+    /// NULL AND author_user_id IS NOT NULL))`. Existing
+    /// unbounded `list_comments` is untouched.
     pub async fn list_comments_window(
         &self,
         company_id: Uuid,
@@ -8911,10 +9440,11 @@ impl Store {
         let rows = if descending {
             sqlx::query(
                 "SELECT id, company_id, issue_id, author_agent_id, author_user_id, \
-                        body, source_trust, created_at \
+                        body, source_trust, author_type, created_by_run_id, \
+                        conversation_session_generation, on_behalf_of_user_id, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
-                   AND (? = 0 OR (author_user_id IS NOT NULL AND author_agent_id IS NULL)) \
+                   AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
                  ORDER BY created_at DESC, id DESC LIMIT ?",
             )
             .bind(company_id.to_string())
@@ -8926,10 +9456,11 @@ impl Store {
         } else {
             sqlx::query(
                 "SELECT id, company_id, issue_id, author_agent_id, author_user_id, \
-                        body, source_trust, created_at \
+                        body, source_trust, author_type, created_by_run_id, \
+                        conversation_session_generation, on_behalf_of_user_id, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
-                   AND (? = 0 OR (author_user_id IS NOT NULL AND author_agent_id IS NULL)) \
+                   AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
                  ORDER BY created_at ASC, id ASC LIMIT ?",
             )
             .bind(company_id.to_string())
@@ -10063,6 +10594,7 @@ impl Store {
             new_id(),
             &new_issue,
             Some(decided_by_user_id),
+            None,
         )
         .await?;
         let row = Self::decision_effect_finish(
@@ -14678,8 +15210,8 @@ impl Store {
         let id = new_id();
         let inserted = sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, \
-             author_user_id, created_by_run_id, client_request_id, body, created_at, updated_at) \
-             VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+             author_user_id, author_type, created_by_run_id, client_request_id, body, created_at, updated_at) \
+             VALUES (?, ?, ?, NULL, ?, 'user', ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -21680,7 +22212,7 @@ mod phase14_unit_tests {
             };
             let mut tx = store.pool().begin().await.expect("begin");
             let conn = &mut *tx;
-            let err = Store::create_issue_in_tx(conn, company.id, id, &new, Some("user-1"))
+            let err = Store::create_issue_in_tx(conn, company.id, id, &new, Some("user-1"), None)
                 .await
                 .expect_err("self block must refuse");
             assert!(

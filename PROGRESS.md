@@ -320,3 +320,15 @@
   1061 tests enumerated, 0 failed; fmt/clippy clean, audit
   1 allowed; smokes PASS; scenarios 10/10 at 0.1.19. See
   docs/reviews/2026-12-09-phase17-review.md.
+- 2026-12-09 — Phase 18 built (11-agent workflow, INT
+  zero-edit): issues substrate 0044 PASS substrate-only
+  (create stamps server-derived, comment attribution,
+  conversation branch; resolve-from-comment deferred with
+  Blockers A-D), import goals wave PASS post-gap-fix
+  (participant gate + parent-cycle guards fixed with
+  mutation proofs). Coordinator ratified Z18-1..9 and
+  test-placement deviations; catalog wording left as-is.
+  One new flake (SELECT* vs 0044 ALTERs) carried to Phase
+  19. 1096 tests enumerated, 0 failed; fmt/clippy clean,
+  audit 1 allowed; smokes PASS; scenarios 10/10 at 0.1.20.
+  See docs/reviews/2026-12-09-phase18-review.md.

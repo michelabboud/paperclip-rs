@@ -639,6 +639,25 @@ pub struct Issue {
     pub completed_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_opt")]
     pub cancelled_at: Option<OffsetDateTime>,
+    /// Server-derived low-trust stamp (`issues.source_trust`,
+    /// migration 0044); `None` (explicit `null` on the wire)
+    /// when unstamped — board/internal creators and pre-0044
+    /// rows. Always emitted (upstream parity, Z18-1).
+    #[serde(default)]
+    pub source_trust: Option<serde_json::Value>,
+    /// Conversation identity/session substrate (migration
+    /// 0044): no writer stamps these yet (conversation
+    /// creators are deferred loud), so they stay `None`/`0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_agent_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_boundary_comment_id: Option<Uuid>,
+    #[serde(default)]
+    pub conversation_session_generation: i64,
     #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "rfc3339")]
