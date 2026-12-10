@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.18 — 2026-12-09
+
+- Decisions origin halves complete for comment/status/
+  resolve_blocker/assign (create 403 + in-tx deny; all six
+  effect types now guarded).
+- Secrets access-events (0042) with record funnel at
+  resolve/reveal/agent-me/plugin/routine decrypt sites.
+- Agent-me secrets reduced core (run-token + running-run
+  gate; catalog-labelled, parity gaps loud).
+- 1031 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase16-review.md.
+
 ## 0.1.17 — 2026-12-09
 
 - Skills DELETE wired with guarded in-tx delete (protected

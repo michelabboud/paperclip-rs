@@ -166,9 +166,21 @@ async fn make_issue(
     store: &paperclip_db::Store,
     company_id: Uuid,
     title: &str,
-    _agent: Option<Uuid>,
+    agent: Option<Uuid>,
 ) -> Uuid {
-    make_issue_full(store, company_id, title, None, None).await
+    // Phase 16 X1 (contract 8.1): honor the agent param
+    // (`make_issue_full` always creates unassigned; callers
+    // passing `None` are unchanged).
+    let id = make_issue_full(store, company_id, title, None, None).await;
+    if let Some(agent_id) = agent {
+        sqlx::query("UPDATE issues SET assignee_agent_id = ? WHERE id = ?")
+            .bind(agent_id.to_string())
+            .bind(id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("assign issue");
+    }
+    id
 }
 
 async fn issue_count(store: &paperclip_db::Store, company_id: Uuid) -> usize {
@@ -1003,7 +1015,7 @@ async fn decide_with_token(router: &Router, decision_id: Uuid, token: &str) -> (
 #[tokio::test]
 async fn decider_tasks_assign_guard_create_and_assign() {
     let (router, _state, store, seed) = setup().await;
-    let target = make_issue(&store, seed.company_a, "Guard target", None).await;
+    let target = make_issue(&store, seed.company_a, "Guard target", Some(seed.agent_a)).await;
     let before = issue_count(&store, seed.company_a).await;
     let viewer_token = seed_decider_key(
         &store,
@@ -1113,7 +1125,7 @@ async fn decider_tasks_assign_guard_create_and_assign() {
             .await
             .expect("target")
             .assignee_agent_id,
-        None
+        Some(seed.agent_a)
     );
 
     // `assign_issue` decided by the operator executes.

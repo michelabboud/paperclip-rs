@@ -45,7 +45,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::services::secrets::SecretProvider;
+use paperclip_db::NewSecretAccessEvent;
+
+use crate::services::secrets::{SecretProvider, record_secret_access_event};
 
 #[path = "plugin_secrets.rs"]
 pub mod plugin_secrets;
@@ -788,6 +790,33 @@ impl PluginHost {
             );
         }
         // 9. Decrypt under company AAD; audit ids only, never value.
+        // Phase 16 X2 pin 4c: record the matching best-effort
+        // access event beside the decrypt (success, or
+        // `provider_error` failure) — every refusal above this
+        // point (binding missing/ambiguous, version, scope)
+        // records nothing, and the replies never change.
+        let mut event = NewSecretAccessEvent {
+            company_id,
+            secret_id: Some(secret.id),
+            user_secret_definition_id: secret.user_secret_definition_id.clone(),
+            secret_scope: secret.scope.clone(),
+            version: Some(secret.version),
+            provider: secret.provider.clone(),
+            responsible_user_id: None,
+            credential_owner_user_id: secret.owner_user_id.clone(),
+            credential_subject_type: (secret.scope == "user").then(|| "user".to_owned()),
+            credential_subject_id: None,
+            actor_type: "plugin".to_owned(),
+            actor_id: Some(plugin_id.to_owned()),
+            consumer_type: "plugin_worker".to_owned(),
+            consumer_id: plugin_id.to_owned(),
+            config_path: Some(bound_config_path.clone()),
+            issue_id: None,
+            heartbeat_run_id: None,
+            plugin_id: Some(plugin_id.to_owned()),
+            outcome: "success".to_owned(),
+            error_code: None,
+        };
         match provider.decrypt(&company_id.to_string(), &secret.ciphertext) {
             Ok(plaintext) => {
                 tracing::info!(
@@ -797,9 +826,15 @@ impl PluginHost {
                     config_path = %bound_config_path,
                     "plugin secret resolved"
                 );
+                record_secret_access_event(store, event).await;
                 ok_envelope(json!(plaintext))
             }
-            Err(err) => err_envelope(UNKNOWN_ERROR, err.to_string()),
+            Err(err) => {
+                event.outcome = "failure".to_owned();
+                event.error_code = Some("provider_error".to_owned());
+                record_secret_access_event(store, event).await;
+                err_envelope(UNKNOWN_ERROR, err.to_string())
+            }
         }
     }
 
@@ -2609,6 +2644,128 @@ mod tests {
                 .is_some_and(|m| m.contains("Rate limit exceeded")),
             "{reply}"
         );
+    }
+
+    /// Phase 16 X2 pin 4c (INT call site): a bound
+    /// `secrets.resolve` decrypt records one `plugin_worker`
+    /// access event (success, or `provider_error` failure with
+    /// the error reply unchanged); a binding-missing refusal
+    /// before decrypt records nothing. Events never carry the
+    /// plaintext value.
+    #[tokio::test]
+    async fn secrets_resolve_records_plugin_worker_access_events() {
+        let (store, company, _other, secret_id) = secrets_fixture_store().await;
+        let host = secrets_host(store.clone(), &[SECRETS_READ_REF_CAPABILITY], true);
+        let ctx = WorkerHostCallContext::new("acme.test", Some(company));
+        let events = |store: &paperclip_db::Store, secret: uuid::Uuid| {
+            let store = store.clone();
+            async move { store.list_secret_access_events(company, secret).await }
+        };
+
+        // Binding-missing: loud refusal, no event.
+        let reply = host
+            .handle_request_with_ctx(
+                ctx.clone(),
+                "secrets.resolve",
+                json!({ "secretRef": secret_ref(secret_id) }),
+            )
+            .await;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("binding_missing")),
+            "{reply}"
+        );
+        assert!(
+            events(&store, secret_id).await.expect("events").is_empty(),
+            "binding-missing must record no event"
+        );
+
+        // Bound happy path: one success event, no plaintext.
+        store
+            .sync_and_set_plugin_config(
+                "acme.test",
+                company,
+                &json!({ "apiKey": json!({ "secretId": secret_id.to_string() }) }),
+                &[json!({
+                    "secretId": secret_id.to_string(),
+                    "configPath": "apiKey",
+                    "versionSelector": "latest",
+                    "required": true,
+                    "label": "apiKey",
+                })],
+            )
+            .await
+            .expect("sync bindings");
+        let reply = host
+            .handle_request_with_ctx(
+                ctx.clone(),
+                "secrets.resolve",
+                json!({ "secretRef": secret_ref(secret_id) }),
+            )
+            .await;
+        assert_eq!(reply["result"], json!("s3cret-value"), "{reply}");
+        let rows = events(&store, secret_id).await.expect("events");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let event = &rows[0];
+        assert_eq!(event["outcome"], json!("success"), "{event}");
+        assert_eq!(event["errorCode"], Value::Null, "{event}");
+        assert_eq!(event["consumerType"], json!("plugin_worker"), "{event}");
+        assert_eq!(event["consumerId"], json!("acme.test"), "{event}");
+        assert_eq!(event["actorType"], json!("plugin"), "{event}");
+        assert_eq!(event["actorId"], json!("acme.test"), "{event}");
+        assert_eq!(event["pluginId"], json!("acme.test"), "{event}");
+        assert_eq!(event["configPath"], json!("apiKey"), "{event}");
+        assert_eq!(event["companyId"], json!(company.to_string()), "{event}");
+        assert_eq!(event["secretId"], json!(secret_id.to_string()), "{event}");
+        assert_eq!(event["secretScope"], json!("company"), "{event}");
+        assert_eq!(event["version"], json!(1), "{event}");
+        assert_eq!(event["provider"], json!("local_encrypted"), "{event}");
+        let wire = serde_json::to_string(&rows).expect("serialize");
+        assert!(!wire.contains("s3cret-value"), "plaintext leaked: {wire}");
+
+        // Corrupt ciphertext behind a binding: the error reply
+        // is unchanged and one failure event is recorded.
+        let bad_id = store
+            .create_secret(
+                company,
+                "bad-key",
+                "company",
+                "not-base64!!",
+                Some("user-1"),
+            )
+            .await
+            .expect("bad secret");
+        store
+            .sync_and_set_plugin_config(
+                "acme.test",
+                company,
+                &json!({ "badKey": json!({ "secretId": bad_id.to_string() }) }),
+                &[json!({
+                    "secretId": bad_id.to_string(),
+                    "configPath": "badKey",
+                    "versionSelector": "latest",
+                    "required": true,
+                    "label": "badKey",
+                })],
+            )
+            .await
+            .expect("sync bad binding");
+        let reply = host
+            .handle_request_with_ctx(
+                ctx,
+                "secrets.resolve",
+                json!({ "secretRef": secret_ref(bad_id) }),
+            )
+            .await;
+        assert_eq!(error_code(&reply), UNKNOWN_ERROR, "{reply}");
+        let rows = events(&store, bad_id).await.expect("bad events");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["outcome"], json!("failure"), "{rows:?}");
+        assert_eq!(rows[0]["errorCode"], json!("provider_error"), "{rows:?}");
+        assert_eq!(rows[0]["consumerType"], json!("plugin_worker"), "{rows:?}");
+        assert_eq!(rows[0]["consumerId"], json!("acme.test"), "{rows:?}");
+        assert_eq!(rows[0]["configPath"], json!("badKey"), "{rows:?}");
     }
 
     #[tokio::test]

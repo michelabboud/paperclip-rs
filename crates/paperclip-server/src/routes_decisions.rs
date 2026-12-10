@@ -38,8 +38,22 @@
 //! mutate (CORE-lite predicate) on any referenced issue, and
 //! the executor denies the same when an assignee-bearing
 //! `create_issue`/`assign_issue` draft's decider lacks
-//! null-scope `tasks:assign`. The other effects keep the
-//! recorded board-only divergence (U14-3 substrate).
+//! null-scope `tasks:assign`.
+//! Phase 16 X1 origin halves: the Phase-15 positive
+//! predicate (`assignee_agent_id == Some(origin_agent)`,
+//! the W15-2 accepted fail-closed divergence) now ships for
+//! all six effect types at create (403) and in-tx at decide
+//! (`deny_decision_intersection` /
+//! `origin_agent_not_assignee`): comment / status /
+//! resolve_blocker (target + in-company remove ids) /
+//! assign-origin join cancel (target + descendants) under
+//! the positive form, while `create_issue` keeps its
+//! not-other predicate (X16-8). There is NO board-origin
+//! exemption anywhere: create/bundle require a run-bound
+//! agent and `origin_agent_id` is NOT NULL, so the decider
+//! is always board and the origin always an agent (X16-2).
+//! Assign both-halves failure reports `userReason` only
+//! (executor-first; X16-9 recorded divergence).
 //! Continuation delivery is attempted after settle/dismiss/
 //! cancel/lazy-expire when policy wakes the origin agent.
 //! Interaction policy stays DEFERRED (no decide substrate);
@@ -598,7 +612,14 @@ fn validate_effect(raw: &Value) -> Result<Value, ApiError> {
     Ok(Value::Object(out))
 }
 
-fn validate_options(raw: &Value) -> Result<(Value, Vec<Uuid>, Vec<Uuid>), ApiError> {
+struct ValidatedOptions {
+    normalized: Value,
+    target_ids: Vec<Uuid>,
+    cancel_target_ids: Vec<Uuid>,
+    guarded_target_ids: Vec<Uuid>,
+}
+
+fn validate_options(raw: &Value) -> Result<ValidatedOptions, ApiError> {
     let Some(options) = raw.as_array() else {
         return Err(ApiError::validation("field options must be an array"));
     };
@@ -611,6 +632,7 @@ fn validate_options(raw: &Value) -> Result<(Value, Vec<Uuid>, Vec<Uuid>), ApiErr
     let mut seen: Vec<String> = Vec::new();
     let mut targets: Vec<Uuid> = Vec::new();
     let mut cancel_target_ids: Vec<Uuid> = Vec::new();
+    let mut guarded_target_ids: Vec<Uuid> = Vec::new();
     for option in options {
         let Some(map) = option.as_object() else {
             return Err(ApiError::validation("decision option must be an object"));
@@ -678,6 +700,26 @@ fn validate_options(raw: &Value) -> Result<(Value, Vec<Uuid>, Vec<Uuid>), ApiErr
                     targets.push(target);
                 }
             }
+            // Phase 16 X1 pin 2: comment / status / assign /
+            // resolve ids (resolve via the helper includes
+            // its `removeBlockedByIssueIds`) join the
+            // create-time positive-assignment guard beside
+            // the Phase-15 cancel guard. `create_issue` ids
+            // stay unguarded at create; cancel ids keep
+            // their existing handling (collected
+            // independently below, no behaviour change).
+            if matches!(
+                normalized_effect.get("type").and_then(Value::as_str),
+                Some(
+                    "comment_on_issue" | "update_issue_status" | "assign_issue" | "resolve_blocker"
+                )
+            ) {
+                for target in effect_target_ids(&normalized_effect) {
+                    if !guarded_target_ids.contains(&target) {
+                        guarded_target_ids.push(target);
+                    }
+                }
+            }
             // Phase 15 W2: cancel targets additionally get
             // their signed descendant scope at create (pin 2);
             // `effect_target_ids` itself stays unchanged
@@ -696,7 +738,12 @@ fn validate_options(raw: &Value) -> Result<(Value, Vec<Uuid>, Vec<Uuid>), ApiErr
         out.insert("effects".to_owned(), Value::Array(normalized_effects));
         normalized.push(Value::Object(out));
     }
-    Ok((Value::Array(normalized), targets, cancel_target_ids))
+    Ok(ValidatedOptions {
+        normalized: Value::Array(normalized),
+        target_ids: targets,
+        cancel_target_ids,
+        guarded_target_ids,
+    })
 }
 
 fn validate_inputs(raw: &Value) -> Result<Value, ApiError> {
@@ -772,6 +819,7 @@ struct ParsedCreate {
     options: Value,
     target_ids: Vec<Uuid>,
     cancel_target_ids: Vec<Uuid>,
+    guarded_target_ids: Vec<Uuid>,
     inputs: Option<Value>,
     expires_at: Option<OffsetDateTime>,
     idempotency_key: Option<String>,
@@ -800,7 +848,12 @@ fn parse_create_decision(body: &Value) -> Result<ParsedCreate, ApiError> {
     let options_raw = body
         .get("options")
         .ok_or_else(|| ApiError::validation("field options is required"))?;
-    let (options, target_ids, cancel_target_ids) = validate_options(options_raw)?;
+    let ValidatedOptions {
+        normalized: options,
+        target_ids,
+        cancel_target_ids,
+        guarded_target_ids,
+    } = validate_options(options_raw)?;
     let inputs = match body.get("inputs") {
         None | Some(Value::Null) => None,
         Some(value) => Some(validate_inputs(value)?),
@@ -841,6 +894,7 @@ fn parse_create_decision(body: &Value) -> Result<ParsedCreate, ApiError> {
         options,
         target_ids,
         cancel_target_ids,
+        guarded_target_ids,
         inputs,
         expires_at,
         idempotency_key,
@@ -949,6 +1003,27 @@ async fn create_one(
         // in-tx. Unassigned, user-assigned, and other-agent
         // targets never sign.
         if parsed.cancel_target_ids.contains(target_id) && issue.assignee_agent_id != Some(agent_id)
+        {
+            return Err(ApiError::forbidden(
+                "Decision effect exceeds the origin authority boundary",
+            ));
+        }
+        // Phase 16 X1 pin 2 (generalizes the cancel guard
+        // above): a comment/status/assign/resolve target
+        // (resolve includes its remove ids via
+        // `effect_target_ids`) must be positively assigned
+        // to the origin agent at create time — the W15-2
+        // positive predicate, same 403 string. No
+        // board-origin exemption: `agent_id` here is always
+        // the run-bound origin agent (`agent_context`), and
+        // the executor re-checks in-tx. `create_issue` ids
+        // stay unguarded at create (not-other predicate,
+        // X16-8). Rust order kept: this runs before the
+        // idempotency return below (upstream-order
+        // divergence recorded under X16-5); bundles inherit
+        // via `create_one`.
+        if parsed.guarded_target_ids.contains(target_id)
+            && issue.assignee_agent_id != Some(agent_id)
         {
             return Err(ApiError::forbidden(
                 "Decision effect exceeds the origin authority boundary",
@@ -3886,7 +3961,7 @@ mod tests {
         // assign_issue -> executed (Phase 12 S6b flip): the
         // issue is reassigned in the decision company and the
         // aggregate settles succeeded.
-        let unassigned = make_issue(&store, seed.company_a, "Unassigned", None).await;
+        let unassigned = make_issue(&store, seed.company_a, "Unassigned", Some(seed.agent_a)).await;
         let assign_opts = json!([{
             "id": "go", "label": "Go",
             "effects": [{
@@ -4091,7 +4166,7 @@ mod tests {
         let (router, store, seed) = setup().await;
 
         // User assignee + interpolated comment, lenient.
-        let target = make_issue(&store, seed.company_a, "Assign user", None).await;
+        let target = make_issue(&store, seed.company_a, "Assign user", Some(seed.agent_a)).await;
         let opts = json!([{
             "id": "go", "label": "Go",
             "effects": [{
@@ -4133,7 +4208,7 @@ mod tests {
         assert_eq!(comments, vec!["Assigned for review.".to_owned()]);
 
         // Strict staleness: stale snapshot skips, no mutation.
-        let target = make_issue(&store, seed.company_a, "Assign strict", None).await;
+        let target = make_issue(&store, seed.company_a, "Assign strict", Some(seed.agent_a)).await;
         let opts = json!([{
             "id": "go", "label": "Go",
             "effects": [{
@@ -4158,10 +4233,10 @@ mod tests {
         assert_eq!(decided["executions"][0]["status"], json!("skipped"));
         assert_eq!(decided["executions"][0]["error"], json!("target_changed"));
         let after = store.get_issue(target).await.expect("target");
-        assert_eq!(after.assignee_agent_id, None);
+        assert_eq!(after.assignee_agent_id, Some(seed.agent_a));
 
         // Unknown agent assignee -> failed/invalid_effect_reference.
-        let target = make_issue(&store, seed.company_a, "Assign ghost", None).await;
+        let target = make_issue(&store, seed.company_a, "Assign ghost", Some(seed.agent_a)).await;
         let ghost = paperclip_domain::new_id();
         let opts = json!([{
             "id": "go", "label": "Go",
@@ -4190,11 +4265,11 @@ mod tests {
             json!("invalid_effect_reference")
         );
         let after = store.get_issue(target).await.expect("target");
-        assert_eq!(after.assignee_agent_id, None);
+        assert_eq!(after.assignee_agent_id, Some(seed.agent_a));
 
         // Cross-company agent assignee -> failed, no mutation.
         let foreign_agent = make_agent(&store, seed.company_b, "Foreign", "key-foreign").await;
-        let target = make_issue(&store, seed.company_a, "Assign cross", None).await;
+        let target = make_issue(&store, seed.company_a, "Assign cross", Some(seed.agent_a)).await;
         let opts = json!([{
             "id": "go", "label": "Go",
             "effects": [{
@@ -4223,6 +4298,6 @@ mod tests {
             "{decided}"
         );
         let after = store.get_issue(target).await.expect("target");
-        assert_eq!(after.assignee_agent_id, None);
+        assert_eq!(after.assignee_agent_id, Some(seed.agent_a));
     }
 }

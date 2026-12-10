@@ -180,6 +180,22 @@ pub fn global_provider(config: &Config) -> SecretResult<Arc<dyn SecretProvider>>
     }
 }
 
+/// Best-effort secret-access-event funnel (Phase 16 X2 pin 3):
+/// records one event through the store and swallows store
+/// errors, mirroring upstream's `.catch` posture and the
+/// existing `touch_secret_resolved` best-effort at the resolve
+/// route. Callers must never put a plaintext value, ciphertext,
+/// fingerprint, or raw error string in any event field:
+/// `error_code` is the fixed subset (`provider_error` for a
+/// decrypt failure, `version_missing` for an unavailable pinned
+/// version) and `outcome` is `success` or `failure` this slice.
+pub async fn record_secret_access_event(
+    store: &paperclip_db::Store,
+    event: paperclip_db::NewSecretAccessEvent,
+) {
+    let _ = store.record_secret_access_event(&event).await;
+}
+
 // -- master key material ----------------------------------------------------
 
 /// Parse master-key material in upstream tier order: 64-char hex,

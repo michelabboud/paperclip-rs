@@ -886,11 +886,11 @@ async fn seed_decision_direct_with_snapshots(
 #[tokio::test]
 async fn decisions_resolve_blocker_subset_remove_all_and_replay() {
     let (router, _state, store, seed) = setup().await;
-    let target = make_issue(&store, seed.company_a, "Blocked target", None).await;
-    let b1 = make_issue(&store, seed.company_a, "Blocker 1", None).await;
-    let b2 = make_issue(&store, seed.company_a, "Blocker 2", None).await;
-    let b3 = make_issue(&store, seed.company_a, "Blocker 3", None).await;
-    let unrelated = make_issue(&store, seed.company_a, "Not a blocker", None).await;
+    let target = make_issue(&store, seed.company_a, "Blocked target", Some(seed.agent_a)).await;
+    let b1 = make_issue(&store, seed.company_a, "Blocker 1", Some(seed.agent_a)).await;
+    let b2 = make_issue(&store, seed.company_a, "Blocker 2", Some(seed.agent_a)).await;
+    let b3 = make_issue(&store, seed.company_a, "Blocker 3", Some(seed.agent_a)).await;
+    let unrelated = make_issue(&store, seed.company_a, "Not a blocker", Some(seed.agent_a)).await;
     for blocker in [b1, b2, b3] {
         seed_relation(&store, seed.company_a, blocker, target).await;
     }
@@ -936,7 +936,7 @@ async fn decisions_resolve_blocker_subset_remove_all_and_replay() {
     // Claim-once replay: same option+user decides again without
     // re-executing -- a blocker added after the first execution
     // keeps its original relation row id.
-    let b4 = make_issue(&store, seed.company_a, "Late blocker", None).await;
+    let b4 = make_issue(&store, seed.company_a, "Late blocker", Some(seed.agent_a)).await;
     let late_row = seed_relation(&store, seed.company_a, b4, target).await;
     let (status, replay) = decide_http(&router, decision_id).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
@@ -979,8 +979,8 @@ async fn decisions_resolve_blocker_strict_stale_skips_and_missing_target_fails()
 
     // Strict + target changed after the snapshot -> skipped/
     // target_changed, relations untouched (original row kept).
-    let target = make_issue(&store, seed.company_a, "Strict target", None).await;
-    let b1 = make_issue(&store, seed.company_a, "Strict blocker", None).await;
+    let target = make_issue(&store, seed.company_a, "Strict target", Some(seed.agent_a)).await;
+    let b1 = make_issue(&store, seed.company_a, "Strict blocker", Some(seed.agent_a)).await;
     let row_id = seed_relation(&store, seed.company_a, b1, target).await;
     let (status, created) = create_decision_http(
         &router,
@@ -1010,8 +1010,8 @@ async fn decisions_resolve_blocker_strict_stale_skips_and_missing_target_fails()
 
     // Missing target at decide time -> failed/
     // invalid_effect_reference.
-    let gone = make_issue(&store, seed.company_a, "Gone target", None).await;
-    let b2 = make_issue(&store, seed.company_a, "Gone blocker", None).await;
+    let gone = make_issue(&store, seed.company_a, "Gone target", Some(seed.agent_a)).await;
+    let b2 = make_issue(&store, seed.company_a, "Gone blocker", Some(seed.agent_a)).await;
     seed_relation(&store, seed.company_a, b2, gone).await;
     let (status, created) = create_decision_http(
         &router,
@@ -1048,8 +1048,14 @@ async fn decisions_resolve_blocker_strict_stale_skips_and_missing_target_fails()
 #[tokio::test]
 async fn decisions_resolve_blocker_cross_company_remove_id_is_noop_executed() {
     let (router, _state, store, seed) = setup().await;
-    let target = make_issue(&store, seed.company_a, "Cross target", None).await;
-    let b1 = make_issue(&store, seed.company_a, "Cross blocker 1", None).await;
+    let target = make_issue(&store, seed.company_a, "Cross target", Some(seed.agent_a)).await;
+    let b1 = make_issue(
+        &store,
+        seed.company_a,
+        "Cross blocker 1",
+        Some(seed.agent_a),
+    )
+    .await;
     let b2 = make_issue(&store, seed.company_a, "Cross blocker 2", None).await;
     let foreign = make_issue(&store, seed.company_b, "Foreign issue", None).await;
     seed_relation(&store, seed.company_a, b1, target).await;
@@ -1187,8 +1193,14 @@ async fn decisions_cancel_executes_root_only() {
 #[tokio::test]
 async fn decisions_identity_less_board_key_cannot_decide_resolve_blocker() {
     let (router, _state, store, seed) = setup().await;
-    let target = make_issue(&store, seed.company_a, "Guarded target", None).await;
-    let b1 = make_issue(&store, seed.company_a, "Guarded blocker", None).await;
+    let target = make_issue(&store, seed.company_a, "Guarded target", Some(seed.agent_a)).await;
+    let b1 = make_issue(
+        &store,
+        seed.company_a,
+        "Guarded blocker",
+        Some(seed.agent_a),
+    )
+    .await;
     let row_id = seed_relation(&store, seed.company_a, b1, target).await;
     let (status, created) = create_decision_http(
         &router,

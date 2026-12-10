@@ -296,3 +296,15 @@
   migrations/deps delta. 1006 tests enumerated, 0 failed;
   fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
   10/10 at 0.1.17. See docs/reviews/2026-12-09-phase15-review.md.
+- 2026-12-09 — Phase 16 built (11 agents + journal resume
+  after a script-bug failure post-INT): origin halves for
+  comment/status/resolve_blocker/assign (X1 CLEAN both
+  reviews; all six effect types guarded), secrets
+  access-events 0042 + funnel at five decrypt sites and
+  agent-me reduced core (X2; correctness BLOCKER on INT
+  sites fixed by gap-fix with counterfactuals, manifest
+  forge strip). Coordinator rulings: X16-1 accepted,
+  twin-pin ratified, naming accepted, X16-8/X16-9 carried.
+  1031 tests enumerated, 0 failed; fmt/clippy clean, audit
+  1 allowed; smokes PASS; scenarios 10/10 at 0.1.18. See
+  docs/reviews/2026-12-09-phase16-review.md.

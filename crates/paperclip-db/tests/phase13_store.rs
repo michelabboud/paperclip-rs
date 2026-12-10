@@ -268,7 +268,7 @@ fn new_provider_config(
 // -- migration chain ---------------------------------------------------
 
 #[test]
-fn fresh_migrate_applies_0001_through_0041_in_order() {
+fn fresh_migrate_applies_0001_through_0042_in_order() {
     run(async {
         let store = Store::connect_memory().await.expect("memory");
         let versions: Vec<String> =
@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0041_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 41);
+        assert_eq!(versions.len(), 42);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -287,6 +287,7 @@ fn fresh_migrate_applies_0001_through_0041_in_order() {
         assert_eq!(versions[38], "0039_user_secret_definitions");
         assert_eq!(versions[39], "0040_issue_presence");
         assert_eq!(versions[40], "0041_cli_auth_challenges");
+        assert_eq!(versions[41], "0042_secret_access_events");
     });
 }
 
@@ -2006,9 +2007,9 @@ fn resolve_blocker_effect_subset_stale_missing_and_replay() {
         let other_company = make_company(&store, "B2").await;
         let agent = make_agent(&store, company.id, "Decider").await;
         let origin = make_issue(&store, company.id, "Origin", Some(agent.id)).await;
-        let target = make_issue(&store, company.id, "Blocked target", None).await;
-        let blocker_one = make_issue(&store, company.id, "Blocker one", None).await;
-        let blocker_two = make_issue(&store, company.id, "Blocker two", None).await;
+        let target = make_issue(&store, company.id, "Blocked target", Some(agent.id)).await;
+        let blocker_one = make_issue(&store, company.id, "Blocker one", Some(agent.id)).await;
+        let blocker_two = make_issue(&store, company.id, "Blocker two", Some(agent.id)).await;
         let foreign = make_issue(&store, other_company.id, "Foreign", None).await;
         let run_id = seed_run(&store, company.id, agent.id, Some(origin.id), STAMP).await;
         let decision_id = make_decision(

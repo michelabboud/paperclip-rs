@@ -14,18 +14,24 @@
 //! is 404 throughout. Rotate and usage are company-scope only
 //! (upstream fence); the agent-readable catalog exposes
 //! id/name/key/status for company-scope secrets only.
+//! Phase 16 X2 adds the board-only access-events list,
+//! best-effort access-event recording at the resolve/reveal
+//! decrypt sites (no values in events), and the reduced
+//! run-bound agent-me core: no `secrets:read` decide substrate
+//! and no redaction registry exist in Rust (contract section 6
+//! deferred rows, loud divergences).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::{
-    NewProviderConfig, NewSecret, NewUserSecretDefinition, ProviderConfigRow, SecretRow,
-    StoreError, UserSecretDefinitionRow,
+    NewProviderConfig, NewSecret, NewSecretAccessEvent, NewUserSecretDefinition, ProviderConfigRow,
+    SecretRow, StoreError, UserSecretDefinitionRow,
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -35,7 +41,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource, sha256_hex};
 use crate::error::ApiError;
-use crate::services::secrets::{SecretProvider, global_provider};
+use crate::services::secrets::{SecretProvider, global_provider, record_secret_access_event};
 
 const MAX_VALUE_BYTES: usize = 16 * 1024;
 const MAX_NAME_CHARS: usize = 128;
@@ -57,6 +63,16 @@ pub fn routes() -> axum::Router<AppState> {
             post(rotate_secret_value),
         )
         .route("/api/companies/{cid}/secrets/{id}/usage", get(secret_usage))
+        // Phase 16 X2: board access-events list (non-company-
+        // prefixed upstream path) and the reduced agent-me core
+        // (run-bound agent only; no `secrets:read` decide, no
+        // redaction registry — contract section 6 deferred rows).
+        .route("/api/secrets/{id}/access-events", get(list_access_events))
+        .route("/api/agents/me/secrets", get(list_agent_me_secrets))
+        .route(
+            "/api/agents/me/secrets/{key}/value",
+            post(agent_me_secret_value),
+        )
         // Phase 13 T1: providers + configs (company-prefixed
         // single-id routes; literal discovery/remote-import
         // segments registered before the `{id}` routes).
@@ -351,6 +367,74 @@ async fn audit(
         .map_err(ApiError::from)
 }
 
+// -- Phase 16 X2: access-event attribution helpers -------------------------
+
+/// Event actor attribution for the resolve/reveal decrypt sites:
+/// `(actor_type, actor_id, responsible_user_id)`. Board actors
+/// are `user` with their board user id and no responsible user;
+/// agents carry their id and responsible user (empty responsible
+/// normalizes to `None`). `None` is unreachable at the decrypt
+/// sites (guards precede them) and maps to `system`.
+fn event_actor(actor: &Actor) -> (&'static str, Option<String>, Option<String>) {
+    match actor {
+        Actor::Board { .. } => ("user", Some(board_user_id(actor)), None),
+        Actor::Agent {
+            agent_id,
+            responsible_user_id,
+            ..
+        } => (
+            "agent",
+            Some(agent_id.to_string()),
+            (!responsible_user_id.is_empty()).then(|| responsible_user_id.clone()),
+        ),
+        Actor::None => ("system", None, None),
+    }
+}
+
+/// Seed one access event from a secret row plus actor/consumer
+/// attribution (Phase 16 X2 pins 3–5). Secret-derived columns
+/// mirror the row; callers fill outcome, error code, config
+/// path, and run/issue attribution. No value, ciphertext,
+/// fingerprint, or raw error text ever enters an event.
+fn access_event(
+    secret: &SecretRow,
+    actor_type: &str,
+    actor_id: Option<String>,
+    responsible_user_id: Option<String>,
+    consumer_type: &str,
+    consumer_id: &str,
+) -> NewSecretAccessEvent {
+    NewSecretAccessEvent {
+        company_id: secret.company_id,
+        secret_id: Some(secret.id),
+        user_secret_definition_id: secret.user_secret_definition_id.clone(),
+        secret_scope: secret.scope.clone(),
+        version: Some(secret.version),
+        provider: secret.provider.clone(),
+        responsible_user_id,
+        credential_owner_user_id: secret.owner_user_id.clone(),
+        credential_subject_type: (secret.scope == "user").then(|| "user".to_owned()),
+        credential_subject_id: None,
+        actor_type: actor_type.to_owned(),
+        actor_id,
+        consumer_type: consumer_type.to_owned(),
+        consumer_id: consumer_id.to_owned(),
+        config_path: None,
+        issue_id: None,
+        heartbeat_run_id: None,
+        plugin_id: None,
+        outcome: "success".to_owned(),
+        error_code: None,
+    }
+}
+
+/// Mark a seeded event as a fixed-subset failure (pin 3: only
+/// `provider_error` / `version_missing` ever reach `error_code`).
+fn event_failure(event: &mut NewSecretAccessEvent, error_code: &str) {
+    event.outcome = "failure".to_owned();
+    event.error_code = Some(error_code.to_owned());
+}
+
 // -- handlers ---------------------------------------------------------------
 
 async fn list_secrets(
@@ -502,9 +586,27 @@ async fn get_secret(
             if !reveal {
                 return json_response(StatusCode::OK, metadata(&secret));
             }
-            let value = provider(&state)?
-                .decrypt(&cid.to_string(), &secret.ciphertext)
-                .map_err(|err| ApiError::internal(err.to_string()))?;
+            // Phase 16 X2 pin 4b: reveal is a value read already
+            // audited as `secret.revealed`; record the matching
+            // access event (success, or `provider_error` failure
+            // with the response unchanged).
+            let mut event = access_event(
+                &secret,
+                "user",
+                Some(board_user_id(&actor)),
+                None,
+                "system",
+                "system",
+            );
+            let value = match provider(&state)?.decrypt(&cid.to_string(), &secret.ciphertext) {
+                Ok(value) => value,
+                Err(err) => {
+                    event_failure(&mut event, "provider_error");
+                    record_secret_access_event(&state.store, event).await;
+                    return Err(ApiError::internal(err.to_string()));
+                }
+            };
+            record_secret_access_event(&state.store, event).await;
             audit(
                 &state,
                 cid,
@@ -762,12 +864,35 @@ async fn resolve_secret(
     if matches!(actor, Actor::Board { .. }) {
         require_user_scope_visible(&secret, &actor)?;
     }
-    let value = provider(&state)?
-        .decrypt(&cid.to_string(), &secret.ciphertext)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+    // Phase 16 X2 pin 4a: record one access event beside the
+    // touch stamp — success after decrypt, `provider_error`
+    // failure with the 500 response unchanged. `touch_secret_
+    // resolved` stays exactly as-is (pin 4a / X16-6).
+    let (actor_type, actor_id, responsible_user_id) = event_actor(&actor);
+    let (consumer_type, consumer_id) = match &actor {
+        Actor::Agent { agent_id, .. } => ("agent_api", agent_id.to_string()),
+        _ => ("system", "system".to_owned()),
+    };
+    let mut event = access_event(
+        &secret,
+        actor_type,
+        actor_id.clone(),
+        responsible_user_id.clone(),
+        consumer_type,
+        &consumer_id,
+    );
+    let value = match provider(&state)?.decrypt(&cid.to_string(), &secret.ciphertext) {
+        Ok(value) => value,
+        Err(err) => {
+            event_failure(&mut event, "provider_error");
+            record_secret_access_event(&state.store, event).await;
+            return Err(ApiError::internal(err.to_string()));
+        }
+    };
     // Observability stamp (best-effort: a failed touch after a
     // successful decrypt must not withhold the resolved value).
     let _ = state.store.touch_secret_resolved(secret.id).await;
+    record_secret_access_event(&state.store, event).await;
     audit(
         &state,
         cid,
@@ -786,6 +911,480 @@ async fn resolve_secret(
             "version": secret.version,
         }),
     )
+}
+
+// -- Phase 16 X2: access-events list + agent-me reduced core ----------------
+
+/// Board-only access-events list (pin 2). Gate order is pinned:
+/// `require_board` first (agent 403, `None` 401 — no existence
+/// oracle), then fetch: missing/soft-deleted or non-company
+/// scope answers the same house 404 as absence, and the company
+/// fence answers that identical 404 for cross-company board
+/// actors. The store list op is unreachable on any fence
+/// failure. Success is a bare array, `createdAt` DESC.
+async fn list_access_events(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    actor.require_board()?;
+    let id = path_uuid(&id)?;
+    let secret = state
+        .store
+        .get_secret(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("secret not found"))?;
+    if secret.deleted_at.is_some() || secret.scope != "company" {
+        return Err(ApiError::not_found("secret not found"));
+    }
+    if actor.require_company(secret.company_id).is_err() {
+        return Err(ApiError::not_found("secret not found"));
+    }
+    let events = state
+        .store
+        .list_secret_access_events(secret.company_id, secret.id)
+        .await
+        .map_err(ApiError::from)?;
+    json_response(StatusCode::OK, Value::Array(events))
+}
+
+/// Verified run-bound agent identity for the agent-me routes
+/// (pin 5): `Actor::Agent` with `run_id = Some(run)` only —
+/// `Some` occurs solely via the verified run-token path, the
+/// Rust analogue of upstream `agent_jwt`. API-key agents and
+/// board actors answer 403; `None` answers 401.
+struct AgentMeActor {
+    company_id: Uuid,
+    agent_id: Uuid,
+    run_id: Uuid,
+    responsible_user_id: String,
+}
+
+fn agent_me_actor(actor: &Actor) -> Result<AgentMeActor, ApiError> {
+    match actor {
+        Actor::Agent {
+            agent_id,
+            company_id,
+            responsible_user_id,
+            run_id: Some(run_id),
+            ..
+        } => Ok(AgentMeActor {
+            company_id: *company_id,
+            agent_id: *agent_id,
+            run_id: *run_id,
+            responsible_user_id: responsible_user_id.clone(),
+        }),
+        Actor::Agent { .. } | Actor::Board { .. } => Err(ApiError::forbidden(
+            "Run-bound agent authentication required",
+        )),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+/// Agent-me actor plus the re-checked run snapshot (pin 5):
+/// strict-mode agents are refused before any store fetch, then
+/// the run row must match company + agent with `status =
+/// "running"` strictly (the extractor's permissive
+/// queued/running/scheduled_retry acceptance is not enough).
+/// The snapshot parses leniently to `Value::Null` when absent
+/// or unparseable — manifest/issue readers then see nothing.
+struct AgentMeContext {
+    actor: AgentMeActor,
+    snapshot: Value,
+}
+
+async fn agent_me_context(state: &AppState, actor: &Actor) -> Result<AgentMeContext, ApiError> {
+    let me = agent_me_actor(actor)?;
+    forbid_strict_agent(actor, state.config.secrets_strict_mode)?;
+    let verified = || ApiError::forbidden("Agent secret access requires a verified heartbeat run");
+    let (company_id, run_agent, status, snapshot_text) = state
+        .store
+        .get_heartbeat_run_secret_context(me.run_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(verified)?;
+    if company_id != me.company_id || run_agent != me.agent_id || status != "running" {
+        return Err(verified());
+    }
+    let snapshot = snapshot_text
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    Ok(AgentMeContext {
+        actor: me,
+        snapshot,
+    })
+}
+
+/// Manifest `bindingId`s from the run snapshot
+/// (`paperclipSecrets.manifest[].bindingId`); empty when the
+/// snapshot carries no manifest array.
+fn manifest_binding_ids(snapshot: &Value) -> Vec<String> {
+    snapshot
+        .pointer("/paperclipSecrets/manifest")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("bindingId").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Run-context issue id for the value-read event/activity
+/// attribution: snapshot `issueId`, else
+/// `paperclipIssue.id`, when parseable as a `Uuid`.
+fn snapshot_issue_id(snapshot: &Value) -> Option<Uuid> {
+    let raw = snapshot
+        .get("issueId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            snapshot
+                .pointer("/paperclipIssue/id")
+                .and_then(Value::as_str)
+        })?;
+    Uuid::parse_str(raw).ok()
+}
+
+fn binding_text(binding: &Value, field: &str) -> String {
+    binding
+        .get(field)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// One agent-me list entry before wire projection (pin 5):
+/// the secret row plus its selected binding's attribution.
+/// `bindingId`/`configPath` stay server-side only.
+struct AgentSecretEntry {
+    secret: SecretRow,
+    binding_id: String,
+    config_path: String,
+    target_type: String,
+    target_id: String,
+    delivery: &'static str,
+    projection_class: String,
+    version_selector_text: String,
+}
+
+/// Direct + manifest bindings for this run's agent (pin 5):
+/// direct agent bindings at `env.%`/`access.%` paths, UNION
+/// manifest-listed binding ids from the run snapshot (reader
+/// only — inert for Rust-created runs today). One entry per
+/// secret (`access.*` binding preferred when present), secrets
+/// filtered to company scope + active + not soft-deleted,
+/// `delivery` derived from the binding path prefixes, sorted
+/// by key.
+async fn agent_secret_entries(
+    state: &AppState,
+    ctx: &AgentMeContext,
+) -> Result<Vec<AgentSecretEntry>, ApiError> {
+    let company_id = ctx.actor.company_id;
+    let agent_id = ctx.actor.agent_id;
+    let mut bindings: Vec<Value> = state
+        .store
+        .list_agent_secret_bindings(company_id, agent_id)
+        .await
+        .map_err(ApiError::from)?
+        .into_iter()
+        .filter(|binding| {
+            let path = binding_text(binding, "configPath");
+            path.starts_with("env.") || path.starts_with("access.")
+        })
+        .collect();
+    let manifest_ids = manifest_binding_ids(&ctx.snapshot);
+    if !manifest_ids.is_empty() {
+        let seen: std::collections::HashSet<String> =
+            bindings.iter().map(|b| binding_text(b, "id")).collect();
+        for binding in state
+            .store
+            .list_secret_bindings_by_ids(company_id, &manifest_ids)
+            .await
+            .map_err(ApiError::from)?
+        {
+            if !seen.contains(&binding_text(&binding, "id")) {
+                bindings.push(binding);
+            }
+        }
+    }
+    // Group by secret id, preserving first-seen order.
+    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    for binding in bindings {
+        let secret_id = binding_text(&binding, "secretId");
+        match group_index.get(&secret_id) {
+            Some(&idx) => groups[idx].1.push(binding),
+            None => {
+                group_index.insert(secret_id.clone(), groups.len());
+                groups.push((secret_id, vec![binding]));
+            }
+        }
+    }
+    let mut entries: Vec<AgentSecretEntry> = Vec::new();
+    for (secret_id_text, secret_bindings) in groups {
+        let Ok(secret_id) = Uuid::parse_str(&secret_id_text) else {
+            continue;
+        };
+        let Some(secret) = state
+            .store
+            .get_secret(secret_id)
+            .await
+            .map_err(ApiError::from)?
+        else {
+            continue;
+        };
+        if secret.company_id != company_id
+            || secret.scope != "company"
+            || secret.status != "active"
+            || secret.deleted_at.is_some()
+        {
+            continue;
+        }
+        let selected = secret_bindings
+            .iter()
+            .find(|b| binding_text(b, "configPath").starts_with("access."))
+            .unwrap_or(&secret_bindings[0]);
+        let has_env = secret_bindings
+            .iter()
+            .any(|b| binding_text(b, "configPath").starts_with("env."));
+        let has_api = secret_bindings
+            .iter()
+            .any(|b| binding_text(b, "configPath").starts_with("access."));
+        let delivery = match (has_env, has_api) {
+            (true, true) => "both",
+            (true, false) => "env",
+            _ => "api",
+        };
+        let projection_class = {
+            let raw = binding_text(selected, "projectionClass");
+            if raw.is_empty() {
+                "unclassified".to_owned()
+            } else {
+                raw
+            }
+        };
+        entries.push(AgentSecretEntry {
+            secret,
+            binding_id: binding_text(selected, "id"),
+            config_path: binding_text(selected, "configPath"),
+            target_type: binding_text(selected, "targetType"),
+            target_id: binding_text(selected, "targetId"),
+            delivery,
+            projection_class,
+            version_selector_text: {
+                let raw = binding_text(selected, "versionSelector");
+                if raw.is_empty() {
+                    "latest".to_owned()
+                } else {
+                    raw
+                }
+            },
+        });
+    }
+    entries.sort_by(|a, b| a.secret.key.cmp(&b.secret.key));
+    Ok(entries)
+}
+
+/// Wire `versionSelector` + `resolvedVersion` for one entry:
+/// `latest` resolves to the secret's current version; a
+/// numeric selector resolves to itself (the value handler
+/// refuses a numeric pin that is not the current version —
+/// Rust is latest-only, plugin precedent).
+fn version_selector_value(text: &str, latest_version: i64) -> (Value, i64) {
+    if text == "latest" {
+        (json!("latest"), latest_version)
+    } else if let Ok(version) = text.parse::<i64>() {
+        (json!(version), version)
+    } else {
+        (json!(text), latest_version)
+    }
+}
+
+/// Agent-me list (pin 5): run-bound agent only, direct +
+/// manifest bindings, company/active secrets only. `secretId`
+/// is renamed `secretRef`; `bindingId`/`configPath` are
+/// stripped. Activity `secret.access.listed` records the
+/// count; NO access event is written on list.
+async fn list_agent_me_secrets(State(state): State<AppState>, actor: Actor) -> HandlerResult {
+    let ctx = agent_me_context(&state, &actor).await?;
+    let entries = agent_secret_entries(&state, &ctx).await?;
+    let count = entries.len();
+    let agent_id_text = ctx.actor.agent_id.to_string();
+    state
+        .store
+        .log_activity(
+            ctx.actor.company_id,
+            "agent",
+            &agent_id_text,
+            "secret.access.listed",
+            "agent",
+            &agent_id_text,
+            Some(ctx.actor.agent_id),
+            Some(ctx.actor.run_id),
+            &json!({ "count": count }),
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let secrets: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let (selector, resolved) =
+                version_selector_value(&entry.version_selector_text, entry.secret.version);
+            json!({
+                "secretRef": entry.secret.id.to_string(),
+                "key": entry.secret.key,
+                "name": entry.secret.name,
+                "description": entry.secret.description,
+                "delivery": entry.delivery,
+                "projectionClass": entry.projection_class,
+                "latestVersion": entry.secret.version,
+                "versionSelector": selector,
+                "resolvedVersion": resolved,
+            })
+        })
+        .collect();
+    json_response(StatusCode::OK, json!({ "secrets": secrets }))
+}
+
+/// Agent-me value fetch (pin 5): exact stored-key lookup in
+/// the list result (miss ⇒ 403 granted-set message, no event,
+/// no activity), binding re-validation, pinned-version rule
+/// (latest or `== secret.version` proceeds; otherwise a
+/// `version_missing` failure event + 403), then decrypt.
+/// Success records an `agent_api` event + `secret.value.read`
+/// activity and answers `{key, value, version}` with
+/// `Cache-Control: no-store`; decrypt failure records
+/// `provider_error` + failure activity and answers the house
+/// 500. Reduced core: no `secrets:read` decide, no redaction
+/// registry (contract section 6 deferred rows).
+async fn agent_me_secret_value(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(key): Path<String>,
+) -> HandlerResult {
+    let ctx = agent_me_context(&state, &actor).await?;
+    let entries = agent_secret_entries(&state, &ctx).await?;
+    let Some(entry) = entries.into_iter().find(|e| e.secret.key == key) else {
+        return Err(ApiError::forbidden(
+            "Secret access is not granted for this agent",
+        ));
+    };
+    let granted = || ApiError::forbidden("Secret access is not granted for this agent");
+    // Re-validate the selected binding row: id + company +
+    // secret + config path. A non-direct binding must also be
+    // manifest-listed in this run's snapshot.
+    let rows = state
+        .store
+        .list_secret_bindings_by_ids(
+            ctx.actor.company_id,
+            std::slice::from_ref(&entry.binding_id),
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let binding_ok = rows.iter().any(|row| {
+        binding_text(row, "id") == entry.binding_id
+            && binding_text(row, "secretId") == entry.secret.id.to_string()
+            && binding_text(row, "configPath") == entry.config_path
+    });
+    if !binding_ok {
+        return Err(granted());
+    }
+    let is_direct =
+        entry.target_type == "agent" && entry.target_id == ctx.actor.agent_id.to_string();
+    if !is_direct && !manifest_binding_ids(&ctx.snapshot).contains(&entry.binding_id) {
+        return Err(ApiError::forbidden(
+            "Secret access is not granted for this agent run",
+        ));
+    }
+    if !entry.config_path.starts_with("env.") && !entry.config_path.starts_with("access.") {
+        return Err(ApiError::forbidden(
+            "Secret access is not granted for this binding path",
+        ));
+    }
+    let agent_id_text = ctx.actor.agent_id.to_string();
+    let mut event = access_event(
+        &entry.secret,
+        "agent",
+        Some(agent_id_text.clone()),
+        (!ctx.actor.responsible_user_id.is_empty()).then(|| ctx.actor.responsible_user_id.clone()),
+        "agent_api",
+        &agent_id_text,
+    );
+    event.config_path = Some(entry.config_path.clone());
+    event.heartbeat_run_id = Some(ctx.actor.run_id);
+    event.issue_id = snapshot_issue_id(&ctx.snapshot);
+    let pinned_ok = entry.version_selector_text == "latest"
+        || entry.version_selector_text.parse::<i64>() == Ok(entry.secret.version);
+    if !pinned_ok {
+        event_failure(&mut event, "version_missing");
+        record_secret_access_event(&state.store, event).await;
+        return Err(granted());
+    }
+    let value = match provider(&state)?
+        .decrypt(&ctx.actor.company_id.to_string(), &entry.secret.ciphertext)
+    {
+        Ok(value) => value,
+        Err(err) => {
+            event_failure(&mut event, "provider_error");
+            record_secret_access_event(&state.store, event).await;
+            let _ = state
+                .store
+                .log_activity(
+                    ctx.actor.company_id,
+                    "agent",
+                    &agent_id_text,
+                    "secret.value.read",
+                    "secret",
+                    &entry.secret.id.to_string(),
+                    Some(ctx.actor.agent_id),
+                    Some(ctx.actor.run_id),
+                    &json!({
+                        "configPath": entry.config_path,
+                        "outcome": "failure",
+                        "errorCode": "provider_error",
+                    }),
+                )
+                .await;
+            return Err(ApiError::internal(err.to_string()));
+        }
+    };
+    record_secret_access_event(&state.store, event).await;
+    state
+        .store
+        .log_activity(
+            ctx.actor.company_id,
+            "agent",
+            &agent_id_text,
+            "secret.value.read",
+            "secret",
+            &entry.secret.id.to_string(),
+            Some(ctx.actor.agent_id),
+            Some(ctx.actor.run_id),
+            &json!({
+                "configPath": entry.config_path,
+                "outcome": "success",
+                "version": entry.secret.version,
+            }),
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "key": entry.secret.key,
+            "value": value,
+            "version": entry.secret.version,
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 // -- Phase 13 T1/T2 helpers ------------------------------------------------

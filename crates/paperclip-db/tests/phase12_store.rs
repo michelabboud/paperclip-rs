@@ -1545,7 +1545,7 @@ fn decision_assign_effect_execute_skip_fail_and_replay() {
         let agent = make_agent(&store, company.id, "Decider").await;
         let assignee = make_agent(&store, company.id, "Assignee").await;
         let origin = make_issue(&store, company.id, "Origin", Some(agent.id)).await;
-        let target = make_issue(&store, company.id, "Target", None).await;
+        let target = make_issue(&store, company.id, "Target", Some(agent.id)).await;
         let run_id = seed_run(&store, company.id, agent.id, Some(origin.id)).await;
         let decision_id = make_decision(
             &store,
@@ -1627,6 +1627,15 @@ fn decision_assign_effect_execute_skip_fail_and_replay() {
             Some(assignee.id)
         );
         // Missing agent assignee -> failed/invalid_effect_reference.
+        // Phase 16 X1: idx0 assigned the target away, so reset it
+        // to the origin agent first (origin deny precedes the
+        // assignee-existence finish); updated_at untouched.
+        sqlx::query("UPDATE issues SET assignee_agent_id = ? WHERE id = ?")
+            .bind(agent.id.to_string())
+            .bind(target.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("reset target assignee");
         let failed = store
             .execute_decision_assign_effect(
                 decision_id,
@@ -1646,7 +1655,15 @@ fn decision_assign_effect_execute_skip_fail_and_replay() {
             .expect("missing assignee");
         assert_eq!(failed["status"], json!("failed"));
         assert_eq!(failed["error"], json!("invalid_effect_reference"));
-        // User assignee happy path (idx2).
+        // User assignee happy path (idx2). Phase 16 X1: reset the
+        // target to the origin agent first (idx1 left it there,
+        // but keep each sequenced execute self-sufficient).
+        sqlx::query("UPDATE issues SET assignee_agent_id = ? WHERE id = ?")
+            .bind(agent.id.to_string())
+            .bind(target.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("reset target assignee");
         let user_assigned = store
             .execute_decision_assign_effect(
                 decision_id,
@@ -1669,6 +1686,19 @@ fn decision_assign_effect_execute_skip_fail_and_replay() {
         assert_eq!(updated2.assignee_agent_id, None);
         assert_eq!(updated2.assignee_user_id.as_deref(), Some("user-7"));
         // Strict staleness: mismatched expectation skips (idx3).
+        // Phase 16 X1: idx2 user-assigned the target away, so
+        // reset it to the origin agent first — the origin deny
+        // precedes the strict check, and the stale expectation
+        // must still skip (updated_at untouched by the reset;
+        // the user column clears for the agent-xor-user CHECK).
+        sqlx::query(
+            "UPDATE issues SET assignee_agent_id = ?, assignee_user_id = NULL WHERE id = ?",
+        )
+        .bind(agent.id.to_string())
+        .bind(target.id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("reset target assignee");
         let skipped = store
             .execute_decision_assign_effect(
                 decision_id,

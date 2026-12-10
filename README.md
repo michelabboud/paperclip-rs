@@ -190,6 +190,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   in-tx delete; decisions cancel_issue_tree executes with
   fail-closed origin authority at create and execution.
   1006 workspace tests; scenarios still 10/10.
+- **Phase 16 (done):** decision origin halves complete for
+  all six effect types; secrets access-events (0042) and
+  agent-me reduced core. 1031 workspace tests; scenarios
+  still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

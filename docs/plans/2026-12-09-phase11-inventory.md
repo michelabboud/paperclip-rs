@@ -2255,3 +2255,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | company skills — DELETE wiring (W1) | 0 new (existing catalogued DELETE, was deferred-404) | PRESENT DIVERGENT-BOUNDED (board-only gate, bounded fail-closed protected guard with in-tx protected+usage recheck under U14-2, 422 message-embedded names, no advisory lock/BEGIN IMMEDIATE, warn-only activity log); rename/import-install/policy gate ABSENT-FEASIBLE deferred loud unchanged |
 | decisions effects — cancel_issue_tree (W2) | 0 new (existing decide/execute path) | PRESENT DIVERGENT-BOUNDED (signed BFS descendant scope at create, strict tree-change skip, CORE-lite origin deny over all referenced, claim-once replay, single target comment; interaction asserts and create-time descendant authz deferred loud); D13-8 remainder deferred loud unchanged |
+
+### 13. Phase 16 addendum (2026-12-09-phase16-contract)
+
+| Slice id | Routes | Phase-16 classification |
+|---|---|---|
+| decisions effects — origin halves completion (X1) | 0 new (existing create/decide/execute path) | PRESENT DIVERGENT-BOUNDED (W15-2 positive-assignment predicate at create 403 + in-tx deny over comment/status/resolve_blocker/assign-origin, resolve remove-ids included with foreign no-op leniency, no board-origin exemption; assign both-fail reports userReason only; create_issue origin half remains not-other predicate); scoped-grant evaluation + interaction asserts deferred loud unchanged |
+| secrets-widening (remainder) — access-events + agent-me (X2) | 3 new (GET /api/secrets/{id}/access-events; GET /api/agents/me/secrets; POST /api/agents/me/secrets/{key}/value) | PRESENT DIVERGENT-BOUNDED (0042 secret_access_events, best-effort record funnel at resolve/reveal/plugin/routine/agent-me decrypt sites, chat-ingress excluded, touch column kept; agent-me reduced core: run-token + running-run recheck + direct/manifest bindings, no secrets:read decide, no redaction registry, env-resolve/manifest writer deferred loud); proposals + declarations mediation ABSENT-FEASIBLE deferred loud unchanged |

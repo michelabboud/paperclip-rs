@@ -916,6 +916,25 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["get"],
         "List a secret's binding usage",
     ),
+    // Phase 16 X2 (INT integration): board access-events list
+    // and the reduced run-bound agent-me core (no secrets:read
+    // decide, no redaction registry — contract section 6
+    // deferred rows).
+    (
+        "/api/secrets/{id}/access-events",
+        &["get"],
+        "List a secret's access events (board)",
+    ),
+    (
+        "/api/agents/me/secrets",
+        &["get"],
+        "List the current run-bound agent's bound secrets (reduced core)",
+    ),
+    (
+        "/api/agents/me/secrets/{key}/value",
+        &["post"],
+        "Read a bound secret value for the current agent run (reduced core)",
+    ),
     ("/api/adapters", &["get"], "List concrete adapter types"),
     (
         "/api/adapters/{type}/config-schema",
@@ -1736,6 +1755,15 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     // cancel_issue_tree decision effect executes inside the
     // existing decide POST, so the decide summary is unchanged.
     // No catalog row delta.
+    // Phase 16 (INT integration): X1 adds no new route or method
+    // (the origin halves execute inside the existing create and
+    // decide POSTs, so the decide summary is unchanged). X2 adds
+    // the three rows after the secrets usage row above: the
+    // board access-events list and the reduced run-bound
+    // agent-me core (no secrets:read decide and no redaction
+    // registry exist in Rust — contract section 6 deferred
+    // rows, loud divergences; the "(reduced core)" summaries
+    // above state that bound and claim no parity).
 ];
 
 /// `GET /api/openapi.json`: the static OpenAPI 3.1 document generated

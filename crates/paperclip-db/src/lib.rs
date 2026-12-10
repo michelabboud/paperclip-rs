@@ -184,6 +184,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0041_cli_auth_challenges",
         include_str!("../migrations/0041_cli_auth_challenges.sql"),
     ),
+    (
+        "0042_secret_access_events",
+        include_str!("../migrations/0042_secret_access_events.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -2954,10 +2958,17 @@ impl Store {
         // payload, drop the forged key, and bind the stripped
         // value to BOTH inserts (wakeup payload + run snapshot);
         // the retain writer is the only later writer of the key.
+        // Phase 16 X2 review MEDIUM-2: the top-level
+        // `paperclipSecrets` manifest key is server-owned for
+        // the same reason (the agent-me reader unions the
+        // snapshot's manifest binding ids; no manifest writer
+        // exists yet, so no legitimate enqueue caller supplies
+        // it) — strip it beside `executionPolicy`.
         let stripped_payload = {
             let mut cloned = payload.clone();
             if let Value::Object(map) = &mut cloned {
                 map.remove("executionPolicy");
+                map.remove("paperclipSecrets");
             }
             cloned.to_string()
         };
@@ -4945,6 +4956,38 @@ pub struct NewSecret {
     pub owner_plugin_id: Option<String>,
     pub value_sha256: String,
     pub fingerprint_sha256: String,
+}
+
+/// Parameters for `record_secret_access_event` (Phase 16 X2,
+/// migration 0042). Field types are pinned by the contract
+/// (section 5.2 pin 1): ids the store generates or receives
+/// as `Uuid` where the column is a real FK target in this
+/// schema; `user_secret_definition_id` stays `String`
+/// (definitions are addressed by their TEXT id). The store
+/// stamps `created_at` itself (`fmt_time(now())`); callers
+/// never supply it, and never put a plaintext value,
+/// ciphertext, fingerprint, or raw error string in any field.
+pub struct NewSecretAccessEvent {
+    pub company_id: Uuid,
+    pub secret_id: Option<Uuid>,
+    pub user_secret_definition_id: Option<String>,
+    pub secret_scope: String,
+    pub version: Option<i64>,
+    pub provider: String,
+    pub responsible_user_id: Option<String>,
+    pub credential_owner_user_id: Option<String>,
+    pub credential_subject_type: Option<String>,
+    pub credential_subject_id: Option<String>,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub consumer_type: String,
+    pub consumer_id: String,
+    pub config_path: Option<String>,
+    pub issue_id: Option<Uuid>,
+    pub heartbeat_run_id: Option<Uuid>,
+    pub plugin_id: Option<String>,
+    pub outcome: String,
+    pub error_code: Option<String>,
 }
 
 fn user_from(row: &sqlx::any::AnyRow) -> StoreResult<User> {
@@ -9380,6 +9423,21 @@ impl Store {
     /// input order]}`. Generic `IssueUpdate` deliberately
     /// gains no relation field (contract T5-D); this op is
     /// the only writer. Missing decision -> `NotFound`.
+    /// Signature: `execute_decision_resolve_blocker_effect(
+    /// decision_id, effect_index, company_id, issue_id,
+    /// remove_blocked_by, decided_by_user_id, origin_run_id,
+    /// expected_updated_at, activity_details)
+    /// -> StoreResult<Value>`.
+    /// Origin intersection (Phase 16 X1 pin 3, W15-2 positive
+    /// predicate): after the target existence finish and
+    /// before strict staleness, the target and every deduped
+    /// in-company `remove_blocked_by` row must be assigned to
+    /// exactly the origin agent, else `failed` /
+    /// `deny_decision_intersection` with result `{reason:
+    /// "deny_decision_intersection", userReason: null,
+    /// originReason: "origin_agent_not_assignee"}` and nothing
+    /// applied. Missing/cross-company remove-ids stay no-ops
+    /// (X16-3 leniency).
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_decision_resolve_blocker_effect(
         &self,
@@ -9442,6 +9500,59 @@ impl Store {
             tx.commit().await?;
             return Ok(row);
         };
+        // Origin intersection (Phase 16 X1 pin 3): after the
+        // target existence finish, before strict staleness
+        // (upstream order). Positive predicate (W15-2): the
+        // target AND every deduped in-company
+        // `removeBlockedByIssueIds` row must be assigned to
+        // exactly the origin agent. A missing or
+        // cross-company remove-id is a NO-OP (leniency
+        // preserved, X16-3) — only an in-company remove-id
+        // whose assignee differs denies, and then nothing is
+        // applied.
+        let mut origin_denied = opt_uuid(&issue, "assignee_agent_id")? != Some(origin_agent);
+        if !origin_denied {
+            let mut seen: Vec<Uuid> = Vec::new();
+            for remove_id in remove_blocked_by {
+                if seen.contains(remove_id) {
+                    continue;
+                }
+                seen.push(*remove_id);
+                if let Some(remove_issue) =
+                    Self::decision_effect_issue(conn, company_id, *remove_id).await?
+                    && opt_uuid(&remove_issue, "assignee_agent_id")? != Some(origin_agent)
+                {
+                    origin_denied = true;
+                    break;
+                }
+            }
+        }
+        if origin_denied {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "failed",
+                Some("deny_decision_intersection"),
+                &serde_json::json!({
+                    "reason": "deny_decision_intersection",
+                    "userReason": Value::Null,
+                    "originReason": "origin_agent_not_assignee",
+                }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "resolve_blocker",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
         if let Some(expected) = expected_updated_at
             && Self::decision_norm_ts(expected)
                 != Self::decision_norm_ts(&text(&issue, "updated_at")?)
@@ -12077,6 +12188,44 @@ fn secret_binding_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     }))
 }
 
+/// CamelCase projection for one `secret_access_events` row
+/// (Phase 16 X2 pin 1; upstream type
+/// `packages/shared/src/types/secrets.ts` secret-access-event
+/// shape). Signature: `secret_access_event_from(row)
+/// -> StoreResult<Value>` with exactly the keys `id,
+/// companyId, secretId, userSecretDefinitionId, secretScope,
+/// version, provider, responsibleUserId,
+/// credentialOwnerUserId, credentialSubjectType,
+/// credentialSubjectId, actorType, actorId, consumerType,
+/// consumerId, configPath, issueId, heartbeatRunId, pluginId,
+/// outcome, errorCode, createdAt`.
+fn secret_access_event_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "secretId": opt_text(row, "secret_id")?,
+        "userSecretDefinitionId": opt_text(row, "user_secret_definition_id")?,
+        "secretScope": text(row, "secret_scope")?,
+        "version": opt_int(row, "version")?,
+        "provider": text(row, "provider")?,
+        "responsibleUserId": opt_text(row, "responsible_user_id")?,
+        "credentialOwnerUserId": opt_text(row, "credential_owner_user_id")?,
+        "credentialSubjectType": opt_text(row, "credential_subject_type")?,
+        "credentialSubjectId": opt_text(row, "credential_subject_id")?,
+        "actorType": text(row, "actor_type")?,
+        "actorId": opt_text(row, "actor_id")?,
+        "consumerType": text(row, "consumer_type")?,
+        "consumerId": text(row, "consumer_id")?,
+        "configPath": opt_text(row, "config_path")?,
+        "issueId": opt_text(row, "issue_id")?,
+        "heartbeatRunId": opt_text(row, "heartbeat_run_id")?,
+        "pluginId": opt_text(row, "plugin_id")?,
+        "outcome": text(row, "outcome")?,
+        "errorCode": opt_text(row, "error_code")?,
+        "createdAt": text(row, "created_at")?,
+    }))
+}
+
 fn routine_run_delivery_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     Ok(serde_json::json!({
         "id": text(row, "id")?,
@@ -14280,7 +14429,7 @@ impl Store {
         issue_id: Uuid,
     ) -> StoreResult<Option<sqlx::any::AnyRow>> {
         let row = sqlx::query(
-            "SELECT id, company_id, status, updated_at FROM issues \
+            "SELECT id, company_id, status, updated_at, assignee_agent_id FROM issues \
              WHERE id = ? AND company_id = ?",
         )
         .bind(issue_id.to_string())
@@ -14340,6 +14489,22 @@ impl Store {
         }
     }
 
+    /// `comment_on_issue` decision effect executor: mirrors
+    /// `execute_decision_assign_effect` (claim-once /
+    /// existence / strict-staleness / finish).
+    /// Signature: `execute_decision_comment_effect(
+    /// decision_id, effect_index, company_id, issue_id, body,
+    /// decided_by_user_id, origin_run_id, client_request_id,
+    /// expected_updated_at, activity_details)
+    /// -> StoreResult<Value>`.
+    /// Origin intersection (Phase 16 X1 pin 3, W15-2 positive
+    /// predicate): after the existence finish and before
+    /// strict staleness, the target must be assigned to
+    /// exactly the origin agent, else `failed` /
+    /// `deny_decision_intersection` with result `{reason:
+    /// "deny_decision_intersection", userReason: null,
+    /// originReason: "origin_agent_not_assignee"}` and no
+    /// comment inserted. A terminal claim row replays as-is.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_decision_comment_effect(
         &self,
@@ -14403,6 +14568,36 @@ impl Store {
             tx.commit().await?;
             return Ok(row);
         };
+        // Origin intersection (Phase 16 X1 pin 3): after
+        // existence, before strict staleness (upstream order).
+        // Positive predicate (W15-2): the target must be
+        // assigned to exactly the origin agent.
+        if opt_uuid(&issue, "assignee_agent_id")? != Some(origin_agent) {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "failed",
+                Some("deny_decision_intersection"),
+                &serde_json::json!({
+                    "reason": "deny_decision_intersection",
+                    "userReason": Value::Null,
+                    "originReason": "origin_agent_not_assignee",
+                }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "comment_on_issue",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
         if let Some(expected) = expected_updated_at
             && Self::decision_norm_ts(expected)
                 != Self::decision_norm_ts(&text(&issue, "updated_at")?)
@@ -14461,6 +14656,24 @@ impl Store {
         Ok(row)
     }
 
+    /// `update_issue_status` decision effect executor:
+    /// mirrors `execute_decision_comment_effect` (claim-once /
+    /// existence / strict-staleness / finish); an unsupported
+    /// status is `InvalidData` after the strict check.
+    /// Signature: `execute_decision_status_effect(
+    /// decision_id, effect_index, company_id, issue_id,
+    /// status, comment, decided_by_user_id, origin_run_id,
+    /// client_request_id, expected_updated_at,
+    /// activity_details) -> StoreResult<Value>`.
+    /// Origin intersection (Phase 16 X1 pin 3, W15-2 positive
+    /// predicate): after the existence finish and before
+    /// strict staleness and the bad-status validation, the
+    /// target must be assigned to exactly the origin agent,
+    /// else `failed` / `deny_decision_intersection` with
+    /// result `{reason: "deny_decision_intersection",
+    /// userReason: null, originReason:
+    /// "origin_agent_not_assignee"}` and no status change. A
+    /// terminal claim row replays as-is.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_decision_status_effect(
         &self,
@@ -14525,6 +14738,37 @@ impl Store {
             tx.commit().await?;
             return Ok(row);
         };
+        // Origin intersection (Phase 16 X1 pin 3): after
+        // existence, before strict staleness and before the
+        // bad-status validation (upstream-consistent: deny
+        // precedes apply). Positive predicate (W15-2): the
+        // target must be assigned to exactly the origin agent.
+        if opt_uuid(&issue, "assignee_agent_id")? != Some(origin_agent) {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "failed",
+                Some("deny_decision_intersection"),
+                &serde_json::json!({
+                    "reason": "deny_decision_intersection",
+                    "userReason": Value::Null,
+                    "originReason": "origin_agent_not_assignee",
+                }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "update_issue_status",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
         if let Some(expected) = expected_updated_at
             && Self::decision_norm_ts(expected)
                 != Self::decision_norm_ts(&text(&issue, "updated_at")?)
@@ -14622,9 +14866,24 @@ impl Store {
     /// status refusal); an agent assignee must exist in the
     /// decision company and a user assignee must be non-empty
     /// (missing agent finishes `failed`/`invalid_effect_reference`).
+    /// Signature: `execute_decision_assign_effect(
+    /// decision_id, effect_index, company_id, issue_id,
+    /// assignee_agent_id, assignee_user_id, comment,
+    /// decided_by_user_id, origin_run_id, client_request_id,
+    /// expected_updated_at, activity_details)
+    /// -> StoreResult<Value>`.
     /// Authority stays board-only + signed-spec (contract D12-4
-    /// divergence recorded upstream of this op; no
-    /// origin-intersection substrate exists in Rust).
+    /// divergence recorded upstream of this op). Origin
+    /// intersection (Phase 16 X1 pin 3, W15-2 positive
+    /// predicate): after the existence finish and before
+    /// strict staleness / assignee-existence, the target must
+    /// be assigned to exactly the origin agent, else
+    /// `failed` / `deny_decision_intersection` with result
+    /// `{reason: "deny_decision_intersection", userReason:
+    /// null, originReason: "origin_agent_not_assignee"}`. The
+    /// decider `tasks:assign` half is the server executor's
+    /// and runs first (both-fail reports `userReason` only,
+    /// X16-9).
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_decision_assign_effect(
         &self,
@@ -14701,6 +14960,40 @@ impl Store {
             tx.commit().await?;
             return Ok(row);
         };
+        // Origin intersection (Phase 16 X1 pin 3): after
+        // existence, before strict staleness and before
+        // assignee-existence. Positive predicate (W15-2): the
+        // target must be assigned to exactly the origin agent
+        // at decide time. The decider `tasks:assign` half is
+        // the server executor's, evaluated first, so a
+        // both-halves failure reports `userReason` only
+        // (recorded divergence, X16-9).
+        if opt_uuid(&issue, "assignee_agent_id")? != Some(origin_agent) {
+            let row = Self::decision_effect_finish(
+                conn,
+                &exec_id,
+                "failed",
+                Some("deny_decision_intersection"),
+                &serde_json::json!({
+                    "reason": "deny_decision_intersection",
+                    "userReason": Value::Null,
+                    "originReason": "origin_agent_not_assignee",
+                }),
+                company_id,
+                decision_id,
+                origin_agent,
+                origin_issue,
+                chosen.as_deref(),
+                origin_run_id,
+                "assign_issue",
+                issue_id,
+                activity_details,
+                &stamp,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
         if let Some(expected) = expected_updated_at
             && Self::decision_norm_ts(expected)
                 != Self::decision_norm_ts(&text(&issue, "updated_at")?)
@@ -16771,6 +17064,185 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(secret_binding_from).collect()
+    }
+
+    /// Record one secret access event (Phase 16 X2 pin 1,
+    /// migration 0042): a single INSERT with a store-generated
+    /// id and store-stamped `created_at`, mirroring upstream
+    /// `recordAccessEvent`. Signature:
+    /// `record_secret_access_event(&self, event:
+    /// &NewSecretAccessEvent) -> StoreResult<Value>`, returning
+    /// the `secret_access_event_from` projection of the stored
+    /// row. FK violations (unknown company/secret/definition/
+    /// issue/run ids) surface as `Database` errors; the server
+    /// record funnel is best-effort and swallows them.
+    pub async fn record_secret_access_event(
+        &self,
+        event: &NewSecretAccessEvent,
+    ) -> StoreResult<Value> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO secret_access_events (id, company_id, secret_id, \
+             user_secret_definition_id, secret_scope, version, provider, \
+             responsible_user_id, credential_owner_user_id, \
+             credential_subject_type, credential_subject_id, actor_type, \
+             actor_id, consumer_type, consumer_id, config_path, issue_id, \
+             heartbeat_run_id, plugin_id, outcome, error_code, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(event.company_id.to_string())
+        .bind(event.secret_id.map(|u| u.to_string()))
+        .bind(event.user_secret_definition_id.as_deref())
+        .bind(&event.secret_scope)
+        .bind(event.version)
+        .bind(&event.provider)
+        .bind(event.responsible_user_id.as_deref())
+        .bind(event.credential_owner_user_id.as_deref())
+        .bind(event.credential_subject_type.as_deref())
+        .bind(event.credential_subject_id.as_deref())
+        .bind(&event.actor_type)
+        .bind(event.actor_id.as_deref())
+        .bind(&event.consumer_type)
+        .bind(&event.consumer_id)
+        .bind(event.config_path.as_deref())
+        .bind(event.issue_id.map(|u| u.to_string()))
+        .bind(event.heartbeat_run_id.map(|u| u.to_string()))
+        .bind(event.plugin_id.as_deref())
+        .bind(&event.outcome)
+        .bind(event.error_code.as_deref())
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query("SELECT * FROM secret_access_events WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("secret access event {id}")))?;
+        secret_access_event_from(&row)
+    }
+
+    /// List access events for one secret in one company
+    /// (Phase 16 X2 pin 1), newest first, no limit (upstream
+    /// `listAccessEvents`). Signature:
+    /// `list_secret_access_events(&self, company_id: Uuid,
+    /// secret_id: Uuid) -> StoreResult<Vec<Value>>` —
+    /// `WHERE company_id = ? AND secret_id = ? ORDER BY
+    /// created_at DESC, id DESC`; each row is the
+    /// `secret_access_event_from` projection. The company
+    /// filter is in SQL, so a cross-company secret id lists
+    /// nothing.
+    pub async fn list_secret_access_events(
+        &self,
+        company_id: Uuid,
+        secret_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM secret_access_events \
+             WHERE company_id = ? AND secret_id = ? \
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(secret_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(secret_access_event_from).collect()
+    }
+
+    /// Direct agent secret bindings for the agent-me list
+    /// (Phase 16 X2 pin 1): `target_type = 'agent'` rows whose
+    /// `target_id` is this agent's id, company-scoped in SQL.
+    /// Signature: `list_agent_secret_bindings(&self,
+    /// company_id: Uuid, agent_id: Uuid)
+    /// -> StoreResult<Vec<Value>>` — `secret_binding_from`
+    /// projections ordered by `config_path ASC, created_at
+    /// ASC, id ASC`.
+    pub async fn list_agent_secret_bindings(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM company_secret_bindings \
+             WHERE company_id = ? AND target_type = 'agent' AND target_id = ? \
+             ORDER BY config_path ASC, created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(secret_binding_from).collect()
+    }
+
+    /// Bindings by id for the agent-me manifest half (Phase 16
+    /// X2 pin 1). Signature: `list_secret_bindings_by_ids(
+    /// &self, company_id: Uuid, binding_ids: &[String])
+    /// -> StoreResult<Vec<Value>>` — company-scoped `IN`
+    /// lookup returning `secret_binding_from` projections;
+    /// an empty slice returns `vec![]` without a query.
+    /// Unknown ids simply do not appear.
+    pub async fn list_secret_bindings_by_ids(
+        &self,
+        company_id: Uuid,
+        binding_ids: &[String],
+    ) -> StoreResult<Vec<Value>> {
+        if binding_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let placeholders = binding_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT * FROM company_secret_bindings \
+             WHERE company_id = ? AND id IN ({placeholders}) \
+             ORDER BY config_path ASC, created_at ASC, id ASC"
+        );
+        // `placeholders` is one literal `?` per id (count
+        // only, never id text); every id binds as a parameter.
+        // AssertSqlSafe records that audit at the call site.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        for binding_id in binding_ids {
+            query = query.bind(binding_id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.iter().map(secret_binding_from).collect()
+    }
+
+    /// Run secret context for the agent-me gate (Phase 16 X2
+    /// pin 1): the run's company, agent, status, and raw
+    /// context-snapshot TEXT so the route can re-check
+    /// company + agent + `status = "running"` and parse the
+    /// manifest itself. Signature:
+    /// `get_heartbeat_run_secret_context(&self, run_id: Uuid)
+    /// -> StoreResult<Option<(Uuid, Uuid, String,
+    /// Option<String>)>>` — `(company_id, agent_id, status,
+    /// context_snapshot_text)`; `None` when the run row is
+    /// absent. The snapshot-only reader
+    /// `get_run_context_snapshot` stays unchanged for its
+    /// existing callers.
+    pub async fn get_heartbeat_run_secret_context(
+        &self,
+        run_id: Uuid,
+    ) -> StoreResult<Option<(Uuid, Uuid, String, Option<String>)>> {
+        let row = sqlx::query(
+            "SELECT company_id, agent_id, status, context_snapshot \
+             FROM heartbeat_runs WHERE id = ?",
+        )
+        .bind(run_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some((
+                parse_uuid("company_id", &text(&row, "company_id")?)?,
+                parse_uuid("agent_id", &text(&row, "agent_id")?)?,
+                text(&row, "status")?,
+                opt_text(&row, "context_snapshot")?,
+            ))),
+            None => Ok(None),
+        }
     }
     // -- webhook dedup (Phase 10 S8, migration 0027) -----------------
 

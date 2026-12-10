@@ -46,7 +46,9 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::services::routines::{RoutineError, WebhookDelivery, fire_routine, next_fire_after};
-use crate::services::secrets::global_provider;
+use paperclip_db::{NewSecretAccessEvent, SecretRow};
+
+use crate::services::secrets::{global_provider, record_secret_access_event};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -735,6 +737,40 @@ async fn reject_webhook(state: &AppState, trigger_id: Uuid) -> ApiError {
     invalid_webhook_signature()
 }
 
+/// Seed the routine-webhook access event (Phase 16 X2 pin 4d):
+/// secret-derived columns mirror the row; attribution is the
+/// `routine` consumer under the `system` actor with config
+/// path `webhookSecret:{secretId}`. No value, ciphertext, or
+/// raw error text ever enters an event.
+fn routine_access_event(
+    secret: &SecretRow,
+    routine_id: Uuid,
+    failure: bool,
+) -> NewSecretAccessEvent {
+    NewSecretAccessEvent {
+        company_id: secret.company_id,
+        secret_id: Some(secret.id),
+        user_secret_definition_id: secret.user_secret_definition_id.clone(),
+        secret_scope: secret.scope.clone(),
+        version: Some(secret.version),
+        provider: secret.provider.clone(),
+        responsible_user_id: None,
+        credential_owner_user_id: secret.owner_user_id.clone(),
+        credential_subject_type: (secret.scope == "user").then(|| "user".to_owned()),
+        credential_subject_id: None,
+        actor_type: "system".to_owned(),
+        actor_id: None,
+        consumer_type: "routine".to_owned(),
+        consumer_id: routine_id.to_string(),
+        config_path: Some(format!("webhookSecret:{}", secret.id)),
+        issue_id: None,
+        heartbeat_run_id: None,
+        plugin_id: None,
+        outcome: if failure { "failure" } else { "success" }.to_owned(),
+        error_code: failure.then(|| "provider_error".to_owned()),
+    }
+}
+
 /// Public fire endpoint: unauthenticated by actor, authenticated
 /// by the trigger's signing mode (Phase 9 section 6.3). This
 /// spends budget, so every failure before verification fails
@@ -815,10 +851,43 @@ async fn fire_webhook_trigger(
         else {
             return Err(reject_webhook(&state, trigger_id).await);
         };
-        let plaintext = global_provider(&state.config)
+        // Phase 16 X2 pin 4d: record the best-effort `routine`
+        // access event beside the verify decrypt — success as
+        // soon as the decrypt succeeds (the secret was read to
+        // verify; a later bad-signature 401 still records it),
+        // `provider_error` failure with the 500 answer
+        // unchanged. A trigger row whose `routineId` does not
+        // parse records nothing (consumer attribution is
+        // impossible) and keeps today's answers exactly.
+        let event_routine_id = trigger
+            .get("routineId")
+            .and_then(Value::as_str)
+            .and_then(|text| Uuid::parse_str(text).ok());
+        let decrypted = global_provider(&state.config)
             .map_err(|err| ApiError::internal(err.to_string()))?
-            .decrypt(&company_id.to_string(), &secret.ciphertext)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
+            .decrypt(&company_id.to_string(), &secret.ciphertext);
+        let plaintext = match decrypted {
+            Ok(plaintext) => {
+                if let Some(routine_id) = event_routine_id {
+                    record_secret_access_event(
+                        &state.store,
+                        routine_access_event(&secret, routine_id, false),
+                    )
+                    .await;
+                }
+                plaintext
+            }
+            Err(err) => {
+                if let Some(routine_id) = event_routine_id {
+                    record_secret_access_event(
+                        &state.store,
+                        routine_access_event(&secret, routine_id, true),
+                    )
+                    .await;
+                }
+                return Err(ApiError::internal(err.to_string()));
+            }
+        };
 
         match mode {
             "bearer" => {
@@ -1649,6 +1718,155 @@ mod tests {
             .await
             .expect("runs");
         assert_eq!(runs.len(), 5, "{runs:?}");
+    }
+
+    /// Phase 16 X2 pin 4d (INT call site): the webhook
+    /// verify decrypt records one `routine` access event per
+    /// attempt — success after a successful decrypt (the
+    /// secret was read to verify, so a bad-signature 401 still
+    /// records it), `provider_error` failure with the response
+    /// unchanged when decrypt fails. Verify outcomes
+    /// (401/202/500) never change.
+    #[tokio::test]
+    async fn webhook_fire_records_routine_access_events() {
+        let fx = mode_fixture().await;
+        let router = routes().with_state(fx.state.clone());
+        let secret = fx.secret_id.to_string();
+        let raw = r#"{"hello":"world"}"#;
+        let (status, created) = create_webhook(
+            router.clone(),
+            &fx,
+            json!({ "kind": "webhook", "secretId": secret, "signingMode": "bearer" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let public = created["publicId"].as_str().expect("publicId").to_owned();
+        // Bad signature: uniform 401, nothing fires, and the
+        // successful decrypt records one success event.
+        let (status, body) = send(
+            router.clone(),
+            fire_request(
+                &public,
+                raw,
+                &[("authorization", "Bearer wrong".to_owned())],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(
+            fx.store
+                .list_routine_runs(fx.routine_id)
+                .await
+                .expect("runs")
+                .len(),
+            0
+        );
+        let rows = fx
+            .store
+            .list_secret_access_events(fx.company_id, fx.secret_id)
+            .await
+            .expect("events");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["outcome"], json!("success"), "{rows:?}");
+
+        // Good signature: 202, fires once, second success event
+        // with the routine attribution (pin 4d).
+        let (status, body) = send(
+            router.clone(),
+            fire_request(
+                &public,
+                raw,
+                &[("authorization", format!("Bearer {WEBHOOK_SECRET}"))],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(
+            fx.store
+                .list_routine_runs(fx.routine_id)
+                .await
+                .expect("runs")
+                .len(),
+            1
+        );
+        let rows = fx
+            .store
+            .list_secret_access_events(fx.company_id, fx.secret_id)
+            .await
+            .expect("events");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let event = rows
+            .iter()
+            .find(|row| row["consumerType"] == json!("routine"))
+            .expect("routine event");
+        assert_eq!(event["outcome"], json!("success"), "{event}");
+        assert_eq!(event["errorCode"], Value::Null, "{event}");
+        assert_eq!(
+            event["consumerId"],
+            json!(fx.routine_id.to_string()),
+            "{event}"
+        );
+        assert_eq!(event["actorType"], json!("system"), "{event}");
+        assert_eq!(event["actorId"], Value::Null, "{event}");
+        assert_eq!(
+            event["configPath"],
+            json!(format!("webhookSecret:{}", fx.secret_id)),
+            "{event}"
+        );
+        assert_eq!(event["pluginId"], Value::Null, "{event}");
+        assert_eq!(event["secretScope"], json!("company"), "{event}");
+        let wire = serde_json::to_string(&rows).expect("serialize");
+        assert!(!wire.contains(WEBHOOK_SECRET), "plaintext leaked: {wire}");
+
+        // Corrupt ciphertext: the 500 answer is unchanged, one
+        // failure event is recorded, nothing fires.
+        let fx = mode_fixture().await;
+        let router = routes().with_state(fx.state.clone());
+        sqlx::query("UPDATE company_secrets SET ciphertext = 'not-base64!!' WHERE id = ?")
+            .bind(fx.secret_id.to_string())
+            .execute(fx.store.pool())
+            .await
+            .expect("corrupt ciphertext");
+        let (status, created) = create_webhook(
+            router.clone(),
+            &fx,
+            json!({ "kind": "webhook", "secretId": fx.secret_id.to_string(), "signingMode": "bearer" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let public = created["publicId"].as_str().expect("publicId").to_owned();
+        let (status, _) = send(
+            router.clone(),
+            fire_request(
+                &public,
+                raw,
+                &[("authorization", format!("Bearer {WEBHOOK_SECRET}"))],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            fx.store
+                .list_routine_runs(fx.routine_id)
+                .await
+                .expect("runs")
+                .len(),
+            0
+        );
+        let rows = fx
+            .store
+            .list_secret_access_events(fx.company_id, fx.secret_id)
+            .await
+            .expect("events");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["outcome"], json!("failure"), "{rows:?}");
+        assert_eq!(rows[0]["errorCode"], json!("provider_error"), "{rows:?}");
+        assert_eq!(rows[0]["consumerType"], json!("routine"), "{rows:?}");
+        assert_eq!(
+            rows[0]["consumerId"],
+            json!(fx.routine_id.to_string()),
+            "{rows:?}"
+        );
     }
 
     /// Phase 10 S8.1 dedup matrix: header-key
