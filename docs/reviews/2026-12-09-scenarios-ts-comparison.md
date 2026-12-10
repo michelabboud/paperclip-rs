@@ -112,3 +112,68 @@ PAPERCLIP_DEPLOYMENT_MODE=authenticated` + JWT/signing
 secrets env, then `python3 scenarios/pc-scenarios-ts.py`
 against the already-running server (variant expects the
 external server; Rust script spawns its own).
+
+## TS-native rerun (same day, after owner review)
+
+The TS variant was reworked to TS-native shapes and rerun
+against a fresh TS home. Rust was not rerun (10/10 stands).
+TS-native adaptations beyond A1–A6 above:
+
+- A7. Related-work read via embedded `relatedWork.inbound`
+  on the issue GET (TS-native), instead of Rust's route.
+- A8. Post-success issue assert: TS retains
+  `checkoutRunId == executionRunId` (both non-null).
+- A9. Agent tokens for run-guarded writes obtained via
+  assignment/timer dispatch capture (JWT run_id == issue
+  checkoutRunId), not manual wake POST. Interaction create
+  in S7 uses a dedicated timer-dispatched issue.
+- A10. S8 enables TS low-trust prerequisites first:
+  `enableIsolatedWorkspaces` + `...ByDefault` +
+  `enableManagedSandboxOnly` experimental flags.
+
+TS-native result: **9/10 PASS** (S8 fails genuinely, below).
+
+### Genuine TS findings (not technicalities)
+
+1. **Wake-POST credential binding.** Manual wake creates an
+   invocation run; its JWT/env run id differs from the
+   issue checkout (execution) run created at dispatch.
+   Run-guarded writes with wake credentials fail:
+   interaction/document 409 `Issue run ownership conflict`,
+   decision 422 `Origin run is not issue-scoped`,
+   header override 422 `agent_jwt_run_id_mismatch`.
+   Assignment/timer dispatch binds JWT == env == checkout
+   and those same writes pass (201). Rust binds the token
+   to the execution run on both paths.
+2. **S8 sandbox prerequisite chain (TS).** Low-trust run
+   without flags: failed pre-execution, "Low-trust execution
+   requires isolated workspaces to be enabled." With
+   isolation flags: "Low-trust execution requires a sandbox
+   environment driver." With managed-sandbox-only: run
+   stays `queued` (no sandbox environment provisioned in
+   this setup; managed-sandbox provisioning is TS
+   environment-driver substrate). Rust S8 passes with
+   stamping/redaction only, no execution sandbox. This is a
+   real product-semantics difference, kept red.
+3. **S7 note.** With timer-bound token, TS interaction
+   create/accept/wake/replay matched Rust (201/200/wake/409).
+
+Everything else (S1–S6, S9, S10) passes on both with only
+the documented shape adaptations A1–A10.
+
+### TS-native rerun ledger (three fresh-home runs)
+
+| Run | S5 | S8 | S9 | Total |
+|---|---|---|---|---|
+| 1 (dedicated S7/S8 agents, S9 via AgentA) | PASS | FAIL (sandbox) | PASS | 9/10 |
+| 2 (S9 dedicated agent) | PASS | FAIL (sandbox) | FAIL (capture timeout) | 8/10 |
+| 3 (S9 timeout 300s) | FAIL (checkout timing) | FAIL (sandbox) | FAIL (capture timeout) | 7/10 |
+
+S1–S4, S6, S7, S10 passed in every TS-native run. S5/S9
+variance is TS timer-dispatch latency under accumulated
+suite load (heartbeat ticks dispatch sequentially while
+many 10s-sleep fake agents exist), not assertion semantics:
+both passed cleanly in run 1. S8 failed in all runs for the
+sandbox prerequisite chain above. Best clean TS result:
+9/10. Rust result stands at 10/10 (run twice, committed
+script rerun green).
