@@ -194,6 +194,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   all six effect types; secrets access-events (0042) and
   agent-me reduced core. 1031 workspace tests; scenarios
   still 10/10.
+- **Phase 17 (done):** create_issue origin alignment (all
+  six decision types uniform); secrets proposals reduced
+  core with definition-admin resolver. 1061 workspace
+  tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

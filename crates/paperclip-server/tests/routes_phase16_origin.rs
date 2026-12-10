@@ -2,7 +2,7 @@
 //! origin-assignment predicate at HTTP create (403 "Decision
 //! effect exceeds the origin authority boundary" for
 //! comment/status/assign/resolve targets, resolve remove ids
-//! included; `create_issue` targets unguarded; no
+//! included; Phase 17 joins `create_issue` targets; no
 //! board-origin exemption) and the executor origin deny
 //! after seeded assignee drift (`deny_decision_intersection`
 //! with `originReason: "origin_agent_not_assignee"`, payload
@@ -473,15 +473,31 @@ async fn create_guard_403_per_arm_for_unassigned_other_and_user_targets() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], json!(BOUNDARY_ERROR));
 
-    // `create_issue` targets stay unguarded at create
-    // (not-other predicate, X16-8): unassigned target signs.
+    // Phase 17 (X16-8 closed): `create_issue` targets join
+    // the guard — an unassigned target 403s at create (the
+    // §8.1 flip of the former unguarded CREATED assertion).
     let plain = make_issue(&store, seed.company_a, "Plain parent", None, None).await;
-    let (status, created) = create_decision_http(
+    let (status, body) = create_decision_http(
         &router,
         &seed,
         json!({
             "type": "create_issue",
             "targetIssueId": plain.to_string(),
+            "staleness": "lenient",
+            "draft": { "title": "Spawned" },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], json!(BOUNDARY_ERROR));
+
+    // Positive control: an assigned target still signs.
+    let (status, created) = create_decision_http(
+        &router,
+        &seed,
+        json!({
+            "type": "create_issue",
+            "targetIssueId": seed.origin_issue.to_string(),
             "staleness": "lenient",
             "draft": { "title": "Spawned" },
         }),
@@ -842,4 +858,289 @@ async fn positively_assigned_happy_path_still_executes() {
     assert_eq!(decided["executionStatus"], json!("succeeded"), "{decided}");
     assert_eq!(decided["executions"][0]["status"], json!("executed"));
     assert_eq!(comment_count(&store, target).await, 1);
+}
+
+// -- Phase 17 Y1 create_issue guard (relocated by GAP-FIX from
+// the former standalone `routes_phase17_create_align.rs` per
+// contract section 4: no new Y1 test file) -------------------
+
+fn create_issue_effect(target: Uuid, draft: Value) -> Value {
+    json!({
+        "type": "create_issue",
+        "targetIssueId": target.to_string(),
+        "staleness": "lenient",
+        "draft": draft,
+    })
+}
+
+async fn issue_count(store: &paperclip_db::Store, company_id: Uuid) -> usize {
+    store
+        .list_issues(company_id, None, None)
+        .await
+        .expect("issues")
+        .len()
+}
+
+async fn relation_count(store: &paperclip_db::Store) -> i64 {
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM issue_relations")
+        .fetch_one(store.pool())
+        .await
+        .expect("relation count")
+}
+
+fn assert_create_boundary(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], json!(BOUNDARY_ERROR));
+}
+
+#[tokio::test]
+async fn create_issue_guard_403_unassigned_user_other_blocker_parent() {
+    let (router, store, seed) = setup().await;
+    let assigned = make_issue(&store, seed.company_a, "Assigned", Some(seed.agent_a), None).await;
+    // Unassigned target.
+    let plain = make_issue(&store, seed.company_a, "Plain", None, None).await;
+    let (status, body) = create_decision_http(
+        &router,
+        &seed,
+        create_issue_effect(plain, json!({ "title": "X" })),
+    )
+    .await;
+    assert_create_boundary(status, &body);
+    // User-assigned target.
+    let user_target = make_issue(&store, seed.company_a, "User target", None, Some("user-7")).await;
+    let (status, body) = create_decision_http(
+        &router,
+        &seed,
+        create_issue_effect(user_target, json!({ "title": "X" })),
+    )
+    .await;
+    assert_create_boundary(status, &body);
+    // Assigned target, unassigned blocker only.
+    let (status, body) = create_decision_http(
+        &router,
+        &seed,
+        create_issue_effect(
+            assigned,
+            json!({ "title": "X", "blockedByIssueIds": [plain.to_string()] }),
+        ),
+    )
+    .await;
+    assert_create_boundary(status, &body);
+    // Assigned target, user-assigned parent.
+    let (status, body) = create_decision_http(
+        &router,
+        &seed,
+        create_issue_effect(
+            assigned,
+            json!({ "title": "X", "parentId": user_target.to_string() }),
+        ),
+    )
+    .await;
+    assert_create_boundary(status, &body);
+    // Assigned target, other-agent blocker.
+    let other = make_issue(
+        &store,
+        seed.company_a,
+        "Other blocker",
+        Some(seed.agent_b),
+        None,
+    )
+    .await;
+    let (status, body) = create_decision_http(
+        &router,
+        &seed,
+        create_issue_effect(
+            assigned,
+            json!({ "title": "X", "blockedByIssueIds": [other.to_string()] }),
+        ),
+    )
+    .await;
+    assert_create_boundary(status, &body);
+    // Bundle inherits the guard via `create_one`.
+    let bundle = json!({
+        "title": "Bundle",
+        "summary": "Two decisions.",
+        "decisions": [create_payload(create_issue_effect(
+            assigned,
+            json!({ "title": "X", "blockedByIssueIds": [plain.to_string()] }),
+        ))],
+    });
+    let req = request(
+        "POST",
+        &format!("/api/companies/{}/decision-bundles", seed.company_a),
+    )
+    .header("authorization", format!("Bearer {}", seed.token_a))
+    .header("x-paperclip-run-id", seed.run_a.to_string())
+    .body(Body::from(bundle.to_string()))
+    .expect("request");
+    let (status, body) = send(router.clone(), req).await;
+    assert_create_boundary(status, &body);
+}
+
+#[tokio::test]
+async fn create_issue_assigned_happy_executes_and_drift_denies() {
+    let (router, store, seed) = setup().await;
+    let target = make_issue(
+        &store,
+        seed.company_a,
+        "Happy target",
+        Some(seed.agent_a),
+        None,
+    )
+    .await;
+    let parent = make_issue(
+        &store,
+        seed.company_a,
+        "Happy parent",
+        Some(seed.agent_a),
+        None,
+    )
+    .await;
+    let blocker = make_issue(
+        &store,
+        seed.company_a,
+        "Happy blocker",
+        Some(seed.agent_a),
+        None,
+    )
+    .await;
+    let before = issue_count(&store, seed.company_a).await;
+    let draft = json!({
+        "title": "Spawned happy",
+        "parentId": parent.to_string(),
+        "blockedByIssueIds": [blocker.to_string()],
+    });
+    let (status, created) =
+        create_decision_http(&router, &seed, create_issue_effect(target, draft)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let decision_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
+    let (status, decided) = decide_http(&router, decision_id).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["executionStatus"], json!("succeeded"), "{decided}");
+    assert_eq!(decided["executions"][0]["status"], json!("executed"));
+    let result = decided["executions"][0]["result"]
+        .as_object()
+        .expect("result");
+    assert_eq!(result.len(), 1, "{decided}");
+    assert!(result["issueId"].as_str().is_some());
+    assert_eq!(issue_count(&store, seed.company_a).await, before + 1);
+    assert_eq!(relation_count(&store).await, 1);
+
+    // Drift: assigned at create, blocker drifted to a user
+    // assignee before decide -> in-tx deny, no new issue.
+    let target2 = make_issue(
+        &store,
+        seed.company_a,
+        "Drift target",
+        Some(seed.agent_a),
+        None,
+    )
+    .await;
+    let blocker2 = make_issue(
+        &store,
+        seed.company_a,
+        "Drift blocker",
+        Some(seed.agent_a),
+        None,
+    )
+    .await;
+    let before2 = issue_count(&store, seed.company_a).await;
+    let rel_before = relation_count(&store).await;
+    let draft2 = json!({
+        "title": "Drift child",
+        "blockedByIssueIds": [blocker2.to_string()],
+    });
+    let (status, created) =
+        create_decision_http(&router, &seed, create_issue_effect(target2, draft2)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let decision2: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
+    set_assignee(&store, blocker2, None, Some("user-9")).await;
+    let (status, decided) = decide_http(&router, decision2).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_origin_deny(&decided);
+    assert_eq!(issue_count(&store, seed.company_a).await, before2);
+    assert_eq!(relation_count(&store).await, rel_before);
+
+    // Drift to unassigned on the target itself: same deny.
+    let target3 = make_issue(
+        &store,
+        seed.company_a,
+        "Drift target 3",
+        Some(seed.agent_a),
+        None,
+    )
+    .await;
+    let before3 = issue_count(&store, seed.company_a).await;
+    let (status, created) = create_decision_http(
+        &router,
+        &seed,
+        create_issue_effect(target3, json!({ "title": "Drift child 3" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let decision3: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
+    set_assignee(&store, target3, None, None).await;
+    let (status, decided) = decide_http(&router, decision3).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_origin_deny(&decided);
+    assert_eq!(issue_count(&store, seed.company_a).await, before3);
+}
+
+#[tokio::test]
+async fn strict_create_issue_missing_snapshot_defers_without_issue() {
+    let (router, store, seed) = setup().await;
+    // Both refs origin-assigned (origin predicate passes), but
+    // the signed spec carries NO target snapshots
+    // (`seed_decision_direct` stamps `{}`): a strict effect
+    // missing a referenced stamp is drift -> loud deferred
+    // row, no issue. GAP-FIX: never call the store op
+    // stamp-less (that read as lenient and executed).
+    let target = make_issue(
+        &store,
+        seed.company_a,
+        "Strict target",
+        Some(seed.agent_a),
+        None,
+    )
+    .await;
+    let blocker = make_issue(
+        &store,
+        seed.company_a,
+        "Strict blocker",
+        Some(seed.agent_a),
+        None,
+    )
+    .await;
+    let before = issue_count(&store, seed.company_a).await;
+    let options = json!([{
+        "id": "go", "label": "Go",
+        "effects": [{
+            "type": "create_issue",
+            "targetIssueId": target.to_string(),
+            "staleness": "strict",
+            "draft": {
+                "title": "Strict child",
+                "blockedByIssueIds": [blocker.to_string()],
+            },
+        }],
+    }]);
+    let decision_id = seed_decision_direct(&store, &seed, options).await;
+    let (status, decided) = decide_http(&router, decision_id).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
+    assert_eq!(decided["executions"][0]["status"], json!("failed"));
+    assert_eq!(
+        decided["executions"][0]["error"],
+        json!("deferred_effect_type")
+    );
+    assert_eq!(
+        decided["executions"][0]["result"]["reason"],
+        json!("deferred_effect_type")
+    );
+    assert_eq!(
+        decided["executions"][0]["result"]["effectType"],
+        json!("create_issue")
+    );
+    assert_eq!(issue_count(&store, seed.company_a).await, before);
+    assert_eq!(relation_count(&store).await, 0);
 }

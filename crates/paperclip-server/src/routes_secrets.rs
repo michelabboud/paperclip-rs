@@ -19,7 +19,13 @@
 //! decrypt sites (no values in events), and the reduced
 //! run-bound agent-me core: no `secrets:read` decide substrate
 //! and no redaction registry exist in Rust (contract section 6
-//! deferred rows, loud divergences).
+//! deferred rows, loud divergences). Phase 17 Y2 adds the
+//! secret-proposals reduced core (six routes; contract
+//! section 5.2): run-bound agent create/list/withdraw plus
+//! board list/approve/reject over migration 0043, with lazy
+//! expiry sweep, definition-admin gating for secret-kind
+//! resolution, and user-scope / non-local-provider parts
+//! deferred loud 422 (never fake success).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,8 +36,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::{
-    NewProviderConfig, NewSecret, NewSecretAccessEvent, NewUserSecretDefinition, ProviderConfigRow,
-    SecretRow, StoreError, UserSecretDefinitionRow,
+    NewProviderConfig, NewSecret, NewSecretAccessEvent, NewSecretProposal, NewUserSecretDefinition,
+    ProviderConfigRow, SecretProposalRow, SecretRow, StoreError, UserSecretDefinitionRow,
+    secret_proposal_from,
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -72,6 +79,29 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/agents/me/secrets/{key}/value",
             post(agent_me_secret_value),
+        )
+        // Phase 17 Y2: secret proposals reduced core (agent
+        // create/list/withdraw + board list/approve/reject; no
+        // get-by-id — withdraw is the cancel).
+        .route(
+            "/api/agents/me/secret-proposals",
+            get(list_agent_proposals).post(create_agent_proposal),
+        )
+        .route(
+            "/api/agents/me/secret-proposals/{id}",
+            axum::routing::delete(withdraw_agent_proposal),
+        )
+        .route(
+            "/api/companies/{cid}/secret-proposals",
+            get(list_board_proposals),
+        )
+        .route(
+            "/api/companies/{cid}/secret-proposals/{id}/approve",
+            post(approve_proposal),
+        )
+        .route(
+            "/api/companies/{cid}/secret-proposals/{id}/reject",
+            post(reject_proposal),
         )
         // Phase 13 T1: providers + configs (company-prefixed
         // single-id routes; literal discovery/remote-import
@@ -3445,4 +3475,1328 @@ async fn delete_my_secret(
     )
     .await?;
     json_response(StatusCode::OK, json!({ "ok": true }))
+}
+
+// -- Phase 17 Y2: secret proposals (reduced core) -------------------------
+//
+// Reduced-core divergences (contract sections 5.2 pin 2/5 and 6,
+// all loud): no `secrets:propose` decide gate (D1); binding
+// resolve requires definition-admin (GAP-FIX tightening of the
+// pinned D2 board-only reduction — upstream
+// `agent_config:update` + change-grant decide still deferred,
+// no decide substrate); expiry is a lazy sweep on
+// handler entry instead of delivery work (Y17-3 — untouched
+// rows sit `pending` past expiry in the DB); secret approval
+// is one store transaction (GAP-FIX closing the pinned Y17-4
+// two-step orphan-secret race); quota is
+// count-then-insert with no advisory lock (Y17-7); the issue
+// interaction card, resolution notifications, user-scope
+// bindings (no declarations table), and non-`local_encrypted`
+// provider vaults on approve are deferred loud 422; and
+// `proposedBy`/`target` project `{id, name}` only (Y17-6 — the
+// Rust agent row carries no icon/appearance).
+
+const PROPOSAL_MAX_PENDING: i64 = 20;
+const PROPOSAL_MAX_PER_MINUTE: i64 = 20;
+const PROPOSAL_MAX_VALUE_BYTES: usize = 64 * 1024;
+const PROPOSAL_EXPIRY_DAYS: i64 = 14;
+const PROPOSAL_PAGE_DEFAULT: i64 = 100;
+const PROPOSAL_PAGE_MAX: i64 = 200;
+const PROPOSAL_SWEEP_LIMIT: i64 = 100;
+const DEFER_USER_SCOPE_BINDINGS: &str =
+    "user-scope secret bindings are deferred: user secret declarations are not available";
+
+fn proposal_now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+/// Upstream `SECRET_NAME_RE` (`^[^/\s]+(?:/[^/\s]+)*$`), checked
+/// by hand: non-empty slash-separated segments, no whitespace.
+fn valid_proposal_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains("//")
+        && name.chars().all(|c| !c.is_whitespace())
+}
+
+/// Upstream `CONFIG_PATH_RE`
+/// (`^(?:env\.[A-Za-z_][A-Za-z0-9_]*|access\.[A-Za-z_][A-Za-z0-9_]*)$`),
+/// checked by hand.
+fn valid_proposal_config_path(path: &str) -> bool {
+    let Some((namespace, key)) = path.split_once('.') else {
+        return false;
+    };
+    if namespace != "env" && namespace != "access" {
+        return false;
+    }
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Upstream `normalizeSecretKey` (`services/secrets.ts`): trim,
+/// lowercase, collapse each run of characters outside
+/// `[a-z0-9_.-]` to one `-`, trim `-` at both ends, slice to
+/// 120 characters.
+fn normalize_proposal_secret_key(input: &str) -> String {
+    let mut out = String::new();
+    let mut in_run = false;
+    for ch in input.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+            out.push(ch);
+            in_run = false;
+        } else if !in_run {
+            out.push('-');
+            in_run = true;
+        }
+    }
+    out.trim_matches('-').chars().take(120).collect()
+}
+
+/// Upstream `proposalListPage`: digits-only limit/offset,
+/// limit defaults to 100 and clamps to 200, limit below 1 is a
+/// 422, offset defaults to 0.
+fn proposal_page(query: &HashMap<String, String>) -> Result<(i64, i64), ApiError> {
+    let digits_only = |raw: &str| !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
+    let limit = match query.get("limit") {
+        None => PROPOSAL_PAGE_DEFAULT,
+        Some(raw) => {
+            if !digits_only(raw) {
+                return Err(ApiError::validation("limit must be a positive integer"));
+            }
+            let parsed: i64 = raw.parse().unwrap_or(i64::MAX);
+            if parsed < 1 {
+                return Err(ApiError::validation("limit must be a positive integer"));
+            }
+            parsed.min(PROPOSAL_PAGE_MAX)
+        }
+    };
+    let offset = match query.get("offset") {
+        None => 0,
+        Some(raw) => {
+            if !digits_only(raw) {
+                return Err(ApiError::validation(
+                    "offset must be a non-negative integer",
+                ));
+            }
+            raw.parse().unwrap_or(i64::MAX)
+        }
+    };
+    Ok((limit, offset))
+}
+
+/// One page response with the upstream pagination headers:
+/// `X-Page-Limit`/`X-Page-Offset` always, `X-Next-Offset` only
+/// when another page exists.
+fn proposal_page_response(
+    status: StatusCode,
+    value: Value,
+    limit: i64,
+    offset: i64,
+    has_more: bool,
+) -> HandlerResult {
+    let mut response = (status, Json(value)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        "X-Page-Limit",
+        HeaderValue::from_str(&limit.to_string()).expect("numeric header value"),
+    );
+    headers.insert(
+        "X-Page-Offset",
+        HeaderValue::from_str(&offset.to_string()).expect("numeric header value"),
+    );
+    if has_more {
+        headers.insert(
+            "X-Next-Offset",
+            HeaderValue::from_str(&offset.saturating_add(limit).to_string())
+                .expect("numeric header value"),
+        );
+    }
+    Ok(response)
+}
+
+async fn log_proposal_activity(
+    state: &AppState,
+    row: &SecretProposalRow,
+    actor_type: &str,
+    actor_id: &str,
+    action: &str,
+    details: Value,
+) -> Result<(), ApiError> {
+    state
+        .store
+        .log_activity(
+            row.company_id,
+            actor_type,
+            actor_id,
+            action,
+            "company_secret_proposal",
+            &row.id.to_string(),
+            Some(row.proposed_by_agent_id),
+            Some(row.origin_run_id),
+            &details,
+        )
+        .await
+        .map_err(ApiError::from)
+}
+
+/// Lazy expiry sweep (Y17-3): expire this company's due
+/// pendings before list/approve/reject/withdraw run (upstream
+/// `sweepExpiredForCompany`; the dependent cascade-reject
+/// lives inside the store transition). A row raced to a
+/// terminal state between selection and transition is skipped
+/// (upstream 409-skip), never an error.
+async fn sweep_expired_proposals(state: &AppState, company_id: Uuid) -> Result<(), ApiError> {
+    let due = state
+        .store
+        .sweep_expired_secret_proposals(
+            Some(company_id),
+            &fmt_time(proposal_now()),
+            PROPOSAL_SWEEP_LIMIT,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    for (proposal_id, cid) in due {
+        let row = state
+            .store
+            .get_secret_proposal(cid, proposal_id)
+            .await
+            .map_err(ApiError::from)?;
+        match state
+            .store
+            .transition_secret_proposal(
+                cid,
+                proposal_id,
+                "expired",
+                None,
+                Some("Pending proposal expired"),
+            )
+            .await
+        {
+            Ok(_) => {
+                if let Some(row) = row {
+                    log_proposal_activity(
+                        state,
+                        &row,
+                        "system",
+                        "system",
+                        "secret.proposal.expired",
+                        json!({
+                            "ciphertextScrubbed": true,
+                            "issueId": row.origin_issue_id,
+                            "reason": "Pending proposal expired",
+                        }),
+                    )
+                    .await?;
+                }
+            }
+            Err(StoreError::Conflict(_)) => continue,
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Enriched proposal view (upstream `enrich`): the store
+/// projection (ciphertext and snapshots already excluded)
+/// plus `secretName`, `secretProposalName`, `proposedBy`,
+/// `target`, and `originIssue` (`{id, key, title}`).
+/// `proposedBy`/`target` are `{id, name}` only (Y17-6). A
+/// missing proposer is the upstream enrich 404; a missing
+/// target/issue reads as null.
+async fn enrich_proposal(state: &AppState, row: &SecretProposalRow) -> Result<Value, ApiError> {
+    let proposer = state
+        .store
+        .get_agent(row.proposed_by_agent_id)
+        .await
+        .map_err(|err| match err {
+            StoreError::NotFound(_) => ApiError::not_found("Proposal agent not found"),
+            other => ApiError::from(other),
+        })?;
+    let secret_name = match row.secret_id {
+        Some(secret_id) => state
+            .store
+            .get_secret(secret_id)
+            .await
+            .map_err(ApiError::from)?
+            .map(|secret| secret.name),
+        None => None,
+    };
+    let secret_proposal_name = match row.secret_proposal_id {
+        Some(dep_id) => state
+            .store
+            .get_secret_proposal(row.company_id, dep_id)
+            .await
+            .map_err(ApiError::from)?
+            .and_then(|dep| dep.proposed_name),
+        None => None,
+    };
+    let target = match row.target_id {
+        Some(target_id) => match state.store.get_agent(target_id).await {
+            Ok(agent) => Some(json!({ "id": agent.id.to_string(), "name": agent.name })),
+            Err(StoreError::NotFound(_)) => None,
+            Err(err) => return Err(ApiError::from(err)),
+        },
+        None => None,
+    };
+    let origin_issue = match row.origin_issue_id {
+        Some(issue_id) => match state.store.get_issue(issue_id).await {
+            Ok(issue) => Some(json!({
+                "id": issue.id.to_string(),
+                "key": issue.identifier,
+                "title": issue.title,
+            })),
+            Err(StoreError::NotFound(_)) => None,
+            Err(err) => return Err(ApiError::from(err)),
+        },
+        None => None,
+    };
+    let mut view = secret_proposal_from(row).map_err(ApiError::from)?;
+    let Some(obj) = view.as_object_mut() else {
+        return Ok(view);
+    };
+    obj.insert("secretName".to_owned(), json!(secret_name));
+    obj.insert("secretProposalName".to_owned(), json!(secret_proposal_name));
+    obj.insert(
+        "proposedBy".to_owned(),
+        json!({ "id": proposer.id.to_string(), "name": proposer.name }),
+    );
+    obj.insert("target".to_owned(), target.unwrap_or(Value::Null));
+    obj.insert(
+        "originIssue".to_owned(),
+        origin_issue.unwrap_or(Value::Null),
+    );
+    Ok(view)
+}
+
+/// Agent view (upstream `agentProposalView`): the enriched
+/// view minus the value fingerprint and length.
+fn agent_proposal_view(mut view: Value) -> Value {
+    if let Some(obj) = view.as_object_mut() {
+        obj.remove("valueFingerprintSha256");
+        obj.remove("valueLength");
+    }
+    view
+}
+
+/// Definition-admin probe for the board view (never errors on
+/// a plain non-admin board actor; company-scope errors still
+/// surface).
+async fn is_definition_admin(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<bool, ApiError> {
+    match require_definition_admin(state, actor, company_id).await {
+        Ok(()) => Ok(true),
+        Err(ApiError::Forbidden(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Board view (upstream `boardProposalView`, reduced per D2):
+/// non-pending rows and non-definition-admin rows (either
+/// kind) cannot be approved. Binding-kind upstream asks
+/// `agent_config:update` + change grant; with no decide
+/// substrate the fail-closed proxy is definition-admin, so a
+/// pending binding row projects `viewerCanApprove=false` for
+/// a plain board member (GAP-FIX).
+async fn board_proposal_view(
+    state: &AppState,
+    actor: &Actor,
+    row: &SecretProposalRow,
+) -> Result<Value, ApiError> {
+    let mut view = enrich_proposal(state, row).await?;
+    let (viewer_can_approve, block_reason) = if row.status != "pending" {
+        (false, Some("Proposal is no longer pending".to_owned()))
+    } else if !is_definition_admin(state, actor, row.company_id).await? {
+        (false, Some("Company admin access required".to_owned()))
+    } else {
+        (true, None)
+    };
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("viewerCanApprove".to_owned(), json!(viewer_can_approve));
+        obj.insert("approveBlockReason".to_owned(), json!(block_reason));
+    }
+    Ok(view)
+}
+
+async fn fetch_proposal(
+    state: &AppState,
+    company_id: Uuid,
+    proposal_id: Uuid,
+) -> Result<SecretProposalRow, ApiError> {
+    state
+        .store
+        .get_secret_proposal(company_id, proposal_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("Secret proposal not found"))
+}
+
+/// Board resolver gate shared by approve/reject (upstream
+/// `assertCanResolveProposal`, reduced per D2): both kinds
+/// require definition-admin. Upstream binding-kind instead
+/// requires `agent_config:update` with a change grant on the
+/// target agent; no decide substrate exists in Rust, so the
+/// fail-closed proxy is definition-admin (GAP-FIX: a plain
+/// board member must not mint agent secret access). A
+/// binding row without a target is the upstream 422 and is
+/// checked before the admin gate, mirroring upstream order.
+async fn require_proposal_resolver(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    row: &SecretProposalRow,
+) -> Result<(), ApiError> {
+    if row.kind != "secret" && row.target_id.is_none() {
+        return Err(ApiError::validation("Binding proposal target is missing"));
+    }
+    require_definition_admin(state, actor, company_id).await
+}
+
+/// Creation quota (both kinds, before insert; Y17-7 — server
+/// counts then inserts, no advisory lock). A denial logs
+/// `secret.proposal.denied` before the 422 answers (upstream
+/// `createWithinQuota`).
+async fn check_proposal_quota(
+    state: &AppState,
+    company_id: Uuid,
+    agent_id: Uuid,
+    run_id: Uuid,
+    issue_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let pending = state
+        .store
+        .count_pending_secret_proposals(company_id, agent_id)
+        .await
+        .map_err(ApiError::from)?;
+    let recent = state
+        .store
+        .count_recent_secret_proposals(
+            company_id,
+            agent_id,
+            &fmt_time(proposal_now() - time::Duration::minutes(1)),
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let denial = if pending >= PROPOSAL_MAX_PENDING {
+        Some((
+            "pending_cap",
+            format!("Agents may have at most {PROPOSAL_MAX_PENDING} pending secret proposals"),
+        ))
+    } else if recent >= PROPOSAL_MAX_PER_MINUTE {
+        Some((
+            "rate_limit",
+            format!(
+                "Agents may create at most {PROPOSAL_MAX_PER_MINUTE} secret proposals per minute"
+            ),
+        ))
+    } else {
+        None
+    };
+    if let Some((code, message)) = denial {
+        state
+            .store
+            .log_activity(
+                company_id,
+                "agent",
+                &agent_id.to_string(),
+                "secret.proposal.denied",
+                "agent",
+                &agent_id.to_string(),
+                Some(agent_id),
+                Some(run_id),
+                &json!({
+                    "code": code,
+                    "issueId": issue_id,
+                    "pending": pending,
+                    "recent": recent,
+                }),
+            )
+            .await
+            .map_err(ApiError::from)?;
+        return Err(ApiError::validation(message));
+    }
+    Ok(())
+}
+
+/// Agent create dispatch on `kind` (upstream route): secret
+/// and binding bodies, anything else the pinned 422. The
+/// run-bound agent gate (D1: no `secrets:propose` decide in
+/// Rust) runs before any body validation.
+async fn create_agent_proposal(
+    State(state): State<AppState>,
+    actor: Actor,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let ctx = agent_me_context(&state, &actor).await?;
+    object(&body)?;
+    match body.get("kind").and_then(Value::as_str) {
+        Some("secret") => create_secret_proposal_handler(&state, &ctx, &body).await,
+        Some("binding") => create_binding_proposal_handler(&state, &ctx, &body).await,
+        _ => Err(ApiError::validation("kind must be secret or binding")),
+    }
+}
+
+/// Secret-kind create (upstream `createSecret`): name path,
+/// justification, value (non-empty, at most 64 KiB bytes),
+/// derived key, run origin, provider encryption, quota.
+async fn create_secret_proposal_handler(
+    state: &AppState,
+    ctx: &AgentMeContext,
+    body: &Value,
+) -> HandlerResult {
+    let Some(raw_name) = body.get("name").and_then(Value::as_str) else {
+        return Err(ApiError::validation("Secret name is required"));
+    };
+    let Some(raw_justification) = body.get("justification").and_then(Value::as_str) else {
+        return Err(ApiError::validation("Justification is required"));
+    };
+    let name = raw_name.trim();
+    let justification = raw_justification.trim();
+    if !valid_proposal_secret_name(name) {
+        return Err(ApiError::validation(
+            "Secret name must be a slash-separated path without empty segments",
+        ));
+    }
+    if justification.is_empty() {
+        return Err(ApiError::validation("Justification is required"));
+    }
+    let value = body
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| ApiError::validation("Secret value is required"))?;
+    if value.len() > PROPOSAL_MAX_VALUE_BYTES {
+        return Err(ApiError::validation(format!(
+            "Secret value must be at most {PROPOSAL_MAX_VALUE_BYTES} bytes"
+        )));
+    }
+    let key_source = body
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| name.rsplit('/').next().unwrap_or(name).to_owned());
+    let proposed_key = normalize_proposal_secret_key(&key_source);
+    if proposed_key.is_empty() {
+        return Err(ApiError::validation("Secret key is required"));
+    }
+    let description = body
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned);
+    let company_id = ctx.actor.company_id;
+    let agent_id = ctx.actor.agent_id;
+    let origin_issue_id = state
+        .store
+        .get_issue_id_for_run(company_id, ctx.actor.run_id)
+        .await
+        .map_err(ApiError::from)?;
+    let ciphertext = provider(state)?
+        .encrypt(&company_id.to_string(), value)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    check_proposal_quota(
+        state,
+        company_id,
+        agent_id,
+        ctx.actor.run_id,
+        origin_issue_id,
+    )
+    .await?;
+    let now = proposal_now();
+    let row = state
+        .store
+        .create_secret_proposal(&NewSecretProposal {
+            company_id,
+            kind: "secret".to_owned(),
+            status: "pending".to_owned(),
+            proposed_name: Some(name.to_owned()),
+            proposed_key: Some(proposed_key),
+            proposed_description: description,
+            justification: justification.to_owned(),
+            value_ciphertext: Some(ciphertext),
+            value_fingerprint_sha256: Some(sha256_hex(value)),
+            value_length: Some(value.len() as i64),
+            secret_id: None,
+            secret_proposal_id: None,
+            target_type: None,
+            target_id: None,
+            config_path: None,
+            projection_class: "unclassified".to_owned(),
+            binding_target_policy_snapshot: None,
+            proposer_ancestor_ids_snapshot: None,
+            target_ancestor_ids_snapshot: None,
+            proposed_by_agent_id: agent_id,
+            origin_issue_id,
+            origin_run_id: ctx.actor.run_id,
+            interaction_id: None,
+            resolved_by_user_id: None,
+            resolved_at: None,
+            resolution_reason: None,
+            created_secret_id: None,
+            applied_binding_config_path: None,
+            ciphertext_scrubbed_at: None,
+            expires_at: now + time::Duration::days(PROPOSAL_EXPIRY_DAYS),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .map_err(ApiError::from)?;
+    log_proposal_activity(
+        state,
+        &row,
+        "agent",
+        &agent_id.to_string(),
+        "secret.proposal.created",
+        json!({
+            "kind": row.kind,
+            "issueId": row.origin_issue_id,
+            "targetAgentId": row.target_id,
+            "configPath": row.config_path,
+            "valueFingerprintSha256": row.value_fingerprint_sha256,
+        }),
+    )
+    .await?;
+    json_response(
+        StatusCode::CREATED,
+        agent_proposal_view(enrich_proposal(state, &row).await?),
+    )
+}
+
+/// Binding-kind create (upstream `createBinding`): exactly one
+/// reference (inline 400 — no 400 `ApiError` variant exists,
+/// Y17-2), config-path grammar, justification bounds,
+/// `self_and_reports` target walk, reference resolution
+/// (direct secret / own source binding / pending prerequisite
+/// proposal), quota. A source binding resolving to a
+/// user-scope secret is the deferred loud 422 (no Rust
+/// declarations table).
+async fn create_binding_proposal_handler(
+    state: &AppState,
+    ctx: &AgentMeContext,
+    body: &Value,
+) -> HandlerResult {
+    let company_id = ctx.actor.company_id;
+    let proposer_id = ctx.actor.agent_id;
+    let ref_present = |field: &str| {
+        body.get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+    };
+    let reference_count = ["secretId", "sourceConfigPath", "secretProposalId"]
+        .iter()
+        .filter(|field| ref_present(field))
+        .count();
+    if reference_count != 1 {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "Binding proposals require exactly one of secretId, sourceConfigPath, or secretProposalId"
+            }),
+        );
+    }
+    let config_path = body.get("configPath").and_then(Value::as_str).unwrap_or("");
+    if !valid_proposal_config_path(config_path) {
+        return Err(ApiError::validation(
+            "configPath must use env.<KEY> or access.<ALIAS>",
+        ));
+    }
+    let source_config_path = body
+        .get("sourceConfigPath")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty());
+    if let Some(source) = source_config_path
+        && !valid_proposal_config_path(source)
+    {
+        return Err(ApiError::validation(
+            "sourceConfigPath must use env.<KEY> or access.<ALIAS>",
+        ));
+    }
+    let justification = body
+        .get("justification")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if justification.is_empty() {
+        return Err(ApiError::validation("Justification is required"));
+    }
+    if justification.chars().count() > 20_000 {
+        return Err(ApiError::validation(
+            "Justification must be at most 20000 characters",
+        ));
+    }
+    let origin_issue_id = state
+        .store
+        .get_issue_id_for_run(company_id, ctx.actor.run_id)
+        .await
+        .map_err(ApiError::from)?;
+    let target_id = match body.get("targetAgentId").and_then(Value::as_str) {
+        Some(raw) => Uuid::parse_str(raw).map_err(|_| ApiError::not_found("Agent not found"))?,
+        None => proposer_id,
+    };
+    let proposer_ancestors = state
+        .store
+        .list_agent_ancestors(company_id, proposer_id)
+        .await
+        .map_err(ApiError::from)?;
+    let target_ancestors = state
+        .store
+        .list_agent_ancestors(company_id, target_id)
+        .await
+        .map_err(ApiError::from)?;
+    if proposer_id != target_id && !target_ancestors.contains(&proposer_id) {
+        return Err(ApiError::forbidden(
+            "Binding proposals may target only the proposing agent or its reports",
+        ));
+    }
+    let mut resolved_secret_id: Option<Uuid> = None;
+    if let Some(source) = source_config_path {
+        let bindings = state
+            .store
+            .list_agent_secret_bindings(company_id, proposer_id)
+            .await
+            .map_err(ApiError::from)?;
+        let found = bindings
+            .iter()
+            .find(|binding| binding_text(binding, "configPath") == source);
+        match found {
+            Some(binding) => {
+                resolved_secret_id = Uuid::parse_str(&binding_text(binding, "secretId")).ok();
+                if resolved_secret_id.is_none() {
+                    return Err(ApiError::not_found("Secret not found"));
+                }
+            }
+            None => return Err(ApiError::not_found("Source secret binding not found")),
+        }
+    }
+    if ref_present("secretId") {
+        let raw = body.get("secretId").and_then(Value::as_str).unwrap_or("");
+        resolved_secret_id =
+            Some(Uuid::parse_str(raw).map_err(|_| ApiError::not_found("Secret not found"))?);
+    }
+    if let Some(secret_id) = resolved_secret_id {
+        let secret = state
+            .store
+            .get_secret(secret_id)
+            .await
+            .map_err(ApiError::from)?
+            .filter(|secret| secret.company_id == company_id)
+            .ok_or_else(|| ApiError::not_found("Secret not found"))?;
+        if secret.scope == "user" && source_config_path.is_some() {
+            return Err(ApiError::validation(DEFER_USER_SCOPE_BINDINGS));
+        }
+        if secret.deleted_at.is_some() || secret.status == "deleted" || secret.scope != "company" {
+            return Err(ApiError::not_found("Secret not found"));
+        }
+    }
+    check_proposal_quota(
+        state,
+        company_id,
+        proposer_id,
+        ctx.actor.run_id,
+        origin_issue_id,
+    )
+    .await?;
+    let mut secret_proposal_id: Option<Uuid> = None;
+    if ref_present("secretProposalId") {
+        let raw = body
+            .get("secretProposalId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let dep_id =
+            Uuid::parse_str(raw).map_err(|_| ApiError::not_found("Secret proposal not found"))?;
+        let dep = state
+            .store
+            .get_secret_proposal(company_id, dep_id)
+            .await
+            .map_err(ApiError::from)?;
+        match dep {
+            Some(dep) if dep.kind == "secret" => {
+                if dep.status != "pending" {
+                    return Err(ApiError::validation(
+                        "Prerequisite secret proposal is no longer pending; use secretId to reference an approved secret",
+                    ));
+                }
+                secret_proposal_id = Some(dep_id);
+            }
+            _ => return Err(ApiError::not_found("Secret proposal not found")),
+        }
+    }
+    let snapshot = |ids: &[Uuid]| {
+        serde_json::to_string(&ids.iter().map(|id| id.to_string()).collect::<Vec<_>>())
+            .unwrap_or_else(|_| "[]".to_owned())
+    };
+    let now = proposal_now();
+    let row = state
+        .store
+        .create_secret_proposal(&NewSecretProposal {
+            company_id,
+            kind: "binding".to_owned(),
+            status: "pending".to_owned(),
+            proposed_name: None,
+            proposed_key: None,
+            proposed_description: None,
+            justification: justification.to_owned(),
+            value_ciphertext: None,
+            value_fingerprint_sha256: None,
+            value_length: None,
+            secret_id: resolved_secret_id,
+            secret_proposal_id,
+            target_type: Some("agent".to_owned()),
+            target_id: Some(target_id),
+            config_path: Some(config_path.to_owned()),
+            projection_class: "unclassified".to_owned(),
+            binding_target_policy_snapshot: Some("self_and_reports".to_owned()),
+            proposer_ancestor_ids_snapshot: Some(snapshot(&proposer_ancestors)),
+            target_ancestor_ids_snapshot: Some(snapshot(&target_ancestors)),
+            proposed_by_agent_id: proposer_id,
+            origin_issue_id,
+            origin_run_id: ctx.actor.run_id,
+            interaction_id: None,
+            resolved_by_user_id: None,
+            resolved_at: None,
+            resolution_reason: None,
+            created_secret_id: None,
+            applied_binding_config_path: None,
+            ciphertext_scrubbed_at: None,
+            expires_at: now + time::Duration::days(PROPOSAL_EXPIRY_DAYS),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .map_err(ApiError::from)?;
+    log_proposal_activity(
+        state,
+        &row,
+        "agent",
+        &proposer_id.to_string(),
+        "secret.proposal.created",
+        json!({
+            "kind": row.kind,
+            "issueId": row.origin_issue_id,
+            "targetAgentId": row.target_id,
+            "configPath": row.config_path,
+            "valueFingerprintSha256": row.value_fingerprint_sha256,
+        }),
+    )
+    .await?;
+    json_response(
+        StatusCode::CREATED,
+        agent_proposal_view(enrich_proposal(state, &row).await?),
+    )
+}
+
+/// Agent list (upstream `listForAgent`): own proposals plus
+/// binding proposals targeting this agent, enveloped as
+/// `{proposals, nextOffset}` with pagination headers.
+async fn list_agent_proposals(
+    State(state): State<AppState>,
+    actor: Actor,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let ctx = agent_me_context(&state, &actor).await?;
+    sweep_expired_proposals(&state, ctx.actor.company_id).await?;
+    let (limit, offset) = proposal_page(&query)?;
+    let rows = state
+        .store
+        .list_secret_proposals_for_agent(
+            ctx.actor.company_id,
+            ctx.actor.agent_id,
+            limit + 1,
+            offset,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let has_more = rows.len() as i64 > limit;
+    let mut views = Vec::new();
+    for row in rows.iter().take(limit.max(0) as usize) {
+        views.push(agent_proposal_view(enrich_proposal(&state, row).await?));
+    }
+    proposal_page_response(
+        StatusCode::OK,
+        json!({
+            "proposals": views,
+            "nextOffset": has_more.then_some(offset.saturating_add(limit)),
+        }),
+        limit,
+        offset,
+        has_more,
+    )
+}
+
+/// Agent withdraw (upstream `transition(.., "withdrawn", {
+/// proposerAgentId })`): the pending check precedes the
+/// proposer check, mirroring `requirePending` order.
+async fn withdraw_agent_proposal(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    let ctx = agent_me_context(&state, &actor).await?;
+    sweep_expired_proposals(&state, ctx.actor.company_id).await?;
+    let id = path_uuid(&id)?;
+    let row = fetch_proposal(&state, ctx.actor.company_id, id).await?;
+    if row.status != "pending" {
+        return Err(ApiError::conflict("Only pending proposals can be resolved"));
+    }
+    if row.proposed_by_agent_id != ctx.actor.agent_id {
+        return Err(ApiError::forbidden(
+            "Only the proposer can withdraw this proposal",
+        ));
+    }
+    let updated = state
+        .store
+        .transition_secret_proposal(ctx.actor.company_id, id, "withdrawn", None, None)
+        .await
+        .map_err(ApiError::from)?;
+    log_proposal_activity(
+        &state,
+        &updated,
+        "agent",
+        &ctx.actor.agent_id.to_string(),
+        "secret.proposal.withdrawn",
+        json!({
+            "ciphertextScrubbed": true,
+            "issueId": updated.origin_issue_id,
+            "reason": null,
+        }),
+    )
+    .await?;
+    json_response(
+        StatusCode::OK,
+        agent_proposal_view(enrich_proposal(&state, &updated).await?),
+    )
+}
+
+/// Board list (upstream `listForBoard`): bare array of board
+/// views, free-string `status` filter (unknown matches
+/// nothing), `order=created|resolved`, same pagination.
+async fn list_board_proposals(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    sweep_expired_proposals(&state, cid).await?;
+    let (limit, offset) = proposal_page(&query)?;
+    let order_resolved = match query.get("order").map(String::as_str) {
+        None | Some("created") => false,
+        Some("resolved") => true,
+        Some(_) => {
+            return Err(ApiError::validation("order must be created or resolved"));
+        }
+    };
+    let status = query
+        .get("status")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str);
+    let rows = state
+        .store
+        .list_secret_proposals_for_board(cid, status, order_resolved, limit + 1, offset)
+        .await
+        .map_err(ApiError::from)?;
+    let has_more = rows.len() as i64 > limit;
+    let mut views = Vec::new();
+    for row in rows.iter().take(limit.max(0) as usize) {
+        views.push(board_proposal_view(&state, &actor, row).await?);
+    }
+    proposal_page_response(StatusCode::OK, Value::Array(views), limit, offset, has_more)
+}
+
+/// Approve overrides (`{name?, description?, providerConfigId?}`),
+/// parsed once and applied only by secret-kind approval
+/// (direct or cascade prerequisite). `description` keeps the
+/// upstream absent-vs-null distinction.
+struct ProposalOverrides {
+    name: Option<String>,
+    description: Option<Option<String>>,
+    provider_config_id: Option<String>,
+}
+
+fn parse_proposal_overrides(body: &Value) -> Result<ProposalOverrides, ApiError> {
+    let empty = ProposalOverrides {
+        name: None,
+        description: None,
+        provider_config_id: None,
+    };
+    let Some(overrides) = body.get("overrides") else {
+        return Ok(empty);
+    };
+    if !overrides.is_object() {
+        return Ok(empty);
+    }
+    let name = overrides
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let description = match overrides.get("description") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) => Some(Some(text.clone())),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "field overrides.description must be a string",
+            ));
+        }
+    };
+    let provider_config_id = match overrides.get("providerConfigId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.is_empty() => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "field overrides.providerConfigId must be a string",
+            ));
+        }
+    };
+    Ok(ProposalOverrides {
+        name,
+        description,
+        provider_config_id,
+    })
+}
+
+/// Approve one secret-kind proposal (direct, or as a cascade
+/// prerequisite): ciphertext presence, override name grammar,
+/// decrypt, provider-vault check (unknown 404; non-local
+/// deferred loud 422), then ONE store transaction creates
+/// the company secret and marks the proposal approved
+/// (GAP-FIX closing the Y17-4 two-step orphan race — a lost
+/// resolve race rolls back with no secret minted), then
+/// audit and log.
+async fn approve_secret_proposal_kind(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    row: &SecretProposalRow,
+    resolved_by: &str,
+    overrides: &ProposalOverrides,
+) -> Result<(SecretRow, SecretProposalRow), ApiError> {
+    let ciphertext = row
+        .value_ciphertext
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| ApiError::conflict("Proposed secret value is no longer available"))?;
+    let name = overrides
+        .name
+        .clone()
+        .unwrap_or_else(|| row.proposed_name.clone().unwrap_or_default());
+    if !valid_proposal_secret_name(&name) {
+        return Err(ApiError::validation(
+            "Secret name must be a slash-separated path without empty segments",
+        ));
+    }
+    let value = provider(state)?
+        .decrypt(&company_id.to_string(), ciphertext)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let mut provider_config_id: Option<String> = None;
+    if let Some(raw_config) = &overrides.provider_config_id {
+        let config_id = Uuid::parse_str(raw_config)
+            .map_err(|_| ApiError::not_found("Provider vault not found"))?;
+        let config = state
+            .store
+            .get_provider_config(config_id)
+            .await
+            .map_err(ApiError::from)?
+            .filter(|config| config.company_id == company_id)
+            .ok_or_else(|| ApiError::not_found("Provider vault not found"))?;
+        if config.provider != "local_encrypted" {
+            return Err(ApiError::validation(format!(
+                "secret provider {:?} is deferred: only local_encrypted provider vaults are available on approval",
+                config.provider
+            )));
+        }
+        provider_config_id = Some(raw_config.clone());
+    }
+    let description = match &overrides.description {
+        None => row.proposed_description.clone(),
+        Some(inner) => inner.clone(),
+    };
+    let key = row
+        .proposed_key
+        .clone()
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| normalize_proposal_secret_key(name.rsplit('/').next().unwrap_or(&name)));
+    let (secret, approved) = state
+        .store
+        .apply_secret_proposal_approval(
+            company_id,
+            row.id,
+            resolved_by,
+            NewSecret {
+                company_id,
+                name: name.clone(),
+                key: Some(key),
+                scope: "company".to_owned(),
+                ciphertext: ciphertext.to_owned(),
+                created_by_user_id: Some(resolved_by.to_owned()),
+                provider: Some("local_encrypted".to_owned()),
+                description,
+                external_ref: None,
+                provider_config_id,
+                owner_user_id: None,
+                user_secret_definition_id: None,
+                owner_agent_id: None,
+                owner_project_id: None,
+                owner_plugin_id: None,
+                value_sha256: sha256_hex(&value),
+                fingerprint_sha256: sha256_hex(ciphertext),
+            },
+        )
+        .await
+        .map_err(store_validation)?;
+    audit(
+        state,
+        company_id,
+        actor,
+        "secret.created",
+        &secret,
+        json!({
+            "name": secret.name,
+            "provider": "local_encrypted",
+            "proposalId": row.id.to_string(),
+        }),
+    )
+    .await?;
+    log_proposal_activity(
+        state,
+        &approved,
+        "user",
+        resolved_by,
+        "secret.proposal.approved",
+        json!({
+            "issueId": approved.origin_issue_id,
+            "createdSecretId": approved.created_secret_id,
+            "appliedBindingConfigPath": approved.applied_binding_config_path,
+            "ciphertextScrubbed": true,
+        }),
+    )
+    .await?;
+    Ok((secret, approved))
+}
+
+/// Resolve the secret id for a binding approval (upstream
+/// `approve` binding arm): direct ref, approved prerequisite,
+/// or pending prerequisite approved first under `cascade=true`
+/// (re-gated to definition-admin). The user-scope pre-check
+/// stays here because the store op checks active/company but
+/// not scope.
+async fn resolve_binding_secret(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    row: &SecretProposalRow,
+    resolved_by: &str,
+    overrides: &ProposalOverrides,
+    cascade: bool,
+) -> Result<Uuid, ApiError> {
+    let secret_id = if let Some(dep_id) = row.secret_proposal_id {
+        let dep = state
+            .store
+            .get_secret_proposal(company_id, dep_id)
+            .await
+            .map_err(ApiError::from)?;
+        let dep = match dep {
+            Some(dep) if dep.kind == "secret" => dep,
+            _ => {
+                return Err(ApiError::not_found(
+                    "Prerequisite secret proposal not found",
+                ));
+            }
+        };
+        if dep.status == "pending" {
+            if !cascade {
+                return Err(ApiError::conflict(format!(
+                    "Binding proposal requires pending secret proposal {}; retry with cascade=true",
+                    dep.id
+                )));
+            }
+            if dep.expires_at <= proposal_now() {
+                return Err(ApiError::conflict("Expired proposals cannot be approved"));
+            }
+            require_definition_admin(state, actor, company_id).await?;
+            let (secret, _) = approve_secret_proposal_kind(
+                state,
+                actor,
+                company_id,
+                &dep,
+                resolved_by,
+                overrides,
+            )
+            .await?;
+            secret.id
+        } else if dep.status == "approved" {
+            dep.created_secret_id.ok_or_else(|| {
+                ApiError::conflict(format!(
+                    "Prerequisite secret proposal {} is not approvable",
+                    dep.id
+                ))
+            })?
+        } else {
+            return Err(ApiError::conflict(format!(
+                "Prerequisite secret proposal {} is not approvable",
+                dep.id
+            )));
+        }
+    } else if let Some(secret_id) = row.secret_id {
+        secret_id
+    } else {
+        return Err(ApiError::conflict(
+            "Binding proposal has no approved secret",
+        ));
+    };
+    let secret = state
+        .store
+        .get_secret(secret_id)
+        .await
+        .map_err(ApiError::from)?;
+    match secret {
+        Some(secret) if secret.company_id == company_id && secret.scope == "user" => {
+            Err(ApiError::validation(DEFER_USER_SCOPE_BINDINGS))
+        }
+        _ => Ok(secret_id),
+    }
+}
+
+/// Board approve (upstream route): board + company gate, lazy
+/// sweep, fetch 404, resolver gate, pending then expiry 409s
+/// (the expiry assert also covers the sweep race), then the
+/// secret-kind create or the one-transaction binding apply.
+async fn approve_proposal(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    sweep_expired_proposals(&state, cid).await?;
+    let id = path_uuid(&id)?;
+    let row = fetch_proposal(&state, cid, id).await?;
+    require_proposal_resolver(&state, &actor, cid, &row).await?;
+    if row.status != "pending" {
+        return Err(ApiError::conflict("Only pending proposals can be resolved"));
+    }
+    if row.expires_at <= proposal_now() {
+        return Err(ApiError::conflict("Expired proposals cannot be approved"));
+    }
+    let resolved_by = board_user_id(&actor);
+    let overrides = parse_proposal_overrides(&body)?;
+    let cascade = body.get("cascade") == Some(&Value::Bool(true));
+    if row.kind == "secret" {
+        let (_, approved) =
+            approve_secret_proposal_kind(&state, &actor, cid, &row, &resolved_by, &overrides)
+                .await?;
+        return json_response(
+            StatusCode::OK,
+            board_proposal_view(&state, &actor, &approved).await?,
+        );
+    }
+    let secret_id =
+        resolve_binding_secret(&state, &actor, cid, &row, &resolved_by, &overrides, cascade)
+            .await?;
+    let approved = state
+        .store
+        .apply_secret_binding_approval(cid, row.id, secret_id, &resolved_by)
+        .await
+        .map_err(ApiError::from)?;
+    if let Some(target_id) = row.target_id {
+        state
+            .store
+            .log_activity(
+                cid,
+                "user",
+                &resolved_by,
+                "agent.updated",
+                "agent",
+                &target_id.to_string(),
+                None,
+                None,
+                &json!({
+                    "adapterConfig": true,
+                    "proposalId": row.id.to_string(),
+                    "configPath": row.config_path,
+                }),
+            )
+            .await
+            .map_err(ApiError::from)?;
+    }
+    log_proposal_activity(
+        &state,
+        &approved,
+        "user",
+        &resolved_by,
+        "secret.proposal.approved",
+        json!({
+            "issueId": approved.origin_issue_id,
+            "createdSecretId": approved.created_secret_id,
+            "appliedBindingConfigPath": approved.applied_binding_config_path,
+            "ciphertextScrubbed": true,
+        }),
+    )
+    .await?;
+    json_response(
+        StatusCode::OK,
+        board_proposal_view(&state, &actor, &approved).await?,
+    )
+}
+
+/// Board reject (upstream route): board + company gate, then
+/// the reason check BEFORE the fetch (422-not-404 order),
+/// resolver gate, and the terminal transition. The trimmed
+/// reason is stored as `resolutionReason`.
+async fn reject_proposal(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let cid = path_uuid(&cid)?;
+    require_company_board(&actor, cid)?;
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| ApiError::validation("Rejection reason is required"))?;
+    sweep_expired_proposals(&state, cid).await?;
+    let id = path_uuid(&id)?;
+    let row = fetch_proposal(&state, cid, id).await?;
+    require_proposal_resolver(&state, &actor, cid, &row).await?;
+    let resolved_by = board_user_id(&actor);
+    let updated = state
+        .store
+        .transition_secret_proposal(cid, id, "rejected", Some(&resolved_by), Some(reason))
+        .await
+        .map_err(ApiError::from)?;
+    log_proposal_activity(
+        &state,
+        &updated,
+        "user",
+        &resolved_by,
+        "secret.proposal.rejected",
+        json!({
+            "ciphertextScrubbed": true,
+            "issueId": updated.origin_issue_id,
+            "reason": reason,
+        }),
+    )
+    .await?;
+    json_response(
+        StatusCode::OK,
+        board_proposal_view(&state, &actor, &updated).await?,
+    )
 }

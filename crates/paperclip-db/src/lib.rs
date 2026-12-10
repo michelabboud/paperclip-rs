@@ -188,6 +188,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0042_secret_access_events",
         include_str!("../migrations/0042_secret_access_events.sql"),
     ),
+    (
+        "0043_company_secret_proposals",
+        include_str!("../migrations/0043_company_secret_proposals.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -4990,6 +4994,96 @@ pub struct NewSecretAccessEvent {
     pub error_code: Option<String>,
 }
 
+/// One company secret-proposal row (Phase 17 Y2, migration
+/// 0043). Contains `value_ciphertext` — deliberately no
+/// `Serialize` derive (cf. `SecretRow`): API layers project
+/// explicitly via `secret_proposal_from` plus their own
+/// enrichment and can never leak the ciphertext. The
+/// ancestor snapshots are JSON-array TEXT of agent id
+/// strings (or `None`). Timestamps are `OffsetDateTime`
+/// (stored RFC3339 TEXT via `fmt_time` on write).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecretProposalRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub kind: String,
+    pub status: String,
+    pub proposed_name: Option<String>,
+    pub proposed_key: Option<String>,
+    pub proposed_description: Option<String>,
+    pub justification: String,
+    pub value_ciphertext: Option<String>,
+    pub value_fingerprint_sha256: Option<String>,
+    pub value_length: Option<i64>,
+    pub secret_id: Option<Uuid>,
+    pub secret_proposal_id: Option<Uuid>,
+    pub target_type: Option<String>,
+    pub target_id: Option<Uuid>,
+    pub config_path: Option<String>,
+    pub projection_class: String,
+    pub binding_target_policy_snapshot: Option<String>,
+    pub proposer_ancestor_ids_snapshot: Option<String>,
+    pub target_ancestor_ids_snapshot: Option<String>,
+    pub proposed_by_agent_id: Uuid,
+    pub origin_issue_id: Option<Uuid>,
+    pub origin_run_id: Uuid,
+    pub interaction_id: Option<Uuid>,
+    pub resolved_by_user_id: Option<String>,
+    pub resolved_at: Option<OffsetDateTime>,
+    pub resolution_reason: Option<String>,
+    pub created_secret_id: Option<Uuid>,
+    pub applied_binding_config_path: Option<String>,
+    pub ciphertext_scrubbed_at: Option<OffsetDateTime>,
+    pub expires_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+/// Parameters for `create_secret_proposal` (Phase 17 Y2,
+/// migration 0043): mirrors the table columns minus `id`
+/// (store-generated). The caller supplies the `created_at` /
+/// `updated_at` / `expires_at` stamps (the store stamps
+/// nothing itself on create) and the initial `status` /
+/// `projection_class` (`pending` / `unclassified` for new
+/// proposals); resolved/ciphertext-scrub fields are `None`
+/// at create. `value_ciphertext` is the provider envelope
+/// string (plaintext never enters the store). The ancestor
+/// snapshot fields are JSON-array TEXT of agent id strings.
+pub struct NewSecretProposal {
+    pub company_id: Uuid,
+    pub kind: String,
+    pub status: String,
+    pub proposed_name: Option<String>,
+    pub proposed_key: Option<String>,
+    pub proposed_description: Option<String>,
+    pub justification: String,
+    pub value_ciphertext: Option<String>,
+    pub value_fingerprint_sha256: Option<String>,
+    pub value_length: Option<i64>,
+    pub secret_id: Option<Uuid>,
+    pub secret_proposal_id: Option<Uuid>,
+    pub target_type: Option<String>,
+    pub target_id: Option<Uuid>,
+    pub config_path: Option<String>,
+    pub projection_class: String,
+    pub binding_target_policy_snapshot: Option<String>,
+    pub proposer_ancestor_ids_snapshot: Option<String>,
+    pub target_ancestor_ids_snapshot: Option<String>,
+    pub proposed_by_agent_id: Uuid,
+    pub origin_issue_id: Option<Uuid>,
+    pub origin_run_id: Uuid,
+    pub interaction_id: Option<Uuid>,
+    pub resolved_by_user_id: Option<String>,
+    pub resolved_at: Option<OffsetDateTime>,
+    pub resolution_reason: Option<String>,
+    pub created_secret_id: Option<Uuid>,
+    pub applied_binding_config_path: Option<String>,
+    pub ciphertext_scrubbed_at: Option<OffsetDateTime>,
+    pub expires_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
 fn user_from(row: &sqlx::any::AnyRow) -> StoreResult<User> {
     Ok(User {
         id: parse_uuid("id", &text(row, "id")?)?,
@@ -9681,13 +9775,15 @@ impl Store {
     /// current `updated_at` (seconds-normalized) must equal its
     /// snapshot or the effect finishes `skipped`/`target_changed`
     /// with no issue; lenient (`None`): no stamp checks. Origin
-    /// intersection (GAP-FIX; upstream `decisions.ts:461-478`):
-    /// the origin agent must hold mutate over every referenced
-    /// issue (target, effective parent, every blocker) under
-    /// the CORE-lite write predicate — the issue is unassigned
-    /// or assigned to the origin agent; any other-agent
-    /// assignee finishes `failed`/`deny_decision_intersection`
-    /// with no issue created. The decider `tasks:assign` half
+    /// intersection (GAP-FIX; upstream `decisions.ts:461-478`;
+    /// Phase 17 Y1 W15-2 positive form, X16-8 closed): the
+    /// origin agent must be the assignee of every referenced
+    /// issue (target, effective parent, every blocker) —
+    /// unassigned, user-assigned (`assignee_agent_id` NULL),
+    /// and other-agent-assigned references all finish
+    /// `failed`/`deny_decision_intersection` with no issue
+    /// created, matching the other five effect ops. The
+    /// decider `tasks:assign` half
     /// is evaluated by the server executor (it owns the
     /// decider Actor) before this op is called.
     /// Assignee shape: neither/agent-only/user-only are valid
@@ -9871,7 +9967,7 @@ impl Store {
         // layer denies on the origin half only.
         let origin_denied = issue_assignees
             .iter()
-            .any(|(_, assignee)| matches!(assignee, Some(other) if *other != origin_agent));
+            .any(|(_, assignee)| *assignee != Some(origin_agent));
         if origin_denied {
             let row = Self::decision_effect_finish(
                 conn,
@@ -12186,6 +12282,136 @@ fn secret_binding_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "createdAt": text(row, "created_at")?,
         "updatedAt": text(row, "updated_at")?,
     }))
+}
+
+fn secret_proposal_row_from(row: &sqlx::any::AnyRow) -> StoreResult<SecretProposalRow> {
+    Ok(SecretProposalRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        kind: text(row, "kind")?,
+        status: text(row, "status")?,
+        proposed_name: opt_text(row, "proposed_name")?,
+        proposed_key: opt_text(row, "proposed_key")?,
+        proposed_description: opt_text(row, "proposed_description")?,
+        justification: text(row, "justification")?,
+        value_ciphertext: opt_text(row, "value_ciphertext")?,
+        value_fingerprint_sha256: opt_text(row, "value_fingerprint_sha256")?,
+        value_length: opt_int(row, "value_length")?,
+        secret_id: opt_uuid(row, "secret_id")?,
+        secret_proposal_id: opt_uuid(row, "secret_proposal_id")?,
+        target_type: opt_text(row, "target_type")?,
+        target_id: opt_uuid(row, "target_id")?,
+        config_path: opt_text(row, "config_path")?,
+        projection_class: text(row, "projection_class")?,
+        binding_target_policy_snapshot: opt_text(row, "binding_target_policy_snapshot")?,
+        proposer_ancestor_ids_snapshot: opt_text(row, "proposer_ancestor_ids_snapshot")?,
+        target_ancestor_ids_snapshot: opt_text(row, "target_ancestor_ids_snapshot")?,
+        proposed_by_agent_id: parse_uuid(
+            "proposed_by_agent_id",
+            &text(row, "proposed_by_agent_id")?,
+        )?,
+        origin_issue_id: opt_uuid(row, "origin_issue_id")?,
+        origin_run_id: parse_uuid("origin_run_id", &text(row, "origin_run_id")?)?,
+        interaction_id: opt_uuid(row, "interaction_id")?,
+        resolved_by_user_id: opt_text(row, "resolved_by_user_id")?,
+        resolved_at: opt_time(row, "resolved_at")?,
+        resolution_reason: opt_text(row, "resolution_reason")?,
+        created_secret_id: opt_uuid(row, "created_secret_id")?,
+        applied_binding_config_path: opt_text(row, "applied_binding_config_path")?,
+        ciphertext_scrubbed_at: opt_time(row, "ciphertext_scrubbed_at")?,
+        expires_at: parse_time("expires_at", &text(row, "expires_at")?)?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
+/// DB projection for one secret-proposal row (Phase 17 Y2
+/// pin 3). Signature: `secret_proposal_from(row:
+/// &SecretProposalRow) -> StoreResult<Value>` — camelCase
+/// keys for every column EXCEPT `valueCiphertext` and the
+/// three snapshot columns (`bindingTargetPolicySnapshot`,
+/// `proposerAncestorIdsSnapshot`,
+/// `targetAncestorIdsSnapshot`), which never appear; the
+/// fingerprint and value length DO appear (the agent route
+/// strips those keys server-side). Timestamps render via
+/// `fmt_time`; absent optionals render as JSON null.
+pub fn secret_proposal_from(row: &SecretProposalRow) -> StoreResult<Value> {
+    let stamp = |value: &OffsetDateTime| fmt_time(*value);
+    let opt_stamp = |value: &Option<OffsetDateTime>| value.as_ref().map(|value| fmt_time(*value));
+    Ok(serde_json::json!({
+        "id": row.id.to_string(),
+        "companyId": row.company_id.to_string(),
+        "kind": row.kind,
+        "status": row.status,
+        "proposedName": row.proposed_name,
+        "proposedKey": row.proposed_key,
+        "proposedDescription": row.proposed_description,
+        "justification": row.justification,
+        "valueFingerprintSha256": row.value_fingerprint_sha256,
+        "valueLength": row.value_length,
+        "secretId": row.secret_id.map(|id| id.to_string()),
+        "secretProposalId": row.secret_proposal_id.map(|id| id.to_string()),
+        "targetType": row.target_type,
+        "targetId": row.target_id.map(|id| id.to_string()),
+        "configPath": row.config_path,
+        "projectionClass": row.projection_class,
+        "proposedByAgentId": row.proposed_by_agent_id.to_string(),
+        "originIssueId": row.origin_issue_id.map(|id| id.to_string()),
+        "originRunId": row.origin_run_id.to_string(),
+        "interactionId": row.interaction_id.map(|id| id.to_string()),
+        "resolvedByUserId": row.resolved_by_user_id,
+        "resolvedAt": opt_stamp(&row.resolved_at),
+        "resolutionReason": row.resolution_reason,
+        "createdSecretId": row.created_secret_id.map(|id| id.to_string()),
+        "appliedBindingConfigPath": row.applied_binding_config_path,
+        "ciphertextScrubbedAt": opt_stamp(&row.ciphertext_scrubbed_at),
+        "expiresAt": stamp(&row.expires_at),
+        "createdAt": stamp(&row.created_at),
+        "updatedAt": stamp(&row.updated_at),
+    }))
+}
+
+/// Parse a JSON-array TEXT ancestor snapshot (`None` reads as
+/// the empty list, mirroring upstream `?? []`); each entry
+/// must be a UUID string. Internal to the binding-approval
+/// snapshot check (Phase 17 Y2 pin 4).
+fn secret_proposal_snapshot_ids(snapshot: &Option<String>, column: &str) -> StoreResult<Vec<Uuid>> {
+    let Some(raw) = snapshot else {
+        return Ok(vec![]);
+    };
+    let values: Vec<String> = serde_json::from_str(raw)
+        .map_err(|e| StoreError::InvalidJson(column.to_owned(), e.to_string()))?;
+    values
+        .iter()
+        .map(|value| parse_uuid(column, value))
+        .collect()
+}
+
+/// `self_and_reports` membership (upstream
+/// `bindingTargetAllowed`): the proposer is the target itself
+/// or appears in the target's ancestor chain.
+fn secret_proposal_target_allowed(
+    proposer_agent_id: Uuid,
+    target_agent_id: Uuid,
+    target_ancestor_ids: &[Uuid],
+) -> bool {
+    proposer_agent_id == target_agent_id || target_ancestor_ids.contains(&proposer_agent_id)
+}
+
+/// Blank adapter-config slot (upstream `isBlankConfigValue`):
+/// a missing key (`None`), an empty string, or
+/// `{type: "plain", value: ""}`. An explicit JSON null is NOT
+/// blank (upstream reads it as a present non-blank value).
+fn secret_proposal_config_is_blank(existing: Option<&Value>) -> bool {
+    match existing {
+        None => true,
+        Some(Value::String(value)) => value.is_empty(),
+        Some(Value::Object(record)) => {
+            record.get("type") == Some(&Value::String("plain".to_owned()))
+                && record.get("value") == Some(&Value::String(String::new()))
+        }
+        Some(_) => false,
+    }
 }
 
 /// CamelCase projection for one `secret_access_events` row
@@ -17243,6 +17469,1005 @@ impl Store {
             ))),
             None => Ok(None),
         }
+    }
+
+    // -- secret proposals (Phase 17 Y2, migration 0043) ----------
+    //
+    // Signatures pinned by contract section 5.2 pin 3; each op
+    // carries its full signature in its doc comment. Plaintext
+    // never enters this layer: the value arrives as the
+    // provider envelope (`value_ciphertext`) from the route.
+
+    /// Fetch one secret proposal by company + id. Signature:
+    /// `get_secret_proposal(&self, company_id: Uuid,
+    /// proposal_id: Uuid)
+    /// -> StoreResult<Option<SecretProposalRow>>` — `None`
+    /// when no row matches (cross-company and missing ids are
+    /// indistinguishable, mirroring the other scoped getters).
+    pub async fn get_secret_proposal(
+        &self,
+        company_id: Uuid,
+        proposal_id: Uuid,
+    ) -> StoreResult<Option<SecretProposalRow>> {
+        let row = sqlx::query(
+            "SELECT * FROM company_secret_proposals \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(proposal_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(secret_proposal_row_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Insert one secret proposal. Signature:
+    /// `create_secret_proposal(&self, new: &NewSecretProposal)
+    /// -> StoreResult<SecretProposalRow>` — a single INSERT
+    /// (id generated here; `created_at` / `updated_at` /
+    /// `expires_at` come from `new` verbatim, so the caller
+    /// owns the stamps) and re-read; activity logging is the
+    /// server's. CHECK/FK violations (including the 0043
+    /// shape CHECK) map to `Conflict` via
+    /// `constraint_conflict`.
+    pub async fn create_secret_proposal(
+        &self,
+        new: &NewSecretProposal,
+    ) -> StoreResult<SecretProposalRow> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO company_secret_proposals (id, company_id, kind, status, \
+             proposed_name, proposed_key, proposed_description, justification, \
+             value_ciphertext, value_fingerprint_sha256, value_length, secret_id, \
+             secret_proposal_id, target_type, target_id, config_path, \
+             projection_class, binding_target_policy_snapshot, \
+             proposer_ancestor_ids_snapshot, target_ancestor_ids_snapshot, \
+             proposed_by_agent_id, origin_issue_id, origin_run_id, interaction_id, \
+             resolved_by_user_id, resolved_at, resolution_reason, created_secret_id, \
+             applied_binding_config_path, ciphertext_scrubbed_at, expires_at, \
+             created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(&new.kind)
+        .bind(&new.status)
+        .bind(&new.proposed_name)
+        .bind(&new.proposed_key)
+        .bind(&new.proposed_description)
+        .bind(&new.justification)
+        .bind(&new.value_ciphertext)
+        .bind(&new.value_fingerprint_sha256)
+        .bind(new.value_length)
+        .bind(new.secret_id.map(|value| value.to_string()))
+        .bind(new.secret_proposal_id.map(|value| value.to_string()))
+        .bind(&new.target_type)
+        .bind(new.target_id.map(|value| value.to_string()))
+        .bind(&new.config_path)
+        .bind(&new.projection_class)
+        .bind(&new.binding_target_policy_snapshot)
+        .bind(&new.proposer_ancestor_ids_snapshot)
+        .bind(&new.target_ancestor_ids_snapshot)
+        .bind(new.proposed_by_agent_id.to_string())
+        .bind(new.origin_issue_id.map(|value| value.to_string()))
+        .bind(new.origin_run_id.to_string())
+        .bind(new.interaction_id.map(|value| value.to_string()))
+        .bind(&new.resolved_by_user_id)
+        .bind(new.resolved_at.map(fmt_time))
+        .bind(&new.resolution_reason)
+        .bind(new.created_secret_id.map(|value| value.to_string()))
+        .bind(&new.applied_binding_config_path)
+        .bind(new.ciphertext_scrubbed_at.map(fmt_time))
+        .bind(fmt_time(new.expires_at))
+        .bind(fmt_time(new.created_at))
+        .bind(fmt_time(new.updated_at))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                format!(
+                    "secret proposal for company {} violates a constraint",
+                    new.company_id
+                ),
+            )
+        })?;
+        self.get_secret_proposal(new.company_id, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("secret proposal {id}")))
+    }
+
+    /// Pending-proposal count for one proposer (creation
+    /// quota, upstream `creationQuotaDenial` pending arm).
+    /// Signature: `count_pending_secret_proposals(&self,
+    /// company_id: Uuid, agent_id: Uuid) -> StoreResult<i64>`
+    /// — `status = 'pending'` rows proposed by this agent in
+    /// this company.
+    pub async fn count_pending_secret_proposals(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<i64> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM company_secret_proposals \
+             WHERE company_id = ? AND proposed_by_agent_id = ? AND status = 'pending'",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        int(&row, "n")
+    }
+
+    /// Recent-proposal count for one proposer (creation
+    /// quota rate arm). Signature:
+    /// `count_recent_secret_proposals(&self, company_id:
+    /// Uuid, agent_id: Uuid, since_rfc3339: &str)
+    /// -> StoreResult<i64>` — rows of ANY status proposed by
+    /// this agent with `created_at >= since` (normalized via
+    /// `fmt_time(parse_time(..))`, cf.
+    /// `count_routine_runs_since`); the server passes
+    /// `now - 60s`.
+    pub async fn count_recent_secret_proposals(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        since_rfc3339: &str,
+    ) -> StoreResult<i64> {
+        let since = fmt_time(parse_time("since", since_rfc3339)?);
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM company_secret_proposals \
+             WHERE company_id = ? AND proposed_by_agent_id = ? AND created_at >= ?",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(&since)
+        .fetch_one(&self.pool)
+        .await?;
+        int(&row, "n")
+    }
+
+    /// Agent-visible proposals (upstream `listForAgent`).
+    /// Signature: `list_secret_proposals_for_agent(&self,
+    /// company_id: Uuid, agent_id: Uuid, limit: i64,
+    /// offset: i64) -> StoreResult<Vec<SecretProposalRow>>`
+    /// — rows in this company proposed by the agent OR
+    /// binding proposals targeting the agent, ordered
+    /// `created_at DESC, id DESC`.
+    pub async fn list_secret_proposals_for_agent(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<Vec<SecretProposalRow>> {
+        let rows = sqlx::query(
+            "SELECT * FROM company_secret_proposals \
+             WHERE company_id = ? \
+             AND (proposed_by_agent_id = ? \
+                  OR (kind = 'binding' AND target_id = ?)) \
+             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(secret_proposal_row_from).collect()
+    }
+
+    /// Board proposal list (upstream `listForBoard`).
+    /// Signature: `list_secret_proposals_for_board(&self,
+    /// company_id: Uuid, status: Option<&str>,
+    /// order_resolved: bool, limit: i64, offset: i64)
+    /// -> StoreResult<Vec<SecretProposalRow>>` — `status`
+    /// filters only when `Some` (any string; unknown matches
+    /// nothing). Created order is `created_at DESC, id DESC`;
+    /// resolved order puts resolved rows first by
+    /// `resolved_at DESC`, then undecided rows, then
+    /// `created_at DESC, id DESC` (`(resolved_at IS NULL)`
+    /// sorts non-null first on SQLite — upstream
+    /// `resolvedAt DESC NULLS LAST` + `createdAt DESC`).
+    pub async fn list_secret_proposals_for_board(
+        &self,
+        company_id: Uuid,
+        status: Option<&str>,
+        order_resolved: bool,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<Vec<SecretProposalRow>> {
+        let rows = match (status, order_resolved) {
+            (Some(status), true) => {
+                sqlx::query(
+                    "SELECT * FROM company_secret_proposals \
+                     WHERE company_id = ? AND status = ? \
+                     ORDER BY (resolved_at IS NULL), resolved_at DESC, \
+                     created_at DESC, id DESC LIMIT ? OFFSET ?",
+                )
+                .bind(company_id.to_string())
+                .bind(status)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (Some(status), false) => {
+                sqlx::query(
+                    "SELECT * FROM company_secret_proposals \
+                     WHERE company_id = ? AND status = ? \
+                     ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                )
+                .bind(company_id.to_string())
+                .bind(status)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, true) => {
+                sqlx::query(
+                    "SELECT * FROM company_secret_proposals \
+                     WHERE company_id = ? \
+                     ORDER BY (resolved_at IS NULL), resolved_at DESC, \
+                     created_at DESC, id DESC LIMIT ? OFFSET ?",
+                )
+                .bind(company_id.to_string())
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, false) => {
+                sqlx::query(
+                    "SELECT * FROM company_secret_proposals \
+                     WHERE company_id = ? \
+                     ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                )
+                .bind(company_id.to_string())
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(secret_proposal_row_from).collect()
+    }
+
+    /// Transaction-bound ancestor walk (Phase 17 Y2 pin 4):
+    /// the `reports_to` chain above `agent_id` inside
+    /// `company_id`, nearest first, cycle-guarded (the start
+    /// agent seeds the seen set; a missing or cross-company
+    /// link ends the walk, mirroring upstream `ancestorIds`).
+    /// A start agent absent in this company is
+    /// `NotFound("Agent not found")`.
+    async fn list_agent_ancestors_tx(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<Vec<Uuid>> {
+        let start = sqlx::query("SELECT reports_to FROM agents WHERE id = ? AND company_id = ?")
+            .bind(agent_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Agent not found".to_owned()))?;
+        let mut seen: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+        seen.insert(agent_id);
+        let mut ancestors: Vec<Uuid> = Vec::new();
+        let mut current = opt_uuid(&start, "reports_to")?;
+        while let Some(next) = current {
+            if !seen.insert(next) {
+                break;
+            }
+            ancestors.push(next);
+            let row = sqlx::query("SELECT reports_to FROM agents WHERE id = ? AND company_id = ?")
+                .bind(next.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+            current = match row {
+                Some(row) => opt_uuid(&row, "reports_to")?,
+                None => None,
+            };
+        }
+        Ok(ancestors)
+    }
+
+    /// Ancestor chain for one agent (upstream `ancestorIds`).
+    /// Signature: `list_agent_ancestors(&self, company_id:
+    /// Uuid, agent_id: Uuid) -> StoreResult<Vec<Uuid>>` —
+    /// `reports_to` walk, nearest ancestor first, excluding
+    /// the agent itself, cycle-guarded; `NotFound` when the
+    /// agent is absent in this company.
+    pub async fn list_agent_ancestors(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<Vec<Uuid>> {
+        let mut tx = self.pool.begin().await?;
+        let ancestors = Self::list_agent_ancestors_tx(&mut tx, company_id, agent_id).await?;
+        tx.commit().await?;
+        Ok(ancestors)
+    }
+
+    /// Origin issue for a run (proposal origin resolution,
+    /// upstream `loadRunContext`). Signature:
+    /// `get_issue_id_for_run(&self, company_id: Uuid,
+    /// run_id: Uuid) -> StoreResult<Option<Uuid>>` — the
+    /// first issue in this company (earliest `created_at`,
+    /// then `id`) whose `execution_run_id` OR
+    /// `checkout_run_id` is this run; `None` when no issue
+    /// references the run in this company.
+    pub async fn get_issue_id_for_run(
+        &self,
+        company_id: Uuid,
+        run_id: Uuid,
+    ) -> StoreResult<Option<Uuid>> {
+        let row = sqlx::query(
+            "SELECT id FROM issues \
+             WHERE company_id = ? AND (execution_run_id = ? OR checkout_run_id = ?) \
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(run_id.to_string())
+        .bind(run_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(parse_uuid("id", &text(&row, "id")?)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Terminal transition for a pending proposal (reject /
+    /// withdraw / expire; upstream `transition`). Signature:
+    /// `transition_secret_proposal(&self, company_id: Uuid,
+    /// proposal_id: Uuid, status: &str, resolved_by:
+    /// Option<&str>, reason: Option<&str>)
+    /// -> StoreResult<SecretProposalRow>` — `status` must be
+    /// `rejected`, `withdrawn`, or `expired` (anything else is
+    /// `InvalidData`). One transaction: a missing row is
+    /// `NotFound("Secret proposal not found")`, a non-pending
+    /// row is `Conflict("Only pending proposals can be
+    /// resolved")`, and the pending-only CAS UPDATE stamps
+    /// resolved/ciphertext-scrubbed fields (a lost race is
+    /// `Conflict("Proposal is no longer pending")`). For a
+    /// secret-kind row, pending dependents
+    /// (`secret_proposal_id = id`) cascade to `rejected` in
+    /// the same transaction with reason `Dependent secret
+    /// proposal {id} was {status}` and the same resolved-by.
+    /// Activity logging is the server's.
+    pub async fn transition_secret_proposal(
+        &self,
+        company_id: Uuid,
+        proposal_id: Uuid,
+        status: &str,
+        resolved_by: Option<&str>,
+        reason: Option<&str>,
+    ) -> StoreResult<SecretProposalRow> {
+        if !matches!(status, "rejected" | "withdrawn" | "expired") {
+            return Err(StoreError::InvalidData(
+                "status".to_owned(),
+                format!("unsupported secret proposal transition {status:?}"),
+            ));
+        }
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let existing = sqlx::query(
+            "SELECT kind, status FROM company_secret_proposals \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(proposal_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))?;
+        if text(&existing, "status")? != "pending" {
+            return Err(StoreError::Conflict(
+                "Only pending proposals can be resolved".to_owned(),
+            ));
+        }
+        let kind = text(&existing, "kind")?;
+        let stamp = fmt_time(now());
+        let updated = sqlx::query(
+            "UPDATE company_secret_proposals \
+             SET status = ?, resolved_by_user_id = ?, resolved_at = ?, \
+             resolution_reason = ?, value_ciphertext = NULL, \
+             ciphertext_scrubbed_at = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ? AND status = 'pending'",
+        )
+        .bind(status)
+        .bind(resolved_by)
+        .bind(&stamp)
+        .bind(reason)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(proposal_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Conflict(
+                "Proposal is no longer pending".to_owned(),
+            ));
+        }
+        if kind == "secret" {
+            sqlx::query(
+                "UPDATE company_secret_proposals \
+                 SET status = 'rejected', resolved_by_user_id = ?, \
+                 resolved_at = ?, resolution_reason = ?, \
+                 value_ciphertext = NULL, ciphertext_scrubbed_at = ?, \
+                 updated_at = ? \
+                 WHERE company_id = ? AND status = 'pending' \
+                 AND secret_proposal_id = ?",
+            )
+            .bind(resolved_by)
+            .bind(&stamp)
+            .bind(format!(
+                "Dependent secret proposal {proposal_id} was {status}"
+            ))
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(proposal_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        }
+        tx.commit().await?;
+        self.get_secret_proposal(company_id, proposal_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))
+    }
+
+    /// Mark a pending proposal approved (upstream
+    /// `markApproved`). Signature:
+    /// `mark_secret_proposal_approved(&self, company_id:
+    /// Uuid, proposal_id: Uuid, resolved_by: &str,
+    /// created_secret_id: Option<Uuid>,
+    /// applied_config_path: Option<&str>)
+    /// -> StoreResult<SecretProposalRow>` — one CAS UPDATE
+    /// `pending -> approved` stamping resolved fields and
+    /// scrubbing `value_ciphertext`; a missing row is
+    /// `NotFound("Secret proposal not found")` and a lost
+    /// race / non-pending row is
+    /// `Conflict("Proposal is no longer pending")`. Activity
+    /// logging is the server's.
+    pub async fn mark_secret_proposal_approved(
+        &self,
+        company_id: Uuid,
+        proposal_id: Uuid,
+        resolved_by: &str,
+        created_secret_id: Option<Uuid>,
+        applied_config_path: Option<&str>,
+    ) -> StoreResult<SecretProposalRow> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let existing = sqlx::query(
+            "SELECT id FROM company_secret_proposals \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(proposal_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if existing.is_none() {
+            return Err(StoreError::NotFound("Secret proposal not found".to_owned()));
+        }
+        let stamp = fmt_time(now());
+        let updated = sqlx::query(
+            "UPDATE company_secret_proposals \
+             SET status = 'approved', resolved_by_user_id = ?, \
+             resolved_at = ?, created_secret_id = ?, \
+             applied_binding_config_path = ?, value_ciphertext = NULL, \
+             ciphertext_scrubbed_at = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ? AND status = 'pending'",
+        )
+        .bind(resolved_by)
+        .bind(&stamp)
+        .bind(created_secret_id.map(|id| id.to_string()))
+        .bind(applied_config_path.map(str::to_owned))
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(proposal_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Conflict(
+                "Proposal is no longer pending".to_owned(),
+            ));
+        }
+        tx.commit().await?;
+        self.get_secret_proposal(company_id, proposal_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))
+    }
+
+    /// Approve a secret-kind proposal and create its company
+    /// secret in ONE transaction (GAP-FIX closing the pinned
+    /// Y17-4 two-step orphan race; upstream
+    /// `applySecretApproval` + `markApproved` hold one lock +
+    /// transaction). Signature:
+    /// `apply_secret_proposal_approval(&self, company_id:
+    /// Uuid, proposal_id: Uuid, resolved_by: &str,
+    /// new_secret: NewSecret)
+    /// -> StoreResult<(SecretRow, SecretProposalRow)>`
+    /// — the caller has already decrypted the proposed value
+    /// and computed both hashes (plaintext never enters the
+    /// store). In-trx, before any mutation: missing proposal
+    /// `NotFound("Secret proposal not found")`; non-secret
+    /// kind `Conflict("Only secret proposals can create a
+    /// secret")`; non-pending
+    /// `Conflict("Proposal is no longer pending")`; expired
+    /// `Conflict("Expired proposals cannot be approved")`.
+    /// The `company_secrets` row and its version-1 row insert
+    /// first (the proposal's `created_secret_id` FK points at
+    /// the secret), then the pending CAS UPDATE scrubbing the
+    /// ciphertext — any failure (lost CAS race, name
+    /// uniqueness conflict) rolls the whole transaction back,
+    /// so a lost resolve race never leaves an orphan secret
+    /// and a failed insert never leaves an approved proposal
+    /// without its secret. Provider/scope-shape
+    /// refusals mirror `create_secret_wide` (`InvalidData`).
+    pub async fn apply_secret_proposal_approval(
+        &self,
+        company_id: Uuid,
+        proposal_id: Uuid,
+        resolved_by: &str,
+        new_secret: NewSecret,
+    ) -> StoreResult<(SecretRow, SecretProposalRow)> {
+        let provider = new_secret.provider.as_deref().unwrap_or("local_encrypted");
+        if provider != "local_encrypted" {
+            return Err(StoreError::InvalidData(
+                "provider".to_owned(),
+                format!("unsupported secret provider {provider:?}"),
+            ));
+        }
+        if new_secret.scope != "company"
+            || new_secret.owner_user_id.is_some()
+            || new_secret.user_secret_definition_id.is_some()
+            || new_secret.owner_agent_id.is_some()
+            || new_secret.owner_project_id.is_some()
+            || new_secret.owner_plugin_id.is_some()
+        {
+            return Err(StoreError::InvalidData(
+                "scope".to_owned(),
+                "company-scope secrets carry no owner references".to_owned(),
+            ));
+        }
+        let key = new_secret
+            .key
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| new_secret.name.clone());
+        let secret_id = new_id();
+        let stamp = fmt_time(now());
+        let material = serde_json::json!({ "ciphertext": new_secret.ciphertext }).to_string();
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let proposal_row = sqlx::query(
+            "SELECT * FROM company_secret_proposals \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(proposal_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))?;
+        let proposal = secret_proposal_row_from(&proposal_row)?;
+        if proposal.kind != "secret" {
+            return Err(StoreError::Conflict(
+                "Only secret proposals can create a secret".to_owned(),
+            ));
+        }
+        if proposal.status != "pending" {
+            return Err(StoreError::Conflict(
+                "Proposal is no longer pending".to_owned(),
+            ));
+        }
+        if proposal.expires_at <= now() {
+            return Err(StoreError::Conflict(
+                "Expired proposals cannot be approved".to_owned(),
+            ));
+        }
+        // Insert before the CAS UPDATE: `created_secret_id`
+        // FK-references the secret row, and SQLite checks FKs
+        // immediately. Atomicity is unaffected — a lost CAS
+        // (rows != 1) or any insert failure rolls back the
+        // whole transaction, secret included.
+        sqlx::query(
+            "INSERT INTO company_secrets (id, company_id, name, scope, ciphertext, version, key, \
+             provider, status, managed_mode, external_ref, provider_config_id, description, \
+             owner_user_id, user_secret_definition_id, owner_agent_id, owner_project_id, \
+             owner_plugin_id, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'active', 'paperclip_managed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(secret_id.to_string())
+        .bind(new_secret.company_id.to_string())
+        .bind(&new_secret.name)
+        .bind(&new_secret.scope)
+        .bind(&new_secret.ciphertext)
+        .bind(&key)
+        .bind(provider)
+        .bind(&new_secret.external_ref)
+        .bind(&new_secret.provider_config_id)
+        .bind(&new_secret.description)
+        .bind(&new_secret.owner_user_id)
+        .bind(&new_secret.user_secret_definition_id)
+        .bind(&new_secret.owner_agent_id)
+        .bind(&new_secret.owner_project_id)
+        .bind(&new_secret.owner_plugin_id)
+        .bind(&new_secret.created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                format!(
+                    "secret {}/{} already exists for this company",
+                    new_secret.scope, new_secret.name
+                ),
+            )
+        })?;
+        sqlx::query(
+            "INSERT INTO company_secret_versions (id, secret_id, version, material, value_sha256, \
+             provider_version_ref, status, fingerprint_sha256, rotation_job_id, \
+             created_by_agent_id, created_by_user_id, created_at, revoked_at) \
+             VALUES (?, ?, 1, ?, ?, NULL, 'current', ?, NULL, NULL, ?, ?, NULL)",
+        )
+        .bind(new_id().to_string())
+        .bind(secret_id.to_string())
+        .bind(&material)
+        .bind(&new_secret.value_sha256)
+        .bind(&new_secret.fingerprint_sha256)
+        .bind(&new_secret.created_by_user_id)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await?;
+        let updated = sqlx::query(
+            "UPDATE company_secret_proposals \
+             SET status = 'approved', resolved_by_user_id = ?, \
+             resolved_at = ?, created_secret_id = ?, \
+             value_ciphertext = NULL, ciphertext_scrubbed_at = ?, \
+             updated_at = ? \
+             WHERE company_id = ? AND id = ? AND status = 'pending'",
+        )
+        .bind(resolved_by)
+        .bind(&stamp)
+        .bind(secret_id.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(proposal_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Conflict(
+                "Proposal is no longer pending".to_owned(),
+            ));
+        }
+        tx.commit().await?;
+        let secret = self
+            .get_secret(secret_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("secret {secret_id}")))?;
+        let approved = self
+            .get_secret_proposal(company_id, proposal_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))?;
+        Ok((secret, approved))
+    }
+
+    /// Apply an approved binding proposal in one transaction
+    /// (Phase 17 Y2 pin 4). Signature:
+    /// `apply_secret_binding_approval(&self, company_id:
+    /// Uuid, proposal_id: Uuid, secret_id: Uuid,
+    /// resolved_by: &str) -> StoreResult<SecretProposalRow>`
+    /// — the caller (server) has already resolved `secret_id`
+    /// (direct ref, approved prerequisite, or cascade-created
+    /// secret) and checked scope deferrals; this op re-reads
+    /// the proposal in-trx and, with NO mutation before every
+    /// check passes: missing proposal
+    /// `NotFound("Secret proposal not found")`; non-binding /
+    /// incomplete `Conflict("Binding proposal is
+    /// incomplete")`; non-pending
+    /// `Conflict("Only pending proposals can be resolved")`;
+    /// expired `Conflict("Expired proposals cannot be
+    /// approved")`; missing target
+    /// `NotFound("Target agent not found")` (checked before
+    /// the snapshot walk so a deleted target reports this);
+    /// stale snapshot (policy snapshot is not
+    /// `self_and_reports` allowing the target, or the CURRENT
+    /// ancestor chain no longer allows it)
+    /// `Conflict("Binding proposal target is no longer
+    /// allowed by its proposal-time and current
+    /// chain-of-command policy")`; secret missing /
+    /// cross-company / inactive / soft-deleted
+    /// `Conflict("Binding proposal secret is not active")`;
+    /// adapter slot occupied by a non-blank, non-identical
+    /// value `Conflict("Agent config path already exists:
+    /// {configPath}")`; an existing binding row for a
+    /// DIFFERENT secret `Conflict` (an existing row for the
+    /// same secret is reused). On success, in the same tx:
+    /// the target's `adapter_config` gains the `secret_ref`
+    /// (single-column update — no wholesale agent update, no
+    /// binding deletion), the `company_secret_bindings` row
+    /// is inserted when absent (`version_selector='latest'`,
+    /// `required=1`, `projection_class='unclassified'`), and
+    /// the proposal flips approved with
+    /// `applied_binding_config_path` set and ciphertext
+    /// scrubbed. Activity logging is the server's.
+    pub async fn apply_secret_binding_approval(
+        &self,
+        company_id: Uuid,
+        proposal_id: Uuid,
+        secret_id: Uuid,
+        resolved_by: &str,
+    ) -> StoreResult<SecretProposalRow> {
+        let mut tx = self.pool.begin().await?;
+        let conn = &mut *tx;
+        let proposal_row = sqlx::query(
+            "SELECT * FROM company_secret_proposals \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(proposal_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))?;
+        let proposal = secret_proposal_row_from(&proposal_row)?;
+        let (Some(target_id), Some(config_path)) =
+            (proposal.target_id, proposal.config_path.clone())
+        else {
+            return Err(StoreError::Conflict(
+                "Binding proposal is incomplete".to_owned(),
+            ));
+        };
+        if proposal.kind != "binding" {
+            return Err(StoreError::Conflict(
+                "Binding proposal is incomplete".to_owned(),
+            ));
+        }
+        if proposal.status != "pending" {
+            return Err(StoreError::Conflict(
+                "Only pending proposals can be resolved".to_owned(),
+            ));
+        }
+        if proposal.expires_at <= now() {
+            return Err(StoreError::Conflict(
+                "Expired proposals cannot be approved".to_owned(),
+            ));
+        }
+        let target_row =
+            sqlx::query("SELECT adapter_config FROM agents WHERE id = ? AND company_id = ?")
+                .bind(target_id.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| StoreError::NotFound("Target agent not found".to_owned()))?;
+        let adapter_config = json_text(&target_row, "adapter_config")?;
+        let snapshot_ancestors = secret_proposal_snapshot_ids(
+            &proposal.target_ancestor_ids_snapshot,
+            "target_ancestor_ids_snapshot",
+        )?;
+        let snapshot_allowed = proposal.binding_target_policy_snapshot.as_deref()
+            == Some("self_and_reports")
+            && secret_proposal_target_allowed(
+                proposal.proposed_by_agent_id,
+                target_id,
+                &snapshot_ancestors,
+            );
+        let current_ancestors = Self::list_agent_ancestors_tx(conn, company_id, target_id).await?;
+        let current_allowed = secret_proposal_target_allowed(
+            proposal.proposed_by_agent_id,
+            target_id,
+            &current_ancestors,
+        );
+        if !snapshot_allowed || !current_allowed {
+            return Err(StoreError::Conflict(
+                "Binding proposal target is no longer allowed by its proposal-time \
+                 and current chain-of-command policy"
+                    .to_owned(),
+            ));
+        }
+        let secret_row = sqlx::query(
+            "SELECT status, deleted_at FROM company_secrets \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(secret_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let secret_active = match &secret_row {
+            Some(row) => text(row, "status")? == "active" && opt_text(row, "deleted_at")?.is_none(),
+            None => false,
+        };
+        if !secret_active {
+            return Err(StoreError::Conflict(
+                "Binding proposal secret is not active".to_owned(),
+            ));
+        }
+        let binding_value = serde_json::json!({
+            "type": "secret_ref",
+            "secretId": secret_id.to_string(),
+            "version": "latest",
+        });
+        let mut merged = match adapter_config {
+            Value::Object(record) => record,
+            _ => serde_json::Map::new(),
+        };
+        let (namespace, key) = config_path
+            .split_once('.')
+            .unwrap_or((config_path.as_str(), ""));
+        if namespace == "env" {
+            let existing = merged
+                .get("env")
+                .and_then(Value::as_object)
+                .and_then(|env| env.get(key));
+            if !secret_proposal_config_is_blank(existing) && existing != Some(&binding_value) {
+                return Err(StoreError::Conflict(format!(
+                    "Agent config path already exists: {config_path}"
+                )));
+            }
+            let env = merged
+                .entry("env".to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !env.is_object() {
+                *env = Value::Object(serde_json::Map::new());
+            }
+            env.as_object_mut()
+                .expect("env normalized to object")
+                .insert(key.to_owned(), binding_value.clone());
+        } else {
+            let existing = merged.get(config_path.as_str());
+            if !secret_proposal_config_is_blank(existing) && existing != Some(&binding_value) {
+                return Err(StoreError::Conflict(format!(
+                    "Agent config path already exists: {config_path}"
+                )));
+            }
+            merged.insert(config_path.clone(), binding_value.clone());
+        }
+        let stamp = fmt_time(now());
+        let agent_updated = sqlx::query(
+            "UPDATE agents SET adapter_config = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(Value::Object(merged).to_string())
+        .bind(&stamp)
+        .bind(target_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        if agent_updated.rows_affected() != 1 {
+            return Err(StoreError::NotFound("Target agent not found".to_owned()));
+        }
+        let binding_row = sqlx::query(
+            "SELECT secret_id FROM company_secret_bindings \
+             WHERE company_id = ? AND target_type = 'agent' \
+             AND target_id = ? AND config_path = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(target_id.to_string())
+        .bind(&config_path)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match binding_row {
+            Some(row) => {
+                if text(&row, "secret_id")? != secret_id.to_string() {
+                    return Err(StoreError::Conflict(format!(
+                        "secret binding already exists for config path {config_path} \
+                         with a different secret"
+                    )));
+                }
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO company_secret_bindings (id, company_id, secret_id, \
+                     target_type, target_id, config_path, version_selector, \
+                     required, label, projection_class, \
+                     projection_allowlist_key, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'agent', ?, ?, 'latest', 1, NULL, \
+                     'unclassified', NULL, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(company_id.to_string())
+                .bind(secret_id.to_string())
+                .bind(target_id.to_string())
+                .bind(&config_path)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+        let approved = sqlx::query(
+            "UPDATE company_secret_proposals \
+             SET status = 'approved', resolved_by_user_id = ?, \
+             resolved_at = ?, applied_binding_config_path = ?, \
+             value_ciphertext = NULL, ciphertext_scrubbed_at = ?, \
+             updated_at = ? \
+             WHERE company_id = ? AND id = ? AND status = 'pending'",
+        )
+        .bind(resolved_by)
+        .bind(&stamp)
+        .bind(&config_path)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(proposal_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        if approved.rows_affected() != 1 {
+            return Err(StoreError::Conflict(
+                "Proposal is no longer pending".to_owned(),
+            ));
+        }
+        tx.commit().await?;
+        self.get_secret_proposal(company_id, proposal_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))
+    }
+
+    /// Due pending proposals for the lazy expiry sweep
+    /// (Phase 17 Y2 pin 5; upstream `sweepExpired` selection).
+    /// Signature: `sweep_expired_secret_proposals(&self,
+    /// company_id: Option<Uuid>, now_rfc3339: &str, limit:
+    /// i64) -> StoreResult<Vec<(Uuid, Uuid)>>` — pending rows
+    /// with `expires_at <= now` (normalized via
+    /// `fmt_time(parse_time(..))`), optionally company-scoped,
+    /// ordered `expires_at ASC, id ASC`, bounded by `limit`;
+    /// each pair is `(proposal_id, company_id)`. This op only
+    /// SELECTS: the caller loops
+    /// `transition_secret_proposal(.., "expired", None,
+    /// Some("Pending proposal expired"))` per pair.
+    pub async fn sweep_expired_secret_proposals(
+        &self,
+        company_id: Option<Uuid>,
+        now_rfc3339: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<(Uuid, Uuid)>> {
+        let due = fmt_time(parse_time("now", now_rfc3339)?);
+        let rows = match company_id {
+            Some(company_id) => {
+                sqlx::query(
+                    "SELECT id, company_id FROM company_secret_proposals \
+                     WHERE status = 'pending' AND expires_at <= ? \
+                     AND company_id = ? \
+                     ORDER BY expires_at ASC, id ASC LIMIT ?",
+                )
+                .bind(&due)
+                .bind(company_id.to_string())
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, company_id FROM company_secret_proposals \
+                     WHERE status = 'pending' AND expires_at <= ? \
+                     ORDER BY expires_at ASC, id ASC LIMIT ?",
+                )
+                .bind(&due)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        let mut pairs = Vec::with_capacity(rows.len());
+        for row in &rows {
+            pairs.push((
+                parse_uuid("id", &text(row, "id")?)?,
+                parse_uuid("company_id", &text(row, "company_id")?)?,
+            ));
+        }
+        Ok(pairs)
     }
     // -- webhook dedup (Phase 10 S8, migration 0027) -----------------
 

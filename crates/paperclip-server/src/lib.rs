@@ -935,6 +935,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["post"],
         "Read a bound secret value for the current agent run (reduced core)",
     ),
+    // Phase 17 Y2 (INT integration): secret proposals reduced
+    // core (run-bound agent create/list/withdraw + board
+    // list/approve/reject; no secrets:propose or
+    // agent_config:update decide, no redaction registry —
+    // contract section 6 deferred rows).
+    (
+        "/api/agents/me/secret-proposals",
+        &["get", "post"],
+        "List or create the current run-bound agent's secret proposals (reduced core)",
+    ),
+    (
+        "/api/agents/me/secret-proposals/{id}",
+        &["delete"],
+        "Withdraw a secret proposal (reduced core)",
+    ),
+    (
+        "/api/companies/{cid}/secret-proposals",
+        &["get"],
+        "List secret proposals in a company (reduced core)",
+    ),
+    (
+        "/api/companies/{cid}/secret-proposals/{id}/approve",
+        &["post"],
+        "Approve a secret proposal (reduced core)",
+    ),
+    (
+        "/api/companies/{cid}/secret-proposals/{id}/reject",
+        &["post"],
+        "Reject a secret proposal (reduced core)",
+    ),
     ("/api/adapters", &["get"], "List concrete adapter types"),
     (
         "/api/adapters/{type}/config-schema",
@@ -1764,6 +1794,20 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     // registry exist in Rust — contract section 6 deferred
     // rows, loud divergences; the "(reduced core)" summaries
     // above state that bound and claim no parity).
+    // Phase 17 (INT integration): Y1 adds no new route or
+    // method (the create_issue origin alignment executes
+    // inside the existing create and decide POSTs, so those
+    // summaries are unchanged). Y2 adds the five rows after
+    // the agent-me value row above: the secret-proposals
+    // reduced core (no decide gates — D1/D2 — and no
+    // redaction registry, interaction card, resolution
+    // notifications, or delivery-work expiry exist in Rust;
+    // user-scope and non-local-provider parts answer loud
+    // 422 — contract section 6 deferred rows, loud
+    // divergences; the "(reduced core)" summaries above
+    // state that bound and claim no parity). The agent
+    // create/list pair shares one catalog row (house style:
+    // one row per path), so the delta is 5 paths / 6 ops.
 ];
 
 /// `GET /api/openapi.json`: the static OpenAPI 3.1 document generated

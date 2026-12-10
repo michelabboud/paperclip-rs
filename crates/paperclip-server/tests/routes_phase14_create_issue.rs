@@ -372,6 +372,8 @@ async fn create_issue_defaults_parent_and_project_from_target() {
         .await
         .expect("project");
     let target = make_issue_full(&store, seed.company_a, "Target", Some(project.id), None).await;
+    // Phase 17 §8.1(a): origin-assigned so the create guard passes.
+    assign_issue_to_agent(&store, target, seed.agent_a).await;
     let before = issue_count(&store, seed.company_a).await;
 
     let (status, created) = create_decision_http(
@@ -432,10 +434,16 @@ async fn create_issue_explicit_fields_blockers_and_assignees() {
         )
         .await
         .expect("goal");
-    let target = make_issue(&store, seed.company_a, "Target", None).await;
-    let parent = make_issue(&store, seed.company_a, "Explicit parent", None).await;
-    let blocker_one = make_issue(&store, seed.company_a, "Blocker one", None).await;
-    let blocker_two = make_issue(&store, seed.company_a, "Blocker two", None).await;
+    let target = make_issue(&store, seed.company_a, "Target", Some(seed.agent_a)).await;
+    let parent = make_issue(
+        &store,
+        seed.company_a,
+        "Explicit parent",
+        Some(seed.agent_a),
+    )
+    .await;
+    let blocker_one = make_issue(&store, seed.company_a, "Blocker one", Some(seed.agent_a)).await;
+    let blocker_two = make_issue(&store, seed.company_a, "Blocker two", Some(seed.agent_a)).await;
 
     // Explicit parent/project/goal/description + agent
     // assignee + blockedBy with a duplicate: exactly two
@@ -512,9 +520,9 @@ async fn create_issue_explicit_fields_blockers_and_assignees() {
 #[tokio::test]
 async fn create_issue_strict_multi_ref_stale_skips_lenient_executes() {
     let (router, _state, store, seed) = setup().await;
-    let target = make_issue(&store, seed.company_a, "Strict target", None).await;
-    let parent = make_issue(&store, seed.company_a, "Strict parent", None).await;
-    let blocker = make_issue(&store, seed.company_a, "Strict blocker", None).await;
+    let target = make_issue(&store, seed.company_a, "Strict target", Some(seed.agent_a)).await;
+    let parent = make_issue(&store, seed.company_a, "Strict parent", Some(seed.agent_a)).await;
+    let blocker = make_issue(&store, seed.company_a, "Strict blocker", Some(seed.agent_a)).await;
     let before = issue_count(&store, seed.company_a).await;
 
     // Strict + BLOCKER touched after the snapshot: skipped /
@@ -785,8 +793,8 @@ async fn create_issue_seeded_drift_and_bad_refs_fail_loud_without_issue() {
 #[tokio::test]
 async fn create_issue_replay_creates_exactly_one_issue() {
     let (router, _state, store, seed) = setup().await;
-    let target = make_issue(&store, seed.company_a, "Replay target", None).await;
-    let depending = make_issue(&store, seed.company_a, "Replay blocker", None).await;
+    let target = make_issue(&store, seed.company_a, "Replay target", Some(seed.agent_a)).await;
+    let depending = make_issue(&store, seed.company_a, "Replay blocker", Some(seed.agent_a)).await;
     let before = issue_count(&store, seed.company_a).await;
     let draft = json!({
         "title": "Replay child",
@@ -820,7 +828,7 @@ async fn create_issue_replay_creates_exactly_one_issue() {
 #[tokio::test]
 async fn create_issue_identity_less_board_key_cannot_decide() {
     let (router, _state, store, seed) = setup().await;
-    let target = make_issue(&store, seed.company_a, "Guarded target", None).await;
+    let target = make_issue(&store, seed.company_a, "Guarded target", Some(seed.agent_a)).await;
     let before = issue_count(&store, seed.company_a).await;
     let (status, created) = create_decision_http(
         &router,
@@ -908,30 +916,62 @@ async fn create_issue_origin_without_mutate_denied_no_issue() {
         .await
         .expect("victim agent");
     let plain_target = make_issue(&store, seed.company_a, "Plain target", None).await;
+    let assigned_target = make_issue(
+        &store,
+        seed.company_a,
+        "Assigned target",
+        Some(seed.agent_a),
+    )
+    .await;
     let victim_parent = make_issue(&store, seed.company_a, "Victim parent", None).await;
     assign_issue_to_agent(&store, victim_parent, victim.id).await;
     let victim_target = make_issue(&store, seed.company_a, "Victim target", None).await;
     assign_issue_to_agent(&store, victim_target, victim.id).await;
     let before = issue_count(&store, seed.company_a).await;
+    const BOUNDARY: &str = "Decision effect exceeds the origin authority boundary";
 
-    // Parent assigned to another agent: the origin agent (in
-    // its run on the plain target) lacks mutate on a
-    // referenced issue, so the effect denies loud and creates
-    // nothing — no issue under the victim parent, no wake.
+    // Phase 17 §8.1(f) rewrite, HTTP half: parent assigned to
+    // another agent now 403s at create (boundary) before any
+    // signing; nothing is created.
     let draft = json!({
         "title": "Spawn under victim parent",
         "parentId": victim_parent.to_string(),
     });
-    let (status, created) = create_decision_http(
+    let (status, body) = create_decision_http(
         &router,
         &seed,
-        create_effect(plain_target, "lenient", draft),
+        create_effect(plain_target, "lenient", draft.clone()),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let decision_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
-    let (status, decided) = decide_http(&router, decision_id).await;
-    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], json!(BOUNDARY));
+
+    // Target itself assigned to another agent: same create 403.
+    let (status, body) = create_decision_http(
+        &router,
+        &seed,
+        create_effect(
+            victim_target,
+            "lenient",
+            json!({ "title": "Spawn under victim target" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], json!(BOUNDARY));
+    assert_eq!(issue_count(&store, seed.company_a).await, before);
+    assert_eq!(relation_count(&store).await, 0);
+
+    // Decide-deny coverage via the seeded-direct bypass (the
+    // create guard cannot produce these rows): origin-assigned
+    // target under a victim parent denies in-tx, no issue.
+    let decided = decide_seeded(
+        &router,
+        &store,
+        &seed,
+        create_effect(assigned_target, "lenient", draft),
+    )
+    .await;
     assert_eq!(
         decided["executions"][0]["status"],
         json!("failed"),
@@ -948,18 +988,18 @@ async fn create_issue_origin_without_mutate_denied_no_issue() {
     assert_eq!(issue_count(&store, seed.company_a).await, before);
     assert_eq!(relation_count(&store).await, 0);
 
-    // Target itself assigned to another agent: same deny.
-    let draft = json!({ "title": "Spawn under victim target" });
-    let (status, created) = create_decision_http(
+    // Target itself assigned to another agent: same in-tx deny.
+    let decided = decide_seeded(
         &router,
+        &store,
         &seed,
-        create_effect(victim_target, "lenient", draft),
+        create_effect(
+            victim_target,
+            "lenient",
+            json!({ "title": "Spawn under victim target" }),
+        ),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let decision_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
-    let (status, decided) = decide_http(&router, decision_id).await;
-    assert_eq!(status, StatusCode::OK, "{decided}");
     assert_eq!(
         decided["executions"][0]["status"],
         json!("failed"),

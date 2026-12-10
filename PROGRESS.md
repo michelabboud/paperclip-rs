@@ -308,3 +308,15 @@
   1031 tests enumerated, 0 failed; fmt/clippy clean, audit
   1 allowed; smokes PASS; scenarios 10/10 at 0.1.18. See
   docs/reviews/2026-12-09-phase16-review.md.
+- 2026-12-09 — Phase 17 built (11-agent workflow): Y1
+  create_issue alignment PASS clean in both reviews (X16-8
+  closed), Y2 secrets proposals reduced core (0043; six
+  routes, single-tx approvals). Gap-fix relocated Y1 tests
+  per contract (stub deleted by coordinator), tightened
+  binding resolver to definition-admin (HIGH, mutation-
+  proven; supersedes board-only pin, coordinator-ratified),
+  closed orphan-secret race, fixed strict stamp-less
+  execute. Coordinator ratified merged catalog row.
+  1061 tests enumerated, 0 failed; fmt/clippy clean, audit
+  1 allowed; smokes PASS; scenarios 10/10 at 0.1.19. See
+  docs/reviews/2026-12-09-phase17-review.md.

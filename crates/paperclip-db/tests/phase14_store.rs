@@ -334,7 +334,7 @@ fn decision_create_effect_defaults_explicit_blockers_and_replay() {
             Some(project.id),
             None,
             None,
-            None,
+            Some(agent.id),
             None,
             vec![],
         )
@@ -446,10 +446,10 @@ fn decision_create_effect_explicit_assignees_blockers_and_refusals() {
             .await
             .expect("goal");
         let origin = make_issue(&store, company.id, "Origin", Some(agent.id)).await;
-        let target = make_issue(&store, company.id, "Target", None).await;
-        let parent = make_issue(&store, company.id, "Explicit parent", None).await;
-        let blocker_one = make_issue(&store, company.id, "Blocker one", None).await;
-        let blocker_two = make_issue(&store, company.id, "Blocker two", None).await;
+        let target = make_issue(&store, company.id, "Target", Some(agent.id)).await;
+        let parent = make_issue(&store, company.id, "Explicit parent", Some(agent.id)).await;
+        let blocker_one = make_issue(&store, company.id, "Blocker one", Some(agent.id)).await;
+        let blocker_two = make_issue(&store, company.id, "Blocker two", Some(agent.id)).await;
         let foreign = make_issue(&store, other_company.id, "Foreign", None).await;
         let run_id = seed_run(
             &store,
@@ -669,9 +669,9 @@ fn decision_create_effect_strict_multi_ref_stamps_and_missing_refs() {
         let company = make_company(&store, "P14G").await;
         let agent = make_agent(&store, company.id, "Decider").await;
         let origin = make_issue(&store, company.id, "Origin", Some(agent.id)).await;
-        let target = make_issue(&store, company.id, "Target", None).await;
-        let parent = make_issue(&store, company.id, "Parent", None).await;
-        let blocker = make_issue(&store, company.id, "Blocker", None).await;
+        let target = make_issue(&store, company.id, "Target", Some(agent.id)).await;
+        let parent = make_issue(&store, company.id, "Parent", Some(agent.id)).await;
+        let blocker = make_issue(&store, company.id, "Blocker", Some(agent.id)).await;
         let run_id = seed_run(
             &store,
             company.id,
@@ -865,7 +865,7 @@ fn decision_create_effect_origin_intersection_denies_other_assignee_refs() {
         let victim = make_agent(&store, company.id, "Victim").await;
         let origin = make_issue(&store, company.id, "Origin issue", Some(agent.id)).await;
         let victim_target = make_issue(&store, company.id, "Victim target", Some(victim.id)).await;
-        let plain_target = make_issue(&store, company.id, "Plain target", None).await;
+        let plain_target = make_issue(&store, company.id, "Plain target", Some(agent.id)).await;
         let victim_parent = make_issue(&store, company.id, "Victim parent", Some(victim.id)).await;
         let victim_blocker =
             make_issue(&store, company.id, "Victim blocker", Some(victim.id)).await;
@@ -1006,6 +1006,260 @@ fn decision_create_effect_origin_intersection_denies_other_assignee_refs() {
             .expect("control executed");
         assert_eq!(executed["status"], json!("executed"));
         assert_eq!(issue_count(&store, company.id).await, before + 1);
+    });
+}
+
+#[test]
+fn decision_create_effect_positive_predicate_denies_unassigned_user_and_drift() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "P17Y").await;
+        let agent = make_agent(&store, company.id, "Origin").await;
+        let victim = make_agent(&store, company.id, "Victim").await;
+        let origin = make_issue(&store, company.id, "Origin issue", Some(agent.id)).await;
+        let own_target = make_issue(&store, company.id, "Own target", Some(agent.id)).await;
+        let unassigned_target = make_issue(&store, company.id, "Unassigned target", None).await;
+        let user_parent = make_issue_opts(
+            &store,
+            company.id,
+            "User parent",
+            None,
+            None,
+            None,
+            None,
+            Some("user-7"),
+            vec![],
+        )
+        .await;
+        let unassigned_blocker = make_issue(&store, company.id, "Unassigned blocker", None).await;
+        let drift_blocker = make_issue(&store, company.id, "Drift blocker", Some(agent.id)).await;
+        let drift_blocker_other =
+            make_issue(&store, company.id, "Drift blocker other", Some(agent.id)).await;
+        let run_id = seed_run(
+            &store,
+            company.id,
+            agent.id,
+            "running",
+            None,
+            Some(json!({ "origin": "test" })),
+        )
+        .await;
+        let decision_id = make_decision(
+            &store,
+            company.id,
+            agent.id,
+            origin.id,
+            run_id,
+            &[own_target.id],
+        )
+        .await;
+        let details = json!({ "source": "test" });
+        let before = issue_count(&store, company.id).await;
+        let assert_deny = |row: &Value| {
+            assert_eq!(row["status"], json!("failed"));
+            assert_eq!(row["error"], json!("deny_decision_intersection"));
+            assert_eq!(row["result"]["reason"], json!("deny_decision_intersection"));
+            assert_eq!(
+                row["result"]["originReason"],
+                json!("origin_agent_not_assignee")
+            );
+            assert!(row["result"]["userReason"].is_null());
+        };
+        // Unassigned target: positive predicate denies.
+        let denied_unassigned = store
+            .execute_decision_create_effect(
+                decision_id,
+                0,
+                company.id,
+                unassigned_target.id,
+                "Spawn under unassigned target",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("deny unassigned target");
+        assert_deny(&denied_unassigned);
+        assert_eq!(issue_count(&store, company.id).await, before);
+        // Unassigned blocker only (target own-assigned): deny,
+        // no issue, no relations.
+        let denied_blocker = store
+            .execute_decision_create_effect(
+                decision_id,
+                1,
+                company.id,
+                own_target.id,
+                "Spawn blocked by unassigned",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[unassigned_blocker.id],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("deny unassigned blocker");
+        assert_deny(&denied_blocker);
+        assert_eq!(issue_count(&store, company.id).await, before);
+        assert_eq!(relation_count_for(&store, company.id).await, 0);
+        // User-assigned parent (agent NULL): deny.
+        let denied_parent = store
+            .execute_decision_create_effect(
+                decision_id,
+                2,
+                company.id,
+                own_target.id,
+                "Spawn under user parent",
+                None,
+                Some(user_parent.id),
+                None,
+                None,
+                None,
+                None,
+                &[],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("deny user parent");
+        assert_deny(&denied_parent);
+        assert_eq!(issue_count(&store, company.id).await, before);
+        // Drift after signing: blocker reassigned to a user
+        // between create and decide -> deny, payload untouched.
+        sqlx::query(
+            "UPDATE issues SET assignee_agent_id = NULL, \
+             assignee_user_id = 'user-9' WHERE id = ?",
+        )
+        .bind(drift_blocker.id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("drift blocker to user");
+        let denied_drift = store
+            .execute_decision_create_effect(
+                decision_id,
+                3,
+                company.id,
+                own_target.id,
+                "Spawn blocked by drifted user blocker",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[drift_blocker.id],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("deny drifted blocker");
+        assert_deny(&denied_drift);
+        assert_eq!(issue_count(&store, company.id).await, before);
+        assert_eq!(relation_count_for(&store, company.id).await, 0);
+        // Drift to another agent: deny.
+        sqlx::query("UPDATE issues SET assignee_agent_id = ? WHERE id = ?")
+            .bind(victim.id.to_string())
+            .bind(drift_blocker_other.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("drift blocker to victim");
+        let denied_drift_other = store
+            .execute_decision_create_effect(
+                decision_id,
+                4,
+                company.id,
+                own_target.id,
+                "Spawn blocked by drifted victim blocker",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[drift_blocker_other.id],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("deny drifted other blocker");
+        assert_deny(&denied_drift_other);
+        assert_eq!(issue_count(&store, company.id).await, before);
+        // Strict-stale + unassigned ref: origin deny precedes
+        // the strict skip (deny, not skipped/target_changed).
+        let own_stamp = fresh_stamp(&store, own_target.id).await;
+        let stale_stamps: [(Uuid, &str); 2] = [
+            (own_target.id, &own_stamp),
+            (unassigned_blocker.id, "2000-01-01T00:00:00Z"),
+        ];
+        let denied_stale = store
+            .execute_decision_create_effect(
+                decision_id,
+                5,
+                company.id,
+                own_target.id,
+                "Spawn strict stale unassigned blocker",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[unassigned_blocker.id],
+                "user-9",
+                run_id,
+                Some(&stale_stamps),
+                &details,
+            )
+            .await
+            .expect("deny strict stale unassigned");
+        assert_deny(&denied_stale);
+        assert_eq!(issue_count(&store, company.id).await, before);
+        // Existence precedes origin: missing blocker with an
+        // unassigned target is invalid_effect_reference.
+        let missing_blocker = store
+            .execute_decision_create_effect(
+                decision_id,
+                6,
+                company.id,
+                unassigned_target.id,
+                "Spawn missing blocker unassigned target",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[Uuid::now_v7()],
+                "user-9",
+                run_id,
+                None,
+                &details,
+            )
+            .await
+            .expect("missing blocker finish");
+        assert_eq!(missing_blocker["status"], json!("failed"));
+        assert_eq!(missing_blocker["error"], json!("invalid_effect_reference"));
+        assert_eq!(issue_count(&store, company.id).await, before);
+        assert_eq!(relation_count_for(&store, company.id).await, 0);
     });
 }
 

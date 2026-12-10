@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.19 — 2026-12-09
+
+- Decisions create_issue origin alignment (positive
+  predicate + create guard; X16-8 closed, all six types
+  uniform).
+- Secrets proposals reduced core (0043): six routes,
+  lazy expiry sweep, single-tx secret/binding approval;
+  resolver gate tightened to definition-admin (gap-fix).
+- 1061 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase17-review.md.
+
 ## 0.1.18 — 2026-12-09
 
 - Decisions origin halves complete for comment/status/

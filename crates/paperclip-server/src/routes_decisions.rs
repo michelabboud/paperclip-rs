@@ -47,9 +47,12 @@
 //! `origin_agent_not_assignee`): comment / status /
 //! resolve_blocker (target + in-company remove ids) /
 //! assign-origin join cancel (target + descendants) under
-//! the positive form, while `create_issue` keeps its
-//! not-other predicate (X16-8). There is NO board-origin
-//! exemption anywhere: create/bundle require a run-bound
+//! the positive form. Phase 17 (X16-8 closed) joins
+//! `create_issue` (target + effective parent + blockers)
+//! onto the same positive form at create and in-tx; Rust
+//! positive remains stricter than upstream mutate (accepted
+//! W15-2 divergence, same as the other five). There is NO
+//! board-origin exemption anywhere: create/bundle require a run-bound
 //! agent and `origin_agent_id` is NOT NULL, so the decider
 //! is always board and the origin always an agent (X16-2).
 //! Assign both-halves failure reports `userReason` only
@@ -704,14 +707,20 @@ fn validate_options(raw: &Value) -> Result<ValidatedOptions, ApiError> {
             // resolve ids (resolve via the helper includes
             // its `removeBlockedByIssueIds`) join the
             // create-time positive-assignment guard beside
-            // the Phase-15 cancel guard. `create_issue` ids
-            // stay unguarded at create; cancel ids keep
-            // their existing handling (collected
-            // independently below, no behaviour change).
+            // the Phase-15 cancel guard. Phase 17 (X16-8):
+            // `create_issue` ids (target + draft parent +
+            // `blockedByIssueIds` via the helper) join the
+            // same guard; cancel ids keep their existing
+            // handling (collected independently below, no
+            // behaviour change).
             if matches!(
                 normalized_effect.get("type").and_then(Value::as_str),
                 Some(
-                    "comment_on_issue" | "update_issue_status" | "assign_issue" | "resolve_blocker"
+                    "comment_on_issue"
+                        | "create_issue"
+                        | "update_issue_status"
+                        | "assign_issue"
+                        | "resolve_blocker"
                 )
             ) {
                 for target in effect_target_ids(&normalized_effect) {
@@ -1013,13 +1022,15 @@ async fn create_one(
         // (resolve includes its remove ids via
         // `effect_target_ids`) must be positively assigned
         // to the origin agent at create time — the W15-2
-        // positive predicate, same 403 string. No
-        // board-origin exemption: `agent_id` here is always
-        // the run-bound origin agent (`agent_context`), and
-        // the executor re-checks in-tx. `create_issue` ids
-        // stay unguarded at create (not-other predicate,
-        // X16-8). Rust order kept: this runs before the
-        // idempotency return below (upstream-order
+        // positive predicate, same 403 string. Phase 17
+        // (X16-8 closed): `create_issue` target + draft
+        // parent + blockers (via `effect_target_ids`) join
+        // the same guard over the same set S the executor
+        // re-checks in-tx. No board-origin exemption:
+        // `agent_id` here is always the run-bound origin
+        // agent (`agent_context`), and the executor
+        // re-checks in-tx. Rust order kept: this runs before
+        // the idempotency return below (upstream-order
         // divergence recorded under X16-5); bundles inherit
         // via `create_one`.
         if parsed.guarded_target_ids.contains(target_id)
@@ -1965,7 +1976,13 @@ async fn execute_decision_effects(
                                 }
                             }
                         }
-                        Some(complete.then_some(stamps))
+                        // GAP-FIX: a strict effect missing any
+                        // referenced snapshot is drift -> the
+                        // deferred row below (outer `None`),
+                        // never a stamp-less call into the op
+                        // (which would read as lenient). Only a
+                        // complete stamp set reaches the op.
+                        complete.then_some(Some(stamps))
                     }
                     Some(_) => Some(None),
                     None => None,
