@@ -407,3 +407,17 @@
   enumerated, 0 failed; fmt/clippy clean, audit 1 allowed;
   smokes PASS; scenarios 10/10 at 0.1.25.
   See docs/reviews/2026-12-09-phase23-review.md.
+- 2026-12-09 — Phase 24 built (11-agent workflow): W1
+  declaration sync writers PASS (agent create/update collect
+  + resolve + replace-all sync via Phase-21 op; unknown-key
+  404 verbatim pre-commit; E24-2 no-shared-tx divergence;
+  B21-7 discharged agent arm) + S1 skills legacy PASS local
+  arm (0048 source columns + upsert + POST import; remote
+  arms loud 422 SSRF-deferred; catalog 277/362). DB lane
+  BLOCKED correctly on unlisted ledger flips → SRV-S1 landed
+  pinned spec → E24-11 ratified. Reviews: correctness 3
+  MEDIUMs gap-fixed mutation-proved; security MEDIUM-1
+  (E24-9 boundary gate) deferred loud as named hardening.
+  1236 tests enumerated, 0 failed; fmt/clippy clean, audit
+  1 allowed; smokes PASS; scenarios 10/10 at 0.1.26.
+  See docs/reviews/2026-12-09-phase24-review.md.

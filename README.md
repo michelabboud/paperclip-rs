@@ -224,6 +224,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   principals upserted at ingress, identity links; consulted
   at ingress deferred loud) + heartbeat user-secret guard.
   1213 workspace tests; scenarios still 10/10.
+- **Phase 24 (done):** declaration sync writers on agent
+  create/update + skills legacy substrate (0048, import
+  local arm; remote arms SSRF-deferred loud). 1236 workspace
+  tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

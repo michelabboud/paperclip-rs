@@ -7,7 +7,8 @@
 //! inventory-aware files publish/delete (board-only; skill
 //! DELETE ships board-only behind the Phase 15 W1 guarded
 //! prechecks; rename ships board-only (Phase 20 B2); import
-//! stays deferred loud).
+//! ships local-arm only (Phase 24 S1; remote arms deferred
+//! loud pending the owner SSRF decision).
 //!
 //! Gates: reads/stars/comments use `require_company` (contract
 //! pins, mirroring upstream `assertCompanyAccess`); version-create
@@ -69,6 +70,9 @@ pub fn routes() -> axum::Router<AppState> {
         // subset PATCH, inventory-aware files publish/delete.
         // Skill DELETE (Phase 15 W1, board-only guarded delete).
         .route("/api/companies/{cid}/skills", post(create_skill_managed))
+        // Phase 24 S1 import (board-only pin; local arm only,
+        // remote arms loud-deferred pending the SSRF decision).
+        .route("/api/companies/{cid}/skills/import", post(import_skills))
         .route(
             "/api/companies/{cid}/skills/{skillId}",
             patch(update_skill_subset).delete(delete_skill),
@@ -1728,15 +1732,17 @@ async fn delete_skill_file(
 
 // -- fork precheck + DB-only fork (contract S7.2(iv)(v)) -----------------------
 
-/// Upstream `summarizeOriginalSkill` shape; Rust rows carry no
-/// source columns, so source fields are pinned null (recorded).
+/// Upstream `summarizeOriginalSkill` shape
+/// (`company-skills.ts:2872`): source fields copy the row
+/// (post-0048 rows carry real values; legacy NULL rows project
+/// null). `sourceRef` stays null — no column exists (E24-7).
 fn summarize_original(row: &Value) -> Value {
     json!({
         "id": row.get("id").cloned().unwrap_or(Value::Null),
         "name": row.get("name").cloned().unwrap_or(Value::Null),
         "slug": row.get("slug").cloned().unwrap_or(Value::Null),
-        "sourceType": null,
-        "sourceLocator": null,
+        "sourceType": row.get("sourceType").cloned().unwrap_or(Value::Null),
+        "sourceLocator": row.get("sourceLocator").cloned().unwrap_or(Value::Null),
         "sourceRef": null,
     })
 }
@@ -1854,8 +1860,8 @@ async fn get_fork_precheck(
                     "id": fork.get("id").cloned().unwrap_or(Value::Null),
                     "name": fork.get("name").cloned().unwrap_or(Value::Null),
                     "slug": fork.get("slug").cloned().unwrap_or(Value::Null),
-                    "sourceType": null,
-                    "sourceLocator": null,
+                    "sourceType": fork.get("sourceType").cloned().unwrap_or(Value::Null),
+                    "sourceLocator": fork.get("sourceLocator").cloned().unwrap_or(Value::Null),
                     "sourceRef": null,
                     "key": fork.get("key").cloned().unwrap_or(Value::Null),
                     "forkedFromSkillId": fork.get("forkedFromSkillId").cloned().unwrap_or(Value::Null),
@@ -1986,6 +1992,572 @@ async fn fork_skill(
                 "original": summarize_original(&source),
                 "reassignments": [],
             }))
+        }
+        .await,
+    )
+}
+
+// -- import (Phase 24 S1, contract §12-S; local arm only) ------
+
+/// Pinned loud-deferral string for every REMOTE arm (owner SSRF
+/// decision pending; §12-S — never fetch).
+const REMOTE_IMPORT_DEFERRED: &str =
+    "Remote skill import is deferred pending the owner SSRF decision";
+
+/// Reserved namespace prefix (upstream `assertImportedSkillKeyAllowed`,
+/// `company-skills.ts:329`): only bundled sources may import under it.
+const RESERVED_IMPORTED_KEY_PREFIX: &str = "paperclipai/paperclip/";
+
+enum ImportArm {
+    Local {
+        resolved: String,
+        requested_slug: Option<String>,
+    },
+    Remote,
+}
+
+fn is_key_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Lowercased scheme of a `scheme://` prefix
+/// (`/^[a-z][a-z0-9+.-]*:\/\//i` parity), else `None`.
+fn scheme_prefix(source: &str) -> Option<String> {
+    let (scheme, _rest) = source.split_once("://")?;
+    let mut chars = scheme.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return None,
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
+fn is_skills_sh_url(source: &str) -> bool {
+    // ^https?://(?:www\.)?skills\.sh/<seg>/<seg>[/<seg>]$
+    let lower = source.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let Some(path) = rest.strip_prefix("skills.sh/") else {
+        return false;
+    };
+    let segments: Vec<&str> = path.split('/').collect();
+    (segments.len() == 2 || segments.len() == 3) && segments.iter().all(|s| is_key_segment(s))
+}
+
+/// Quote-aware tokenization (upstream `extractCommandTokens`
+/// parity for realistic inputs): runs split on whitespace,
+/// quoted spans keep their inner text.
+fn extract_command_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// `npx skills add <src> [--skill <slug>|--skill=<slug>]`
+/// unwrap (upstream `parseSkillImportSourceInput` parity).
+fn unwrap_npx_skills_add(trimmed: &str) -> Option<(String, Option<String>)> {
+    let mut words = trimmed.split_whitespace();
+    let lower_word = |word: Option<&str>| word.map(str::to_ascii_lowercase);
+    if lower_word(words.next()).as_deref() != Some("npx")
+        || lower_word(words.next()).as_deref() != Some("skills")
+        || lower_word(words.next()).as_deref() != Some("add")
+    {
+        return None;
+    }
+    let tokens = extract_command_tokens(trimmed);
+    let add_index = tokens.iter().position(|token| token == "add")?;
+    if add_index == 0 || !tokens[add_index - 1].eq_ignore_ascii_case("skills") {
+        return None;
+    }
+    let source = tokens.get(add_index + 1).cloned().unwrap_or_default();
+    let mut requested: Option<String> = None;
+    let mut index = add_index + 2;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--skill" {
+            requested = tokens
+                .get(index + 1)
+                .and_then(|text| paperclip_db::normalize_skill_slug_segment(text));
+            index += 2;
+            continue;
+        }
+        if let Some(value) = token.strip_prefix("--skill=") {
+            requested = paperclip_db::normalize_skill_slug_segment(value);
+        }
+        index += 1;
+    }
+    Some((source, requested))
+}
+
+/// Arm detection (§12-S order): trim/empty ⇒ 422; npx unwrap;
+/// `org/repo[/skill]` key-forms ⇒ REMOTE; skills.sh ⇒ REMOTE;
+/// non-https `scheme://` ⇒ 422 HTTPS; `https://` ⇒ REMOTE;
+/// else LOCAL with the trimmed source unchanged.
+fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::validation("Skill source is required."));
+    }
+    let (source, requested_slug) = match unwrap_npx_skills_add(trimmed) {
+        Some((src, slug)) => (src, slug),
+        None => (trimmed.to_owned(), None),
+    };
+    let normalized = source.trim().to_owned();
+    if normalized.is_empty() {
+        return Err(ApiError::validation("Skill source is required."));
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+    if !is_http {
+        let segments: Vec<&str> = normalized.split('/').collect();
+        if segments.len() == 3 && segments.iter().all(|s| is_key_segment(s)) {
+            // 3-segment key form (org/repo/skill): REMOTE arm —
+            // the deferred string fires before any slug filter.
+            return Ok(ImportArm::Remote);
+        }
+        if segments.len() == 2 && segments.iter().all(|s| is_key_segment(s)) {
+            return Ok(ImportArm::Remote);
+        }
+    }
+    if is_skills_sh_url(&normalized) {
+        return Ok(ImportArm::Remote);
+    }
+    if let Some(scheme) = scheme_prefix(&normalized) {
+        if scheme != "https" {
+            return Err(ApiError::validation("Remote skill sources must use HTTPS"));
+        }
+        return Ok(ImportArm::Remote);
+    }
+    Ok(ImportArm::Local {
+        resolved: normalized,
+        requested_slug,
+    })
+}
+
+/// Scalar frontmatter surface (§12-S): top-level scalars, one
+/// nested level under `metadata:`, and `metadata.paperclip.*`.
+struct SkillFrontmatter {
+    top: HashMap<String, String>,
+    metadata: HashMap<String, String>,
+    paperclip: HashMap<String, String>,
+}
+
+fn fm_scalar(map: &HashMap<String, String>, key: &str) -> Option<String> {
+    map.get(key).and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+fn fm_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 {
+        let first = trimmed.chars().next().unwrap_or_default();
+        let last = trimmed.chars().last().unwrap_or_default();
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return trimmed[1..trimmed.len() - 1].to_owned();
+        }
+    }
+    match trimmed.find(" #") {
+        Some(index) => trimmed[..index].trim_end().to_owned(),
+        None => trimmed.to_owned(),
+    }
+}
+
+/// NEW never-error scalar parser (do NOT reuse
+/// `parse_agent_frontmatter`, which loud-errors): no/unclosed
+/// fence ⇒ empty frontmatter (upstream `parseFrontmatterMarkdown`
+/// parity). Lines that are not `key: value` are ignored.
+fn parse_skill_frontmatter(markdown: &str) -> SkillFrontmatter {
+    let mut out = SkillFrontmatter {
+        top: HashMap::new(),
+        metadata: HashMap::new(),
+        paperclip: HashMap::new(),
+    };
+    let normalized = markdown.replace("\r\n", "\n");
+    let Some(rest) = normalized.strip_prefix("---\n") else {
+        return out;
+    };
+    let Some(end) = rest.find("\n---\n") else {
+        return out;
+    };
+    let block = &rest[..end];
+    let mut in_metadata = false;
+    let mut metadata_indent = 0usize;
+    let mut in_paperclip = false;
+    let mut paperclip_indent = 0usize;
+    for raw_line in block.lines() {
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key_raw, value_raw)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = fm_yaml_scalar(value_raw);
+        if indent == 0 || (in_paperclip && indent <= paperclip_indent) {
+            in_paperclip = false;
+        }
+        if value.trim().is_empty() {
+            // Section opener (or empty scalar): only `metadata:`
+            // at top level and `paperclip:` under it open a
+            // tracked section.
+            if indent == 0 {
+                in_metadata = key == "metadata";
+                metadata_indent = indent;
+                in_paperclip = false;
+            } else if in_metadata && key == "paperclip" && indent > metadata_indent {
+                in_paperclip = true;
+                paperclip_indent = indent;
+            }
+            continue;
+        }
+        if indent == 0 {
+            out.top.insert(key.to_owned(), value);
+            in_metadata = false;
+            in_paperclip = false;
+        } else if in_paperclip && indent > paperclip_indent {
+            out.paperclip.insert(key.to_owned(), value);
+        } else if in_metadata && indent > metadata_indent {
+            if let Some(dotted) = key.strip_prefix("paperclip.") {
+                out.paperclip.insert(dotted.to_owned(), value);
+            } else {
+                out.metadata.insert(key.to_owned(), value);
+            }
+        }
+    }
+    out
+}
+
+fn sha256_hex_first10(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    hex[..10].to_owned()
+}
+
+struct LocalSkillCandidate {
+    slug: String,
+    name: String,
+    description: Option<String>,
+    key: String,
+    locator: String,
+    metadata_json: String,
+    markdown: String,
+}
+
+fn build_local_candidate(
+    markdown: &str,
+    fallback_slug: &str,
+    locator: &std::path::Path,
+) -> LocalSkillCandidate {
+    let frontmatter = parse_skill_frontmatter(markdown);
+    let slug = fm_scalar(&frontmatter.top, "slug")
+        .and_then(|value| paperclip_db::normalize_skill_slug_segment(&value))
+        .or_else(|| {
+            fm_scalar(&frontmatter.top, "name")
+                .and_then(|value| paperclip_db::normalize_skill_slug_segment(&value))
+        })
+        .or_else(|| paperclip_db::normalize_skill_slug_segment(fallback_slug))
+        .unwrap_or_else(|| "skill".to_owned());
+    let name = fm_scalar(&frontmatter.top, "name").unwrap_or_else(|| slug.clone());
+    let description = fm_scalar(&frontmatter.top, "description");
+    // Explicit-key precedence (§12-S), each candidate via
+    // `normalize_skill_key`; first that normalizes wins.
+    let key_candidates = [
+        fm_scalar(&frontmatter.top, "key"),
+        fm_scalar(&frontmatter.top, "skillKey"),
+        fm_scalar(&frontmatter.metadata, "skillKey"),
+        fm_scalar(&frontmatter.metadata, "canonicalKey"),
+        fm_scalar(&frontmatter.metadata, "paperclipSkillKey"),
+        fm_scalar(&frontmatter.paperclip, "skillKey"),
+        fm_scalar(&frontmatter.paperclip, "key"),
+    ];
+    let locator_text = locator.to_string_lossy().into_owned();
+    let key = key_candidates
+        .into_iter()
+        .flatten()
+        .find_map(|value| paperclip_db::normalize_skill_key(&value))
+        .unwrap_or_else(|| format!("local/{}/{}", sha256_hex_first10(&locator_text), slug));
+    // Stored metadata (§12-S): skillKey first, then the
+    // frontmatter metadata scalars, sourceKind last.
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("skillKey".to_owned(), Value::String(key.clone()));
+    let mut meta_keys: Vec<&String> = frontmatter.metadata.keys().collect();
+    meta_keys.sort();
+    for meta_key in meta_keys {
+        if let Some(value) = frontmatter.metadata.get(meta_key) {
+            metadata.insert(meta_key.clone(), Value::String(value.clone()));
+        }
+    }
+    metadata.insert(
+        "sourceKind".to_owned(),
+        Value::String("local_path".to_owned()),
+    );
+    LocalSkillCandidate {
+        slug,
+        name,
+        description,
+        key,
+        locator: locator_text,
+        metadata_json: Value::Object(metadata).to_string(),
+        markdown: markdown.to_owned(),
+    }
+}
+
+fn absolute_lexical(source: &str) -> std::path::PathBuf {
+    use std::path::Component;
+
+    let path = std::path::Path::new(source);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    // Lexical normalization (upstream `path.resolve` parity):
+    // collapse `.`/`..`/duplicate separators without touching the
+    // filesystem — symlinks stay unresolved, as in Node.
+    let mut out = std::path::PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+fn walk_skill_files(
+    dir: &std::path::Path,
+    out: &mut Vec<std::path::PathBuf>,
+) -> Result<(), ApiError> {
+    let read = std::fs::read_dir(dir)
+        .map_err(|_| ApiError::internal("failed to read skill source directory"))?;
+    let mut entries: Vec<std::fs::DirEntry> = Vec::new();
+    for entry in read {
+        let entry =
+            entry.map_err(|_| ApiError::internal("failed to read skill source directory"))?;
+        entries.push(entry);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" || name == "node_modules" {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|_| ApiError::internal("failed to read skill source directory"))?;
+        if file_type.is_dir() {
+            walk_skill_files(&entry.path(), out)?;
+        } else if file_type.is_file() {
+            out.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Local arm (§12-S; upstream `readLocalSkillImports` parity,
+/// std::fs only). The upstream boundary gate is omitted per
+/// E24-9 (recorded divergence — do not improvise a partial
+/// gate here).
+fn read_local_candidates(resolved: &str) -> Result<Vec<LocalSkillCandidate>, ApiError> {
+    let abs = absolute_lexical(resolved);
+    let meta = std::fs::metadata(&abs).map_err(|_| {
+        ApiError::validation(format!("Skill source path does not exist: {resolved}"))
+    })?;
+    if meta.is_file() {
+        let markdown = std::fs::read_to_string(&abs)
+            .map_err(|_| ApiError::internal("failed to read skill source file"))?;
+        let source_dir = abs
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        let fallback = source_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return Ok(vec![build_local_candidate(
+            &markdown,
+            &fallback,
+            &source_dir,
+        )]);
+    }
+    if !meta.is_dir() {
+        return Err(ApiError::internal(
+            "skill source path is not a file or directory",
+        ));
+    }
+    let mut files = Vec::new();
+    walk_skill_files(&abs, &mut files)?;
+    let skill_files: Vec<std::path::PathBuf> = files
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("SKILL.md"))
+        })
+        .collect();
+    if skill_files.is_empty() {
+        return Err(ApiError::validation(
+            "No SKILL.md files were found in the provided path.",
+        ));
+    }
+    let mut out = Vec::new();
+    for skill_file in skill_files {
+        let markdown = std::fs::read_to_string(&skill_file)
+            .map_err(|_| ApiError::internal("failed to read skill source file"))?;
+        let skill_dir = skill_file
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| abs.clone());
+        let fallback = skill_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        out.push(build_local_candidate(&markdown, &fallback, &skill_dir));
+    }
+    Ok(out)
+}
+
+async fn import_skills(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let company_id = match company_id_or_400(&cid) {
+        Ok(company_id) => company_id,
+        Err(response) => return response,
+    };
+    into_response(
+        async {
+            require_company_board(&actor, company_id)?;
+            let object = write_body_object(&body, &["source"])?;
+            let source = match object.get("source") {
+                Some(Value::String(raw)) if !raw.is_empty() => raw.clone(),
+                _ => {
+                    return Err(ApiError::validation(
+                        "field source must be a non-empty string",
+                    ));
+                }
+            };
+            let (resolved, requested_slug) = match classify_import_source(&source)? {
+                ImportArm::Remote => {
+                    return Err(ApiError::validation(REMOTE_IMPORT_DEFERRED));
+                }
+                ImportArm::Local {
+                    resolved,
+                    requested_slug,
+                } => (resolved, requested_slug),
+            };
+            let candidates = read_local_candidates(&resolved)?;
+            let filtered: Vec<LocalSkillCandidate> = candidates
+                .into_iter()
+                .filter(|candidate| {
+                    requested_slug.is_none()
+                        || requested_slug.as_deref() == Some(candidate.slug.as_str())
+                })
+                .collect();
+            if filtered.is_empty() {
+                return Err(ApiError::validation(match &requested_slug {
+                    Some(slug) => {
+                        format!("Skill {slug} was not found in the provided source.")
+                    }
+                    None => "No skills were found in the provided source.".to_owned(),
+                }));
+            }
+            let mut imported = Vec::new();
+            for candidate in &filtered {
+                // Upstream `assertImportedSkillKeyAllowed`
+                // (`company-skills.ts:329`), fired per skill inside
+                // `upsertImportedSkills` before that skill persists.
+                // The local arm always stamps sourceKind
+                // `"local_path"`, so the bundled exemption can
+                // never fire here.
+                if candidate.key.starts_with(RESERVED_IMPORTED_KEY_PREFIX) {
+                    return Err(ApiError::validation(format!(
+                        "Reserved Paperclip skill key \"{}\" cannot be imported from unbundled sources.",
+                        candidate.key
+                    )));
+                }
+                let row = state
+                    .store
+                    .import_legacy_company_skill(
+                        company_id,
+                        &candidate.key,
+                        &candidate.slug,
+                        &candidate.name,
+                        candidate.description.as_deref(),
+                        "local_path",
+                        Some(&candidate.locator),
+                        Some(&candidate.metadata_json),
+                        &candidate.markdown,
+                    )
+                    .await
+                    .map_err(ApiError::from)?;
+                imported.push(row);
+            }
+            created(json!({ "imported": imported, "warnings": [] }))
         }
         .await,
     )

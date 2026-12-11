@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.26 — 2026-12-09
+
+- Declaration sync writers (0 new routes): agent create/
+  update collect user_secret_refs from adapterConfig, resolve
+  company-scoped pre-commit (unknown key 404 verbatim), sync
+  replace-all; B21-7 discharged for the agent arm.
+- Skills legacy substrate (migration 0048, +1 route, catalog
+  277/362): source columns + upsert op + POST import local
+  arm; remote arms loud 422 pending owner SSRF decision;
+  boundary gate omitted loud as named hardening (E24-9).
+- 1236 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase24-review.md.
+
 ## 0.1.25 — 2026-12-09
 
 - Chat foundation (migration 0047, +8 routes on 7 paths,

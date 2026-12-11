@@ -16,7 +16,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
-use paperclip_db::{AgentUpdate, Store};
+use paperclip_db::{AgentUpdate, Store, UserSecretDeclarationRef};
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
     DEFAULT_ISSUE_PREFIX, GoalLevel, GoalStatus, ProjectStatus,
@@ -493,6 +493,184 @@ fn reject_credential_adapter_config(value: &Value) -> Result<(), ApiError> {
     }
 }
 
+/// One parsed `user_secret_ref` binding (upstream
+/// `envBindingUserSecretRefSchema`, `secret.ts:75-81`): `key`
+/// trimmed to 1-120 chars of `[a-zA-Z0-9_.-]`, `version` absent /
+/// `"latest"` / positive integer, `required` /
+/// `allowMissingOverride` absent or bool. Any other shape is
+/// invalid and the collector silently skips it (upstream
+/// `safeParse` failure parity).
+struct ParsedUserSecretBinding {
+    key: String,
+    version_selector: String,
+    required: bool,
+    allow_missing_override: bool,
+}
+
+fn parse_user_secret_binding(value: &Value) -> Option<ParsedUserSecretBinding> {
+    let binding = value.as_object()?;
+    if binding.get("type").and_then(Value::as_str) != Some("user_secret_ref") {
+        return None;
+    }
+    let key = binding.get("key")?.as_str()?.trim();
+    if key.is_empty()
+        || key.len() > 120
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        return None;
+    }
+    let version_selector = match binding.get("version") {
+        None => "latest".to_owned(),
+        Some(Value::String(text)) if text == "latest" => "latest".to_owned(),
+        Some(Value::Number(number)) => {
+            if let Some(unsigned) = number.as_u64().filter(|version| *version > 0) {
+                unsigned.to_string()
+            } else if let Some(signed) = number.as_i64().filter(|version| *version > 0) {
+                signed.to_string()
+            } else {
+                let float = number.as_f64()?;
+                if float > 0.0 && float.fract() == 0.0 && float < 9_007_199_254_740_992.0 {
+                    (float as i64).to_string()
+                } else {
+                    return None;
+                }
+            }
+        }
+        Some(_) => return None,
+    };
+    let required = match binding.get("required") {
+        None => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return None,
+    };
+    let allow_missing_override = match binding.get("allowMissingOverride") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return None,
+    };
+    Some(ParsedUserSecretBinding {
+        key: key.to_owned(),
+        version_selector,
+        required,
+        allow_missing_override,
+    })
+}
+
+/// One collected ref before definition resolution (upstream
+/// `collectUserSecretRefs` output row).
+struct CollectedUserSecretRef {
+    definition_key: String,
+    config_path: String,
+    env_key: String,
+    version_selector: String,
+    required: bool,
+    allow_missing_override: bool,
+}
+
+/// Upstream `collectUserSecretRefs` parity
+/// (`agent-secret-bindings.ts:94-146`): non-record config yields
+/// no refs; site A is each valid binding among the `env` record
+/// entries (`env.<key>`); site B is each valid binding among the
+/// remaining top-level entries (`<key>`). No deeper recursion.
+/// Unknown binding fields (e.g. `label`) are dropped.
+fn collect_user_secret_refs(adapter_config: &Value) -> Vec<CollectedUserSecretRef> {
+    let Some(config) = adapter_config.as_object() else {
+        return Vec::new();
+    };
+    let mut refs = Vec::new();
+    if let Some(env) = config.get("env").and_then(Value::as_object) {
+        for (key, raw) in env {
+            if let Some(parsed) = parse_user_secret_binding(raw) {
+                refs.push(CollectedUserSecretRef {
+                    definition_key: parsed.key,
+                    config_path: format!("env.{key}"),
+                    env_key: key.clone(),
+                    version_selector: parsed.version_selector,
+                    required: parsed.required,
+                    allow_missing_override: parsed.allow_missing_override,
+                });
+            }
+        }
+    }
+    for (key, raw) in config {
+        if key == "env" {
+            continue;
+        }
+        if let Some(parsed) = parse_user_secret_binding(raw) {
+            refs.push(CollectedUserSecretRef {
+                definition_key: parsed.key,
+                config_path: key.clone(),
+                env_key: key.clone(),
+                version_selector: parsed.version_selector,
+                required: parsed.required,
+                allow_missing_override: parsed.allow_missing_override,
+            });
+        }
+    }
+    refs
+}
+
+/// Resolve every collected ref in collector order via the
+/// company-scoped definition-by-key lookup. An unknown key
+/// fails with the upstream composed 404 verbatim
+/// (`secrets.ts:977-994` via `resolveUserSecretDefinition`);
+/// a found definition syncs regardless of `status` (no
+/// status gate at sync time).
+async fn resolve_user_secret_refs(
+    store: &Store,
+    company_id: Uuid,
+    agent_id: Uuid,
+    collected: &[CollectedUserSecretRef],
+) -> Result<Vec<UserSecretDeclarationRef>, ApiError> {
+    let mut refs = Vec::with_capacity(collected.len());
+    for collected_ref in collected {
+        let definition = store
+            .get_user_secret_definition_by_key(company_id, &collected_ref.definition_key)
+            .await
+            .map_err(ApiError::from)?;
+        let Some(definition) = definition else {
+            return Err(ApiError::not_found(format!(
+                "User secret definition not found for environment variable \"{}\", agent {}, definition key \"{}\"",
+                collected_ref.env_key, agent_id, collected_ref.definition_key
+            )));
+        };
+        refs.push(UserSecretDeclarationRef {
+            definition_id: definition.id,
+            config_path: collected_ref.config_path.clone(),
+            env_key: collected_ref.env_key.clone(),
+            version_selector: Some(collected_ref.version_selector.clone()),
+            required: Some(collected_ref.required),
+            allow_missing_override: Some(collected_ref.allow_missing_override),
+            label: None,
+        });
+    }
+    Ok(refs)
+}
+
+/// Replace-all sync of one agent target's user-secret
+/// declarations (`syncUserSecretDeclarationsForTarget` parity).
+async fn sync_agent_user_secret_declarations(
+    store: &Store,
+    company_id: Uuid,
+    agent_id: Uuid,
+    refs: &[UserSecretDeclarationRef],
+) -> Result<(), ApiError> {
+    store
+        .sync_user_secret_declarations_for_target(
+            company_id,
+            "agent",
+            &agent_id.to_string(),
+            refs,
+            true,
+            None,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    Ok(())
+}
+
 async fn create_agent(
     State(state): State<AppState>,
     actor: Actor,
@@ -515,6 +693,18 @@ async fn create_agent(
         Some(value) => value.clone(),
     };
     reject_credential_adapter_config(&adapter_config)?;
+    // W1 (Phase 24 §12-W): collect + resolve every
+    // `user_secret_ref` BEFORE any agent write, so an unknown
+    // definition key fails pre-commit with zero writes. The
+    // agent id in the composed 404 is a route-generated UUID
+    // used only for that error text (no row persists here).
+    let resolved_refs = resolve_user_secret_refs(
+        &state.store,
+        cid,
+        Uuid::new_v4(),
+        &collect_user_secret_refs(&adapter_config),
+    )
+    .await?;
     let title = present_str(&body, "title")?;
     let reports_to = present_uuid(&body, "reportsTo")?;
     let capabilities = present_str(&body, "capabilities")?;
@@ -533,6 +723,15 @@ async fn create_agent(
             pending,
         )
         .await?;
+    // W1: sync immediately after the create commit (runs
+    // regardless of `pending`). A sync failure terminates the
+    // just-created agent rather than leaving it declared-less.
+    if let Err(err) =
+        sync_agent_user_secret_declarations(&state.store, cid, agent.id, &resolved_refs).await
+    {
+        let _ = state.store.terminate_agent(agent.id).await;
+        return Err(err);
+    }
     // The store's create covers the identity fields; apply the optional
     // org-chart fields through the same update path PATCH uses.
     let mut agent = agent;
@@ -640,6 +839,23 @@ async fn patch_agent(
     if let Some(adapter_config) = body.get("adapterConfig") {
         reject_credential_adapter_config(adapter_config)?;
     }
+    // W1: only an own `adapterConfig` in the body collects +
+    // resolves (before the agent write, so an unknown key
+    // leaves the agent unchanged); no `adapterConfig` means
+    // no sync. Self-patch agents cannot send `adapterConfig`
+    // (rejected above), so they never reach the sync.
+    let resolved_refs = match body.get("adapterConfig") {
+        Some(adapter_config) => Some(
+            resolve_user_secret_refs(
+                &state.store,
+                agent.company_id,
+                id,
+                &collect_user_secret_refs(adapter_config),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     let upd = AgentUpdate {
         name: opt_str(&body, "name")?,
         title: present_str(&body, "title")?,
@@ -652,6 +868,13 @@ async fn patch_agent(
         budget_monthly_cents: opt_i64(&body, "budgetMonthlyCents")?,
     };
     let updated = state.store.update_agent(id, upd).await?;
+    // W1: replace-all sync right after the update commit. A
+    // sync failure fails the request; declarations stay
+    // atomically unchanged (sync tx rollback) while the agent
+    // row keeps the new adapterConfig (E24-2 divergence).
+    if let Some(refs) = &resolved_refs {
+        sync_agent_user_secret_declarations(&state.store, agent.company_id, id, refs).await?;
+    }
     ok(to_json(&updated)?)
 }
 

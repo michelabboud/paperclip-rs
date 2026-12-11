@@ -1518,6 +1518,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Rename a company skill",
     ),
     (
+        "/api/companies/{companyId}/skills/import",
+        &["post"],
+        "Import legacy skills from a local path (remote arms deferred)",
+    ),
+    (
         "/api/companies/{cid}/skill-policy",
         &["get", "put", "delete"],
         "Get, replace, or reset the company skill policy",
