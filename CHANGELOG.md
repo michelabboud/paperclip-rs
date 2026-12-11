@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.25 — 2026-12-09
+
+- Chat foundation (migration 0047, +8 routes on 7 paths,
+  catalog 276/361): endpoint resources, external principals
+  (upserted at ingress, delivery stamped), identity-link
+  intent/confirm/unlink/preview with upstream error strings;
+  links-not-consulted-at-ingress deferred loud. Gap-fix:
+  preview token dropped from request logs; confirm
+  different-user conflict enforced at route + CAS layers.
+- Heartbeat runtime guard on 0045 declarations: user_secret_ref
+  env resolution verbatim (optional omits, required fails run);
+  route sync writers deferred Phase 24.
+- 1213 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase23-review.md.
+
 ## 0.1.24 — 2026-12-09
 
 - Chat publications staging ledger (migration 0046, +3

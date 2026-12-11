@@ -6,11 +6,20 @@
 //! - Endpoint CRUD subset: list/create/get/PATCH under the
 //!   upstream paths, plus setup actions (configure/verify/
 //!   pause/resume/reconnect/remove), setup-secret generation,
-//!   conversation list, and issue chat-binding. All other
+//!   conversation list, and issue chat-binding.
+//! - Chat foundation (Phase 23 E1, migration 0047): endpoint
+//!   resources GET/PUT, external-principals list, and the
+//!   identity-link lifecycle (link-intent/link/confirm/preview/
+//!   request-access) over `chat_endpoint_resources`,
+//!   `chat_external_principals`, and `chat_identity_links`.
+//!   Resource rows arrive only via the seeding store op (no
+//!   provider reconciliation); Slack `chat_actions` effects are
+//!   absent (`lastConnectAt` always null, `selfService` always
+//!   false, request-access always 403 loud). All other
 //!   management routes (Slack/GitHub registration wizards, OAuth
-//!   callbacks, resources, principals, identity links, activity,
-//!   replays/resolves) stay ABSENT (authenticated 404, never a
-//!   fake success) — see the lane doc inventory.
+//!   callbacks, activity, replays/resolves) stay ABSENT
+//!   (authenticated 404, never a fake success) — see the lane
+//!   doc inventory.
 //! - Signed ingress `POST /api/chat-webhooks/{publicId}/{provider}`
 //!   for Slack + GitHub only: raw-body HMAC verification pinned to
 //!   upstream (`x-slack-signature` v0 scheme with 300s skew;
@@ -47,10 +56,14 @@
 //!   payloads, inbound wakeup notices, and execution-default
 //!   application at issue creation. Ingress comments are always
 //!   stamped low-trust quarantined (`build_low_trust_source_trust`
-//!   against the assigned agent): the bounded core has no
-//!   identity-linking substrate, so every external message is an
-//!   unlinked guest and must never read as trusted-equivalent in
-//!   the assigned agent's context. (Security review rejected the
+//!   against the assigned agent). Phase 23 E1 adds the tables
+//!   and the ingress principal upsert, but identity links are
+//!   not consulted at ingress in the bounded core; external
+//!   messages are always unlinked guests — no link row is read
+//!   on the ingress path, so a linked principal's message still
+//!   lands low-trust quarantined guest-authored and must never
+//!   read as trusted-equivalent in the assigned agent's
+//!   context. (Security review rejected the
 //!   earlier `null` stamp; the contract D12-2 pin is superseded
 //!   and recorded for amendment — issues carry no `source_trust`
 //!   column yet, migrations 0022/0029 deferred loud.)
@@ -75,15 +88,15 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
 use paperclip_db::{
-    CHAT_PUBLICATION_DISPATCH_DEFERRED, ChatEndpointRow, ChatEndpointUpdate, ChatPublicationRow,
-    NewIssue,
+    CHAT_PUBLICATION_DISPATCH_DEFERRED, ChatEndpointResourceRow, ChatEndpointResourceUpdate,
+    ChatEndpointRow, ChatEndpointUpdate, ChatExternalPrincipalRow, ChatPublicationRow, NewIssue,
 };
 use paperclip_domain::{AgentStatus, IssuePriority};
 use serde_json::{Value, json};
@@ -92,7 +105,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::services::secrets::global_provider;
 use crate::services::trust_preset::build_low_trust_source_trust;
@@ -115,6 +128,34 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/chat-endpoints/{id}/conversations",
             get(list_chat_conversations),
+        )
+        .route(
+            "/api/chat-endpoints/{id}/resources",
+            get(list_endpoint_resources).put(replace_endpoint_resources),
+        )
+        .route(
+            "/api/chat-endpoints/{id}/principals",
+            get(list_endpoint_principals),
+        )
+        .route(
+            "/api/chat-endpoints/{id}/principals/{principalId}/link-intent",
+            post(create_link_intent),
+        )
+        .route(
+            "/api/chat-endpoints/{id}/principals/{principalId}/link",
+            delete(delete_identity_link),
+        )
+        .route(
+            "/api/chat-identity-links/confirm",
+            post(confirm_identity_link_route),
+        )
+        .route(
+            "/api/chat-identity-links/request-access",
+            post(request_identity_link_access),
+        )
+        .route(
+            "/api/chat-identity-links/preview",
+            get(preview_identity_link),
         )
         .route(
             "/api/chat-endpoints/{id}/conversations/{conversationId}/publications",
@@ -879,6 +920,484 @@ async fn get_issue_chat_binding(
         "publicationState": Value::Null,
         "assignedAgentLocked": true,
     })))
+}
+
+// -- chat foundation (Phase 23 E1, migration 0047) -------------------
+//
+// Resources/principals/identity-links bounded core. Links are
+// NEVER consulted at ingress (module-header envelope): ingress
+// upserts the principal row and stamps the delivery, then admits
+// exactly as before. Slack `chat_actions` effects, provider
+// resource reconciliation, execution-defaults normalization, and
+// the provider-enabled rollout gate are deferred loud (contract
+// pin 4); no success is faked for any of them.
+
+/// Store-canonical timestamp (`fmt_time` shape in paperclip-db:
+/// UTC, fixed millisecond width, trailing Z) so lexical order
+/// equals chronological order for link expiry checks.
+fn fmt_stamp(value: time::OffsetDateTime) -> String {
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    value
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .expect("OffsetDateTime formats canonically")
+}
+
+fn now_stamp() -> String {
+    fmt_stamp(time::OffsetDateTime::now_utc())
+}
+
+/// Board actor carrying a signed-in user id (upstream
+/// `assertIdentityLinkAccess`): agents answer 403, anonymous
+/// 401, and a board actor without a user identity (local
+/// implicit) 401 — never a link write under a shared identity.
+fn signed_in_board_user_id(actor: &Actor) -> Result<String, ApiError> {
+    match actor {
+        Actor::Board { user_id, .. } if *user_id != Uuid::nil() => Ok(user_id.to_string()),
+        Actor::Board { .. } => Err(ApiError::unauthorized(
+            "User identity required for identity links",
+        )),
+        Actor::Agent { .. } => Err(ApiError::forbidden("board access required")),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+fn resource_json(row: &ChatEndpointResourceRow) -> Value {
+    json!({
+        "id": row.id.to_string(),
+        "companyId": row.company_id.to_string(),
+        "endpointId": row.endpoint_id.to_string(),
+        "type": row.resource_type,
+        "providerResourceId": row.provider_resource_id,
+        "parentProviderResourceId": row.parent_provider_resource_id,
+        "label": row.label,
+        "detail": row.detail,
+        "providerUrl": row.provider_url,
+        "availability": row.availability,
+        "enabled": row.enabled,
+        "executionDefaults": row.execution_defaults.clone().unwrap_or(Value::Null),
+        "metadata": row.metadata,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+    })
+}
+
+async fn list_endpoint_resources(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    require_board_or_assigned(&actor, &endpoint)?;
+    let rows = state
+        .store
+        .list_chat_endpoint_resources(endpoint.id)
+        .await?;
+    Ok(Json(Value::Array(rows.iter().map(resource_json).collect())))
+}
+
+async fn replace_endpoint_resources(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    actor.require_board()?;
+    let map = obj(&body)?;
+    reject_unknown_keys(map, &["resources"])?;
+    let entries = map
+        .get("resources")
+        .and_then(Value::as_array)
+        .ok_or_else(|| validation("resources is required and must be an array"))?;
+    if entries.len() > 500 {
+        return Err(validation("resources must contain at most 500 entries"));
+    }
+    let mut updates: Vec<ChatEndpointResourceUpdate> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let entry_map = entry
+            .as_object()
+            .ok_or_else(|| validation("each resource entry must be an object"))?;
+        reject_unknown_keys(entry_map, &["id", "enabled", "executionDefaults"])?;
+        let id_text = entry_map
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| validation("id is required"))?;
+        let id = Uuid::parse_str(id_text).map_err(|_| validation("id must be a UUID"))?;
+        let enabled = match entry_map.get("enabled") {
+            None => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => return Err(validation("enabled must be a boolean")),
+        };
+        let execution_defaults = match entry_map.get("executionDefaults") {
+            None => None,
+            Some(value) => Some(parse_execution_defaults(value)?),
+        };
+        updates.push(ChatEndpointResourceUpdate {
+            id,
+            enabled,
+            execution_defaults,
+        });
+    }
+    let rows = state
+        .store
+        .replace_chat_endpoint_resources(endpoint.company_id, endpoint.id, &updates)
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::NotFound(_) => {
+                validation("Every resource must belong to this endpoint")
+            }
+            paperclip_db::StoreError::Conflict(message) => ApiError::conflict(message),
+            other => ApiError::from(other),
+        })?;
+    Ok(Json(Value::Array(rows.iter().map(resource_json).collect())))
+}
+
+/// The principal row for `principal_id` in `(company, provider)`
+/// via the endpoint-account list (no by-id principal getter is
+/// landed; ingress upserts under the endpoint account).
+async fn find_endpoint_principal(
+    state: &AppState,
+    endpoint: &ChatEndpointRow,
+    principal_id: Uuid,
+) -> Result<Option<ChatExternalPrincipalRow>, ApiError> {
+    let principals = state
+        .store
+        .list_chat_external_principals(
+            endpoint.company_id,
+            &endpoint.provider,
+            endpoint.provider_account_id.as_deref(),
+        )
+        .await?;
+    Ok(principals.into_iter().find(|row| row.id == principal_id))
+}
+
+fn external_detail(handle: &Option<String>, external_id: &str) -> String {
+    match handle {
+        Some(handle) => format!("@{}", handle.strip_prefix('@').unwrap_or(handle)),
+        None => external_id.to_owned(),
+    }
+}
+
+async fn list_endpoint_principals(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    require_board_or_assigned(&actor, &endpoint)?;
+    let principals = state
+        .store
+        .list_chat_external_principals(
+            endpoint.company_id,
+            &endpoint.provider,
+            endpoint.provider_account_id.as_deref(),
+        )
+        .await?;
+    let links = state
+        .store
+        .list_chat_identity_links_for_endpoint(endpoint.id)
+        .await?;
+    let mut rows: Vec<Value> = Vec::with_capacity(principals.len());
+    for principal in &principals {
+        let link = links.iter().find(|row| row.principal_id == principal.id);
+        let (user_label, user_image) = match link.and_then(|row| row.paperclip_user_id.as_deref()) {
+            Some(user_id) => match Uuid::parse_str(user_id) {
+                Ok(uuid) => match state.store.get_user(uuid).await {
+                    Ok(user) => (
+                        Some(if user.name.is_empty() {
+                            user.email.clone()
+                        } else {
+                            user.name.clone()
+                        }),
+                        user.image.clone(),
+                    ),
+                    Err(paperclip_db::StoreError::NotFound(_)) => (None, None),
+                    Err(err) => return Err(ApiError::from(err)),
+                },
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
+        let mut row = json!({
+            "id": link.map_or_else(|| principal.id.to_string(), |row| row.id.to_string()),
+            "principalId": principal.id.to_string(),
+            "externalLabel": principal.display_name.clone()
+                .or_else(|| principal.handle.clone())
+                .unwrap_or_else(|| principal.external_id.clone()),
+            "externalDetail": external_detail(&principal.handle, &principal.external_id),
+            "paperclipUserId": link.and_then(|row| row.paperclip_user_id.clone()),
+            "paperclipUserLabel": user_label,
+            "paperclipUserImage": user_image,
+            "status": link.map_or_else(|| "pending".to_owned(), |row| row.status.clone()),
+            "lastConnectAt": Value::Null,
+        });
+        if endpoint.provider == "github" {
+            row["githubUserId"] = json!(principal.external_id);
+            row["githubLogin"] = json!(principal.handle);
+        }
+        rows.push(row);
+    }
+    Ok(Json(Value::Array(rows)))
+}
+
+const LINK_INTENT_DEFAULT_TTL_SECS: i64 = 1800;
+const LINK_INTENT_MIN_TTL_SECS: i64 = 300;
+const LINK_INTENT_MAX_TTL_SECS: i64 = 86_400;
+const LINK_TOKEN_MIN_CHARS: usize = 32;
+const LINK_TOKEN_MAX_CHARS: usize = 4096;
+
+fn parse_link_token(body: &Value) -> Result<String, ApiError> {
+    let map = obj(body)?;
+    reject_unknown_keys(map, &["token"])?;
+    let token = map
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| validation("token is required"))?;
+    if !(LINK_TOKEN_MIN_CHARS..=LINK_TOKEN_MAX_CHARS).contains(&token.chars().count()) {
+        return Err(validation("token must be between 32 and 4096 characters"));
+    }
+    Ok(token.to_owned())
+}
+
+async fn create_link_intent(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, principal_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let principal_uuid = path_uuid(&principal_id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    actor.require_board()?;
+    let map = obj(&body)?;
+    reject_unknown_keys(map, &["expiresInSeconds"])?;
+    let ttl = match map.get("expiresInSeconds") {
+        None | Some(Value::Null) => LINK_INTENT_DEFAULT_TTL_SECS,
+        Some(value) => {
+            let seconds = value.as_i64().ok_or_else(|| {
+                validation("expiresInSeconds must be an integer between 300 and 86400")
+            })?;
+            if !(LINK_INTENT_MIN_TTL_SECS..=LINK_INTENT_MAX_TTL_SECS).contains(&seconds) {
+                return Err(validation(
+                    "expiresInSeconds must be an integer between 300 and 86400",
+                ));
+            }
+            seconds
+        }
+    };
+    let principal = find_endpoint_principal(&state, &endpoint, principal_uuid)
+        .await?
+        .ok_or_else(|| ApiError::not_found("External identity not found"))?;
+    if principal.is_bot || principal.kind != "user" {
+        return Err(validation("Only a human external identity can be linked"));
+    }
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).map_err(|err| ApiError::internal(err.to_string()))?;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    let token_hash = sha256_hex(&token);
+    let expires_at = fmt_stamp(time::OffsetDateTime::now_utc() + time::Duration::seconds(ttl));
+    state
+        .store
+        .create_link_intent(
+            endpoint.company_id,
+            endpoint.id,
+            principal.id,
+            &token_hash,
+            &expires_at,
+        )
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::NotFound(_) => {
+                ApiError::not_found("External identity not found")
+            }
+            paperclip_db::StoreError::Conflict(message) => ApiError::conflict(message),
+            other => ApiError::from(other),
+        })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "confirmationUrl": format!("/chat-identity/confirm?token={token}"),
+            "expiresAt": expires_at,
+        })),
+    ))
+}
+
+async fn delete_identity_link(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, principal_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let principal_uuid = path_uuid(&principal_id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    actor.require_board()?;
+    let revoked = state
+        .store
+        .revoke_identity_link(endpoint.company_id, endpoint.id, principal_uuid)
+        .await?;
+    revoked.ok_or_else(|| ApiError::not_found("Identity link not found"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Active company membership for a user principal (`None` row or
+/// any non-`active` status reads as not a member).
+async fn has_active_membership(
+    state: &AppState,
+    company_id: Uuid,
+    user_id: &str,
+) -> Result<bool, ApiError> {
+    let membership = state
+        .store
+        .find_membership(company_id, "user", user_id)
+        .await?;
+    Ok(membership
+        .and_then(|row| row.get("status").and_then(Value::as_str).map(str::to_owned))
+        .as_deref()
+        == Some("active"))
+}
+
+fn link_expired(link_expires_at: Option<&str>, now: &str) -> bool {
+    match link_expires_at {
+        Some(expires_at) => expires_at <= now,
+        None => true,
+    }
+}
+
+async fn confirm_identity_link_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = signed_in_board_user_id(&actor)?;
+    let token = parse_link_token(&body)?;
+    let token_hash = sha256_hex(&token);
+    let now = now_stamp();
+    let link = state
+        .store
+        .get_pending_identity_link_by_token_hash(&token_hash)
+        .await?
+        .filter(|row| !link_expired(row.expires_at.as_deref(), &now))
+        .ok_or_else(|| validation("This identity-link request is invalid or expired"))?;
+    let endpoint = state.store.get_chat_endpoint(link.endpoint_id).await?;
+    if !matches!(endpoint.status.as_str(), "active" | "verifying") {
+        return Err(validation("This connection is not available"));
+    }
+    if !has_active_membership(&state, link.company_id, &user_id).await? {
+        return Err(ApiError::forbidden(
+            "The signed-in Paperclip account is not a member of this company",
+        ));
+    }
+    // Different-account pre-check (upstream tx read): any
+    // linked row for (company, principal) under another user
+    // conflicts — across endpoints, not only this pending
+    // row's own endpoint (that row is pending by construction,
+    // so a same-endpoint read could never fire). The store
+    // re-checks inside its transaction as the race-safe guard.
+    let linked_rows = state
+        .store
+        .list_linked_identity_links_for_principal(link.company_id, link.principal_id)
+        .await?;
+    if linked_rows
+        .iter()
+        .any(|row| row.paperclip_user_id.as_deref() != Some(user_id.as_str()))
+    {
+        return Err(ApiError::conflict(
+            "This provider identity is linked to a different Paperclip account",
+        ));
+    }
+    let confirmed = state
+        .store
+        .confirm_identity_link(link.id, &token_hash, &user_id, &now)
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::Conflict(message) => ApiError::conflict(message),
+            other => ApiError::from(other),
+        })?
+        .ok_or_else(|| {
+            ApiError::conflict("This identity-link request was already used or expired")
+        })?;
+    Ok(Json(json!({
+        "ok": true,
+        "endpointId": confirmed.endpoint_id.to_string(),
+    })))
+}
+
+async fn preview_identity_link(
+    State(state): State<AppState>,
+    actor: Actor,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let user_id = signed_in_board_user_id(&actor)?;
+    let token = query.get("token").cloned().unwrap_or_default();
+    if !(LINK_TOKEN_MIN_CHARS..=LINK_TOKEN_MAX_CHARS).contains(&token.chars().count()) {
+        return Err(validation("A valid identity-link token is required"));
+    }
+    let not_found = || ApiError::not_found("Identity-link request not found");
+    let token_hash = sha256_hex(&token);
+    let now = now_stamp();
+    let link = state
+        .store
+        .get_pending_identity_link_by_token_hash(&token_hash)
+        .await?
+        .filter(|row| !link_expired(row.expires_at.as_deref(), &now))
+        .ok_or_else(not_found)?;
+    let endpoint = state.store.get_chat_endpoint(link.endpoint_id).await?;
+    if !matches!(endpoint.status.as_str(), "active" | "verifying") {
+        return Err(not_found());
+    }
+    // No Slack self-service bypass in the bounded core: a user
+    // without an active membership in the link company gets the
+    // same 404 as an invalid token (no existence oracle).
+    if !has_active_membership(&state, link.company_id, &user_id).await? {
+        return Err(not_found());
+    }
+    let principal = find_endpoint_principal(&state, &endpoint, link.principal_id)
+        .await?
+        .ok_or_else(not_found)?;
+    let company = state.store.get_company(link.company_id).await?;
+    let mut response = Json(json!({
+        "selfService": false,
+        "canConfirm": true,
+        "endpointId": endpoint.id.to_string(),
+        "companyId": link.company_id.to_string(),
+        "companyName": company.name,
+        "companyPrefix": company.issue_prefix,
+        "provider": endpoint.provider,
+        "providerAccountLabel": endpoint.provider_account_id,
+        "botLabel": endpoint.bot_display_name,
+        "externalLabel": principal.display_name.clone()
+            .or_else(|| principal.handle.clone())
+            .unwrap_or_else(|| principal.external_id.clone()),
+        "externalDetail": external_detail(&principal.handle, &principal.external_id),
+        "expiresAt": link.expires_at,
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+async fn request_identity_link_access(
+    State(_state): State<AppState>,
+    actor: Actor,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = signed_in_board_user_id(&actor)?;
+    let _token = parse_link_token(&body)?;
+    // Slack self-service join (upstream `chat_actions`) has no
+    // substrate in the bounded core: registered route, always
+    // 403 loud, never an invite/join-request write.
+    Err(ApiError::forbidden(
+        "This identity link cannot request access",
+    ))
 }
 
 /// Attachment-bearing board sends are refused pre-write this
@@ -2872,6 +3391,33 @@ async fn finish_admission(
     issue_id: Uuid,
 ) -> Result<(Uuid, Uuid, Uuid), WebhookReply> {
     let author_user = format!("chat:{}:{}", endpoint.provider, message.external_user_id);
+    // Phase 23 E1 ingress principal upsert (contract pin 3):
+    // upsert the author principal and stamp the delivery BEFORE
+    // the comment lands; a store failure here fails admission
+    // loud (no comment admitted). Identity links are NOT
+    // consulted at ingress in the bounded core; external
+    // messages are always unlinked guests — no link row is read
+    // on this path, and the guest author/low-trust stamp below
+    // stay byte-identical whether or not a link exists.
+    let principal = state
+        .store
+        .upsert_chat_external_principal(
+            endpoint.company_id,
+            &endpoint.provider,
+            endpoint.provider_account_id.as_deref(),
+            &message.external_user_id,
+            "user",
+            None,
+            (endpoint.provider == "github").then_some(message.external_user_id.as_str()),
+            false,
+        )
+        .await
+        .map_err(store_failure)?;
+    state
+        .store
+        .set_chat_delivery_principal(delivery_id, principal.id)
+        .await
+        .map_err(store_failure)?;
     // All bounded-core ingress is unlinked external guests: stamp
     // quarantined low-trust so readers/funnels never treat the
     // body as trusted-equivalent (null read as trusted before).

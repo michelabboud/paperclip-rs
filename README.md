@@ -220,6 +220,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   (0046 table; create/status/replay/resolve staged, live
   dispatch deferred loud). 1183 workspace tests; scenarios
   still 10/10.
+- **Phase 23 (done):** chat foundation (0047: resources,
+  principals upserted at ingress, identity links; consulted
+  at ingress deferred loud) + heartbeat user-secret guard.
+  1213 workspace tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

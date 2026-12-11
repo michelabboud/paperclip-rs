@@ -194,16 +194,7 @@ pub fn app(state: AppState) -> Router {
         ))
         .layer(TraceLayer::new_for_http().make_span_with(
             |request: &axum::http::Request<axum::body::Body>| {
-                // Live-events handshakes carry credentials in the
-                // `?token=` query; never log the query for that
-                // path (other URIs keep the full form).
-                let uri = request.uri();
-                let shown: String = if is_live_events_path(uri.path()) {
-                    uri.path().to_owned()
-                } else {
-                    uri.path_and_query()
-                        .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned())
-                };
+                let shown = request_log_uri(request.uri());
                 tracing::info_span!(
                     "http request",
                     method = %request.method(),
@@ -388,6 +379,26 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             }
         }
     }
+}
+
+/// URI as written to the request log span. Credential-bearing
+/// queries are dropped (path only) for live-events handshakes
+/// and the identity-link preview, whose `?token=` is a one-time
+/// capability a log reader could replay at confirm within its
+/// TTL; every other URI keeps the full form.
+fn request_log_uri(uri: &axum::http::Uri) -> String {
+    if is_live_events_path(uri.path()) || is_identity_link_preview_path(uri.path()) {
+        uri.path().to_owned()
+    } else {
+        uri.path_and_query()
+            .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned())
+    }
+}
+
+/// True exactly for the identity-link preview path, the one
+/// GET route carrying its capability token in `?token=`.
+fn is_identity_link_preview_path(path: &str) -> bool {
+    path == "/api/chat-identity-links/preview"
 }
 
 /// True exactly for `GET /api/companies/<one-segment>/events/ws` —
@@ -866,6 +877,41 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/chat-endpoints/{id}/conversations/{conversationId}/publications/{publicationId}/status",
         &["get"],
         "Get chat publication batch status (staged; dispatch deferred loud)",
+    ),
+    (
+        "/api/chat-endpoints/{id}/resources",
+        &["get", "put"],
+        "List or update a chat endpoint's resources (bounded core)",
+    ),
+    (
+        "/api/chat-endpoints/{id}/principals",
+        &["get"],
+        "List a chat endpoint's external principals and identity links (bounded core)",
+    ),
+    (
+        "/api/chat-endpoints/{id}/principals/{principalId}/link-intent",
+        &["post"],
+        "Create an identity-link intent for an external principal (bounded core)",
+    ),
+    (
+        "/api/chat-endpoints/{id}/principals/{principalId}/link",
+        &["delete"],
+        "Revoke an external principal's identity link (bounded core)",
+    ),
+    (
+        "/api/chat-identity-links/confirm",
+        &["post"],
+        "Confirm an identity link with a one-time token (bounded core)",
+    ),
+    (
+        "/api/chat-identity-links/request-access",
+        &["post"],
+        "Request company access via an identity link (Slack self-service deferred loud)",
+    ),
+    (
+        "/api/chat-identity-links/preview",
+        &["get"],
+        "Preview an identity-link request (bounded core)",
     ),
     (
         "/api/issues/{id}/chat-binding",
@@ -1940,5 +1986,44 @@ mod tests {
             &format!("/api/cli-auth/challenges/{uuid}/approve")
         ));
         assert!(!is_auth_exempt(&Method::GET, "/api/cli-auth/me"));
+    }
+
+    // Phase 23 security fix: the identity-link preview carries
+    // its one-time capability token as `?token=`; the request
+    // log span must never write that query (a log reader could
+    // replay the token at confirm within its TTL).
+    #[test]
+    fn identity_preview_token_query_is_not_logged() {
+        let uri: axum::http::Uri = "/api/chat-identity-links/preview?token=SECRETTOKEN"
+            .parse()
+            .expect("uri");
+        let shown = request_log_uri(&uri);
+        assert_eq!(shown, "/api/chat-identity-links/preview");
+        assert!(!shown.contains("SECRETTOKEN"));
+    }
+
+    #[test]
+    fn request_log_uri_keeps_other_forms() {
+        // Ordinary queries keep the full form.
+        let uri: axum::http::Uri = "/api/chat-endpoints?status=active".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/api/chat-endpoints?status=active");
+        // Live-events keeps its pre-existing redaction.
+        let uri: axum::http::Uri = "/api/companies/abc/events/ws?token=SECRET"
+            .parse()
+            .expect("uri");
+        assert_eq!(request_log_uri(&uri), "/api/companies/abc/events/ws");
+        // The preview predicate is exact-match only.
+        assert!(is_identity_link_preview_path(
+            "/api/chat-identity-links/preview"
+        ));
+        assert!(!is_identity_link_preview_path(
+            "/api/chat-identity-links/preview/"
+        ));
+        assert!(!is_identity_link_preview_path(
+            "/api/chat-identity-links/previewx"
+        ));
+        assert!(!is_identity_link_preview_path(
+            "/api/chat-identity-links/confirm"
+        ));
     }
 }

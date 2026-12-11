@@ -71,6 +71,19 @@ async fn main() -> Result<()> {
         config.signing_secret.as_deref(),
         &config.instance_id,
     );
+    // Heartbeat declarations guard (Phase 23 E2): resolve the
+    // secret provider once before the spawn loop. Failure keeps
+    // the boot posture (routes already init lazily): required
+    // `user_secret_ref` env bindings then fail closed at run
+    // time with `provider_unavailable` instead of executing
+    // without the secret.
+    let secret_provider = match paperclip_server::services::secrets::global_provider(&config) {
+        Ok(provider) => Some(provider),
+        Err(err) => {
+            tracing::error!(%err, "secret provider unavailable; heartbeat user_secret_ref env bindings will fail closed");
+            None
+        }
+    };
     let dispatcher = tokio::spawn(async move {
         let registry = std::sync::Arc::new(paperclip_adapters::Registry::new());
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
@@ -91,6 +104,7 @@ async fn main() -> Result<()> {
                         let task_store = dispatch_store.clone();
                         let task_registry = std::sync::Arc::clone(&registry);
                         let task_run_auth = run_auth_ctx.clone();
+                        let task_provider = secret_provider.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             if let Err(err) = paperclip_server::services::heartbeat::run_once(
@@ -98,6 +112,7 @@ async fn main() -> Result<()> {
                                 &task_registry,
                                 agent_id,
                                 task_run_auth,
+                                task_provider,
                             )
                             .await
                             {

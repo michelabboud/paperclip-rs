@@ -268,7 +268,7 @@ fn new_provider_config(
 // -- migration chain ---------------------------------------------------
 
 #[test]
-fn fresh_migrate_applies_0001_through_0046_in_order() {
+fn fresh_migrate_applies_0001_through_0047_in_order() {
     run(async {
         let store = Store::connect_memory().await.expect("memory");
         let versions: Vec<String> =
@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0046_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 46);
+        assert_eq!(versions.len(), 47);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -292,6 +292,7 @@ fn fresh_migrate_applies_0001_through_0046_in_order() {
         assert_eq!(versions[43], "0044_issue_conversation_trust");
         assert_eq!(versions[44], "0045_user_secret_declarations");
         assert_eq!(versions[45], "0046_chat_publications");
+        assert_eq!(versions[46], "0047_chat_foundation");
     });
 }
 

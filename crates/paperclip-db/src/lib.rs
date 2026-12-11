@@ -204,6 +204,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0046_chat_publications",
         include_str!("../migrations/0046_chat_publications.sql"),
     ),
+    (
+        "0047_chat_foundation",
+        include_str!("../migrations/0047_chat_foundation.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -23160,6 +23164,7 @@ fn chat_delivery_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "redactedError": opt_text(row, "redacted_error")?,
         "receivedAt": text(row, "received_at")?,
         "processedAt": opt_text(row, "processed_at")?,
+        "principalId": opt_text(row, "principal_id")?,
         "createdAt": text(row, "created_at")?,
         "updatedAt": text(row, "updated_at")?,
     }))
@@ -23218,6 +23223,137 @@ fn chat_publication_from(row: &sqlx::any::AnyRow) -> StoreResult<ChatPublication
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })
+}
+
+/// One `chat_endpoint_resources` row (Phase 23 E1, migration
+/// 0047; explicit 15-column list, no star selects). Upstream
+/// `type` maps to `resource_type` in Rust (house `target_type`
+/// precedent). `execution_defaults` is the parsed JSON or NULL;
+/// `metadata` is the parsed JSON object text.
+#[derive(Debug, Clone)]
+pub struct ChatEndpointResourceRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub endpoint_id: Uuid,
+    pub resource_type: String,
+    pub provider_resource_id: String,
+    pub parent_provider_resource_id: Option<String>,
+    pub label: String,
+    pub detail: Option<String>,
+    pub provider_url: Option<String>,
+    pub availability: String,
+    pub enabled: bool,
+    pub execution_defaults: Option<Value>,
+    pub metadata: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn chat_endpoint_resource_from(row: &sqlx::any::AnyRow) -> StoreResult<ChatEndpointResourceRow> {
+    Ok(ChatEndpointResourceRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        endpoint_id: parse_uuid("endpoint_id", &text(row, "endpoint_id")?)?,
+        resource_type: text(row, "type")?,
+        provider_resource_id: text(row, "provider_resource_id")?,
+        parent_provider_resource_id: opt_text(row, "parent_provider_resource_id")?,
+        label: text(row, "label")?,
+        detail: opt_text(row, "detail")?,
+        provider_url: opt_text(row, "provider_url")?,
+        availability: text(row, "availability")?,
+        enabled: int(row, "enabled")? != 0,
+        execution_defaults: opt_json(row, "execution_defaults")?,
+        metadata: json_text(row, "metadata")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// One `chat_external_principals` row (Phase 23 E1, migration
+/// 0047; explicit 13-column list). `provider_account_id` is
+/// always stored (absent endpoint account canonicalizes to
+/// `"unknown"` at upsert, E23-2).
+#[derive(Debug, Clone)]
+pub struct ChatExternalPrincipalRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub provider: String,
+    pub provider_account_id: String,
+    pub external_id: String,
+    pub kind: String,
+    pub display_name: Option<String>,
+    pub handle: Option<String>,
+    pub avatar_url: Option<String>,
+    pub is_bot: bool,
+    pub last_seen_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn chat_external_principal_from(row: &sqlx::any::AnyRow) -> StoreResult<ChatExternalPrincipalRow> {
+    Ok(ChatExternalPrincipalRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        provider: text(row, "provider")?,
+        provider_account_id: text(row, "provider_account_id")?,
+        external_id: text(row, "external_id")?,
+        kind: text(row, "kind")?,
+        display_name: opt_text(row, "display_name")?,
+        handle: opt_text(row, "handle")?,
+        avatar_url: opt_text(row, "avatar_url")?,
+        is_bot: int(row, "is_bot")? != 0,
+        last_seen_at: opt_text(row, "last_seen_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// One `chat_identity_links` row (Phase 23 E1, migration 0047;
+/// explicit 12-column list). `paperclip_user_id` is the linked
+/// Paperclip user id string (NULL until confirmed, cleared on
+/// revoke/re-intent).
+#[derive(Debug, Clone)]
+pub struct ChatIdentityLinkRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub endpoint_id: Uuid,
+    pub principal_id: Uuid,
+    pub paperclip_user_id: Option<String>,
+    pub status: String,
+    pub confirmation_token_hash: Option<String>,
+    pub expires_at: Option<String>,
+    pub confirmed_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn chat_identity_link_from(row: &sqlx::any::AnyRow) -> StoreResult<ChatIdentityLinkRow> {
+    Ok(ChatIdentityLinkRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        endpoint_id: parse_uuid("endpoint_id", &text(row, "endpoint_id")?)?,
+        principal_id: parse_uuid("principal_id", &text(row, "principal_id")?)?,
+        paperclip_user_id: opt_text(row, "paperclip_user_id")?,
+        status: text(row, "status")?,
+        confirmation_token_hash: opt_text(row, "confirmation_token_hash")?,
+        expires_at: opt_text(row, "expires_at")?,
+        confirmed_at: opt_text(row, "confirmed_at")?,
+        revoked_at: opt_text(row, "revoked_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// One entry of a `replace_chat_endpoint_resources` batch
+/// (mirrors upstream `updateResourceSelection` netting):
+/// `enabled=None` leaves the flag, `execution_defaults=None`
+/// leaves the stored JSON, `Some(None)` clears it to NULL.
+#[derive(Debug, Default, Clone)]
+pub struct ChatEndpointResourceUpdate {
+    pub id: Uuid,
+    pub enabled: Option<bool>,
+    pub execution_defaults: Option<Option<Value>>,
 }
 
 impl Store {
@@ -23586,7 +23722,7 @@ impl Store {
             }
             Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => {
                 let existing = sqlx::query(
-                    "SELECT id,company_id,endpoint_id,conversation_id,provider_event_id,deduplication_key,event_kind,normalized_event,state,attempts,redacted_error,next_attempt_at,received_at,processed_at,created_at,updated_at FROM chat_deliveries WHERE endpoint_id = ? AND (provider_event_id = ? OR deduplication_key = ?)",
+                    "SELECT id,company_id,endpoint_id,conversation_id,provider_event_id,deduplication_key,event_kind,normalized_event,state,attempts,redacted_error,next_attempt_at,received_at,processed_at,principal_id,created_at,updated_at FROM chat_deliveries WHERE endpoint_id = ? AND (provider_event_id = ? OR deduplication_key = ?)",
                 )
                 .bind(endpoint_id.to_string())
                 .bind(provider_event_id)
@@ -23605,7 +23741,7 @@ impl Store {
     }
 
     pub async fn get_chat_delivery(&self, id: Uuid) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT id,company_id,endpoint_id,conversation_id,provider_event_id,deduplication_key,event_kind,normalized_event,state,attempts,redacted_error,next_attempt_at,received_at,processed_at,created_at,updated_at FROM chat_deliveries WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,endpoint_id,conversation_id,provider_event_id,deduplication_key,event_kind,normalized_event,state,attempts,redacted_error,next_attempt_at,received_at,processed_at,principal_id,created_at,updated_at FROM chat_deliveries WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -23992,6 +24128,609 @@ impl Store {
             }
         };
         rows.iter().map(chat_publication_from).collect()
+    }
+
+    // -- chat foundation (Phase 23 E1, migration 0047) -----
+    //
+    // Resources / external principals / identity links plus
+    // the delivery principal stamp. Rows arrive via the
+    // seeding create op (no provider reconciliation this
+    // phase); identity links are never read on the ingress
+    // path (links-not-consulted envelope, contract pin 4).
+
+    /// Seed one endpoint resource row (the reconciliation
+    /// surface until a provider inventory slice exists).
+    /// A uniqueness collision on `(endpoint_id, type,
+    /// provider_resource_id)` or an FK/CHECK miss surfaces
+    /// as a loud `Conflict` via `constraint_conflict`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_chat_endpoint_resource(
+        &self,
+        company_id: Uuid,
+        endpoint_id: Uuid,
+        resource_type: &str,
+        provider_resource_id: &str,
+        parent_provider_resource_id: Option<&str>,
+        label: &str,
+        detail: Option<&str>,
+        provider_url: Option<&str>,
+        availability: &str,
+        enabled: bool,
+        execution_defaults: Option<&Value>,
+        metadata: &Value,
+    ) -> StoreResult<ChatEndpointResourceRow> {
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let encoded_defaults = match execution_defaults {
+            Some(v) => Some(p10_encode(v)?),
+            None => None,
+        };
+        let encoded_metadata = p10_encode(metadata)?;
+        sqlx::query(
+            "INSERT INTO chat_endpoint_resources (id, company_id, endpoint_id, type, \
+             provider_resource_id, parent_provider_resource_id, label, detail, provider_url, \
+             availability, enabled, execution_defaults, metadata, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(endpoint_id.to_string())
+        .bind(resource_type)
+        .bind(provider_resource_id)
+        .bind(parent_provider_resource_id)
+        .bind(label)
+        .bind(detail)
+        .bind(provider_url)
+        .bind(availability)
+        .bind(i64::from(enabled))
+        .bind(encoded_defaults)
+        .bind(encoded_metadata)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "chat endpoint resource already exists or references a missing company or endpoint"
+                    .to_owned(),
+            )
+        })?;
+        let row = sqlx::query(
+            "SELECT id,company_id,endpoint_id,type,provider_resource_id,parent_provider_resource_id,label,detail,provider_url,availability,enabled,execution_defaults,metadata,created_at,updated_at FROM chat_endpoint_resources WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("chat endpoint resource {id}")))?;
+        chat_endpoint_resource_from(&row)
+    }
+
+    /// Resources for one endpoint excluding direct messages,
+    /// ordered `label ASC, id ASC` (upstream list order).
+    pub async fn list_chat_endpoint_resources(
+        &self,
+        endpoint_id: Uuid,
+    ) -> StoreResult<Vec<ChatEndpointResourceRow>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,endpoint_id,type,provider_resource_id,parent_provider_resource_id,label,detail,provider_url,availability,enabled,execution_defaults,metadata,created_at,updated_at FROM chat_endpoint_resources WHERE endpoint_id = ? AND type <> 'direct_message' ORDER BY label ASC, id ASC",
+        )
+        .bind(endpoint_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(chat_endpoint_resource_from).collect()
+    }
+
+    /// Apply a resource-selection batch in ONE serialized
+    /// transaction (`BEGIN IMMEDIATE` on SQLite, per-company
+    /// `pg_advisory_xact_lock` on Postgres — the house
+    /// pattern), mirroring upstream `updateResourceSelection`
+    /// netting: every submitted id is re-read scoped
+    /// `(company, endpoint)` inside the tx; any absent or
+    /// foreign id ⇒ `NotFound`, any entry enabling a row
+    /// whose availability is not `available` ⇒ `Conflict`,
+    /// and either failure rolls back every write. Per entry,
+    /// `enabled` applies when present and `execution_defaults`
+    /// applies when present (JSON text verbatim, `Some(None)`
+    /// clears to NULL); applied rows get a refreshed
+    /// `updated_at`. Returns the refreshed list via
+    /// [`Self::list_chat_endpoint_resources`]; an empty batch
+    /// is a no-op returning the current list.
+    pub async fn replace_chat_endpoint_resources(
+        &self,
+        company_id: Uuid,
+        endpoint_id: Uuid,
+        updates: &[ChatEndpointResourceUpdate],
+    ) -> StoreResult<Vec<ChatEndpointResourceRow>> {
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("replace_chat_endpoint_resources:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let conn = &mut *tx;
+        // Validate every entry before any write (foreign id
+        // or unavailable-enable aborts the whole tx).
+        let mut current: Vec<ChatEndpointResourceRow> = Vec::with_capacity(updates.len());
+        for update in updates {
+            let row = sqlx::query(
+                "SELECT id,company_id,endpoint_id,type,provider_resource_id,parent_provider_resource_id,label,detail,provider_url,availability,enabled,execution_defaults,metadata,created_at,updated_at FROM chat_endpoint_resources WHERE company_id = ? AND endpoint_id = ? AND id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(endpoint_id.to_string())
+            .bind(update.id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some(row) = row else {
+                return Err(StoreError::NotFound(format!(
+                    "chat endpoint resource {}",
+                    update.id
+                )));
+            };
+            let current_row = chat_endpoint_resource_from(&row)?;
+            if update.enabled == Some(true) && current_row.availability != "available" {
+                return Err(StoreError::Conflict(
+                    "A destination must still be available from the provider before it can be enabled"
+                        .to_owned(),
+                ));
+            }
+            current.push(current_row);
+        }
+        let stamp = fmt_time(now());
+        for (update, row) in updates.iter().zip(current.iter()) {
+            if update.enabled.is_none() && update.execution_defaults.is_none() {
+                continue;
+            }
+            let enabled = update.enabled.unwrap_or(row.enabled);
+            let defaults = match &update.execution_defaults {
+                Some(v) => match v {
+                    Some(value) => Some(p10_encode(value)?),
+                    None => None,
+                },
+                None => match &row.execution_defaults {
+                    Some(value) => Some(p10_encode(value)?),
+                    None => None,
+                },
+            };
+            sqlx::query(
+                "UPDATE chat_endpoint_resources SET enabled = ?, execution_defaults = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(i64::from(enabled))
+            .bind(defaults)
+            .bind(&stamp)
+            .bind(row.id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        }
+        tx.commit().await?;
+        self.list_chat_endpoint_resources(endpoint_id).await
+    }
+
+    /// Insert-or-update one external principal on the
+    /// `(company, provider, provider_account_id, external_id)`
+    /// unique key (upstream `ensurePrincipal`): a re-upsert
+    /// refreshes display name / handle / bot flag /
+    /// `last_seen_at` / `updated_at` and returns the full row.
+    /// An absent `provider_account_id` canonicalizes to
+    /// `"unknown"` (E23-2). `kind` applies only at insert.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_chat_external_principal(
+        &self,
+        company_id: Uuid,
+        provider: &str,
+        provider_account_id: Option<&str>,
+        external_id: &str,
+        kind: &str,
+        display_name: Option<&str>,
+        handle: Option<&str>,
+        is_bot: bool,
+    ) -> StoreResult<ChatExternalPrincipalRow> {
+        let account = provider_account_id.unwrap_or("unknown");
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO chat_external_principals (id, company_id, provider, provider_account_id, \
+             external_id, kind, display_name, handle, is_bot, last_seen_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, provider, provider_account_id, external_id) \
+             DO UPDATE SET display_name = excluded.display_name, handle = excluded.handle, \
+             is_bot = excluded.is_bot, last_seen_at = excluded.last_seen_at, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(provider)
+        .bind(account)
+        .bind(external_id)
+        .bind(kind)
+        .bind(display_name)
+        .bind(handle)
+        .bind(i64::from(is_bot))
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "chat external principal references a missing company".to_owned(),
+            )
+        })?;
+        let row = sqlx::query(
+            "SELECT id,company_id,provider,provider_account_id,external_id,kind,display_name,handle,avatar_url,is_bot,last_seen_at,created_at,updated_at FROM chat_external_principals WHERE company_id = ? AND provider = ? AND provider_account_id = ? AND external_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(provider)
+        .bind(account)
+        .bind(external_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("chat external principal {external_id}")))?;
+        chat_external_principal_from(&row)
+    }
+
+    /// Principals of one `(company, provider, account)`
+    /// ordered `display_name ASC, id ASC` (upstream order);
+    /// the account canonicalizes as in the upsert.
+    pub async fn list_chat_external_principals(
+        &self,
+        company_id: Uuid,
+        provider: &str,
+        provider_account_id: Option<&str>,
+    ) -> StoreResult<Vec<ChatExternalPrincipalRow>> {
+        let account = provider_account_id.unwrap_or("unknown");
+        let rows = sqlx::query(
+            "SELECT id,company_id,provider,provider_account_id,external_id,kind,display_name,handle,avatar_url,is_bot,last_seen_at,created_at,updated_at FROM chat_external_principals WHERE company_id = ? AND provider = ? AND provider_account_id = ? ORDER BY display_name ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(provider)
+        .bind(account)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(chat_external_principal_from).collect()
+    }
+
+    /// One identity link scoped `(company, endpoint,
+    /// principal)`; absent or foreign-scoped ⇒ `None`.
+    pub async fn get_chat_identity_link(
+        &self,
+        company_id: Uuid,
+        endpoint_id: Uuid,
+        principal_id: Uuid,
+    ) -> StoreResult<Option<ChatIdentityLinkRow>> {
+        let row = sqlx::query(
+            "SELECT id,company_id,endpoint_id,principal_id,paperclip_user_id,status,confirmation_token_hash,expires_at,confirmed_at,revoked_at,created_at,updated_at FROM chat_identity_links WHERE company_id = ? AND endpoint_id = ? AND principal_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(endpoint_id.to_string())
+        .bind(principal_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(chat_identity_link_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Mint (or reset) one link intent in ONE serialized
+    /// transaction (`BEGIN IMMEDIATE` on SQLite, per-company
+    /// `pg_advisory_xact_lock` on Postgres): the endpoint and
+    /// principal must exist in the company (`NotFound`
+    /// otherwise, zero writes); an already-`linked` row ⇒
+    /// `Conflict`; any other existing row resets to `pending`
+    /// with the new hash/expiry, the linked user cleared and
+    /// confirm/revoke stamps NULLed (upstream
+    /// onConflictDoUpdate). Returns the stored row.
+    pub async fn create_link_intent(
+        &self,
+        company_id: Uuid,
+        endpoint_id: Uuid,
+        principal_id: Uuid,
+        token_hash: &str,
+        expires_at: &str,
+    ) -> StoreResult<ChatIdentityLinkRow> {
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("create_link_intent:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let conn = &mut *tx;
+        let endpoint = sqlx::query("SELECT id FROM chat_endpoints WHERE company_id = ? AND id = ?")
+            .bind(company_id.to_string())
+            .bind(endpoint_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+        if endpoint.is_none() {
+            return Err(StoreError::NotFound(format!("chat endpoint {endpoint_id}")));
+        }
+        let principal =
+            sqlx::query("SELECT id FROM chat_external_principals WHERE company_id = ? AND id = ?")
+                .bind(company_id.to_string())
+                .bind(principal_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+        if principal.is_none() {
+            return Err(StoreError::NotFound(format!(
+                "chat external principal {principal_id}"
+            )));
+        }
+        let existing = sqlx::query(
+            "SELECT id,company_id,endpoint_id,principal_id,paperclip_user_id,status,confirmation_token_hash,expires_at,confirmed_at,revoked_at,created_at,updated_at FROM chat_identity_links WHERE endpoint_id = ? AND principal_id = ?",
+        )
+        .bind(endpoint_id.to_string())
+        .bind(principal_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(row) = &existing {
+            let existing = chat_identity_link_from(row)?;
+            if existing.status == "linked" {
+                return Err(StoreError::Conflict(
+                    "This external identity is already linked".to_owned(),
+                ));
+            }
+        }
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO chat_identity_links (id, company_id, endpoint_id, principal_id, \
+             paperclip_user_id, status, confirmation_token_hash, expires_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, NULL, 'pending', ?, ?, ?, ?) \
+             ON CONFLICT (endpoint_id, principal_id) \
+             DO UPDATE SET company_id = excluded.company_id, paperclip_user_id = NULL, \
+             status = 'pending', confirmation_token_hash = excluded.confirmation_token_hash, \
+             expires_at = excluded.expires_at, confirmed_at = NULL, revoked_at = NULL, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(endpoint_id.to_string())
+        .bind(principal_id.to_string())
+        .bind(token_hash)
+        .bind(expires_at)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "chat identity link references a missing endpoint or principal".to_owned(),
+            )
+        })?;
+        let row = sqlx::query(
+            "SELECT id,company_id,endpoint_id,principal_id,paperclip_user_id,status,confirmation_token_hash,expires_at,confirmed_at,revoked_at,created_at,updated_at FROM chat_identity_links WHERE endpoint_id = ? AND principal_id = ?",
+        )
+        .bind(endpoint_id.to_string())
+        .bind(principal_id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        let created = chat_identity_link_from(&row)?;
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    /// The `pending` link carrying `token_hash`, if any
+    /// (expiry is re-checked by the caller against the
+    /// stored timestamps).
+    pub async fn get_pending_identity_link_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> StoreResult<Option<ChatIdentityLinkRow>> {
+        let row = sqlx::query(
+            "SELECT id,company_id,endpoint_id,principal_id,paperclip_user_id,status,confirmation_token_hash,expires_at,confirmed_at,revoked_at,created_at,updated_at FROM chat_identity_links WHERE confirmation_token_hash = ? AND status = 'pending'",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(chat_identity_link_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Consume one pending link in ONE serialized
+    /// transaction (`BEGIN IMMEDIATE` on SQLite,
+    /// per-link `pg_advisory_xact_lock` on Postgres) with a
+    /// CAS re-check (`id` + `pending` + hash match +
+    /// `expires_at` after `now_stamp`): sets the linked
+    /// user, `status='linked'`, clears the hash and stamps
+    /// `confirmed_at`. A CAS miss (already consumed,
+    /// expired, or hash rotated by a re-intent) ⇒ `None`
+    /// with zero writes. A different-user conflict — any
+    /// other `linked` row for `(company, principal)` under
+    /// another user, on any endpoint — ⇒ `Conflict` with
+    /// zero writes (the upstream in-transaction read).
+    pub async fn confirm_identity_link(
+        &self,
+        link_id: Uuid,
+        token_hash: &str,
+        user_id: &str,
+        now_stamp: &str,
+    ) -> StoreResult<Option<ChatIdentityLinkRow>> {
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("confirm_identity_link:{link_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let conn = &mut *tx;
+        let current = sqlx::query(
+            "SELECT id,company_id,endpoint_id,principal_id,paperclip_user_id,status,confirmation_token_hash,expires_at,confirmed_at,revoked_at,created_at,updated_at FROM chat_identity_links WHERE id = ?",
+        )
+        .bind(link_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let current = chat_identity_link_from(&current)?;
+        let conflicting_user: Option<String> = sqlx::query_scalar(
+            "SELECT paperclip_user_id FROM chat_identity_links WHERE company_id = ? AND principal_id = ? AND status = 'linked' AND paperclip_user_id IS NOT NULL AND paperclip_user_id != ? LIMIT 1",
+        )
+        .bind(current.company_id.to_string())
+        .bind(current.principal_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if conflicting_user.is_some() {
+            return Err(StoreError::Conflict(
+                "This provider identity is linked to a different Paperclip account".to_owned(),
+            ));
+        }
+        let result = sqlx::query(
+            "UPDATE chat_identity_links SET paperclip_user_id = ?, status = 'linked', \
+             confirmation_token_hash = NULL, confirmed_at = ?, updated_at = ? \
+             WHERE id = ? AND status = 'pending' AND confirmation_token_hash = ? \
+             AND expires_at > ?",
+        )
+        .bind(user_id)
+        .bind(now_stamp)
+        .bind(now_stamp)
+        .bind(link_id.to_string())
+        .bind(token_hash)
+        .bind(now_stamp)
+        .execute(&mut *conn)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT id,company_id,endpoint_id,principal_id,paperclip_user_id,status,confirmation_token_hash,expires_at,confirmed_at,revoked_at,created_at,updated_at FROM chat_identity_links WHERE id = ?",
+        )
+        .bind(link_id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        let confirmed = chat_identity_link_from(&row)?;
+        tx.commit().await?;
+        Ok(Some(confirmed))
+    }
+
+    /// Revoke the link scoped `(company, endpoint,
+    /// principal)`: `status='revoked'`, linked user and hash
+    /// cleared, `revoked_at` stamped. Absent (or
+    /// foreign-scoped) ⇒ `None`, never a cross-tenant write.
+    pub async fn revoke_identity_link(
+        &self,
+        company_id: Uuid,
+        endpoint_id: Uuid,
+        principal_id: Uuid,
+    ) -> StoreResult<Option<ChatIdentityLinkRow>> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE chat_identity_links SET status = 'revoked', paperclip_user_id = NULL, \
+             confirmation_token_hash = NULL, revoked_at = ?, updated_at = ? \
+             WHERE company_id = ? AND endpoint_id = ? AND principal_id = ?",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(endpoint_id.to_string())
+        .bind(principal_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_chat_identity_link(company_id, endpoint_id, principal_id)
+            .await
+    }
+
+    /// Every `linked` identity link for `(company,
+    /// principal)` across endpoints, ordered
+    /// `created_at ASC, id ASC`. Confirm uses this to spot a
+    /// different-user conflict on any endpoint, not only the
+    /// pending row's own endpoint.
+    pub async fn list_linked_identity_links_for_principal(
+        &self,
+        company_id: Uuid,
+        principal_id: Uuid,
+    ) -> StoreResult<Vec<ChatIdentityLinkRow>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,endpoint_id,principal_id,paperclip_user_id,status,confirmation_token_hash,expires_at,confirmed_at,revoked_at,created_at,updated_at FROM chat_identity_links WHERE company_id = ? AND principal_id = ? AND status = 'linked' ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(principal_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(chat_identity_link_from).collect()
+    }
+
+    /// Every identity link of one endpoint (any status),
+    /// ordered `created_at ASC, id ASC`.
+    pub async fn list_chat_identity_links_for_endpoint(
+        &self,
+        endpoint_id: Uuid,
+    ) -> StoreResult<Vec<ChatIdentityLinkRow>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,endpoint_id,principal_id,paperclip_user_id,status,confirmation_token_hash,expires_at,confirmed_at,revoked_at,created_at,updated_at FROM chat_identity_links WHERE endpoint_id = ? ORDER BY created_at ASC, id ASC",
+        )
+        .bind(endpoint_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(chat_identity_link_from).collect()
+    }
+
+    /// Stamp the ingress principal onto one delivery
+    /// (`chat_deliveries.principal_id`, ON DELETE SET NULL).
+    /// The delivery must exist (`NotFound`); the principal
+    /// must exist (`NotFound`) and belong to the delivery's
+    /// company (`Conflict` — single-column FKs cannot see
+    /// the tenant mismatch, so the scoped predicate is loud
+    /// here instead).
+    pub async fn set_chat_delivery_principal(
+        &self,
+        delivery_id: Uuid,
+        principal_id: Uuid,
+    ) -> StoreResult<()> {
+        let delivery_company: Option<String> =
+            sqlx::query_scalar("SELECT company_id FROM chat_deliveries WHERE id = ?")
+                .bind(delivery_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(delivery_company) = delivery_company else {
+            return Err(StoreError::NotFound(format!("chat delivery {delivery_id}")));
+        };
+        let principal_company: Option<String> =
+            sqlx::query_scalar("SELECT company_id FROM chat_external_principals WHERE id = ?")
+                .bind(principal_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(principal_company) = principal_company else {
+            return Err(StoreError::NotFound(format!(
+                "chat external principal {principal_id}"
+            )));
+        };
+        if principal_company != delivery_company {
+            return Err(StoreError::Conflict(
+                "chat external principal belongs to another company".to_owned(),
+            ));
+        }
+        let stamp = fmt_time(now());
+        sqlx::query("UPDATE chat_deliveries SET principal_id = ?, updated_at = ? WHERE id = ?")
+            .bind(principal_id.to_string())
+            .bind(&stamp)
+            .bind(delivery_id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                constraint_conflict(
+                    e,
+                    "chat delivery principal references a missing principal".to_owned(),
+                )
+            })?;
+        Ok(())
     }
 }
 

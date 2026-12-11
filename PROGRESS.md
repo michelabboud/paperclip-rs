@@ -394,3 +394,16 @@
   enumerated, 0 failed; fmt/clippy clean, audit 1 allowed;
   smokes PASS; scenarios 10/10 at 0.1.24.
   See docs/reviews/2026-12-09-phase22-review.md.
+- 2026-12-09 — Phase 23 built (workflow): E1 chat foundation
+  PASS post-gap-fix (migration 0047, 12 store ops, 8 routes on
+  7 paths, catalog 276/361; principals upserted at ingress,
+  links not consulted deferred loud) + E2 heartbeat guard-only
+  (user_secret_ref resolution verbatim, optional-omits /
+  required-fails-run; sync writers deferred Phase 24). Reviews:
+  security 1 MEDIUM (preview token in request logs) +
+  correctness 1 MEDIUM (confirm different-user unreachable);
+  gap-fix fixed both at root, mutation-proved. Coordinator
+  ratified E23-1..10 + review ratifications (§13). 1213 tests
+  enumerated, 0 failed; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.25.
+  See docs/reviews/2026-12-09-phase23-review.md.
