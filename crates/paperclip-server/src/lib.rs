@@ -1452,6 +1452,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Read, publish, or delete a company skill file",
     ),
     (
+        "/api/companies/{cid}/skills/{skillId}/rename",
+        &["post"],
+        "Rename a company skill",
+    ),
+    (
         "/api/companies/{cid}/skill-policy",
         &["get", "put", "delete"],
         "Get, replace, or reset the company skill policy",

@@ -347,3 +347,18 @@
   + 1 ETXTBSY flake (isolated-green); fmt/clippy clean,
   audit 1 allowed; smokes PASS; scenarios 10/10 at 0.1.21.
   See docs/reviews/2026-12-09-phase19-review.md.
+- 2026-12-09 — Phase 20 built (11-agent workflow + follow-up
+  review workflow after a quota kill): B1 SELECT* closure
+  PASS (routes_cases.rs:350 explicit list discharging A19-2,
+  plus 8 dotted-star `SELECT x.*` sites expanded under
+  ruling B20-D — workspace star grep now zero in all forms),
+  B2 skills rename PASS post-gap-fix (+1 route: board-only
+  POST rename, single-tx store with upstream append-version
+  semantics per amendment B20-A, collision/OCC byte-exact).
+  Security MEDIUM (deferred-tx guard race in rename) fixed
+  with serialized begin + mutation-proved S10 test;
+  correctness COMPLIANT; census PASS (266/350 recounted).
+  Coordinator ratified B20-A..D as corrected by review
+  (§12). 1139 tests enumerated, 0 failed; fmt/clippy clean,
+  audit 1 allowed; smokes PASS; scenarios 10/10 at 0.1.22.
+  See docs/reviews/2026-12-09-phase20-review.md.

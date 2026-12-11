@@ -431,6 +431,108 @@ pub fn desired_entry_for_skill_config(
     None
 }
 
+/// Row-level twin of the `desired_entry_for_skill_config`
+/// match arms (Phase 20 rename): same normalized
+/// key/slug/last-segment/id predicate applied to ONE raw
+/// entry key, so the rename rewrite touches exactly the
+/// entries the matcher counts.
+fn rename_entry_matches(
+    raw_key: &str,
+    source_key_norm: &Option<String>,
+    source_slug_norm: &Option<String>,
+    last_segment_norm: &Option<String>,
+    source_id_norm: &str,
+) -> bool {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = normalize_skill_key(trimmed);
+    normalized.is_some()
+        && (&normalized == source_key_norm
+            || &normalized == source_slug_norm
+            || &normalized == last_segment_norm
+            || trimmed.to_lowercase() == source_id_norm)
+}
+
+/// Upstream `isPlainYamlScalar` (frontmatter.ts): plain
+/// single-line scalars stay bare; anything else is
+/// JSON-quoted by `stringifyYamlScalar`. Newline names take
+/// the quoted arm here (upstream block-scalars them); the
+/// route forbids multiline names, so this is defensive only.
+fn is_plain_yaml_scalar(value: &str) -> bool {
+    if value.is_empty() || value.trim() != value {
+        return false;
+    }
+    if matches!(value, "null" | "~" | "true" | "false" | "[]" | "{}") {
+        return false;
+    }
+    // /^-?\d+(\.\d+)?$/u
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    let numeric = {
+        let mut parts = digits.splitn(2, '.');
+        let int_part = parts.next().unwrap_or_default();
+        let frac = parts.next();
+        !int_part.is_empty()
+            && int_part.bytes().all(|b| b.is_ascii_digit())
+            && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if numeric {
+        return false;
+    }
+    if value.chars().any(|c| "\"'[]{}#,>&*!|@`:\n\r".contains(c)) {
+        return false;
+    }
+    true
+}
+
+fn yaml_name_scalar(value: &str) -> String {
+    if is_plain_yaml_scalar(value) {
+        value.to_owned()
+    } else {
+        serde_json::to_string(value).unwrap_or_default()
+    }
+}
+
+/// Port of upstream `rewriteFrontmatterName`
+/// (company-skills.ts `:663`): within the leading `---`
+/// block only (split/join per frontmatter.ts), replace the
+/// FIRST line matching `^name\s*:` with the stringified
+/// `name: {newName}` line; no block / no name line leaves
+/// the markdown byte-unchanged.
+fn rewrite_frontmatter_name(markdown: &str, new_name: &str) -> String {
+    if !markdown.starts_with("---\n") {
+        return markdown.to_owned();
+    }
+    let Some(closing) = markdown[3..].find("\n---\n").map(|i| i + 3) else {
+        return markdown.to_owned();
+    };
+    let frontmatter_text = if closing >= 4 {
+        &markdown[4..closing]
+    } else {
+        ""
+    };
+    let body = &markdown[closing + 5..];
+    let replacement = format!("name: {}", yaml_name_scalar(new_name));
+    let mut replaced = false;
+    let mut next_lines: Vec<String> = Vec::new();
+    for line in frontmatter_text.split('\n') {
+        let is_name_line = line
+            .strip_prefix("name")
+            .is_some_and(|rest| rest.trim_start().starts_with(':'));
+        if !replaced && is_name_line {
+            replaced = true;
+            next_lines.push(replacement.clone());
+        } else {
+            next_lines.push(line.to_owned());
+        }
+    }
+    if !replaced {
+        return markdown.to_owned();
+    }
+    format!("---\n{}\n---\n{}", next_lines.join("\n"), body)
+}
+
 /// The Phase-1 store. Clone-cheap (pool handle inside).
 #[derive(Clone)]
 pub struct Store {
@@ -3835,7 +3937,7 @@ impl Store {
     /// excluded in SQL (replacing the per-row fetch loop).
     pub async fn list_approvals_for_issue(&self, issue_id: Uuid) -> StoreResult<Vec<Approval>> {
         let rows = sqlx::query(
-            "SELECT a.* FROM issue_approvals ia \
+            "SELECT a.id, a.company_id, a.type, a.requested_by_agent_id, a.requested_by_user_id, a.status, a.payload, a.decision_note, a.decided_by_user_id, a.decided_at, a.created_at, a.updated_at FROM issue_approvals ia \
              JOIN approvals a ON a.id = ia.approval_id \
              JOIN issues i ON i.id = ia.issue_id \
              WHERE ia.issue_id = ? \
@@ -3853,7 +3955,7 @@ impl Store {
     /// `list_approvals_for_issue`).
     pub async fn list_issues_for_approval(&self, approval_id: Uuid) -> StoreResult<Vec<Issue>> {
         let rows = sqlx::query(
-            "SELECT i.* FROM issue_approvals ia \
+            "SELECT i.id, i.company_id, i.project_id, i.goal_id, i.parent_id, i.visibility, i.scope, i.title, i.description, i.status, i.work_mode, i.priority, i.assignee_agent_id, i.assignee_user_id, i.checkout_run_id, i.execution_run_id, i.execution_locked_at, i.claim_epoch, i.claim_token_hash, i.claim_holder_agent_id, i.claim_holder_user_id, i.claim_leased_at, i.claim_lease_expires_at, i.claim_attempt_count, i.issue_number, i.identifier, i.origin_kind, i.origin_id, i.origin_run_id, i.origin_issue_id, i.billing_code, i.origin_fingerprint, i.responsible_user_id, i.created_by_agent_id, i.created_by_user_id, i.project_workspace_id, i.started_at, i.completed_at, i.cancelled_at, i.hidden_at, i.created_at, i.updated_at, i.execution_workspace_id, i.execution_policy, i.source_trust, i.conversation_agent_id, i.conversation_user_id, i.conversation_state, i.conversation_session_generation, i.conversation_boundary_comment_id FROM issue_approvals ia \
              JOIN issues i ON i.id = ia.issue_id \
              JOIN approvals a ON a.id = ia.approval_id \
              WHERE ia.approval_id = ? \
@@ -5560,7 +5662,7 @@ impl Store {
     /// approval's status (`null` with no approval).
     pub async fn list_open_budget_incidents(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT bi.*, a.status AS approval_status FROM budget_incidents bi \
+            "SELECT bi.id, bi.company_id, bi.policy_id, bi.scope_type, bi.scope_id, bi.metric, bi.window_kind, bi.window_start, bi.window_end, bi.threshold_type, bi.amount_limit, bi.amount_observed_sub_cents, bi.status, bi.approval_id, bi.resolved_at, bi.created_at, bi.updated_at, a.status AS approval_status FROM budget_incidents bi \
              LEFT JOIN approvals a ON a.id = bi.approval_id \
              WHERE bi.company_id = ? AND bi.status = 'open' \
              ORDER BY bi.created_at ASC, bi.id ASC",
@@ -5610,7 +5712,7 @@ impl Store {
             });
         }
         let row = sqlx::query(
-            "SELECT bi.*, a.status AS approval_status FROM budget_incidents bi \
+            "SELECT bi.id, bi.company_id, bi.policy_id, bi.scope_type, bi.scope_id, bi.metric, bi.window_kind, bi.window_start, bi.window_end, bi.threshold_type, bi.amount_limit, bi.amount_observed_sub_cents, bi.status, bi.approval_id, bi.resolved_at, bi.created_at, bi.updated_at, a.status AS approval_status FROM budget_incidents bi \
              LEFT JOIN approvals a ON a.id = bi.approval_id \
              WHERE bi.id = ? AND bi.company_id = ?",
         )
@@ -11698,7 +11800,7 @@ impl Store {
         issue_id: Uuid,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT w.* FROM execution_workspaces w \
+            "SELECT w.id, w.company_id, w.project_id, w.project_workspace_id, w.source_issue_id, w.mode, w.strategy_type, w.name, w.status, w.cwd, w.repo_url, w.base_ref, w.branch_name, w.provider_type, w.provider_ref, w.derived_from_execution_workspace_id, w.last_used_at, w.opened_at, w.closed_at, w.cleanup_eligible_at, w.cleanup_reason, w.metadata_json, w.created_at, w.updated_at FROM execution_workspaces w \
              JOIN issues i ON i.execution_workspace_id = w.id \
              AND w.company_id = i.company_id WHERE i.id = ?",
         )
@@ -15297,7 +15399,7 @@ impl Store {
     ) -> StoreResult<Vec<Value>> {
         let limit = if limit <= 0 { 50 } else { limit };
         let rows = sqlx::query(
-            "SELECT d.* FROM decisions d \
+            "SELECT d.id, d.company_id, d.bundle_id, d.origin_agent_id, d.origin_issue_id, d.origin_run_id, d.rule_key, d.title, d.body, d.options_json, d.inputs_json, d.status, d.execution_status, d.chosen_option_id, d.input_values_json, d.decided_by_user_id, d.decided_at, d.expires_at, d.idempotency_key, d.signed_spec, d.target_snapshots_json, d.continuation_policy, d.metadata_json, d.created_at, d.updated_at FROM decisions d \
              WHERE d.company_id = ? \
              AND (? IS NULL OR d.status = ?) \
              AND (? IS NULL OR d.bundle_id = ?) \
@@ -17535,7 +17637,7 @@ impl Store {
         issue_id: Uuid,
     ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT c.* FROM cases c JOIN case_issue_links l ON l.case_id = c.id \
+            "SELECT c.id, c.company_id, c.project_id, c.case_number, c.identifier, c.case_type, c.key, c.title, c.summary, c.status, c.fields_json, c.parent_case_id, c.created_by_agent_id, c.created_by_user_id, c.completed_at, c.created_at, c.updated_at FROM cases c JOIN case_issue_links l ON l.case_id = c.id \
              WHERE c.company_id = ? AND l.issue_id = ? \
              ORDER BY c.updated_at DESC, c.id DESC",
         )
@@ -18213,7 +18315,7 @@ impl Store {
     ) -> StoreResult<Vec<Value>> {
         self.case_row_in_company(company_id, case_id).await?;
         let rows = sqlx::query(
-            "SELECT l.* FROM case_labels cl JOIN labels l ON l.id = cl.label_id \
+            "SELECT l.id, l.company_id, l.name, l.color, l.created_at, l.updated_at FROM case_labels cl JOIN labels l ON l.id = cl.label_id \
              WHERE cl.company_id = ? AND l.company_id = cl.company_id AND cl.case_id = ? \
              ORDER BY l.name ASC, l.id ASC",
         )
@@ -20738,6 +20840,365 @@ impl Store {
             .await?;
         tx.commit().await?;
         self.get_company_skill(company_id, id).await
+    }
+
+    /// DB-managed skill rename (Phase 20 B2, contract section
+    /// 5.2 pin 3): bounded analogue of upstream managed-branch
+    /// `renameSkill`. Signature:
+    /// `rename_company_skill(company_id, skill_id, name,
+    /// slug, expected_version_id) -> StoreResult<Value>`
+    /// returning `{skill, previousName, previousSlug,
+    /// previousKey, reassignments:[{agentId,
+    /// previousSkillKey, nextSkillKey}]}`. `slug: None`
+    /// derives from the (trimmed) name; a supplied slug that
+    /// normalizes empty falls back to the name-derived slug
+    /// (upstream `normalizeSkillSlug(slug) ??
+    /// normalizeSkillSlug(name)` chain). ONE serialized
+    /// transaction (`BEGIN IMMEDIATE` on SQLite, per-company
+    /// `pg_advisory_xact_lock` on Postgres — the deferred-tx
+    /// guard race would otherwise let concurrent renames pass
+    /// OCC/collision on stale reads and silently lost-update):
+    /// in-company select (absent/cross-company
+    /// `NotFound`) → OCC (`Some(expected)` != current
+    /// version, incl. NULL current, is `Conflict` with the
+    /// upstream `managedContent.publish` message) → in-tx
+    /// slug/key collision vs other skills (same `Conflict`
+    /// message for both arms) → normalized no-op
+    /// short-circuit (zero writes) → frontmatter `name:`
+    /// rewrite in the markdown column + version disposition
+    /// (coordinator amendment B20-A, upstream managed-publish
+    /// semantics): rewritten `SKILL.md` content identical to
+    /// the current version's inventory reuses that version
+    /// (fields-only update); changed content appends revision
+    /// max+1 and flips `current_version_id`; NULL-current and
+    /// dangling-current rows mint revision 1 from the
+    /// single-file markdown fallback (upstream managed 422
+    /// not carried — recorded divergence) → agent
+    /// `desiredSkills` rewrites for matching entries only
+    /// (string stays string, object keeps `versionId` + all
+    /// other fields; terminated agents included, id order).
+    /// Slug normalization reuses
+    /// `normalize_skill_slug_segment` (the Rust twin of
+    /// upstream `normalizeAgentUrlKey`: trim, lowercase,
+    /// non-`[a-z0-9]` runs collapse to `-`, edge `-` trimmed).
+    pub async fn rename_company_skill(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        name: &str,
+        slug: Option<&str>,
+        expected_version_id: Option<Uuid>,
+    ) -> StoreResult<Value> {
+        // Serialized begin (Phase 20 security review, MEDIUM):
+        // a deferred tx lets two concurrent renames both pass
+        // the OCC/collision guards below on stale reads (lost
+        // update, duplicate legacy slug, revision clash).
+        // SQLite `BEGIN IMMEDIATE` takes the write lock up
+        // front; Postgres takes a per-company transaction
+        // advisory lock serializing renames in this company.
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("rename_company_skill:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let conn = &mut *tx;
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id FROM company_skills WHERE id = ? AND company_id = ?")
+            .bind(skill_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("company skill {skill_id}")))?;
+        let previous_name = text(&skill, "name")?;
+        let previous_slug = text(&skill, "slug")?;
+        let previous_key = text(&skill, "key")?;
+        let previous_markdown = text(&skill, "markdown")?;
+        let current_version_id = opt_text(&skill, "current_version_id")?;
+
+        let new_name = name.trim();
+        let new_slug = slug
+            .and_then(normalize_skill_slug_segment)
+            .or_else(|| normalize_skill_slug_segment(new_name));
+        let Some(new_slug) = new_slug.filter(|_| !new_name.is_empty()) else {
+            return Err(StoreError::InvalidData(
+                "name".to_owned(),
+                "Skill name must contain at least one letter or number.".to_owned(),
+            ));
+        };
+        let new_key = format!("company/{company_id}/{new_slug}");
+
+        // OCC (pin 3 step 2): a supplied expectation must
+        // equal the current version; NULL current mismatches.
+        if let Some(expected) = expected_version_id {
+            let current = current_version_id
+                .as_deref()
+                .and_then(|raw| Uuid::parse_str(raw).ok());
+            if current != Some(expected) {
+                return Err(StoreError::Conflict(
+                    "Skill version changed. Read the current version before retrying.".to_owned(),
+                ));
+            }
+        }
+
+        // Collision (pin 3 step 3): another skill in this
+        // company holding the slug or the key. One message
+        // for both arms (upstream wording names the slug).
+        let collision = sqlx::query(
+            "SELECT id FROM company_skills \
+             WHERE company_id = ? AND id != ? AND (slug = ? OR key = ?)",
+        )
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(&new_slug)
+        .bind(&new_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if collision.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "A company skill with slug \"{new_slug}\" already exists."
+            )));
+        }
+
+        // No-op short-circuit (pin 3 step 4): commit nothing.
+        if new_name == previous_name && new_slug == previous_slug && new_key == previous_key {
+            let current = company_skill_from(&skill)?;
+            return Ok(serde_json::json!({
+                "skill": current,
+                "previousName": previous_name,
+                "previousSlug": previous_slug,
+                "previousKey": previous_key,
+                "reassignments": [],
+            }));
+        }
+
+        // Frontmatter rewrite + version disposition (pin 3
+        // steps 5-6 as amended by coordinator ruling B20-A):
+        // identical rewritten content reuses the current
+        // version (upstream `reuseCurrentVersion` analogue);
+        // changed content appends revision max+1 and flips
+        // `current_version_id` (upstream managed publish);
+        // NULL-current / dangling-current rows mint revision 1
+        // from the single-file markdown fallback (publish
+        // precedent `:20035-20042`). A missing `SKILL.md`
+        // entry leaves the inventory untouched (reuse path).
+        let rewritten_markdown = rewrite_frontmatter_name(&previous_markdown, new_name);
+        let stamp = fmt_time(now());
+        let mut append_inventory: Option<Value> = None;
+        match &current_version_id {
+            Some(current_id) => {
+                let version_row = sqlx::query(
+                    "SELECT file_inventory_json FROM company_skill_versions \
+                     WHERE id = ? AND company_id = ? AND company_skill_id = ?",
+                )
+                .bind(current_id)
+                .bind(company_id.to_string())
+                .bind(skill_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+                match version_row {
+                    Some(version_row) => {
+                        let mut candidate = json_text(&version_row, "file_inventory_json")?;
+                        let mut changed = false;
+                        if let Some(entries) = candidate.as_array_mut() {
+                            let mut seen_skill_md = false;
+                            for entry in entries.iter_mut() {
+                                let is_skill_md =
+                                    entry.get("path").and_then(Value::as_str) == Some("SKILL.md");
+                                if is_skill_md && !seen_skill_md {
+                                    seen_skill_md = true;
+                                    if let Some(object) = entry.as_object_mut() {
+                                        let prior = object
+                                            .get("content")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned);
+                                        if prior.as_deref() != Some(rewritten_markdown.as_str()) {
+                                            object.insert(
+                                                "content".to_owned(),
+                                                Value::String(rewritten_markdown.clone()),
+                                            );
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            append_inventory = Some(candidate);
+                        }
+                    }
+                    None => {
+                        append_inventory = Some(serde_json::json!([
+                            { "path": "SKILL.md", "kind": "skill", "content": rewritten_markdown }
+                        ]));
+                    }
+                }
+            }
+            None => {
+                append_inventory = Some(serde_json::json!([
+                    { "path": "SKILL.md", "kind": "skill", "content": rewritten_markdown }
+                ]));
+            }
+        }
+        let new_version_id: Option<String> = match &append_inventory {
+            Some(inventory) => {
+                let max_row = sqlx::query(
+                    "SELECT COALESCE(MAX(revision_number), 0) AS n FROM company_skill_versions \
+                     WHERE company_id = ? AND company_skill_id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(skill_id.to_string())
+                .fetch_one(&mut *conn)
+                .await?;
+                let revision = int(&max_row, "n")? + 1;
+                let version_id = new_id();
+                sqlx::query(
+                    "INSERT INTO company_skill_versions (id, company_id, company_skill_id, \
+                     revision_number, label, release_id, release_name, released_at, \
+                     file_inventory_json, author_agent_id, author_user_id, created_at) \
+                     VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)",
+                )
+                .bind(version_id.to_string())
+                .bind(company_id.to_string())
+                .bind(skill_id.to_string())
+                .bind(revision)
+                .bind(Option::<&str>::None)
+                .bind(p10_encode(inventory)?)
+                .bind(Option::<String>::None)
+                .bind(Option::<String>::None)
+                .bind(&stamp)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| {
+                    constraint_conflict(
+                        e,
+                        "Skill version changed. Read the current version before retrying."
+                            .to_owned(),
+                    )
+                })?;
+                Some(version_id.to_string())
+            }
+            None => None,
+        };
+        sqlx::query(
+            "UPDATE company_skills SET name = ?, slug = ?, key = ?, markdown = ?, \
+             current_version_id = COALESCE(?, current_version_id), \
+             updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(new_name)
+        .bind(&new_slug)
+        .bind(&new_key)
+        .bind(&rewritten_markdown)
+        .bind(&new_version_id)
+        .bind(&stamp)
+        .bind(skill_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                format!("A company skill with slug \"{new_slug}\" already exists."),
+            )
+        })?;
+
+        // Agent reassignments (pin 3 step 7): matcher gate,
+        // then rewrite matching entries in place only.
+        let source_id = text(&skill, "id")?;
+        let source_key_norm = normalize_skill_key(&previous_key);
+        let source_slug_norm = normalize_skill_key(&previous_slug);
+        let last_segment = previous_key.rsplit('/').next().unwrap_or(&previous_key);
+        let last_segment_norm = normalize_skill_key(last_segment);
+        let source_id_norm = source_id.trim().to_lowercase();
+        let agent_rows =
+            sqlx::query("SELECT id, adapter_config FROM agents WHERE company_id = ? ORDER BY id")
+                .bind(company_id.to_string())
+                .fetch_all(&mut *conn)
+                .await?;
+        let mut reassignments: Vec<Value> = Vec::new();
+        for row in &agent_rows {
+            let Some(mut config) = opt_json(row, "adapter_config")? else {
+                continue;
+            };
+            if desired_entry_for_skill_config(&config, &previous_key, &previous_slug, &source_id)
+                .is_none()
+            {
+                continue;
+            }
+            let agent_id = text(row, "id")?;
+            let mut changed = false;
+            if let Some(desired) = config
+                .get_mut("paperclipSkillSync")
+                .and_then(|sync| sync.get_mut("desiredSkills"))
+                .and_then(Value::as_array_mut)
+            {
+                for entry in desired.iter_mut() {
+                    match entry {
+                        Value::String(text_value) => {
+                            if rename_entry_matches(
+                                text_value,
+                                &source_key_norm,
+                                &source_slug_norm,
+                                &last_segment_norm,
+                                &source_id_norm,
+                            ) {
+                                *text_value = new_key.clone();
+                                changed = true;
+                            }
+                        }
+                        Value::Object(map) => {
+                            let raw_key = map
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            if rename_entry_matches(
+                                &raw_key,
+                                &source_key_norm,
+                                &source_slug_norm,
+                                &last_segment_norm,
+                                &source_id_norm,
+                            ) {
+                                map.insert("key".to_owned(), Value::String(new_key.clone()));
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE agents SET adapter_config = ?, updated_at = ? \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(config.to_string())
+            .bind(&stamp)
+            .bind(&agent_id)
+            .bind(company_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+            reassignments.push(serde_json::json!({
+                "agentId": agent_id,
+                "previousSkillKey": previous_key,
+                "nextSkillKey": new_key,
+            }));
+        }
+
+        tx.commit().await?;
+        let renamed = self.get_company_skill(company_id, skill_id).await?;
+        Ok(serde_json::json!({
+            "skill": renamed,
+            "previousName": previous_name,
+            "previousSlug": previous_slug,
+            "previousKey": previous_key,
+            "reassignments": reassignments,
+        }))
     }
 
     // -- company skill policy (Phase 11 S6.2, migration 0032) -----

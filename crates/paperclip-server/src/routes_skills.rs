@@ -6,7 +6,8 @@
 //! description/categories/sharingScope PATCH, and
 //! inventory-aware files publish/delete (board-only; skill
 //! DELETE ships board-only behind the Phase 15 W1 guarded
-//! prechecks; rename/import stay deferred loud).
+//! prechecks; rename ships board-only (Phase 20 B2); import
+//! stays deferred loud).
 //!
 //! Gates: reads/stars/comments use `require_company` (contract
 //! pins, mirroring upstream `assertCompanyAccess`); version-create
@@ -78,6 +79,11 @@ pub fn routes() -> axum::Router<AppState> {
             get(get_skill_file)
                 .patch(patch_skill_file)
                 .delete(delete_skill_file),
+        )
+        // Phase 20 B2 rename (board-only pin).
+        .route(
+            "/api/companies/{cid}/skills/{skillId}/rename",
+            post(rename_skill),
         )
 }
 
@@ -732,6 +738,128 @@ async fn delete_skill(
             )
             .await;
             ok(deleted)
+        }
+        .await,
+    )
+}
+
+/// Skills rename (Phase 20 B2, board-only pin): mirrors the
+/// DELETE handler order (company -> board gate -> resolve ->
+/// body validation -> store op -> warn-only activity -> 200).
+/// The `skills.edit` policy evaluate is NOT wired (recorded
+/// divergence, contract pin 5 — same family as DELETE's
+/// `skills.remove` note). Slug derivation/normalization runs
+/// handler-side (pin 2 owns wire validation; the store
+/// re-normalizes defensively); an un-derivable slug answers
+/// the upstream managed-branch 422 string before any write,
+/// so the store `InvalidData` path (500-mapped) is unreachable
+/// from this route. Store `Conflict` (slug/key collision,
+/// OCC) passes through as 409 message-only (no structured
+/// detail carrier — recorded divergence).
+async fn rename_skill(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, skill_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let company_id = match company_id_or_400(&cid) {
+        Ok(company_id) => company_id,
+        Err(response) => return response,
+    };
+    into_response(
+        async {
+            require_company_board(&actor, company_id)?;
+            // Absent/cross-company answers the contract-pinned
+            // 404 wording (upstream route: "Skill not found").
+            let (_row, skill_uuid) =
+                resolve_skill(&state, company_id, &skill_id)
+                    .await
+                    .map_err(|err| match err {
+                        ApiError::NotFound(_) => ApiError::not_found("Skill not found"),
+                        other => other,
+                    })?;
+            let object = write_body_object(&body, &["name", "slug", "expectedVersionId"])?;
+            let name = match object.get("name") {
+                Some(Value::String(raw)) if raw.contains(['\r', '\n']) => {
+                    return Err(ApiError::validation("Name must be a single line"));
+                }
+                Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim().to_owned(),
+                _ => {
+                    return Err(ApiError::validation(
+                        "field name must be a non-empty string",
+                    ));
+                }
+            };
+            let slug_arg = match object.get("slug") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => Some(raw.clone()),
+                Some(_) => {
+                    return Err(ApiError::validation("field slug must be a string"));
+                }
+            };
+            let new_slug = slug_arg
+                .as_deref()
+                .map(slugify)
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    let derived = slugify(&name);
+                    if derived.is_empty() {
+                        None
+                    } else {
+                        Some(derived)
+                    }
+                });
+            let Some(new_slug) = new_slug else {
+                return Err(ApiError::validation(
+                    "Skill name must contain at least one letter or number.",
+                ));
+            };
+            let expected = opt_expected_version(object)?;
+            let result = match state
+                .store
+                .rename_company_skill(company_id, skill_uuid, &name, Some(&new_slug), expected)
+                .await
+            {
+                Ok(result) => result,
+                Err(paperclip_db::StoreError::NotFound(_)) => {
+                    return Err(ApiError::not_found("Skill not found"));
+                }
+                Err(err) => return Err(ApiError::from(err)),
+            };
+            let skill = result.get("skill").cloned().unwrap_or(Value::Null);
+            let changed = result.get("previousName") != skill.get("name")
+                || result.get("previousSlug") != skill.get("slug")
+                || result.get("previousKey") != skill.get("key");
+            if changed {
+                let reassigned_agent_ids: Vec<Value> = result
+                    .get("reassignments")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.get("agentId").cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log_skill_activity_async(
+                    &state,
+                    &actor,
+                    company_id,
+                    "company.skill_renamed",
+                    skill_uuid,
+                    &json!({
+                        "previousName": result.get("previousName").cloned().unwrap_or(Value::Null),
+                        "previousSlug": result.get("previousSlug").cloned().unwrap_or(Value::Null),
+                        "previousKey": result.get("previousKey").cloned().unwrap_or(Value::Null),
+                        "name": skill.get("name").cloned().unwrap_or(Value::Null),
+                        "slug": skill.get("slug").cloned().unwrap_or(Value::Null),
+                        "key": skill.get("key").cloned().unwrap_or(Value::Null),
+                        "reassignedAgentIds": reassigned_agent_ids,
+                    }),
+                )
+                .await;
+            }
+            ok(result)
         }
         .await,
     )
@@ -2792,5 +2920,347 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{deleted_skill}");
         assert_eq!(deleted_skill["id"], json!(skill_id));
+    }
+
+    // -- Phase 20 B2 rename route matrix (contract pin 6 R1-R7) --
+
+    async fn seed_managed_skill_row(
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        slug: &str,
+        name: &str,
+    ) -> (Uuid, Uuid) {
+        let markdown = format!("---\nname: {name}\n---\nbody\n");
+        let key = format!("company/{company_id}/{slug}");
+        let row = store
+            .create_company_skill_managed(
+                company_id,
+                &json!({ "key": key, "slug": slug, "name": name, "markdown": markdown }),
+            )
+            .await
+            .expect("managed skill");
+        let skill_id = Uuid::parse_str(row["id"].as_str().expect("skill id")).expect("uuid");
+        let version_id =
+            Uuid::parse_str(row["currentVersionId"].as_str().expect("version id")).expect("uuid");
+        (skill_id, version_id)
+    }
+
+    async fn skill_renamed_details(store: &paperclip_db::Store, company_id: Uuid) -> Vec<Value> {
+        use sqlx::Row as _;
+        let rows = sqlx::query(
+            "SELECT details FROM activity_log \
+             WHERE company_id = ? AND action = 'company.skill_renamed'",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(store.pool())
+        .await
+        .expect("activity rows");
+        rows.iter()
+            .map(|row| {
+                serde_json::from_str(&row.try_get::<String, _>("details").expect("details"))
+                    .expect("details json")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rename_route_happy_board_agent_anon_matrix() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let (skill_id, version_id) =
+            seed_managed_skill_row(&store, company.id, "old-skill", "Old Name").await;
+        let uri = format!("/api/companies/{}/skills/{skill_id}/rename", company.id);
+
+        // R1 board happy rename: 200 exact result shape; the
+        // store read reflects the new slug/key; a new revision
+        // is appended (B20-A), so currentVersionId flips.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                json!({ "name": "New Name", "slug": "new-skill" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["previousName"], json!("Old Name"));
+        assert_eq!(body["previousSlug"], json!("old-skill"));
+        assert_eq!(
+            body["previousKey"],
+            json!(format!("company/{}/old-skill", company.id))
+        );
+        assert_eq!(body["skill"]["name"], json!("New Name"));
+        assert_eq!(body["skill"]["slug"], json!("new-skill"));
+        assert_eq!(
+            body["skill"]["key"],
+            json!(format!("company/{}/new-skill", company.id))
+        );
+        assert_ne!(
+            body["skill"]["currentVersionId"],
+            json!(version_id.to_string())
+        );
+        assert_eq!(body["reassignments"], json!([]));
+        let fetched = store
+            .get_company_skill(company.id, skill_id)
+            .await
+            .expect("fetch");
+        assert_eq!(fetched["slug"], json!("new-skill"));
+
+        // R1 agent actor: board-only gate answers 403.
+        seed_agent(&store, company.id, "Worker", "agent-key", json!({})).await;
+        let (status, _body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &uri,
+                Some("agent-key"),
+                json!({ "name": "Agent Rename", "slug": "agent-rename" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // R1 anonymous (no ConnectInfo -> Actor::None): 401.
+        let anon = Request::builder()
+            .method(Method::POST)
+            .uri(&uri)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "name": "Anon Rename", "slug": "anon-rename" }).to_string(),
+            ))
+            .expect("request");
+        let (status, _body) = send(router.clone(), anon).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn rename_route_validation_matrix() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let (skill_id, _version_id) =
+            seed_managed_skill_row(&store, company.id, "valid-skill", "Valid Skill").await;
+        let uri = format!("/api/companies/{}/skills/{skill_id}/rename", company.id);
+        // R2: missing/blank/multiline/non-string name, non-string
+        // slug, unknown key, garbage expectedVersionId -> 422.
+        for body in [
+            json!({}),
+            json!({ "name": "   " }),
+            json!({ "name": "two\nlines" }),
+            json!({ "name": 3 }),
+            json!({ "name": "Ok", "slug": 3 }),
+            json!({ "name": "Ok", "bogus": 1 }),
+            json!({ "name": "Ok", "expectedVersionId": "nope" }),
+        ] {
+            let (status, response) = send(
+                router.clone(),
+                board_request(Method::POST, &uri, body.clone()),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body} -> {response}"
+            );
+        }
+        // R2 un-derivable slug: exact pin-2 string.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, json!({ "name": "!!!" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Skill name must contain at least one letter or number.")
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_route_collision_409() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        seed_managed_skill_row(&store, company.id, "taken", "Taken").await;
+        let (skill_id, _version_id) =
+            seed_managed_skill_row(&store, company.id, "target-skill", "Target Skill").await;
+        let uri = format!("/api/companies/{}/skills/{skill_id}/rename", company.id);
+        // R3: slug collision -> 409 exact message, row unchanged.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                json!({ "name": "New", "slug": "taken" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("A company skill with slug \"taken\" already exists.")
+        );
+        let row = store
+            .get_company_skill(company.id, skill_id)
+            .await
+            .expect("fetch");
+        assert_eq!(row["slug"], json!("target-skill"));
+        assert_eq!(row["name"], json!("Target Skill"));
+    }
+
+    #[tokio::test]
+    async fn rename_route_not_found_matrix() {
+        let (router, store) = setup().await;
+        let company_a = store
+            .create_company("Acme", "ACM")
+            .await
+            .expect("company a");
+        let company_b = store
+            .create_company("Beta", "BET")
+            .await
+            .expect("company b");
+        let (skill_id, _version_id) =
+            seed_managed_skill_row(&store, company_a.id, "a-skill", "A Skill").await;
+        // R4 cross-company: skill of A addressed under B -> 404
+        // "Skill not found" (404-first ordering, DELETE precedent).
+        let uri = format!("/api/companies/{}/skills/{skill_id}/rename", company_b.id);
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, json!({ "name": "X", "slug": "x" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body, json!({ "error": "Skill not found" }), "{body}");
+        // R4 absent skill -> same 404.
+        let absent = Uuid::now_v7();
+        let uri = format!("/api/companies/{}/skills/{absent}/rename", company_a.id);
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, json!({ "name": "X", "slug": "x" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body, json!({ "error": "Skill not found" }), "{body}");
+        // R4 malformed company id -> 400.
+        let uri = format!("/api/companies/nope/skills/{skill_id}/rename");
+        let (status, _body) = send(
+            router.clone(),
+            board_request(Method::POST, &uri, json!({ "name": "X", "slug": "x" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn rename_route_noop_no_activity() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let (skill_id, version_id) =
+            seed_managed_skill_row(&store, company.id, "same-skill", "Same Name").await;
+        let uri = format!("/api/companies/{}/skills/{skill_id}/rename", company.id);
+        // R5: normalized no-op -> 200 previous==current, no
+        // reassignments, no activity row, version unchanged.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                json!({ "name": "Same Name", "slug": "same-skill" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["previousName"], body["skill"]["name"]);
+        assert_eq!(body["previousSlug"], body["skill"]["slug"]);
+        assert_eq!(body["previousKey"], body["skill"]["key"]);
+        assert_eq!(body["reassignments"], json!([]));
+        assert_eq!(
+            body["skill"]["currentVersionId"],
+            json!(version_id.to_string())
+        );
+        assert!(skill_renamed_details(&store, company.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rename_route_activity_and_reassignment() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let (skill_id, version_id) =
+            seed_managed_skill_row(&store, company.id, "old-skill", "Old Name").await;
+        let old_key = format!("company/{}/old-skill", company.id);
+        let new_key = format!("company/{}/new-skill", company.id);
+        let agent_id = seed_agent(
+            &store,
+            company.id,
+            "Holder",
+            "agent-key",
+            json!({
+                "paperclipSkillSync": { "desiredSkills": [
+                    { "key": old_key, "versionId": version_id.to_string() },
+                ] },
+            }),
+        )
+        .await;
+        let uri = format!("/api/companies/{}/skills/{skill_id}/rename", company.id);
+        // R6: changed rename reassigns the matching agent and
+        // logs one company.skill_renamed activity row.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                json!({ "name": "New Name", "slug": "new-skill" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["reassignments"],
+            json!([{ "agentId": agent_id.to_string(), "previousSkillKey": old_key, "nextSkillKey": new_key }])
+        );
+        let agents = store.list_agents(company.id).await.expect("agents");
+        let holder = agents
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .expect("holder");
+        assert_eq!(
+            holder.adapter_config["paperclipSkillSync"]["desiredSkills"][0]["key"],
+            json!(new_key)
+        );
+        assert_eq!(
+            holder.adapter_config["paperclipSkillSync"]["desiredSkills"][0]["versionId"],
+            json!(version_id.to_string())
+        );
+        let details = skill_renamed_details(&store, company.id).await;
+        assert_eq!(details.len(), 1);
+        assert_eq!(
+            details[0],
+            json!({
+                "previousName": "Old Name",
+                "previousSlug": "old-skill",
+                "previousKey": old_key,
+                "name": "New Name",
+                "slug": "new-skill",
+                "key": new_key,
+                "reassignedAgentIds": [agent_id.to_string()],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_route_patch_regression() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let (skill_id, _version_id) =
+            seed_managed_skill_row(&store, company.id, "patch-skill", "Patch Skill").await;
+        // R7: subset PATCH still rejects `name` (allowlist
+        // unchanged) — rename is POST-only.
+        let uri = format!("/api/companies/{}/skills/{skill_id}", company.id);
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::PATCH, &uri, json!({ "name": "Nope" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     }
 }

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.22 — 2026-12-09
+
+- SELECT* closure: `routes_cases.rs:350` explicit 8-col list
+  (discharges A19-2) + 8 dotted-star `SELECT x.*` sites in
+  paperclip-db expanded to qualified explicit lists —
+  workspace star grep zero in all forms.
+- Skills rename (+1 route, catalog 266/350): board-only
+  `POST .../skills/{skillId}/rename`, single-tx store op
+  with upstream append-version semantics, byte-exact
+  collision/OCC 409s, agent reassignment sweep +
+  `company.skill_renamed` activity; serialized transaction
+  (gap-fix, mutation-proved).
+- 1139 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase20-review.md.
+
 ## 0.1.21 — 2026-12-09
 
 - SELECT* hardening: all 164 `SELECT *` sites in

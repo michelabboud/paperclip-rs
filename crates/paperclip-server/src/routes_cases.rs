@@ -347,8 +347,7 @@ pub(crate) async fn assert_case_write_trusted(
 
 async fn load_case_links(state: &AppState, loaded: &LoadedCase) -> Result<Value, ApiError> {
     let rows = sqlx::query(
-        "SELECT * FROM case_issue_links WHERE company_id = ? AND case_id = ? \
-         ORDER BY created_at ASC, id ASC",
+        "SELECT id,company_id,case_id,issue_id,role,created_by_run_id,created_at,updated_at FROM case_issue_links WHERE company_id = ? AND case_id = ? ORDER BY created_at ASC, id ASC",
     )
     .bind(loaded.company_id.to_string())
     .bind(loaded.case_id.to_string())
@@ -1903,6 +1902,57 @@ mod tests {
                 .expect("events")
                 .iter()
                 .any(|e| e["kind"] == json!("issue_linked"))
+        );
+    }
+
+    // Phase 20 B1 pin 2(c): the detail `links` embed projects a
+    // linked row's eight reader fields through the public GET.
+    #[tokio::test]
+    async fn case_detail_links_projection_eight_fields() {
+        let (router, _store, seed) = setup(true).await;
+        let (status, case) = create_case_http(
+            &router,
+            seed.company_a,
+            json!({ "caseType": "deal", "title": "Link projection" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{case}");
+        let case_id = case["id"].as_str().expect("id").to_owned();
+        let (status, link) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &format!("{}/links", case_uri(&case_id)),
+                Some(json!({ "issueId": seed.issue_a.to_string(), "role": "work" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{link}");
+        let link_id = link["id"].as_str().expect("link id").to_owned();
+
+        let (status, detail) = send(
+            router.clone(),
+            board_request(Method::GET, &case_uri(&case_id), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let links = detail["links"].as_array().expect("links array");
+        assert_eq!(links.len(), 1, "{detail}");
+        let got = &links[0];
+        assert_eq!(got.as_object().expect("link object").len(), 8, "{got}");
+        assert_eq!(got["id"], json!(link_id));
+        assert_eq!(got["companyId"], json!(seed.company_a.to_string()));
+        assert_eq!(got["caseId"], json!(case_id));
+        assert_eq!(got["issueId"], json!(seed.issue_a.to_string()));
+        assert_eq!(got["role"], json!("work"));
+        assert_eq!(got["createdByRunId"], Value::Null);
+        assert!(
+            got["createdAt"].as_str().is_some_and(|s| !s.is_empty()),
+            "{got}"
+        );
+        assert!(
+            got["updatedAt"].as_str().is_some_and(|s| !s.is_empty()),
+            "{got}"
         );
     }
 

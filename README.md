@@ -207,6 +207,11 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   wave (preview plans + single-tx apply with comments and
   preserved timestamps; recurring aborts loud). 1118
   workspace tests; scenarios still 10/10.
+- **Phase 20 (done):** SELECT* closure (server site plus 8
+  dotted-star sites; star grep zero workspace-wide) and
+  skills rename (new POST route, single-tx store with
+  upstream append-version semantics). 1139 workspace tests;
+  scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).
