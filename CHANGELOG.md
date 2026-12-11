@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.33 — 2026-12-11
+
+- Skill-sources DB subset (migration 0051, +4 routes,
+  catalog 283/368): list, project-repositories, adopt
+  (binding-only), settings with CAS; network arms deferred.
+- Portability approval-in-batch: hire approvals join the
+  import batch transaction; compensation deleted.
+- 1329 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase31-review.md.
+
 ## 0.1.32 — 2026-12-11
 
 - Patch shared-tx: agent update + both binding syncs in

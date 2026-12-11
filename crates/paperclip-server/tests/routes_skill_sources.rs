@@ -1,0 +1,698 @@
+//! Phase 31 S2 skill-sources route tests (contract
+//! `docs/plans/2026-12-09-phase31-contract.md` section 12
+//! E31-12 L-SRV-S2): list empty/populated detail shape
+//! (stripped keys absent, `entries`/`projects` `[]`,
+//! syncState/repairAction), settings round-trip + stale
+//! 409 + connectionId/trackingRef deferred 422s +
+//! unknown/projects-scope 404, adopt 202 `{bindingId}` +
+//! binding visible in project-repositories + activity
+//! persisted, agent 403 on mutations, agent `[]` on
+//! repositories, cross-company 404s, invalid bodies 422.
+//!
+//! Oneshot + in-memory SQLite only; no ports, no network.
+
+use std::net::{IpAddr, SocketAddr};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode};
+use paperclip_domain::{AdapterType, AgentRole};
+use paperclip_server::AppState;
+use paperclip_server::auth::hash_agent_key;
+use paperclip_server::config::Config;
+use paperclip_server::routes_skill_sources::routes as skill_source_routes;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const STAMP: &str = "2026-12-09T00:00:00.000Z";
+const DEFERRED_422: &str =
+    "connectionId and trackingRef changes are deferred in the bounded skill-sources slice";
+const STRIPPED_KEYS: &[&str] = &[
+    "leaseToken",
+    "leaseExpiresAt",
+    "createdAt",
+    "removedAt",
+    "refreshUserId",
+    "refreshAgentId",
+    "refreshLocalTrusted",
+    "refreshGrantId",
+    "failureCount",
+    "nextSyncAt",
+    "lastScanTreeSha",
+    "automaticBudgetBytes",
+    "automaticBudgetAt",
+];
+
+async fn setup() -> (Router, paperclip_db::Store) {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let config = Config::from_getter(|_| None).expect("local_trusted config");
+    let state = AppState::new(store.clone(), config);
+    (skill_source_routes().with_state(state), store)
+}
+
+fn request(method: Method, uri: &str, bearer: Option<&str>, body: Value) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "localhost")
+        .header("content-type", "application/json");
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let mut req = builder.body(Body::from(body.to_string())).expect("request");
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::from([127, 0, 0, 1]),
+        49152,
+    )));
+    req
+}
+
+async fn send(router: Router, req: Request<Body>) -> (StatusCode, Value) {
+    let response = router.oneshot(req).await.expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes");
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn make_company(store: &paperclip_db::Store, prefix: &str) -> Uuid {
+    store
+        .create_company(&format!("Company {prefix}"), prefix)
+        .await
+        .expect("create company")
+        .id
+}
+
+fn sources_uri(company_id: Uuid) -> String {
+    format!("/api/companies/{company_id}/skill-sources")
+}
+
+fn settings_uri(company_id: Uuid, source_id: Uuid) -> String {
+    format!("/api/companies/{company_id}/skill-sources/{source_id}/settings")
+}
+
+/// Seed one `company_skill_sources` row (0050+0051
+/// columns; omitted columns take the 0051 defaults).
+async fn seed_source(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    access_scope: &str,
+    full_name: &str,
+    removed_at: Option<&str>,
+    last_error: Option<&str>,
+    last_success_at: Option<&str>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO company_skill_sources (id, company_id, access_scope, \
+         repository_url, full_name, tracking_ref, removed_at, last_error, \
+         last_success_at, created_at) VALUES (?, ?, ?, ?, ?, 'main', ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(access_scope)
+    .bind(format!("https://github.com/{full_name}"))
+    .bind(full_name)
+    .bind(removed_at)
+    .bind(last_error)
+    .bind(last_success_at)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("seed source");
+    id
+}
+
+async fn seed_workspace(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    project_id: Uuid,
+    repo_url: Option<&str>,
+    repo_ref: Option<&str>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO project_workspaces (id, company_id, project_id, name, \
+         source_type, repo_url, repo_ref, is_primary, created_at, updated_at) \
+         VALUES (?, ?, ?, 'Main WS', 'local_path', ?, ?, 1, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(project_id.to_string())
+    .bind(repo_url)
+    .bind(repo_ref)
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("seed workspace");
+    id
+}
+
+async fn seed_agent(store: &paperclip_db::Store, company_id: Uuid, raw_key: &str) -> Uuid {
+    let agent = store
+        .create_agent(
+            company_id,
+            "Worker",
+            AgentRole::Engineer,
+            &AdapterType::new("process").expect("adapter type"),
+            &json!({}),
+            Some("user-1"),
+            false,
+        )
+        .await
+        .expect("agent");
+    store
+        .insert_agent_key(
+            agent.id,
+            company_id,
+            "test",
+            &hash_agent_key(raw_key),
+            "user-1",
+        )
+        .await
+        .expect("agent key");
+    agent.id
+}
+
+#[tokio::test]
+async fn list_empty_then_populated_detail_shape() {
+    let (router, store) = setup().await;
+    let company_id = make_company(&store, "L31A").await;
+    let uri = sources_uri(company_id);
+
+    // Empty list answers a bare array.
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &uri, None, json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
+
+    let ready_id = seed_source(
+        &store,
+        company_id,
+        "company",
+        "aaa/ready",
+        None,
+        None,
+        Some(STAMP),
+    )
+    .await;
+    let error_id = seed_source(
+        &store,
+        company_id,
+        "company",
+        "bbb/broken",
+        None,
+        Some("The tracked GitHub branch or revision is unavailable. (404)"),
+        Some(STAMP),
+    )
+    .await;
+    // Hidden fail-closed (E31-8): projects-scope + removed.
+    seed_source(
+        &store,
+        company_id,
+        "projects",
+        "ccc/hidden",
+        None,
+        None,
+        None,
+    )
+    .await;
+    seed_source(
+        &store,
+        company_id,
+        "company",
+        "ddd/removed",
+        Some(STAMP),
+        None,
+        None,
+    )
+    .await;
+
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &uri, None, json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body.as_array().expect("list array");
+    assert_eq!(rows.len(), 2, "{body}");
+    // full_name order.
+    assert_eq!(rows[0]["id"], json!(ready_id.to_string()), "{body}");
+    assert_eq!(rows[1]["id"], json!(error_id.to_string()), "{body}");
+
+    let ready = &rows[0];
+    assert_eq!(ready["companyId"], json!(company_id.to_string()));
+    assert_eq!(ready["fullName"], json!("aaa/ready"));
+    assert_eq!(
+        ready["repositoryUrl"],
+        json!("https://github.com/aaa/ready")
+    );
+    assert_eq!(ready["trackingRef"], json!("main"));
+    assert_eq!(ready["accessScope"], json!("company"));
+    assert_eq!(ready["packageMode"], json!("skills"));
+    assert_eq!(ready["repositoryPackage"], Value::Null);
+    assert_eq!(ready["excludedFolders"], json!([]));
+    assert_eq!(ready["enabled"], json!(true));
+    assert_eq!(ready["automaticUpdates"], json!(true));
+    assert_eq!(ready["importNewSkills"], json!(false));
+    assert_eq!(ready["revision"], json!(0));
+    assert_eq!(ready["lastSuccessAt"], json!(STAMP));
+    assert_eq!(ready["lastAttemptAt"], Value::Null);
+    assert_eq!(ready["lastScanCommit"], Value::Null);
+    assert_eq!(ready["lastError"], Value::Null);
+    assert_eq!(ready["repositoryId"], Value::Null);
+    assert_eq!(ready["connectionId"], Value::Null);
+    assert_eq!(ready["repairAction"], Value::Null);
+    assert_eq!(ready["trackingActive"], json!(true));
+    assert_eq!(ready["syncState"], json!("ready"));
+    assert_eq!(ready["entries"], json!([]));
+    assert_eq!(ready["projects"], json!([]));
+    for key in STRIPPED_KEYS {
+        assert!(
+            ready.get(key).is_none(),
+            "stripped key {key} present: {ready}"
+        );
+    }
+
+    let broken = &rows[1];
+    assert_eq!(broken["syncState"], json!("error"), "{broken}");
+    assert_eq!(broken["repairAction"], json!("branch"), "{broken}");
+    assert_eq!(
+        broken["lastError"],
+        json!("The tracked GitHub branch or revision is unavailable. (404)")
+    );
+}
+
+#[tokio::test]
+async fn settings_round_trip_stale_conflict_and_deferred_arms() {
+    let (router, store) = setup().await;
+    let company_id = make_company(&store, "L31B").await;
+    let source_id = seed_source(
+        &store,
+        company_id,
+        "company",
+        "owner/repo",
+        None,
+        None,
+        Some(STAMP),
+    )
+    .await;
+    let uri = settings_uri(company_id, source_id);
+
+    // Happy patch: bool lands, revision bumps, paused
+    // because automaticUpdates is now false.
+    let (status, body) = send(
+        router.clone(),
+        request(
+            Method::PATCH,
+            &uri,
+            None,
+            json!({"revision": 0, "automaticUpdates": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["automaticUpdates"], json!(false));
+    assert_eq!(body["importNewSkills"], json!(false));
+    assert_eq!(body["revision"], json!(1));
+    assert_eq!(body["syncState"], json!("paused"));
+
+    // Stale revision -> 409, message verbatim (E31-7).
+    let (status, body) = send(
+        router.clone(),
+        request(
+            Method::PATCH,
+            &uri,
+            None,
+            json!({"revision": 0, "automaticUpdates": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"],
+        json!("This source is refreshing or changed. Reload before saving.")
+    );
+
+    // A patch naming neither bool still CAS-bumps
+    // revision (upstream-verbatim, E31-7).
+    let (status, body) = send(
+        router.clone(),
+        request(Method::PATCH, &uri, None, json!({"revision": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], json!(2));
+    assert_eq!(body["automaticUpdates"], json!(false));
+
+    // connectionId / trackingRef keys at all (null
+    // included) -> pinned deferred 422, revision intact.
+    for deferred in [
+        json!({"revision": 2, "connectionId": null}),
+        json!({"revision": 2, "connectionId": Uuid::new_v4().to_string()}),
+        json!({"revision": 2, "trackingRef": "dev"}),
+    ] {
+        let (status, body) =
+            send(router.clone(), request(Method::PATCH, &uri, None, deferred)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], json!(DEFERRED_422), "{body}");
+    }
+
+    // Revision still 2 after the deferred 422s.
+    let (status, body) = send(
+        router.clone(),
+        request(
+            Method::PATCH,
+            &uri,
+            None,
+            json!({"revision": 2, "importNewSkills": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], json!(3));
+    assert_eq!(body["importNewSkills"], json!(true));
+
+    // Invalid bodies -> 422 (validator mirror, E31-7).
+    for bad in [
+        json!({}),
+        json!({"revision": -1}),
+        json!({"revision": 3, "automaticUpdates": "yes"}),
+        json!({"revision": 1.5}),
+        json!({"revision": "3"}),
+        json!(null),
+    ] {
+        let (status, body) = send(router.clone(), request(Method::PATCH, &uri, None, bad)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn settings_unknown_projects_scope_and_cross_company_404() {
+    let (router, store) = setup().await;
+    let company_id = make_company(&store, "L31C").await;
+    let other_company = make_company(&store, "L31D").await;
+    let foreign_source = seed_source(
+        &store,
+        other_company,
+        "company",
+        "owner/foreign",
+        None,
+        None,
+        None,
+    )
+    .await;
+    let projects_source = seed_source(
+        &store,
+        company_id,
+        "projects",
+        "owner/scoped",
+        None,
+        None,
+        None,
+    )
+    .await;
+    let removed_source = seed_source(
+        &store,
+        company_id,
+        "company",
+        "owner/removed",
+        Some(STAMP),
+        None,
+        None,
+    )
+    .await;
+
+    for source_id in [
+        Uuid::new_v4(),
+        foreign_source,
+        projects_source,
+        removed_source,
+    ] {
+        let uri = settings_uri(company_id, source_id);
+        let (status, body) = send(
+            router.clone(),
+            request(Method::PATCH, &uri, None, json!({"revision": 0})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Skill source not found."), "{body}");
+    }
+
+    // Malformed source segment answers the same 404.
+    let uri = format!("/api/companies/{company_id}/skill-sources/nope/settings");
+    let (status, body) = send(
+        router.clone(),
+        request(Method::PATCH, &uri, None, json!({"revision": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], json!("Skill source not found."), "{body}");
+}
+
+#[tokio::test]
+async fn adopt_202_binding_visible_and_activity_persisted() {
+    let (router, store) = setup().await;
+    let company_id = make_company(&store, "L31E").await;
+    let project = store
+        .create_project(company_id, None, "Adopt Proj", None)
+        .await
+        .expect("project");
+    let workspace_id = seed_workspace(
+        &store,
+        company_id,
+        project.id,
+        Some("git@github.com:Owner/Repo.git"),
+        Some("dev"),
+    )
+    .await;
+    let unparseable_id = seed_workspace(
+        &store,
+        company_id,
+        project.id,
+        Some("https://example.com/owner/repo"),
+        None,
+    )
+    .await;
+    let adopt_uri = format!("{}/adopt-project", sources_uri(company_id));
+
+    // Invalid bodies -> 422 before any store work.
+    for bad in [json!({}), json!({"workspaceId": "nope"}), json!(null)] {
+        let (status, body) =
+            send(router.clone(), request(Method::POST, &adopt_uri, None, bad)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    // Unknown workspace and unparseable repo both read
+    // the verbatim store 404 (no trailing period, E31-5).
+    for workspace in [Uuid::new_v4().to_string(), unparseable_id.to_string()] {
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &adopt_uri,
+                None,
+                json!({"workspaceId": workspace}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Project repository not found"),
+            "{body}"
+        );
+    }
+
+    let (status, body) = send(
+        router.clone(),
+        request(
+            Method::POST,
+            &adopt_uri,
+            None,
+            json!({"workspaceId": workspace_id.to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let binding_id = body["bindingId"].as_str().expect("bindingId").to_owned();
+    assert!(Uuid::parse_str(&binding_id).is_ok(), "{body}");
+    assert_eq!(body.as_object().expect("object").len(), 1, "{body}");
+
+    // Idempotent re-adopt returns the same binding.
+    let (status, again) = send(
+        router.clone(),
+        request(
+            Method::POST,
+            &adopt_uri,
+            None,
+            json!({"workspaceId": workspace_id.to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+    assert_eq!(again["bindingId"], json!(binding_id));
+
+    // Binding-only (E31-5): no source row became visible.
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &sources_uri(company_id), None, json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
+
+    // The binding is visible in project-repositories;
+    // the unparseable workspace is skipped.
+    let repos_uri = format!("{}/project-repositories", sources_uri(company_id));
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &repos_uri, None, json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body.as_array().expect("repositories array");
+    assert_eq!(rows.len(), 1, "{body}");
+    let row = &rows[0];
+    assert_eq!(row["projectId"], json!(project.id.to_string()));
+    assert_eq!(row["projectName"], json!("Adopt Proj"));
+    assert_eq!(row["workspaceId"], json!(workspace_id.to_string()));
+    assert_eq!(row["repositoryUrl"], json!("https://github.com/owner/repo"));
+    assert_eq!(row["trackingRef"], json!("dev"));
+    assert_eq!(row["bindingId"], json!(binding_id));
+    assert_eq!(row["sourceId"], Value::Null);
+    assert_eq!(row["status"], json!("pending"));
+    assert_eq!(row["importState"], json!("queued"));
+    assert_eq!(row["lastError"], Value::Null);
+
+    // Activity persisted in-tx (E31-10): two adopts, two
+    // rows, entity project with workspace+binding details.
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activity_log \
+         WHERE action = 'project.skills_import_requested' AND entity_id = ?",
+    )
+    .bind(project.id.to_string())
+    .fetch_one(store.pool())
+    .await
+    .expect("activity count");
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn gates_agent_403_mutations_empty_repositories_and_cross_company_404() {
+    let (router, store) = setup().await;
+    let company_id = make_company(&store, "L31F").await;
+    let other_company = make_company(&store, "L31G").await;
+    let _agent_id = seed_agent(&store, company_id, "agent-key").await;
+    let source_id = seed_source(
+        &store,
+        company_id,
+        "company",
+        "owner/repo",
+        None,
+        None,
+        None,
+    )
+    .await;
+    let project = store
+        .create_project(company_id, None, "Gate Proj", None)
+        .await
+        .expect("project");
+    let workspace_id = seed_workspace(
+        &store,
+        company_id,
+        project.id,
+        Some("https://github.com/owner/repo"),
+        None,
+    )
+    .await;
+
+    // Agent reads the list in its own company (200), but
+    // project-repositories answers [] (E31-8 fail-closed).
+    let (status, body) = send(
+        router.clone(),
+        request(
+            Method::GET,
+            &sources_uri(company_id),
+            Some("agent-key"),
+            json!(null),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().expect("array").len(), 1, "{body}");
+
+    let repos_uri = format!("{}/project-repositories", sources_uri(company_id));
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &repos_uri, Some("agent-key"), json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
+
+    // Agent mutations are board-only: 403 same-company.
+    let adopt_uri = format!("{}/adopt-project", sources_uri(company_id));
+    let (status, body) = send(
+        router.clone(),
+        request(
+            Method::POST,
+            &adopt_uri,
+            Some("agent-key"),
+            json!({"workspaceId": workspace_id.to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], json!("board access required"), "{body}");
+
+    let (status, body) = send(
+        router.clone(),
+        request(
+            Method::PATCH,
+            &settings_uri(company_id, source_id),
+            Some("agent-key"),
+            json!({"revision": 0, "automaticUpdates": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Cross-company agent reads/mutations answer 404
+    // (require_company before the board check).
+    for (method, uri, payload) in [
+        (Method::GET, sources_uri(other_company), json!(null)),
+        (
+            Method::POST,
+            format!("{}/adopt-project", sources_uri(other_company)),
+            json!({"workspaceId": workspace_id.to_string()}),
+        ),
+        (
+            Method::PATCH,
+            settings_uri(other_company, source_id),
+            json!({"revision": 0}),
+        ),
+        (
+            Method::GET,
+            format!("{}/project-repositories", sources_uri(other_company)),
+            json!(null),
+        ),
+    ] {
+        let (status, body) = send(
+            router.clone(),
+            request(method, &uri, Some("agent-key"), payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{status} {body}");
+    }
+}

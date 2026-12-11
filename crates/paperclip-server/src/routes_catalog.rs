@@ -33,9 +33,7 @@ use paperclip_domain::AgentRole;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
-use crate::routes_portability::{
-    create_pending_hire_approvals, drop_top_level_adapter_keys, scrub_value,
-};
+use crate::routes_portability::{drop_top_level_adapter_keys, scrub_value};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -1650,7 +1648,6 @@ async fn install_team_catalog_inner(
         .import_agents_atomic(company_id, &inputs, &BTreeMap::new())
         .await
         .map_err(ApiError::from)?;
-    create_pending_hire_approvals(state, &company, &results, &created_by).await?;
     let entity_id = company_id.to_string();
     let _ = state
         .store

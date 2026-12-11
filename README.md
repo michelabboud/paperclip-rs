@@ -252,6 +252,9 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   (atomicity arc complete on agent writes; portability
   sibling stays compensated). 1315 workspace tests;
   scenarios still 10/10.
+- **Phase 31 (done):** skill-sources DB subset (0051, 4
+  routes, adopt binding-only) + portability approvals
+  in-batch. 1329 workspace tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

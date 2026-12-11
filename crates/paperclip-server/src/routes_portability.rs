@@ -38,14 +38,13 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use base64::Engine;
-use paperclip_domain::{Agent, AgentRole, ApprovalType, Company};
+use paperclip_domain::{Agent, AgentRole, Company};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_core::compensate_create_sync_failure;
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -3152,63 +3151,6 @@ async fn prepare_import(
     })
 }
 
-/// One `HireAgent` approval per created pending agent
-/// (requireBoardApproval pattern, routes_core hire gate). On
-/// failure the pending agent is terminated rather than left
-/// unreachable. Shared by import apply + teams install.
-pub(crate) async fn create_pending_hire_approvals(
-    state: &AppState,
-    company: &Company,
-    results: &[Value],
-    created_by: &str,
-) -> Result<(), ApiError> {
-    if !company.require_board_approval_for_new_agents {
-        return Ok(());
-    }
-    for result in results {
-        if result.get("action").and_then(Value::as_str) != Some("created") {
-            continue;
-        }
-        let agent_id = result
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|text| Uuid::parse_str(text).ok())
-            .ok_or_else(|| ApiError::internal("created agent without id"))?;
-        if let Err(err) = state
-            .store
-            .create_approval(
-                company.id,
-                ApprovalType::HireAgent,
-                None,
-                Some(created_by),
-                &json!({"agentId": agent_id.to_string()}),
-            )
-            .await
-        {
-            // Phase 29 H1b (E29-6): same E28-8 chain as the
-            // routes_core hire gate — counted terminate, then
-            // purge both binding sets (no-op-safe where the
-            // imported/installed agent carries no bindings);
-            // the original error returns unchanged only when
-            // the whole chain succeeds.
-            return Err(
-                match compensate_create_sync_failure(
-                    &state.store,
-                    company.id,
-                    agent_id,
-                    "agent hire compensation failed",
-                )
-                .await
-                {
-                    Ok(()) => ApiError::from(err),
-                    Err(compensation_err) => compensation_err,
-                },
-            );
-        }
-    }
-    Ok(())
-}
-
 /// `POST /api/companies/{cid}/imports/apply` (Phase 11 S4.1 PIN):
 /// agent-safe only, existing-company inline source, board-only
 /// writes (CEO-agent apply answers 403: no `agents:create` decide
@@ -3340,8 +3282,6 @@ async fn post_import_apply(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    // requireBoardApproval pattern (routes_core hire gate).
-    create_pending_hire_approvals(&state, &company, &results, &created_by).await?;
     // Activity parity (upstream logs company.imported after apply;
     // failure there never un-commits the import).
     let entity_id = company_id.to_string();
@@ -3424,7 +3364,7 @@ mod tests {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::{Method, Request, StatusCode};
-    use paperclip_domain::{AdapterType, AgentRole};
+    use paperclip_domain::{AdapterType, AgentRole, ApprovalType};
     use tower::ServiceExt;
 
     use super::*;
@@ -4350,6 +4290,64 @@ mod tests {
             approvals
                 .iter()
                 .all(|a| a.approval_type == ApprovalType::HireAgent)
+        );
+    }
+
+    /// Phase 31 H3 (E31-11/E31-12): hire approvals now insert
+    /// inside the `import_apply_atomic` batch tx, so an
+    /// approval-insert failure (abort trigger, Phase-29
+    /// recipe) rolls back the WHOLE batch — the generic 500
+    /// surfaces with zero agents, zero secrets/bindings, and
+    /// zero approvals (the deleted H1b compensation left a
+    /// terminated agent behind; the batch tx leaves nothing).
+    #[tokio::test]
+    async fn import_apply_approval_failure_rolls_back_whole_batch() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        sqlx::query("UPDATE companies SET require_board_approval_for_new_agents = 1 WHERE id = ?")
+            .bind(company.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("seed approval flag");
+        sqlx::query(
+            "CREATE TRIGGER phase31_hire_approval_abort BEFORE INSERT ON approvals \
+             BEGIN SELECT RAISE(ABORT, 'phase31 hire approval abort'); END",
+        )
+        .execute(store.pool())
+        .await
+        .expect("install approval abort trigger");
+
+        let uri = format!("/api/companies/{}/imports/apply", company.id);
+        let (status, response) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &uri,
+                apply_body(company.id, apply_manifest(), json!({})),
+            ),
+        )
+        .await;
+
+        sqlx::query("DROP TRIGGER IF EXISTS phase31_hire_approval_abort")
+            .execute(store.pool())
+            .await
+            .expect("drop approval abort trigger");
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+        assert_eq!(response["error"], "internal server error", "{response}");
+        assert_eq!(
+            store.list_agents(company.id).await.expect("agents").len(),
+            0,
+            "approval failure rolls back the whole batch"
+        );
+        assert_eq!(secret_count(&store, company.id).await, 0);
+        assert_eq!(
+            store
+                .list_approvals(company.id, None)
+                .await
+                .expect("approvals")
+                .len(),
+            0
         );
     }
 

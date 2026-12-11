@@ -160,20 +160,20 @@ fn explicit_lists_survive_0043_to_0044_upgrade_on_same_connection() {
             "pre-0044 explicit list must fail at prepare"
         );
         // Second store on the same file applies
-        // 0044+0045+0046+0047+0048+0049+0050.
+        // 0044+0045+0046+0047+0048+0049+0050+0051.
         let store_b = Store::connect(&url).await.expect("connect B");
         let ledger: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
             .fetch_one(store_b.pool())
             .await
             .expect("ledger count");
-        assert_eq!(ledger, 50);
+        assert_eq!(ledger, 51);
         let latest: String = sqlx::query_scalar(
             "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
         )
         .fetch_one(store_b.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0050_skill_provenance");
+        assert_eq!(latest, "0051_skill_source_columns");
         // Pool A re-runs the same reads on the same pinned
         // connection: they MUST succeed now.
         let company = store_a

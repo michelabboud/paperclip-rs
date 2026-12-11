@@ -220,6 +220,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0050_skill_provenance",
         include_str!("../migrations/0050_skill_provenance.sql"),
     ),
+    (
+        "0051_skill_source_columns",
+        include_str!("../migrations/0051_skill_source_columns.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -1324,7 +1328,11 @@ impl Store {
     /// `{"kind":"plain","value":...}` or
     /// `{"kind":"secret","secret_key":<slot>}`; `secret_ciphertexts`
     /// maps slot -> ciphertext (computed server-side pre-tx).
-    /// Collision identity is the slugified name (agents carry no
+    /// `pending_approval` on a created agent also inserts
+    /// its in-tx HireAgent approval (Phase 31 H3, contract
+    /// section 12 E31-11; requester from
+    /// `created_by_user_id`). Collision identity is the
+    /// slugified name (agents carry no
     /// slug column): `skip` returns the existing agent untouched
     /// (no secret rows), `rename` suffix-dedupes the display name
     /// deterministically (`Name`, `Name (2)`, ...). Returns, in
@@ -3021,6 +3029,31 @@ impl Store {
             .bind(agent_id)
             .bind(company_id.to_string())
             .execute(&mut *tx)
+            .await?;
+        }
+
+        // Pending-hire approvals inside the batch tx (Phase
+        // 31 H3, contract section 12 E31-11 option A): end
+        // placement after the reportsTo pass preserves
+        // today's error precedence (any batch-section error
+        // surfaces before an approval error); an approval
+        // failure drops the tx — whole batch rolled back.
+        // Skipped agents never enter `created`; renamed
+        // creates do (today's `action=="created"` filter).
+        for (agent_id, index) in &created {
+            let input = &inputs[*index];
+            if input.get("pending_approval").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            Self::create_approval_on(
+                &mut tx,
+                new_id(),
+                company_id,
+                &ApprovalType::HireAgent,
+                None,
+                input.get("created_by_user_id").and_then(Value::as_str),
+                &serde_json::json!({"agentId": agent_id}),
+            )
             .await?;
         }
         tx.commit().await?;
@@ -6880,6 +6913,303 @@ fn company_skill_source_from(row: &sqlx::any::AnyRow) -> StoreResult<CompanySkil
         id: parse_uuid("id", &text(row, "id")?)?,
         access_scope: text(row, "access_scope")?,
     })
+}
+
+/// Full `company_skill_sources` detail row (Phase 31 S2,
+/// contract section 12 E31-8): the columns the bounded
+/// `detail()` port reads. `repository_package` /
+/// `excluded_folders` stay JSON text (parsed at the route);
+/// NULL columns stay `None` (bounded divergence for
+/// 0050-seeded rows, E31-6/E31-9).
+#[derive(Debug)]
+pub struct CompanySkillSourceDetailRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub repository_id: Option<String>,
+    pub repository_url: Option<String>,
+    pub full_name: Option<String>,
+    pub tracking_ref: Option<String>,
+    pub connection_id: Option<String>,
+    pub package_mode: String,
+    pub repository_package: Option<String>,
+    pub excluded_folders: String,
+    pub enabled: bool,
+    pub automatic_updates: bool,
+    pub import_new_skills: bool,
+    pub access_scope: String,
+    pub revision: i64,
+    pub last_attempt_at: Option<OffsetDateTime>,
+    pub last_success_at: Option<OffsetDateTime>,
+    pub last_scan_commit: Option<String>,
+    pub last_error: Option<String>,
+    pub lease_token: Option<String>,
+    pub lease_expires_at: Option<OffsetDateTime>,
+}
+
+fn company_skill_source_detail_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<CompanySkillSourceDetailRow> {
+    Ok(CompanySkillSourceDetailRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        repository_id: opt_text(row, "repository_id")?,
+        repository_url: opt_text(row, "repository_url")?,
+        full_name: opt_text(row, "full_name")?,
+        tracking_ref: opt_text(row, "tracking_ref")?,
+        connection_id: opt_text(row, "connection_id")?,
+        package_mode: text(row, "package_mode")?,
+        repository_package: opt_text(row, "repository_package")?,
+        excluded_folders: text(row, "excluded_folders")?,
+        enabled: int(row, "enabled")? != 0,
+        automatic_updates: int(row, "automatic_updates")? != 0,
+        import_new_skills: int(row, "import_new_skills")? != 0,
+        access_scope: text(row, "access_scope")?,
+        revision: int(row, "revision")?,
+        last_attempt_at: opt_time(row, "last_attempt_at")?,
+        last_success_at: opt_time(row, "last_success_at")?,
+        last_scan_commit: opt_text(row, "last_scan_commit")?,
+        last_error: opt_text(row, "last_error")?,
+        lease_token: opt_text(row, "lease_token")?,
+        lease_expires_at: opt_time(row, "lease_expires_at")?,
+    })
+}
+
+/// One `project_skill_sources` binding row (Phase 31 S2,
+/// contract section 12 E31-8) with `source_removed` folded
+/// in via LEFT JOIN on the source row.
+pub struct ProjectSkillSourceRow {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Option<Uuid>,
+    pub source_id: Option<Uuid>,
+    pub source_removed: bool,
+    pub repository_url: Option<String>,
+    pub tracking_ref: Option<String>,
+    pub active: bool,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub lease_token: Option<String>,
+    pub lease_expires_at: Option<OffsetDateTime>,
+}
+
+fn project_skill_source_from(row: &sqlx::any::AnyRow) -> StoreResult<ProjectSkillSourceRow> {
+    Ok(ProjectSkillSourceRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        project_id: parse_uuid("project_id", &text(row, "project_id")?)?,
+        workspace_id: opt_uuid(row, "workspace_id")?,
+        source_id: opt_uuid(row, "source_id")?,
+        source_removed: int(row, "source_removed")? != 0,
+        repository_url: opt_text(row, "repository_url")?,
+        tracking_ref: opt_text(row, "tracking_ref")?,
+        active: int(row, "active")? != 0,
+        status: text(row, "status")?,
+        last_error: opt_text(row, "last_error")?,
+        lease_token: opt_text(row, "lease_token")?,
+        lease_expires_at: opt_time(row, "lease_expires_at")?,
+    })
+}
+
+/// One workspace⋈project row for the project-repositories
+/// read (Phase 31 S2, contract section 12 E31-8/E31-9):
+/// repo derivation inputs ride along raw (`repo_url`,
+/// `repo_ref`, `default_ref`); the route derives via
+/// `project_skill_repository`.
+pub struct ProjectSkillRepositoryWorkspaceRow {
+    pub workspace_id: Uuid,
+    pub project_id: Uuid,
+    pub project_name: String,
+    pub project_visibility: String,
+    pub repo_url: Option<String>,
+    pub repo_ref: Option<String>,
+    pub default_ref: Option<String>,
+}
+
+fn project_skill_repository_workspace_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<ProjectSkillRepositoryWorkspaceRow> {
+    Ok(ProjectSkillRepositoryWorkspaceRow {
+        workspace_id: parse_uuid("workspace_id", &text(row, "workspace_id")?)?,
+        project_id: parse_uuid("project_id", &text(row, "project_id")?)?,
+        project_name: text(row, "project_name")?,
+        project_visibility: text(row, "project_visibility")?,
+        repo_url: opt_text(row, "repo_url")?,
+        repo_ref: opt_text(row, "repo_ref")?,
+        default_ref: opt_text(row, "default_ref")?,
+    })
+}
+
+/// Setup identity stamped onto an adopted binding (Phase
+/// 31 S2, contract section 12 E31-5). Built by the route
+/// from the board actor; the agent fields stay signature-
+/// present for the deferred agent path (zero new deps,
+/// agent_jwt run-identity reuse deferred loud).
+pub struct ProjectSkillSourceSetup {
+    pub refresh_user_id: Option<String>,
+    pub refresh_agent_id: Option<String>,
+    pub refresh_local_trusted: bool,
+    pub connection_id: Option<String>,
+    pub refresh_grant_id: Option<String>,
+}
+
+/// Parsed GitHub skill-repository URL (Phase 31 S2,
+/// contract section 12 E31-5): `repository_url` is already
+/// lowercased, mirroring upstream
+/// `parseGitHubSkillRepositoryUrl` (shared
+/// `github-skill-repository.ts:2-26`).
+pub struct ParsedGithubSkillRepository {
+    pub repository_url: String,
+    pub tracking_ref: Option<String>,
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = input.get(index + 1..index + 3)?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn valid_tracking_ref(value: &str) -> bool {
+    if value.chars().count() > 255
+        || value
+            .chars()
+            .any(|ch| (ch as u32) <= 0x20 || ch as u32 == 0x7f || "~^:?*[\\".contains(ch))
+        || value.contains("..")
+        || value.contains("@{")
+        || value == "@"
+    {
+        return false;
+    }
+    value.split('/').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && !part.ends_with(".lock")
+    })
+}
+
+/// Verbatim port of upstream `parseGitHubSkillRepositoryUrl`
+/// (`github-skill-repository.ts:2-26`, opened): https://
+/// github.com only, no port (default 443 elided by the URL
+/// parser, as upstream), no userinfo/search/hash, `.git`
+/// stripped, optional `/tree/<ref>` with the `:18-20`
+/// ref validation, repository URL lowercased. Hand-rolled
+/// (zero new dependencies): the URL-parser behaviors the
+/// upstream regex relied on are spelled out instead.
+pub fn parse_github_skill_repository_url(value: &str) -> Option<ParsedGithubSkillRepository> {
+    if value.contains('\\') {
+        return None;
+    }
+    let trimmed = value.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") || rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    let slash = rest.find('/')?;
+    let authority = &rest[..slash];
+    let path = &rest[slash..];
+    if authority.contains('@') {
+        return None;
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) => {
+            // `new URL` elides the default https port (443)
+            // and an empty port; any other port rejects.
+            if !(port.is_empty() || port == "443") {
+                return None;
+            }
+            host
+        }
+        None => authority,
+    };
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    // Pathname shape: /owner/repo(/tree/<ref>)?/?
+    let body = path.strip_prefix('/')?;
+    let mut segments = body.split('/');
+    let owner = segments.next()?;
+    let repo_raw = segments.next()?;
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+    };
+    if !valid_segment(owner) || !valid_segment(repo_raw) {
+        return None;
+    }
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    if [owner, repo]
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return None;
+    }
+    let rest_segments: Vec<&str> = segments.collect();
+    let tracking_ref: Option<String> = match rest_segments.as_slice() {
+        [] => None,
+        [""] => None,
+        ["tree", ref_parts @ ..] => {
+            let joined = ref_parts.join("/");
+            // A single trailing slash after the ref is the
+            // regex's `/?$`; a ref genuinely ending in '/'
+            // fails the part validation below either way.
+            let candidate = joined.strip_suffix('/').unwrap_or(&joined);
+            if candidate.is_empty() {
+                return None;
+            }
+            let decoded = percent_decode(candidate)?;
+            if !valid_tracking_ref(&decoded) {
+                return None;
+            }
+            Some(decoded)
+        }
+        _ => return None,
+    };
+    let full_name = format!("{owner}/{repo}");
+    Some(ParsedGithubSkillRepository {
+        repository_url: format!("https://github.com/{full_name}").to_lowercase(),
+        tracking_ref,
+    })
+}
+
+/// Verbatim port of upstream `projectSkillRepository`
+/// (`project-skill-source-bindings.ts:30-35`, opened):
+/// `git@github.com:` → `https://github.com/` first, then
+/// parse; `tracking_ref = default_ref ?? repo_ref ??
+/// parsed.tracking_ref ?? 'HEAD'` (empty strings kept,
+/// `??` semantics), URL lowercased. Returns
+/// `(repository_url, tracking_ref)`.
+pub fn project_skill_repository(
+    repo_url: Option<&str>,
+    default_ref: Option<&str>,
+    repo_ref: Option<&str>,
+) -> Option<(String, String)> {
+    let url = repo_url?;
+    let rewritten = match url.get(..15) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("git@github.com:") => {
+            format!("https://github.com/{}", &url[15..])
+        }
+        _ => url.to_owned(),
+    };
+    let parsed = parse_github_skill_repository_url(&rewritten)?;
+    let tracking_ref = default_ref
+        .or(repo_ref)
+        .or(parsed.tracking_ref.as_deref())
+        .unwrap_or("HEAD")
+        .to_owned();
+    Some((parsed.repository_url, tracking_ref))
 }
 
 fn user_secret_declaration_from(row: &sqlx::any::AnyRow) -> StoreResult<UserSecretDeclarationRow> {
@@ -12882,6 +13212,498 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(company_skill_source_from).collect()
+    }
+
+    /// Visible company-skill-source list (Phase 31 S2,
+    /// contract section 12 E31-8/E31-9): ONLY
+    /// `access_scope='company'` rows with `removed_at IS
+    /// NULL` (projects-scope hidden fail-closed, E31-4),
+    /// `full_name` order. Full detail rows.
+    /// `list_company_skill_sources` above (the Phase 27
+    /// gate op) is unchanged alongside this.
+    pub async fn list_visible_company_skill_sources(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<CompanySkillSourceDetailRow>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,repository_id,repository_url,full_name,\
+             tracking_ref,connection_id,package_mode,repository_package,\
+             excluded_folders,enabled,automatic_updates,import_new_skills,\
+             access_scope,revision,last_attempt_at,last_success_at,\
+             last_scan_commit,last_error,lease_token,lease_expires_at \
+             FROM company_skill_sources \
+             WHERE company_id = ? AND removed_at IS NULL \
+             AND access_scope = 'company' \
+             ORDER BY full_name ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(company_skill_source_detail_from).collect()
+    }
+
+    /// Visible single source (E31-8): same predicates as
+    /// the visible list; absent/projects-scope/removed/
+    /// cross-company reads `NotFound("Skill source not
+    /// found.")` (trailing period verbatim).
+    pub async fn get_visible_company_skill_source(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<CompanySkillSourceDetailRow> {
+        let row = sqlx::query(
+            "SELECT id,company_id,repository_id,repository_url,full_name,\
+             tracking_ref,connection_id,package_mode,repository_package,\
+             excluded_folders,enabled,automatic_updates,import_new_skills,\
+             access_scope,revision,last_attempt_at,last_success_at,\
+             last_scan_commit,last_error,lease_token,lease_expires_at \
+             FROM company_skill_sources \
+             WHERE company_id = ? AND id = ? AND removed_at IS NULL \
+             AND access_scope = 'company'",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("Skill source not found.".to_owned()))?;
+        company_skill_source_detail_from(&row)
+    }
+
+    /// Settings CAS patch, DB arm only (Phase 31 S2,
+    /// contract section 12 E31-7). The route owns the
+    /// board gate, the visible-source 404, and the
+    /// `connectionId`/`trackingRef` 422 (deferred loud)
+    /// before calling this: only `automatic_updates` /
+    /// `import_new_skills` patches land here. In-tx
+    /// guarded UPDATE (`revision = revision + 1`,
+    /// `next_sync_at = now`) WHERE company + id +
+    /// `revision = input` + lease absent/expired; zero
+    /// rows ⇒ `Conflict("This source is refreshing or
+    /// changed. Reload before saving.")`. A patch naming
+    /// neither bool still CAS-bumps revision/nextSync
+    /// (upstream-verbatim). Audit row in-tx (E31-10);
+    /// returns the fresh detail row.
+    pub async fn update_company_skill_source_settings(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        revision: i64,
+        automatic_updates: Option<bool>,
+        import_new_skills: Option<bool>,
+        actor_type: &str,
+        actor_id: &str,
+    ) -> StoreResult<CompanySkillSourceDetailRow> {
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        // Unset bools bind NULL and COALESCE keeps the
+        // stored value (the `Some`s land, E31-7).
+        let result = sqlx::query(
+            "UPDATE company_skill_sources \
+             SET revision = revision + 1, next_sync_at = ?, \
+             automatic_updates = COALESCE(?, automatic_updates), \
+             import_new_skills = COALESCE(?, import_new_skills) \
+             WHERE company_id = ? AND id = ? AND revision = ? \
+             AND (lease_token IS NULL OR lease_expires_at < ?)",
+        )
+        .bind(&stamp)
+        .bind(automatic_updates.map(i64::from))
+        .bind(import_new_skills.map(i64::from))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .bind(revision)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::Conflict(
+                "This source is refreshing or changed. Reload before saving.".to_owned(),
+            ));
+        }
+        let row = sqlx::query(
+            "SELECT id,company_id,repository_id,repository_url,full_name,\
+             tracking_ref,connection_id,package_mode,repository_package,\
+             excluded_folders,enabled,automatic_updates,import_new_skills,\
+             access_scope,revision,last_attempt_at,last_success_at,\
+             last_scan_commit,last_error,lease_token,lease_expires_at \
+             FROM company_skill_sources \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let updated = company_skill_source_detail_from(&row)?;
+        let details = serde_json::json!({
+            "automaticUpdates": updated.automatic_updates,
+            "importNewSkills": updated.import_new_skills,
+            "connectionChanged": false,
+        });
+        sqlx::query(
+            "INSERT INTO activity_log (id, company_id, actor_type, \
+             actor_id, action, entity_type, entity_id, agent_id, \
+             run_id, details, created_at) \
+             VALUES (?, ?, ?, ?, \
+             'company.skill_source_settings_updated', \
+             'company_skill_source', ?, NULL, NULL, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(actor_type)
+        .bind(actor_id)
+        .bind(id.to_string())
+        .bind(paperclip_domain::redaction::redact_value(&details).to_string())
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// Project-repositories workspace read (Phase 31 S2,
+    /// contract section 12 E31-8): workspaces ⋈ projects
+    /// in the company, ORDER BY project name, workspace
+    /// name, then ids (upstream `sync.ts:29-32` + id
+    /// tiebreak). Repo derivation happens in the route
+    /// via `project_skill_repository` (unparseable rows
+    /// skipped there).
+    pub async fn list_project_skill_repository_workspaces(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ProjectSkillRepositoryWorkspaceRow>> {
+        let rows = sqlx::query(
+            "SELECT w.id AS workspace_id, w.project_id, \
+             p.name AS project_name, p.visibility AS project_visibility, \
+             w.repo_url, w.repo_ref, w.default_ref \
+             FROM project_workspaces w \
+             JOIN projects p ON p.id = w.project_id AND p.company_id = ? \
+             WHERE w.company_id = ? \
+             ORDER BY p.name ASC, w.name ASC, p.id ASC, w.id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(project_skill_repository_workspace_from)
+            .collect()
+    }
+
+    /// All project skill-source bindings in the company
+    /// (Phase 31 S2, contract section 12 E31-8), with
+    /// `source_removed` via LEFT JOIN (source row present
+    /// and `removed_at` set), id order.
+    pub async fn list_project_skill_sources(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ProjectSkillSourceRow>> {
+        let rows = sqlx::query(
+            "SELECT ps.id, ps.project_id, ps.workspace_id, ps.source_id, \
+             CASE WHEN s.id IS NOT NULL AND s.removed_at IS NOT NULL \
+                  THEN 1 ELSE 0 END AS source_removed, \
+             ps.repository_url, ps.tracking_ref, ps.active, ps.status, \
+             ps.last_error, ps.lease_token, ps.lease_expires_at \
+             FROM project_skill_sources ps \
+             LEFT JOIN company_skill_sources s ON s.id = ps.source_id \
+             WHERE ps.company_id = ? \
+             ORDER BY ps.id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(project_skill_source_from).collect()
+    }
+
+    /// Adopt a project workspace's repository as a
+    /// skill-source binding (Phase 31 S2, contract
+    /// section 12 E31-5 option A: binding-only). Upstream
+    /// `adoptProjectSkillRepository`
+    /// (`skill-source-sync.ts:54-100`) enqueues ONE
+    /// `project_skill_sources` binding via
+    /// `enqueueProjectSkillSource`
+    /// (`project-skill-source-bindings.ts:38-62`); the
+    /// source row is created later by the deferred sync
+    /// worker. NO source row, NO `access_source_id`
+    /// write, NO sweep. One tx, steps in contract order;
+    /// activity row in-tx (E31-10). Returns the binding
+    /// id. Capacity (100 company / 20 project active
+    /// source-less bindings, wait message verbatim)
+    /// follows `skill-source-import-queue.ts:4-6`.
+    pub async fn adopt_project_skill_source(
+        &self,
+        company_id: Uuid,
+        workspace_id: Uuid,
+        setup: &ProjectSkillSourceSetup,
+    ) -> StoreResult<Uuid> {
+        const NOT_FOUND: &str = "Project repository not found";
+        const CAPACITY_WAIT: &str = "Waiting for earlier repository imports to finish.";
+        // Pre-tx read + derivation (upstream :57-60): the
+        // in-tx re-read below re-derives and compares.
+        let workspace = sqlx::query(
+            "SELECT id,project_id,repo_url,repo_ref,default_ref \
+             FROM project_workspaces WHERE id = ? AND company_id = ?",
+        )
+        .bind(workspace_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(NOT_FOUND.to_owned()))?;
+        let project_id = parse_uuid("project_id", &text(&workspace, "project_id")?)?;
+        let first_repo = project_skill_repository(
+            opt_text(&workspace, "repo_url")?.as_deref(),
+            opt_text(&workspace, "default_ref")?.as_deref(),
+            opt_text(&workspace, "repo_ref")?.as_deref(),
+        )
+        .ok_or_else(|| StoreError::NotFound(NOT_FOUND.to_owned()))?;
+
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        let current = sqlx::query(
+            "SELECT id,project_id,repo_url,repo_ref,default_ref \
+             FROM project_workspaces WHERE id = ? AND company_id = ?",
+        )
+        .bind(workspace_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(NOT_FOUND.to_owned()))?;
+        let current_repo = project_skill_repository(
+            opt_text(&current, "repo_url")?.as_deref(),
+            opt_text(&current, "default_ref")?.as_deref(),
+            opt_text(&current, "repo_ref")?.as_deref(),
+        );
+        if current_repo.as_ref() != Some(&first_repo) {
+            return Err(StoreError::Conflict(
+                "Project repository changed. Reload Sources and try again.".to_owned(),
+            ));
+        }
+        let (repository_url, tracking_ref) = first_repo;
+
+        // Removed-source detach: a previous binding for
+        // this (workspace, url, ref) joined to a removed
+        // source frees the workspace slot (upstream
+        // `sync.ts:78-88`); its provenance stays on the
+        // detached row.
+        let previous: Option<Uuid> = sqlx::query_scalar(
+            "SELECT ps.id FROM project_skill_sources ps \
+             JOIN company_skill_sources s ON s.id = ps.source_id \
+             WHERE ps.company_id = ? AND ps.workspace_id = ? \
+             AND ps.repository_url = ? AND ps.tracking_ref = ? \
+             AND s.removed_at IS NOT NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(&repository_url)
+        .bind(&tracking_ref)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|raw: String| parse_uuid("id", &raw))
+        .transpose()?;
+        if let Some(previous_id) = previous {
+            sqlx::query(
+                "UPDATE project_skill_sources \
+                 SET workspace_id = NULL, active = 0 WHERE id = ?",
+            )
+            .bind(previous_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Capacity counts snapshot in-tx (upstream queue
+        // lock reads pending before enqueue deactivates):
+        // active=1 AND source_id IS NULL, company-wide
+        // and per-project.
+        let company_pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_skill_sources \
+             WHERE company_id = ? AND active = 1 AND source_id IS NULL",
+        )
+        .bind(company_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let project_pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_skill_sources \
+             WHERE company_id = ? AND project_id = ? \
+             AND active = 1 AND source_id IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(project_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+
+        // Existing binding for the exact triple (after
+        // detach, so a removed-source previous is gone).
+        let existing = sqlx::query(
+            "SELECT id,source_id,active,last_error \
+             FROM project_skill_sources \
+             WHERE workspace_id = ? AND repository_url = ? \
+             AND tracking_ref = ?",
+        )
+        .bind(workspace_id.to_string())
+        .bind(&repository_url)
+        .bind(&tracking_ref)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let existing_source_id: Option<Uuid> = match &existing {
+            Some(row) => opt_uuid(row, "source_id")?,
+            None => None,
+        };
+        let existing_active_pending = match &existing {
+            Some(row) => int(row, "active")? != 0 && existing_source_id.is_none(),
+            None => false,
+        };
+        let existing_last_error: Option<String> = match &existing {
+            Some(row) => opt_text(row, "last_error")?,
+            None => None,
+        };
+        let available = existing_source_id.is_some()
+            || existing_active_pending
+            || (company_pending < 100 && project_pending < 20);
+
+        // Deactivate every other binding of the workspace
+        // (url or ref differs), clearing its error
+        // (upstream `bindings.ts:45-50`).
+        sqlx::query(
+            "UPDATE project_skill_sources \
+             SET active = 0, last_error = NULL \
+             WHERE company_id = ? AND workspace_id = ? \
+             AND (repository_url IS NOT ? OR tracking_ref IS NOT ?)",
+        )
+        .bind(company_id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(&repository_url)
+        .bind(&tracking_ref)
+        .execute(&mut *tx)
+        .await?;
+
+        // Upsert on (workspace_id, repository_url,
+        // tracking_ref): insert pending with setup +
+        // capacity verdict; conflict update touches only
+        // active/last_error (upstream `:55-59`).
+        let trusted = i64::from(setup.refresh_local_trusted);
+        let (binding_id, binding_source_id, binding_last_error) = match &existing {
+            Some(row) => {
+                let existing_id = parse_uuid("id", &text(row, "id")?)?;
+                let new_last_error: Option<String> = if available {
+                    if existing_last_error.as_deref() == Some(CAPACITY_WAIT) {
+                        None
+                    } else {
+                        existing_last_error.clone()
+                    }
+                } else {
+                    Some(CAPACITY_WAIT.to_owned())
+                };
+                sqlx::query(
+                    "UPDATE project_skill_sources \
+                     SET active = ?, last_error = ? WHERE id = ?",
+                )
+                .bind(i64::from(available))
+                .bind(&new_last_error)
+                .bind(existing_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+                (existing_id, existing_source_id, new_last_error)
+            }
+            None => {
+                let binding_id = new_id();
+                let insert_last_error: Option<String> = if available {
+                    None
+                } else {
+                    Some(CAPACITY_WAIT.to_owned())
+                };
+                sqlx::query(
+                    "INSERT INTO project_skill_sources \
+                     (id, company_id, project_id, workspace_id, \
+                     source_id, repository_url, tracking_ref, \
+                     active, status, refresh_user_id, \
+                     refresh_agent_id, refresh_local_trusted, \
+                     connection_id, refresh_grant_id, \
+                     next_sync_at, failure_count, last_error, \
+                     created_at) \
+                     VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'pending', \
+                     ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                )
+                .bind(binding_id.to_string())
+                .bind(company_id.to_string())
+                .bind(project_id.to_string())
+                .bind(workspace_id.to_string())
+                .bind(&repository_url)
+                .bind(&tracking_ref)
+                .bind(i64::from(available))
+                .bind(setup.refresh_user_id.as_deref())
+                .bind(setup.refresh_agent_id.as_deref())
+                .bind(trusted)
+                .bind(setup.connection_id.as_deref())
+                .bind(setup.refresh_grant_id.as_deref())
+                .bind(&stamp)
+                .bind(&insert_last_error)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+                (binding_id, None, insert_last_error)
+            }
+        };
+
+        // Re-pend a source-less binding (upstream
+        // `sync.ts:91-93`): pending, due now, failures
+        // reset, wait message kept iff it is the wait
+        // message, setup fields overwritten.
+        if binding_source_id.is_none() {
+            let repend_last_error: Option<String> =
+                if binding_last_error.as_deref() == Some(CAPACITY_WAIT) {
+                    binding_last_error.clone()
+                } else {
+                    None
+                };
+            sqlx::query(
+                "UPDATE project_skill_sources \
+                 SET status = 'pending', next_sync_at = ?, \
+                 failure_count = 0, last_error = ?, \
+                 refresh_user_id = ?, refresh_agent_id = ?, \
+                 refresh_local_trusted = ?, connection_id = ?, \
+                 refresh_grant_id = ? \
+                 WHERE id = ?",
+            )
+            .bind(&stamp)
+            .bind(&repend_last_error)
+            .bind(setup.refresh_user_id.as_deref())
+            .bind(setup.refresh_agent_id.as_deref())
+            .bind(trusted)
+            .bind(setup.connection_id.as_deref())
+            .bind(setup.refresh_grant_id.as_deref())
+            .bind(binding_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Activity in-tx (E31-10): the durable half of
+        // upstream `project.skills_import_requested`
+        // (WS publish deferred loud).
+        let actor_id = setup
+            .refresh_user_id
+            .clone()
+            .unwrap_or_else(|| "local-board".to_owned());
+        let details = serde_json::json!({
+            "workspaceId": workspace_id.to_string(),
+            "bindingId": binding_id.to_string(),
+        });
+        sqlx::query(
+            "INSERT INTO activity_log (id, company_id, actor_type, \
+             actor_id, action, entity_type, entity_id, agent_id, \
+             run_id, details, created_at) \
+             VALUES (?, ?, 'user', ?, \
+             'project.skills_import_requested', \
+             'project', ?, NULL, NULL, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(&actor_id)
+        .bind(project_id.to_string())
+        .bind(paperclip_domain::redaction::redact_value(&details).to_string())
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(binding_id)
     }
 
     // -- execution workspaces (Phase 8 contract section 3.6,

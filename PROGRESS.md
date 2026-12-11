@@ -483,3 +483,14 @@
   0 failed (flakes passed in-run); fmt/clippy clean, audit
   1 allowed; smokes PASS; scenarios 10/10 at 0.1.32.
   See docs/reviews/2026-12-09-phase30-review.md.
+- 2026-12-11 — Phase 31 built (11-agent workflow, DB-first):
+  S2 skill-sources DB subset PASS as bounded (0051 both
+  tables; adopt binding-only no-stamp per E31-5; 4 routes,
+  catalog 283/368) + H3 portability approval-in-batch PASS
+  (in-tx approvals, whole-batch rollback, compensation
+  deleted; E30-8 discharged). Reviews both COMPLIANT;
+  gap-fix zero edits (11 LOWs deferred). 1329 tests
+  enumerated, 0 failed at coordinator gates; fmt/clippy
+  clean, audit 1 allowed; smokes PASS; scenarios 10/10 at
+  0.1.33.
+  See docs/reviews/2026-12-09-phase31-review.md.

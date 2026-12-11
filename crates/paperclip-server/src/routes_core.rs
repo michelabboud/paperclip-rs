@@ -680,28 +680,6 @@ async fn resolve_user_secret_refs(
     Ok(refs)
 }
 
-/// Replace-all sync of one agent target's user-secret
-/// declarations (`syncUserSecretDeclarationsForTarget` parity).
-async fn sync_agent_user_secret_declarations(
-    store: &Store,
-    company_id: Uuid,
-    agent_id: Uuid,
-    refs: &[UserSecretDeclarationRef],
-) -> Result<(), ApiError> {
-    store
-        .sync_user_secret_declarations_for_target(
-            company_id,
-            "agent",
-            &agent_id.to_string(),
-            refs,
-            true,
-            None,
-        )
-        .await
-        .map_err(ApiError::from)?;
-    Ok(())
-}
-
 /// `SECRET_SHAPED_ACCESS_ALIAS_ERROR` verbatim (upstream
 /// `packages/shared/src/validators/secret.ts:59-60`).
 const SECRET_SHAPED_ACCESS_ALIAS_ERROR: &str = "Secret access alias looks like a secret or API token. Put an alias name (for example GH_TOKEN) in Alias, not the token itself.";
@@ -1151,54 +1129,6 @@ async fn resolve_secret_refs(
         });
     }
     Ok(refs)
-}
-
-/// Replace-all sync of one agent target's plain secret
-/// bindings (`syncSecretRefsForTarget` parity).
-async fn sync_agent_secret_refs(
-    store: &Store,
-    company_id: Uuid,
-    agent_id: Uuid,
-    refs: &[SecretRef],
-) -> Result<(), ApiError> {
-    store
-        .sync_secret_refs_for_target(company_id, "agent", &agent_id.to_string(), refs, true)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(())
-}
-
-/// Phase 28 T1 create compensation (contract section 12
-/// E28-8), generalized by Phase 29 (`label`, E29-7) for the
-/// hire-approval failure paths: after either sync failure
-/// on the just-created agent — or after a hire-approval
-/// failure on the pending agent — terminate FIRST, then
-/// purge plain bindings, then purge user declarations —
-/// both sets on both branches. Every step is attempted
-/// even if an earlier one fails (a terminate failure
-/// counts as a compensation failure); any failure answers
-/// the explicit internal 500 under `label`. The caller
-/// returns the original error unchanged only when this
-/// chain fully succeeds.
-pub(crate) async fn compensate_create_sync_failure(
-    store: &Store,
-    company_id: Uuid,
-    agent_id: Uuid,
-    label: &str,
-) -> Result<(), ApiError> {
-    let terminated = store
-        .terminate_agent(agent_id)
-        .await
-        .map_err(ApiError::from)
-        .map(|_| ());
-    let purged_plain = sync_agent_secret_refs(store, company_id, agent_id, &[]).await;
-    let purged_user = sync_agent_user_secret_declarations(store, company_id, agent_id, &[]).await;
-    for step in [terminated, purged_plain, purged_user] {
-        if let Err(err) = step {
-            return Err(ApiError::internal(format!("{label}: {err}")));
-        }
-    }
-    Ok(())
 }
 
 async fn create_agent(

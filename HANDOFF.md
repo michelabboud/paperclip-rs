@@ -1,14 +1,14 @@
 # Handoff
 
-Current seam: migration Phases 8-30 done + live scenarios 10/10.
+Current seam: migration Phases 8-31 done + live scenarios 10/10.
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.32 (see VERSION). 1315 workspace tests
+HEAD: checkpoint/0.1.33 (see VERSION). 1329 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
-phase30-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
+phase31-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
 (script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
 
 Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;

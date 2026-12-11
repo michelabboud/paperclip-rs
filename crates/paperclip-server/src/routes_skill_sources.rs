@@ -1,0 +1,417 @@
+//! Phase 31 S2 skill-sources DB subset (contract
+//! `docs/plans/2026-12-09-phase31-contract.md` section 12
+//! E31-5..E31-10): GET list, GET project-repositories,
+//! POST adopt-project (202 `{bindingId}`), PATCH
+//! :sourceId/settings over migration 0051.
+//!
+//! Pins: reads use `require_company`; adopt/settings are
+//! board-only (`require_company_board`, upstream policy
+//! evaluate unwired — recorded divergence E31-8). Adopt is
+//! binding-only (no source row, no `access_source_id`
+//! stamp; the stamp is deferred loud with the sync
+//! worker, E31-5). Settings is DB-only: a `connectionId`
+//! or `trackingRef` key at all answers the pinned loud
+//! 422 (E31-7). Branches/repositories/discover stay
+//! unregistered deferred (network substrates). Detail
+//! answers are the bounded `detail()` port (E31-9):
+//! lease/refresh columns stripped, `entries: []`,
+//! `projects: []` loud (no entries substrate, fail-closed
+//! visibility E31-4/E31-8).
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, patch, post};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use paperclip_db::{CompanySkillSourceDetailRow, ProjectSkillSourceRow, ProjectSkillSourceSetup};
+
+use crate::AppState;
+use crate::auth::{Actor, BoardSource};
+use crate::error::ApiError;
+
+type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
+
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route(
+            "/api/companies/{companyId}/skill-sources",
+            get(list_skill_sources),
+        )
+        .route(
+            "/api/companies/{companyId}/skill-sources/project-repositories",
+            get(list_project_repositories),
+        )
+        .route(
+            "/api/companies/{companyId}/skill-sources/adopt-project",
+            post(adopt_project),
+        )
+        .route(
+            "/api/companies/{companyId}/skill-sources/{sourceId}/settings",
+            patch(patch_skill_source_settings),
+        )
+}
+
+fn ok(value: Value) -> JsonResult {
+    Ok((StatusCode::OK, Json(value)))
+}
+
+/// Malformed company segment answers 404 (no oracle about
+/// the id shape; `routes_skill_policy` precedent).
+fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found("company not found"))
+}
+
+/// Board after the company gate: cross-company answers
+/// 404 from `require_company`; same-company agents 403.
+fn require_company_board(actor: &Actor, company_id: Uuid) -> Result<(), ApiError> {
+    actor.require_company(company_id)?;
+    actor.require_board()
+}
+
+/// Board identity for audit rows and binding stamps: the
+/// session/board-key user id, or the shared `local-board`
+/// for the nil-UUID implicit board (`routes_core` pin).
+fn board_user_id(actor: &Actor) -> String {
+    match actor {
+        Actor::Board { user_id, .. } if !user_id.is_nil() => user_id.to_string(),
+        _ => "local-board".to_owned(),
+    }
+}
+
+/// Canonical RFC3339 millisecond-Z stamp (the store's
+/// `fmt_time` form; lexical order equals time order).
+fn fmt_time(value: OffsetDateTime) -> String {
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    value
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .expect("OffsetDateTime formats canonically")
+}
+
+fn opt_time(value: Option<OffsetDateTime>) -> Value {
+    value.map(|at| json!(fmt_time(at))).unwrap_or(Value::Null)
+}
+
+fn lease_refreshing(
+    lease_token: &Option<String>,
+    lease_expires_at: Option<OffsetDateTime>,
+) -> bool {
+    // Upstream detail(): token AND expiry strictly in
+    // the future (`skill-sources.ts:80`).
+    lease_token.is_some()
+        && lease_expires_at
+            .map(|exp| exp > paperclip_domain::now())
+            .unwrap_or(false)
+}
+
+/// Verbatim port of upstream `skillSourceRepairAction`
+/// (`skill-source-problems.ts:2-7`, opened): null ⇒ null;
+/// the tracked-branch prefix ⇒ `branch`; a connection
+/// prefix ⇒ `connection`; anything else ⇒ `retry`.
+fn repair_action(last_error: Option<&str>) -> Value {
+    let Some(error) = last_error else {
+        return Value::Null;
+    };
+    if error.starts_with("The tracked GitHub branch or revision is unavailable.") {
+        return json!("branch");
+    }
+    const CONNECTION_PREFIXES: &[&str] = &[
+        "Choose a GitHub connection",
+        "Reconnect",
+        "GitHub denied repository access",
+        "GitHub connection is unavailable",
+        "Choose an active GitHub authorization",
+        "Private GitHub skills require",
+        "This run cannot use",
+        "The person who connected",
+        "The agent who connected",
+        "Project access changed",
+    ];
+    if CONNECTION_PREFIXES
+        .iter()
+        .any(|prefix| error.starts_with(prefix))
+    {
+        return json!("connection");
+    }
+    json!("retry")
+}
+
+/// Bounded `detail()` port (E31-9; upstream
+/// `skill-sources.ts:67-85`, opened): leaseToken,
+/// leaseExpiresAt and the refresh/budget columns are
+/// stripped, `entries`/`projects` are always `[]` loud.
+/// Visible rows are company-scope only (E31-8), so
+/// `trackingActive`'s bound-projects arm is unreachable
+/// behind the visibility pin; the formula is kept.
+fn detail_json(row: &CompanySkillSourceDetailRow) -> Value {
+    let tracking_active = row.access_scope == "company";
+    let refreshing = lease_refreshing(&row.lease_token, row.lease_expires_at);
+    let sync_state = if !row.enabled || !row.automatic_updates || !tracking_active {
+        "paused"
+    } else if refreshing {
+        "refreshing"
+    } else if row.last_error.is_some() {
+        "error"
+    } else if row.last_success_at.is_some() {
+        "ready"
+    } else {
+        "pending"
+    };
+    let repository_package = row
+        .repository_package
+        .as_deref()
+        .map(|text| serde_json::from_str::<Value>(text).unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    let excluded_folders = serde_json::from_str::<Value>(&row.excluded_folders)
+        .ok()
+        .filter(|value| value.is_array())
+        .unwrap_or_else(|| json!([]));
+    json!({
+        "id": row.id.to_string(),
+        "companyId": row.company_id.to_string(),
+        "repositoryId": row.repository_id,
+        "repositoryUrl": row.repository_url,
+        "fullName": row.full_name,
+        "trackingRef": row.tracking_ref,
+        "connectionId": row.connection_id,
+        "packageMode": row.package_mode,
+        "repositoryPackage": repository_package,
+        "excludedFolders": excluded_folders,
+        "enabled": row.enabled,
+        "automaticUpdates": row.automatic_updates,
+        "importNewSkills": row.import_new_skills,
+        "accessScope": row.access_scope,
+        "revision": row.revision,
+        "lastAttemptAt": opt_time(row.last_attempt_at),
+        "lastSuccessAt": opt_time(row.last_success_at),
+        "lastScanCommit": row.last_scan_commit,
+        "lastError": row.last_error,
+        "repairAction": repair_action(row.last_error.as_deref()),
+        "trackingActive": tracking_active,
+        "syncState": sync_state,
+        "entries": [],
+        "projects": [],
+    })
+}
+
+async fn list_skill_sources(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(company_id): Path<String>,
+) -> JsonResult {
+    let company_id = parse_company(&company_id)?;
+    actor.require_company(company_id)?;
+    let rows = state
+        .store
+        .list_visible_company_skill_sources(company_id)
+        .await?;
+    ok(Value::Array(rows.iter().map(detail_json).collect()))
+}
+
+/// Project-repositories read (E31-9; upstream
+/// `projectSkillRepositories`, `skill-source-sync.ts:29-52`,
+/// opened): owner rows derive the repo via
+/// `project_skill_repository` (unparseable skipped) and
+/// bind-match active (or errored source-less) bindings on
+/// workspace+url+ref; agent actors see `[]` (no
+/// decideReads substrate, E31-8 board bound).
+async fn list_project_repositories(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(company_id): Path<String>,
+) -> JsonResult {
+    let company_id = parse_company(&company_id)?;
+    actor.require_company(company_id)?;
+    if matches!(actor, Actor::Agent { .. }) {
+        return ok(json!([]));
+    }
+    let workspaces = state
+        .store
+        .list_project_skill_repository_workspaces(company_id)
+        .await?;
+    let bindings = state.store.list_project_skill_sources(company_id).await?;
+    let mut rows = Vec::with_capacity(workspaces.len());
+    for workspace in &workspaces {
+        let Some((repository_url, tracking_ref)) = paperclip_db::project_skill_repository(
+            workspace.repo_url.as_deref(),
+            workspace.default_ref.as_deref(),
+            workspace.repo_ref.as_deref(),
+        ) else {
+            continue;
+        };
+        let binding: Option<&ProjectSkillSourceRow> = bindings.iter().find(|item| {
+            (item.active || (item.source_id.is_none() && item.last_error.is_some()))
+                && item.workspace_id == Some(workspace.workspace_id)
+                && item.repository_url.as_deref() == Some(repository_url.as_str())
+                && item.tracking_ref.as_deref() == Some(tracking_ref.as_str())
+        });
+        let source_removed = binding.is_some_and(|item| item.source_removed);
+        let source_id = binding
+            .and_then(|item| item.source_id)
+            .filter(|_| !source_removed);
+        let status = match binding {
+            Some(_) if source_removed => "available".to_owned(),
+            Some(item) => item.status.clone(),
+            None => "available".to_owned(),
+        };
+        let mut row = json!({
+            "projectId": workspace.project_id.to_string(),
+            "projectName": workspace.project_name,
+            "projectVisibility": workspace.project_visibility,
+            "workspaceId": workspace.workspace_id.to_string(),
+            "repositoryUrl": repository_url,
+            "trackingRef": tracking_ref,
+            "bindingId": binding.map(|item| item.id.to_string()),
+            "sourceId": source_id.map(|id| id.to_string()),
+            "status": status,
+            "lastError": binding.and_then(|item| item.last_error.clone()),
+        });
+        // importState rides only on pending bindings
+        // (upstream `:49`): importing under a live lease,
+        // queued otherwise.
+        if binding.is_some_and(|item| item.status == "pending") {
+            let state_text = match binding {
+                Some(item) if lease_refreshing(&item.lease_token, item.lease_expires_at) => {
+                    "importing"
+                }
+                _ => "queued",
+            };
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("importState".to_owned(), json!(state_text));
+            }
+        }
+        rows.push(row);
+    }
+    ok(Value::Array(rows))
+}
+
+/// Adopt setup identity (E31-5): built from the board
+/// actor; the agent/run-identity path stays deferred
+/// loud (the gate refuses agents before this runs).
+fn adopt_setup(actor: &Actor) -> ProjectSkillSourceSetup {
+    let (refresh_user_id, refresh_local_trusted) = match actor {
+        Actor::Board {
+            user_id, source, ..
+        } => (
+            if user_id.is_nil() {
+                "local-board".to_owned()
+            } else {
+                user_id.to_string()
+            },
+            matches!(source, BoardSource::LocalImplicit),
+        ),
+        // Unreachable behind `require_company_board`.
+        _ => ("local-board".to_owned(), false),
+    };
+    ProjectSkillSourceSetup {
+        refresh_user_id: Some(refresh_user_id),
+        refresh_agent_id: None,
+        refresh_local_trusted,
+        connection_id: None,
+        refresh_grant_id: None,
+    }
+}
+
+/// POST adopt-project (202 `{bindingId}` only, E31-5):
+/// binding-only enqueue; the activity row persists
+/// in-tx inside the store op (E31-10, WS fan-out
+/// deferred loud). Body mirrors upstream
+/// `projectSkillSourceAdoptSchema` (`{workspaceId}` uuid).
+async fn adopt_project(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(company_id): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let company_id = parse_company(&company_id)?;
+    require_company_board(&actor, company_id)?;
+    let workspace_id = body
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(|| ApiError::validation("workspaceId must be a UUID"))?;
+    let setup = adopt_setup(&actor);
+    let binding_id = state
+        .store
+        .adopt_project_skill_source(company_id, workspace_id, &setup)
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "bindingId": binding_id.to_string() })),
+    ))
+}
+
+fn optional_bool(body: &Value, key: &str) -> Result<Option<bool>, ApiError> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(ApiError::validation(format!("{key} must be a boolean"))),
+    }
+}
+
+/// PATCH :sourceId/settings, DB arm only (E31-7; upstream
+/// `settings()`, `skill-sources.ts:362-409`, opened):
+/// board gate → visible-source 404 → any
+/// `connectionId`/`trackingRef` key (null included)
+/// answers the pinned deferred 422 → store CAS. The
+/// validator mirror pins `revision` int ≥ 0 required and
+/// bools optional (`skill-source.ts:28-34`, opened);
+/// unknown keys are stripped as upstream zod does.
+async fn patch_skill_source_settings(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((company_id, source_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let company_id = parse_company(&company_id)?;
+    require_company_board(&actor, company_id)?;
+    let source_uuid =
+        Uuid::parse_str(&source_id).map_err(|_| ApiError::not_found("Skill source not found."))?;
+    // Visible-source 404 before any body verdict (E31-7
+    // route order): projects-scope, removed, absent and
+    // cross-company all read the same store 404.
+    state
+        .store
+        .get_visible_company_skill_source(company_id, source_uuid)
+        .await?;
+    let Some(obj) = body.as_object() else {
+        return Err(ApiError::validation("settings body must be an object"));
+    };
+    if obj.contains_key("connectionId") || obj.contains_key("trackingRef") {
+        return Err(ApiError::validation(
+            "connectionId and trackingRef changes are deferred in the bounded skill-sources slice",
+        ));
+    }
+    let revision = match body.get("revision") {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .filter(|value| *value >= 0)
+            .ok_or_else(|| ApiError::validation("revision must be a non-negative integer"))?,
+        _ => {
+            return Err(ApiError::validation(
+                "revision must be a non-negative integer",
+            ));
+        }
+    };
+    let automatic_updates = optional_bool(&body, "automaticUpdates")?;
+    let import_new_skills = optional_bool(&body, "importNewSkills")?;
+    let actor_id = board_user_id(&actor);
+    let updated = state
+        .store
+        .update_company_skill_source_settings(
+            company_id,
+            source_uuid,
+            revision,
+            automatic_updates,
+            import_new_skills,
+            "user",
+            &actor_id,
+        )
+        .await?;
+    ok(detail_json(&updated))
+}

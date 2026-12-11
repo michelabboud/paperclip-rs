@@ -36,6 +36,7 @@ pub mod routes_routines;
 pub mod routes_runner;
 pub mod routes_secrets;
 pub mod routes_skill_policy;
+pub mod routes_skill_sources;
 pub mod routes_skills;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
@@ -168,6 +169,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_portability::routes())
         .merge(routes_skills::routes())
         .merge(routes_skill_policy::routes())
+        .merge(routes_skill_sources::routes())
         .merge(routes_cimd::routes())
         .merge(routes_chat::routes())
         .merge(routes_access::routes());
@@ -1625,6 +1627,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/skills/import",
         &["post"],
         "Import legacy skills from a local path (remote arms deferred)",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources",
+        &["get"],
+        "List visible company skill sources",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources/project-repositories",
+        &["get"],
+        "List project repositories and skill import status",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources/adopt-project",
+        &["post"],
+        "Adopt a project repository as a skill source (202 binding)",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources/{sourceId}/settings",
+        &["patch"],
+        "Patch skill source settings (automatic updates)",
     ),
     (
         "/api/companies/{cid}/skill-policy",
