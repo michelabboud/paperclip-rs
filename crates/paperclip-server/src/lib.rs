@@ -385,13 +385,67 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
 /// queries are dropped (path only) for live-events handshakes
 /// and the identity-link preview, whose `?token=` is a one-time
 /// capability a log reader could replay at confirm within its
-/// TTL; every other URI keeps the full form.
+/// TTL. On every other path, secret-bearing query pairs
+/// (`token`, `code`) are dropped entirely while all other pairs
+/// are preserved verbatim; if every pair drops, the bare path
+/// is logged.
 fn request_log_uri(uri: &axum::http::Uri) -> String {
     if is_live_events_path(uri.path()) || is_identity_link_preview_path(uri.path()) {
+        return uri.path().to_owned();
+    }
+    let Some(query) = uri.query() else {
+        return uri.path().to_owned();
+    };
+    if !query.split('&').any(is_secret_query_pair) {
+        return uri
+            .path_and_query()
+            .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned());
+    }
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|&pair| !is_secret_query_pair(pair))
+        .collect();
+    if kept.is_empty() {
         uri.path().to_owned()
     } else {
-        uri.path_and_query()
-            .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned())
+        format!("{}?{}", uri.path(), kept.join("&"))
+    }
+}
+
+/// True iff the pair's key — percent-decoded for comparison
+/// only, then ASCII-lowercased — is `token` or `code`. A bare
+/// key (no `=`) counts the same as `key=value`.
+fn is_secret_query_pair(pair: &str) -> bool {
+    let key = pair.split('=').next().unwrap_or(pair);
+    percent_decoded_key_is_secret(key)
+}
+
+fn percent_decoded_key_is_secret(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let lowered: Vec<u8> = decoded.iter().map(|b| b.to_ascii_lowercase()).collect();
+    lowered == b"token" || lowered == b"code"
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -852,6 +906,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/chat-endpoints/{id}/setup-secret",
         &["post"],
         "Generate a chat ingress signing/webhook secret (returned once)",
+    ),
+    (
+        "/api/chat-endpoints/{id}/finish",
+        &["post"],
+        "Finish a chat endpoint's setup (bounded core)",
+    ),
+    (
+        "/api/chat-endpoints/{id}/test-status",
+        &["get"],
+        "Get a chat endpoint's setup test status (bounded core)",
     ),
     (
         "/api/chat-endpoints/{id}/conversations",
@@ -2030,5 +2094,82 @@ mod tests {
         assert!(!is_identity_link_preview_path(
             "/api/chat-identity-links/confirm"
         ));
+    }
+
+    #[test]
+    fn request_log_uri_redacts_token_on_arbitrary_paths() {
+        // Invite-style shape.
+        let uri: axum::http::Uri = "/api/invites/pending?token=SECRET".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/api/invites/pending");
+        // CLI-auth-poll-style shape.
+        let uri: axum::http::Uri =
+            "/api/cli-auth/challenges/123e4567-e89b-12d3-a456-426614174000?token=SECRET"
+                .parse()
+                .expect("uri");
+        assert_eq!(
+            request_log_uri(&uri),
+            "/api/cli-auth/challenges/123e4567-e89b-12d3-a456-426614174000"
+        );
+        // WS-style shape on a non-path-only path keeps neighbours.
+        let uri: axum::http::Uri = "/api/some/ws?token=SECRET&channel=general"
+            .parse()
+            .expect("uri");
+        assert_eq!(request_log_uri(&uri), "/api/some/ws?channel=general");
+        // Token among ordinary params: only the token pair drops.
+        let uri: axum::http::Uri = "/api/foo?status=active&token=SECRET&page=2"
+            .parse()
+            .expect("uri");
+        assert_eq!(request_log_uri(&uri), "/api/foo?status=active&page=2");
+    }
+
+    #[test]
+    fn request_log_uri_redacts_code_param() {
+        let uri: axum::http::Uri = "/api/board-claim/abc?code=SECRET&next=/home"
+            .parse()
+            .expect("uri");
+        assert_eq!(request_log_uri(&uri), "/api/board-claim/abc?next=/home");
+        let uri: axum::http::Uri = "/api/board-claim/abc?CODE=SECRET".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/api/board-claim/abc");
+    }
+
+    #[test]
+    fn request_log_uri_secret_matching_rules() {
+        // Case-insensitive key match.
+        let uri: axum::http::Uri = "/x?TOKEN=SECRET&y=1".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/x?y=1");
+        // Percent-encoded key match (comparison-only decode).
+        let uri: axum::http::Uri = "/x?%74oken=SECRET&y=1".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/x?y=1");
+        let uri: axum::http::Uri = "/x?%54oken=SECRET&y=1".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/x?y=1");
+        // Bare secret keys drop.
+        let uri: axum::http::Uri = "/x?token&y=1".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/x?y=1");
+        let uri: axum::http::Uri = "/x?code".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/x");
+        // Empty-valued secret drops.
+        let uri: axum::http::Uri = "/x?token=&y=1".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/x?y=1");
+        // Repeated secret params all drop.
+        let uri: axum::http::Uri = "/x?token=A&token=B&y=1".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/x?y=1");
+        // Every pair dropped: bare path, no trailing `?`.
+        let uri: axum::http::Uri = "/x?token=A&code=B".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/x");
+    }
+
+    #[test]
+    fn request_log_uri_preserves_non_secret_verbatim() {
+        // No-query URIs unchanged.
+        let uri: axum::http::Uri = "/api/foo".parse().expect("uri");
+        assert_eq!(request_log_uri(&uri), "/api/foo");
+        // Encoding, empty values, and bare keys preserved byte-verbatim.
+        let uri: axum::http::Uri = "/api/foo?q=a%20b&status=active+%2B&empty=&bare"
+            .parse()
+            .expect("uri");
+        assert_eq!(
+            request_log_uri(&uri),
+            "/api/foo?q=a%20b&status=active+%2B&empty=&bare"
+        );
     }
 }

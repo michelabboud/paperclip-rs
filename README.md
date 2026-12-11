@@ -232,6 +232,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   shipped halves; provenance deferred loud) + plain
   secret_ref twin sync on agent writes. 1262 workspace
   tests; scenarios still 10/10.
+- **Phase 26 (done):** log-redaction sweep (token/code
+  query pairs dropped everywhere) + chat endpoint lifecycle
+  finish/test-status (0049). 1287 workspace tests; scenarios
+  still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

@@ -12,6 +12,12 @@
 //!   identity-link lifecycle (link-intent/link/confirm/preview/
 //!   request-access) over `chat_endpoint_resources`,
 //!   `chat_external_principals`, and `chat_identity_links`.
+//! - Setup-test lifecycle (Phase 26 C1, contract E26-5/E26-6,
+//!   migration 0049): `POST {id}/finish` (bounded
+//!   optional-conversation-test branch) and
+//!   `GET {id}/test-status`; the configure setup action stamps
+//!   `test_started_at`. `POST {id}/test` and `GET {id}/activity`
+//!   stay ABSENT-FEASIBLE deferred loud (see the handlers).
 //!   Resource rows arrive only via the seeding store op (no
 //!   provider reconciliation); Slack `chat_actions` effects are
 //!   absent (`lastConnectAt` always null, `selfService` always
@@ -89,7 +95,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine;
@@ -121,6 +127,14 @@ pub fn routes() -> Router<AppState> {
             get(get_chat_endpoint).patch(patch_chat_endpoint),
         )
         .route("/api/chat-endpoints/{id}/setup", post(setup_chat_endpoint))
+        .route(
+            "/api/chat-endpoints/{id}/finish",
+            post(finish_chat_endpoint),
+        )
+        .route(
+            "/api/chat-endpoints/{id}/test-status",
+            get(get_chat_endpoint_test_status),
+        )
         .route(
             "/api/chat-endpoints/{id}/setup-secret",
             post(generate_setup_secret),
@@ -350,6 +364,7 @@ fn endpoint_json(endpoint: &ChatEndpointRow) -> Value {
         "setup": {
             "step": setup_step,
             "webhookVerifiedAt": endpoint.webhook_verified_at,
+            "testStartedAt": endpoint.test_started_at,
             "signingSecretConfigured": endpoint.signing_secret_id.is_some(),
             "webhookSecretConfigured": endpoint.webhook_secret_id.is_some(),
         },
@@ -662,7 +677,9 @@ async fn patch_chat_endpoint(
 //
 // Bounded action semantics (upstream `configure` actions; the
 // credential-provisioning substrate itself stays deferred loud):
-// - configure: binds company-secret ids / installation id only.
+// - configure: binds company-secret ids / installation id only,
+//   and stamps `test_started_at` (Phase 26 E26-5: upstream's
+//   writer site is configure; `finish` clears the stamp).
 // - verify: requires a webhook_verified_at stamp from a real
 //   signed challenge (Slack url_verification / GitHub ping);
 //   without one it answers 422 — never a fake-verified success.
@@ -700,6 +717,7 @@ async fn setup_chat_endpoint(
     let mut patch = ChatEndpointUpdate::default();
     match action.as_str() {
         "configure" => {
+            patch.stamp_test_started_at = true;
             patch.signing_secret_id = secret_id_patch(map, "signingSecretId")?;
             if let Some(Some(secret_id)) = patch.signing_secret_id {
                 validate_company_secret(&state, endpoint.company_id, secret_id, "signingSecretId")
@@ -790,6 +808,175 @@ async fn setup_chat_endpoint(
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
     Ok(Json(endpoint_json(&updated)))
+}
+
+/// Signed-in board user id for the Phase 26 lifecycle routes
+/// (contract E26-6): only a non-nil board user qualifies — a
+/// nil-user board and any agent actor answer the upstream 400.
+/// Distinct from [`signed_in_board_user_id`], whose 401/403
+/// semantics belong to the identity-link routes.
+fn finish_signed_in_user_id(actor: &Actor) -> Option<String> {
+    match actor {
+        Actor::Board { user_id, .. } if *user_id != Uuid::nil() => Some(user_id.to_string()),
+        _ => None,
+    }
+}
+
+/// Contract-pin 400 for a missing signed-in board user (upstream
+/// `badRequest`); `ApiError` has no 400 variant, so the reply is
+/// built directly (`routes_access` cli-auth precedent).
+fn signed_in_required_response() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "A signed-in Paperclip user is required" })),
+    )
+        .into_response()
+}
+
+/// Linked principal ids for one signed-in user on one endpoint
+/// (contract E26-5): `list_chat_identity_links_for_endpoint` +
+/// in-handler filter on company, endpoint, user, and
+/// `status = linked`.
+async fn linked_principal_ids(
+    state: &AppState,
+    endpoint: &ChatEndpointRow,
+    user_id: &str,
+) -> Result<Vec<Uuid>, ApiError> {
+    let links = state
+        .store
+        .list_chat_identity_links_for_endpoint(endpoint.id)
+        .await?;
+    Ok(links
+        .iter()
+        .filter(|link| {
+            link.company_id == endpoint.company_id
+                && link.endpoint_id == endpoint.id
+                && link.status == "linked"
+                && link.paperclip_user_id.as_deref() == Some(user_id)
+        })
+        .map(|link| link.principal_id)
+        .collect())
+}
+
+/// `POST /api/chat-endpoints/{id}/finish` (Phase 26 C1, contract
+/// E26-6): upstream `finishSlackSetup` is `test()` with
+/// `optionalSlackTestForUser`; only that branch is bounded here.
+/// Order: load (404/company) → board-or-assigned → signed-in
+/// board user (400 verbatim) → gates → write → 200
+/// `endpoint_json`. Gates verbatim from `setup-probes.ts`,
+/// bounded as recorded in the contract: the `setup.step ==
+/// "test"` conjunct is dropped (no Rust writer sets it), and
+/// `speko` always refuses (runtime-generation substrate
+/// absent). Recorded dropped divergences: credential-mutation
+/// lease, CAS, GitHub verified-checks gate, principal-
+/// authorization re-lock, `tool_connections` activation,
+/// work/health notifications, and the `chat.setup_completed`
+/// activity log. No request body is read.
+async fn finish_chat_endpoint(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    require_board_or_assigned(&actor, &endpoint)?;
+    let user_id = match finish_signed_in_user_id(&actor) {
+        Some(user_id) => user_id,
+        None => return Ok(signed_in_required_response()),
+    };
+    if endpoint.status != "verifying" {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "This connection is not waiting for a setup test",
+                "code": "chat_endpoint_not_testing",
+            })),
+        )
+            .into_response());
+    }
+    match endpoint.provider.as_str() {
+        "speko" => {
+            return Err(ApiError::conflict(
+                "Verify the Speko connection before finishing setup",
+            ));
+        }
+        "slack" | "github" => {
+            if endpoint.provider_account_id.is_none() || endpoint.webhook_verified_at.is_none() {
+                return Err(ApiError::conflict(
+                    "Verify the connection before finishing setup",
+                ));
+            }
+            if linked_principal_ids(&state, &endpoint, &user_id)
+                .await?
+                .is_empty()
+            {
+                return Err(ApiError::forbidden(
+                    "Connect your account before finishing setup",
+                ));
+            }
+        }
+        _ => {
+            return Err(ApiError::conflict(
+                "Verify the connection before finishing setup",
+            ));
+        }
+    }
+    let patch = ChatEndpointUpdate {
+        status: Some("active".to_owned()),
+        setup_step: Some("complete".to_owned()),
+        health_message: Some(Some("Connected; conversation test optional".to_owned())),
+        stamp_activated_at: true,
+        clear_test_started_at: true,
+        ..ChatEndpointUpdate::default()
+    };
+    let updated = state
+        .store
+        .update_chat_endpoint(endpoint_id, &patch)
+        .await?;
+    Ok(Json(endpoint_json(&updated)).into_response())
+}
+
+/// `GET /api/chat-endpoints/{id}/test-status` (Phase 26 C1,
+/// contract E26-6): read guard as `get_chat_endpoint` (no
+/// board-or-assigned restriction) + signed-in board user (400
+/// verbatim); `Cache-Control: no-store`. Answers
+/// `{messageReceivedAt}` only: null when no setup test is in
+/// flight, null when the user has no linked principal, else
+/// the earliest qualifying delivery at or after
+/// `test_started_at`. Recorded divergence: the upstream
+/// `chatActions kind=slash_task_start` term is dropped (no
+/// `chat_actions` table) — the deliveries-only earliest is
+/// never fabricated.
+async fn get_chat_endpoint_test_status(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    let user_id = match finish_signed_in_user_id(&actor) {
+        Some(user_id) => user_id,
+        None => return Ok(signed_in_required_response()),
+    };
+    let message_received_at = match &endpoint.test_started_at {
+        None => None,
+        Some(since) => {
+            let principal_ids = linked_principal_ids(&state, &endpoint, &user_id).await?;
+            if principal_ids.is_empty() {
+                None
+            } else {
+                state
+                    .store
+                    .earliest_qualifying_chat_delivery_at(endpoint.id, &principal_ids, since)
+                    .await?
+            }
+        }
+    };
+    let mut response = Json(json!({ "messageReceivedAt": message_received_at })).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 /// Generate the provider ingress secret once (upstream

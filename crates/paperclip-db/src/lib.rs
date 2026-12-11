@@ -212,6 +212,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0048_skill_sources",
         include_str!("../migrations/0048_skill_sources.sql"),
     ),
+    (
+        "0049_chat_endpoint_test_started_at",
+        include_str!("../migrations/0049_chat_endpoint_test_started_at.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -23344,6 +23348,7 @@ pub struct ChatEndpointRow {
     pub capabilities: Value,
     pub setup_step: String,
     pub webhook_verified_at: Option<String>,
+    pub test_started_at: Option<String>,
     pub health_message: Option<String>,
     pub last_error: Option<String>,
     pub last_event_at: Option<String>,
@@ -23384,6 +23389,7 @@ fn chat_endpoint_from(row: &sqlx::any::AnyRow) -> StoreResult<ChatEndpointRow> {
         capabilities: json_text(row, "capabilities")?,
         setup_step: text(row, "setup_step")?,
         webhook_verified_at: opt_text(row, "webhook_verified_at")?,
+        test_started_at: opt_text(row, "test_started_at")?,
         health_message: opt_text(row, "health_message")?,
         last_error: opt_text(row, "last_error")?,
         last_event_at: opt_text(row, "last_event_at")?,
@@ -23469,6 +23475,8 @@ pub struct ChatEndpointUpdate {
     pub health_message: Option<Option<String>>,
     pub clear_webhook_verified_at: bool,
     pub stamp_webhook_verified_at: bool,
+    pub clear_test_started_at: bool,
+    pub stamp_test_started_at: bool,
     pub stamp_activated_at: bool,
     pub touch_last_event_at: bool,
 }
@@ -23762,7 +23770,7 @@ impl Store {
 
     pub async fn list_chat_endpoints(&self, company_id: Uuid) -> StoreResult<Vec<ChatEndpointRow>> {
         let rows = sqlx::query(
-            "SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE company_id = ? ORDER BY created_at, id",
+            "SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE company_id = ? ORDER BY created_at, id",
         )
         .bind(company_id.to_string())
         .fetch_all(&self.pool)
@@ -23771,7 +23779,7 @@ impl Store {
     }
 
     pub async fn get_chat_endpoint(&self, id: Uuid) -> StoreResult<ChatEndpointRow> {
-        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -23784,7 +23792,7 @@ impl Store {
         provider: &str,
         public_id: &str,
     ) -> StoreResult<Option<ChatEndpointRow>> {
-        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE public_id = ? AND provider = ?")
+        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE public_id = ? AND provider = ?")
             .bind(public_id)
             .bind(provider)
             .fetch_optional(&self.pool)
@@ -23854,6 +23862,12 @@ impl Store {
         if patch.stamp_webhook_verified_at {
             row.webhook_verified_at = Some(stamp.clone());
         }
+        if patch.clear_test_started_at {
+            row.test_started_at = None;
+        }
+        if patch.stamp_test_started_at {
+            row.test_started_at = Some(stamp.clone());
+        }
         if patch.stamp_activated_at && row.activated_at.is_none() {
             row.activated_at = Some(stamp.clone());
         }
@@ -23869,7 +23883,7 @@ impl Store {
              allow_direct_messages = ?, require_at_mention = ?, allow_group_chats = ?, allow_unlinked_people = ?, \
              execution_defaults = ?, signing_secret_id = ?, webhook_secret_id = ?, installation_id = ?, \
              provider_account_id = ?, bot_external_id = ?, health_message = ?, webhook_verified_at = ?, \
-             activated_at = ?, last_event_at = ?, updated_at = ? WHERE id = ?",
+             test_started_at = ?, activated_at = ?, last_event_at = ?, updated_at = ? WHERE id = ?",
         )
         .bind(&row.status)
         .bind(&row.setup_step)
@@ -23887,6 +23901,7 @@ impl Store {
         .bind(&row.bot_external_id)
         .bind(&row.health_message)
         .bind(&row.webhook_verified_at)
+        .bind(&row.test_started_at)
         .bind(&row.activated_at)
         .bind(&row.last_event_at)
         .bind(&stamp)
@@ -24118,6 +24133,53 @@ impl Store {
             return Err(StoreError::NotFound(format!("chat delivery {delivery_id}")));
         }
         Ok(())
+    }
+
+    /// Earliest qualifying delivery `created_at` for the
+    /// Phase 26 C1 setup test-status probe (contract E26-5):
+    /// deliveries of `endpoint_id` stamped with one of
+    /// `principal_ids`, `event_kind` in (`message`,
+    /// `mention`), `created_at >= since`, ordered
+    /// `created_at ASC, id ASC`. An empty principal slice
+    /// returns `None` without a query (the route answers
+    /// `messageReceivedAt: null` for an unlinked user
+    /// before calling). Signature:
+    /// `earliest_qualifying_chat_delivery_at(&self,
+    /// endpoint_id: Uuid, principal_ids: &[Uuid],
+    /// since: &str) -> StoreResult<Option<String>>`.
+    pub async fn earliest_qualifying_chat_delivery_at(
+        &self,
+        endpoint_id: Uuid,
+        principal_ids: &[Uuid],
+        since: &str,
+    ) -> StoreResult<Option<String>> {
+        if principal_ids.is_empty() {
+            return Ok(None);
+        }
+        let placeholders = principal_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT created_at FROM chat_deliveries \
+             WHERE endpoint_id = ? AND principal_id IN ({placeholders}) \
+             AND event_kind IN ('message', 'mention') AND created_at >= ? \
+             ORDER BY created_at ASC, id ASC LIMIT 1"
+        );
+        // `placeholders` is one literal `?` per id (count
+        // only, never id text); every id binds as a parameter.
+        // AssertSqlSafe records that audit at the call site.
+        let mut query =
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql)).bind(endpoint_id.to_string());
+        for principal_id in principal_ids {
+            query = query.bind(principal_id.to_string());
+        }
+        query
+            .bind(since)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(StoreError::from)
     }
 
     #[allow(clippy::too_many_arguments)]

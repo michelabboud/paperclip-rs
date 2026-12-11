@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.28 — 2026-12-09
+
+- Log-redaction sweep: request logs drop `token`/`code`
+  query pairs on all paths (decoded-key match); preview +
+  live-events keep path-only form.
+- Chat endpoint lifecycle (migration 0049, +2 routes,
+  catalog 279/364): finish + test-status on existing
+  substrate; test/activity deferred loud.
+- 1287 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase26-review.md.
+
 ## 0.1.27 — 2026-12-09
 
 - Skills-import boundary gate (0 new routes): realpath +

@@ -434,3 +434,13 @@
   fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
   10/10 at 0.1.27.
   See docs/reviews/2026-12-09-phase25-review.md.
+- 2026-12-09 — Phase 26 built (11-agent workflow): L1
+  log-redaction sweep PASS exact ({token,code} dropped on
+  all paths, decoded-key match; Phase-23 carry discharged)
+  + C1 chat lifecycle PASS subset {finish, test-status}
+  (narrow 0049 test_started_at + 1 read op; E26-6 dropped
+  divergences recorded; catalog 279/364). Reviews both
+  COMPLIANT; gap-fix no-op. 1287 tests enumerated, 0 failed
+  (flake absent); fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.28.
+  See docs/reviews/2026-12-09-phase26-review.md.
