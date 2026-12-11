@@ -45,6 +45,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_core::compensate_create_sync_failure;
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -3184,8 +3185,25 @@ pub(crate) async fn create_pending_hire_approvals(
             )
             .await
         {
-            let _ = state.store.terminate_agent(agent_id).await;
-            return Err(ApiError::from(err));
+            // Phase 29 H1b (E29-6): same E28-8 chain as the
+            // routes_core hire gate — counted terminate, then
+            // purge both binding sets (no-op-safe where the
+            // imported/installed agent carries no bindings);
+            // the original error returns unchanged only when
+            // the whole chain succeeds.
+            return Err(
+                match compensate_create_sync_failure(
+                    &state.store,
+                    company.id,
+                    agent_id,
+                    "agent hire compensation failed",
+                )
+                .await
+                {
+                    Ok(()) => ApiError::from(err),
+                    Err(compensation_err) => compensation_err,
+                },
+            );
         }
     }
     Ok(())

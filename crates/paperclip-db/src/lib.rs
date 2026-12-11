@@ -1107,6 +1107,43 @@ impl Store {
         pending_approval: bool,
     ) -> StoreResult<Agent> {
         let id = new_id();
+        {
+            let mut conn = self.pool.acquire().await?;
+            Self::create_agent_on(
+                &mut conn,
+                id,
+                company_id,
+                name,
+                &role,
+                adapter_type,
+                adapter_config,
+                created_by_user_id,
+                pending_approval,
+            )
+            .await?;
+        }
+        self.get_agent(id).await
+    }
+
+    /// Executor-bound insert body of `create_agent` (Phase 29
+    /// X1, contract `docs/plans/2026-12-09-phase29-contract.md`
+    /// section 12 E29-10): the verbatim INSERT (SQL and binds)
+    /// on the caller's connection with a caller-minted `id`, so
+    /// `create_agent_with_bindings` can compose it into its
+    /// single transaction. The public `create_agent` wrapper
+    /// above keeps its signature and autocommit behavior via an
+    /// acquired connection (E29-4).
+    async fn create_agent_on(
+        conn: &mut sqlx::AnyConnection,
+        id: Uuid,
+        company_id: Uuid,
+        name: &str,
+        role: &AgentRole,
+        adapter_type: &AdapterType,
+        adapter_config: &Value,
+        created_by_user_id: Option<&str>,
+        pending_approval: bool,
+    ) -> StoreResult<()> {
         let stamp = fmt_time(now());
         let status = if pending_approval {
             AgentStatus::PendingApproval
@@ -1127,8 +1164,103 @@ impl Store {
         .bind(created_by_user_id)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
+        Ok(())
+    }
+
+    /// Create one agent together with its plain secret
+    /// bindings and user secret declarations in ONE
+    /// transaction (Phase 29 X1, contract
+    /// `docs/plans/2026-12-09-phase29-contract.md` section 12
+    /// E29-9/E29-10). Signature: `create_agent_with_bindings(
+    /// &self, company_id: Uuid, name: &str, role: AgentRole,
+    /// adapter_type: &AdapterType, adapter_config: &Value,
+    /// created_by_user_id: Option<&str>,
+    /// pending_approval: bool, plain_refs: &[SecretRef],
+    /// user_refs: &[UserSecretDeclarationRef])
+    /// -> StoreResult<Agent>`.
+    ///
+    /// Pre-transaction: the shared blank-ref validation of
+    /// the user declarations sync (blank `config_path` /
+    /// `env_key` ⇒ `InvalidData`, no lock taken, exactly as
+    /// the standalone sync today). The transaction then opens
+    /// with the serialized begin copied from the syncs (NOT
+    /// `import_apply_atomic`'s deferred begin): SQLite
+    /// `BEGIN IMMEDIATE`; Postgres `pg_advisory_xact_lock` on
+    /// BOTH existing per-company keys in fixed order —
+    /// `sync_secret_refs:{company_id}` first, then
+    /// `sync_user_secret_declarations:{company_id}`.
+    /// Deadlock-free because standalone syncs hold one key
+    /// and never wait on a second (E29-9). Inside the one
+    /// transaction, in order: the agent INSERT (caller-minted
+    /// id via `create_agent_on`), the plain sync body
+    /// (`sync_secret_refs_on` with `replace_all = true` on
+    /// target `("agent", id)`), then the user declarations
+    /// sync body (`sync_user_secret_declarations_on` with
+    /// `replace_all = true`, path prefix `None`). Any failure
+    /// drops the transaction: no agent row, no bindings of
+    /// either set. On commit the row is re-read via
+    /// `get_agent` on the pool (never pre-commit) and
+    /// returned, mirroring `create_agent`.
+    pub async fn create_agent_with_bindings(
+        &self,
+        company_id: Uuid,
+        name: &str,
+        role: AgentRole,
+        adapter_type: &AdapterType,
+        adapter_config: &Value,
+        created_by_user_id: Option<&str>,
+        pending_approval: bool,
+        plain_refs: &[SecretRef],
+        user_refs: &[UserSecretDeclarationRef],
+    ) -> StoreResult<Agent> {
+        for reference in user_refs {
+            if reference.config_path.trim().is_empty() {
+                return Err(p13_invalid(
+                    "configPath",
+                    "configPath must be a non-empty string",
+                ));
+            }
+            if reference.env_key.trim().is_empty() {
+                return Err(p13_invalid("envKey", "envKey must be a non-empty string"));
+            }
+        }
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("sync_secret_refs:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("sync_user_secret_declarations:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let id = new_id();
+        let target_id = id.to_string();
+        Self::create_agent_on(
+            &mut tx,
+            id,
+            company_id,
+            name,
+            &role,
+            adapter_type,
+            adapter_config,
+            created_by_user_id,
+            pending_approval,
+        )
+        .await?;
+        Self::sync_secret_refs_on(&mut tx, company_id, "agent", &target_id, plain_refs, true)
+            .await?;
+        Self::sync_user_secret_declarations_on(
+            &mut tx, company_id, "agent", &target_id, user_refs, true, None,
+        )
+        .await?;
+        tx.commit().await?;
         self.get_agent(id).await
     }
 
@@ -9502,7 +9634,39 @@ impl Store {
                 .await?;
             tx
         };
-        let conn = &mut *tx;
+        let normalized = Self::sync_user_secret_declarations_on(
+            &mut tx,
+            company_id,
+            target_type,
+            target_id,
+            refs,
+            replace_all,
+            path_prefix,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(normalized)
+    }
+
+    /// Executor-bound body of
+    /// `sync_user_secret_declarations_for_target`
+    /// (Phase 29 X1, contract section 12 E29-10): the
+    /// verbatim in-transaction body (definition asserts,
+    /// delete branch, inserts, normalized refs) minus the
+    /// pre-transaction blank-ref validation and minus the
+    /// commit, which stay in the public wrapper above. Runs
+    /// on the caller's connection so
+    /// `create_agent_with_bindings` can compose it into its
+    /// single transaction.
+    async fn sync_user_secret_declarations_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        target_type: &str,
+        target_id: &str,
+        refs: &[UserSecretDeclarationRef],
+        replace_all: bool,
+        path_prefix: Option<&str>,
+    ) -> StoreResult<Value> {
         for reference in refs {
             let found = sqlx::query(
                 "SELECT id FROM user_secret_definitions \
@@ -9601,7 +9765,6 @@ impl Store {
                 "label": reference.label,
             }));
         }
-        tx.commit().await?;
         Ok(Value::Array(normalized))
     }
 
@@ -9669,7 +9832,34 @@ impl Store {
                 .await?;
             tx
         };
-        let conn = &mut *tx;
+        let normalized = Self::sync_secret_refs_on(
+            &mut tx,
+            company_id,
+            target_type,
+            target_id,
+            refs,
+            replace_all,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(normalized)
+    }
+
+    /// Executor-bound body of `sync_secret_refs_for_target`
+    /// (Phase 29 X1, contract section 12 E29-10): the
+    /// verbatim in-transaction body (secret asserts, delete
+    /// branches, inserts, normalized refs) minus the commit,
+    /// which stays in the public wrapper above. Runs on the
+    /// caller's connection so `create_agent_with_bindings`
+    /// can compose it into its single transaction.
+    async fn sync_secret_refs_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        target_type: &str,
+        target_id: &str,
+        refs: &[SecretRef],
+        replace_all: bool,
+    ) -> StoreResult<Value> {
         // Sorted-deduped secret asserts first, in-tx
         // (upstream `lockCompanySecretsForBindings`):
         // every distinct secret id is checked before any
@@ -9799,7 +9989,6 @@ impl Store {
                 "projectionAllowlistKey": reference.projection_allowlist_key,
             }));
         }
-        tx.commit().await?;
         Ok(Value::Array(normalized))
     }
 

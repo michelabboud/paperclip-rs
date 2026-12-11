@@ -464,3 +464,13 @@
   isolated-green timing flake; fmt/clippy clean, audit 1
   allowed; smokes PASS; scenarios 10/10 at 0.1.30.
   See docs/reviews/2026-12-09-phase28-review.md.
+- 2026-12-11 — Phase 29 built (workflow; INT/reviews died on
+  provider quota, coordinator substituted inline + bounded
+  self-review, recorded loud): H1 hire compensation PASS
+  (create-pending + portability sibling chains, trigger
+  tests) + X1 create shared-tx PASS (composed op, both PG
+  keys, 4 tests flipped to rollback; patch stays
+  compensated). 1311 tests enumerated, 0 failed;
+  fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
+  10/10 at 0.1.31.
+  See docs/reviews/2026-12-09-phase29-review.md.

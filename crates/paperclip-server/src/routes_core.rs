@@ -1171,18 +1171,22 @@ async fn sync_agent_secret_refs(
 }
 
 /// Phase 28 T1 create compensation (contract section 12
-/// E28-8): after either sync failure on the just-created
-/// agent, terminate FIRST, then purge plain bindings, then
-/// purge user declarations — both sets on both branches.
-/// Every step is attempted even if an earlier one fails
-/// (a terminate failure counts as a compensation failure);
-/// any failure answers the explicit internal 500. The
-/// caller returns the original sync error unchanged only
-/// when this chain fully succeeds.
-async fn compensate_create_sync_failure(
+/// E28-8), generalized by Phase 29 (`label`, E29-7) for the
+/// hire-approval failure paths: after either sync failure
+/// on the just-created agent — or after a hire-approval
+/// failure on the pending agent — terminate FIRST, then
+/// purge plain bindings, then purge user declarations —
+/// both sets on both branches. Every step is attempted
+/// even if an earlier one fails (a terminate failure
+/// counts as a compensation failure); any failure answers
+/// the explicit internal 500 under `label`. The caller
+/// returns the original error unchanged only when this
+/// chain fully succeeds.
+pub(crate) async fn compensate_create_sync_failure(
     store: &Store,
     company_id: Uuid,
     agent_id: Uuid,
+    label: &str,
 ) -> Result<(), ApiError> {
     let terminated = store
         .terminate_agent(agent_id)
@@ -1193,9 +1197,7 @@ async fn compensate_create_sync_failure(
     let purged_user = sync_agent_user_secret_declarations(store, company_id, agent_id, &[]).await;
     for step in [terminated, purged_plain, purged_user] {
         if let Err(err) = step {
-            return Err(ApiError::internal(format!(
-                "agent create compensation failed: {err}"
-            )));
+            return Err(ApiError::internal(format!("{label}: {err}")));
         }
     }
     Ok(())
@@ -1305,9 +1307,19 @@ async fn create_agent(
     let budget = opt_i64(&body, "budgetMonthlyCents")?;
     let created_by = board_user_id(&actor);
     let pending = company.require_board_approval_for_new_agents;
+    // Phase 29 X1 (contract section 12 E29-10/E29-11): one
+    // composed store transaction — agent row + plain sync +
+    // user sync (plain before user, regardless of `pending`).
+    // Any failure inside rolls the whole transaction back
+    // (no agent row, no bindings), so the Phase-28 create
+    // compensation invocation is removed here (chaining it
+    // would mask the original error); the helper stays live
+    // for the hire-approval paths. The store error surfaces
+    // unchanged through `?`, exactly as the create/sync
+    // errors did before.
     let agent = state
         .store
-        .create_agent(
+        .create_agent_with_bindings(
             cid,
             &name,
             role.unwrap_or(AgentRole::General),
@@ -1315,30 +1327,10 @@ async fn create_agent(
             &adapter_config,
             Some(&created_by),
             pending,
+            &plain_refs,
+            &resolved_refs,
         )
         .await?;
-    // G2 then W1: sync immediately after the create commit
-    // (runs regardless of `pending`), plain before user
-    // (upstream `syncAgentAdapterEnvBindings` order). Either
-    // sync failure runs the T1 compensation (contract
-    // section 12 E28-8): terminate first, then purge both
-    // binding sets; the original error returns unchanged
-    // only when the whole chain succeeds.
-    let sync_failure = match sync_agent_secret_refs(&state.store, cid, agent.id, &plain_refs).await
-    {
-        Ok(()) => sync_agent_user_secret_declarations(&state.store, cid, agent.id, &resolved_refs)
-            .await
-            .err(),
-        Err(err) => Some(err),
-    };
-    if let Some(err) = sync_failure {
-        return Err(
-            match compensate_create_sync_failure(&state.store, cid, agent.id).await {
-                Ok(()) => err,
-                Err(compensation_err) => compensation_err,
-            },
-        );
-    }
     // The store's create covers the identity fields; apply the optional
     // org-chart fields through the same update path PATCH uses.
     let mut agent = agent;
@@ -1372,8 +1364,25 @@ async fn create_agent(
         {
             // No approval, no hire: terminate the pending agent rather
             // than leaving an unreachable pending_approval row behind.
-            let _ = state.store.terminate_agent(agent.id).await;
-            return Err(ApiError::from(err));
+            // Phase 29 H1 (E29-5/E29-8): the E28-8 chain applies
+            // here too — counted terminate, then purge both
+            // binding sets (both syncs already ran above); the
+            // original create_approval error returns unchanged
+            // only when the whole chain succeeds, else the loud
+            // internal 500 under the hire label answers.
+            return Err(
+                match compensate_create_sync_failure(
+                    &state.store,
+                    cid,
+                    agent.id,
+                    "agent hire compensation failed",
+                )
+                .await
+                {
+                    Ok(()) => ApiError::from(err),
+                    Err(compensation_err) => compensation_err,
+                },
+            );
         }
     }
     created(to_json(&agent)?)

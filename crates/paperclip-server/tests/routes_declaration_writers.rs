@@ -543,13 +543,14 @@ async fn credential_shaped_env_rejected_by_s7_before_sync() {
 }
 
 #[tokio::test]
-async fn sync_failure_on_create_terminates_agent() {
+async fn sync_failure_on_create_rolls_back() {
     let (router, store, cid) = setup().await;
     let _definition_id = make_definition(&store, cid, "dup_key", None).await;
 
     // Site A `env.GREETING` and a top-level `env.GREETING` key
-    // collect to the same config_path; the store sync unique
-    // constraint fails after the create commit.
+    // collect to the same config_path; the user sync unique
+    // constraint fails inside the composed create
+    // transaction (Phase 29 X1, E29-12), rolling it back.
     let (status, body) = create_agent(
         &router,
         cid,
@@ -569,10 +570,10 @@ async fn sync_failure_on_create_terminates_agent() {
         "{body}"
     );
 
+    // E29-12 rollback assertion: no agent row, no residue.
     let agents = store.list_agents(cid).await.expect("list agents");
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0].status.as_str(), "terminated");
-    assert_eq!(declaration_count(&store, cid, agents[0].id).await, 0);
+    assert!(agents.is_empty(), "rolled-back create leaves no agent row");
+    assert_eq!(company_declaration_count(&store, cid).await, 0);
 }
 
 #[tokio::test]
@@ -1165,13 +1166,14 @@ async fn update_replace_all_netting_and_no_adapter_config_no_plain_sync() {
 }
 
 #[tokio::test]
-async fn plain_sync_failure_on_create_terminates_agent() {
+async fn plain_sync_failure_on_create_rolls_back() {
     let (router, store, cid) = setup().await;
     let secret_id = make_secret(&store, cid, "dup_secret", "company").await;
 
     // Site A `env.GREETING` and a top-level `env.GREETING`
-    // key collect to the same config_path; the store sync
-    // unique constraint fails after the create commit.
+    // key collect to the same config_path; the plain sync
+    // unique constraint fails inside the composed create
+    // transaction (Phase 29 X1, E29-12), rolling it back.
     let (status, body) = create_agent(
         &router,
         cid,
@@ -1191,21 +1193,22 @@ async fn plain_sync_failure_on_create_terminates_agent() {
         "{body}"
     );
 
+    // E29-12 rollback assertion: no agent row, no residue.
     let agents = store.list_agents(cid).await.expect("list agents");
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0].status.as_str(), "terminated");
-    assert_eq!(binding_count(&store, cid, agents[0].id).await, 0);
+    assert!(agents.is_empty(), "rolled-back create leaves no agent row");
+    assert_eq!(company_binding_count(&store, cid).await, 0);
 }
 
 #[tokio::test]
-async fn plain_sync_runs_before_user_sync_on_create() {
+async fn plain_sync_runs_before_user_sync_on_create_rolls_back() {
     let (router, store, cid) = setup().await;
     let secret_id = make_secret(&store, cid, "order_secret", "company").await;
     let _definition_id = make_definition(&store, cid, "order_key", None).await;
 
-    // The plain sync fails (duplicate config path). Had the
-    // user sync run first, its declaration would persist on
-    // the terminated agent; plain-first leaves zero of both.
+    // The plain sync fails (duplicate config path) inside
+    // the composed create transaction, before the user sync
+    // runs (Phase 29 X1, E29-12): the whole transaction
+    // rolls back, leaving zero of both sets.
     let (status, body) = create_agent(
         &router,
         cid,
@@ -1228,11 +1231,11 @@ async fn plain_sync_runs_before_user_sync_on_create() {
         "{body}"
     );
 
+    // E29-12 rollback assertion: no agent row, no residue.
     let agents = store.list_agents(cid).await.expect("list agents");
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0].status.as_str(), "terminated");
-    assert_eq!(binding_count(&store, cid, agents[0].id).await, 0);
-    assert_eq!(declaration_count(&store, cid, agents[0].id).await, 0);
+    assert!(agents.is_empty(), "rolled-back create leaves no agent row");
+    assert_eq!(company_binding_count(&store, cid).await, 0);
+    assert_eq!(company_declaration_count(&store, cid).await, 0);
 }
 
 #[tokio::test]
@@ -1513,15 +1516,17 @@ async fn declaration_tuples(store: &Store, cid: Uuid, agent_id: Uuid) -> Vec<Dec
 }
 
 #[tokio::test]
-async fn create_second_sync_failure_purges_both_binding_sets() {
+async fn create_second_sync_failure_rolls_back_both_binding_sets() {
     let (router, store, cid) = setup().await;
     let secret_id = make_secret(&store, cid, "purge_secret", "company").await;
     let _definition_id = make_definition(&store, cid, "purge_key", None).await;
 
-    // The plain sync commits `env.PLAIN`; the user sync then
-    // fails on the duplicated `env.GREETING` config path.
-    // E28-8: terminate first, then purge BOTH sets, and the
-    // original 409 returns unchanged.
+    // The plain sync inserts `env.PLAIN` in the composed
+    // create transaction; the user sync then fails on the
+    // duplicated `env.GREETING` config path. Phase 29 X1
+    // (E29-12): the whole transaction rolls back — no
+    // agent, no residue in either set — and the original
+    // 409 returns unchanged.
     let (status, body) = create_agent(
         &router,
         cid,
@@ -1544,11 +1549,13 @@ async fn create_second_sync_failure_purges_both_binding_sets() {
         "{body}"
     );
 
+    // E29-12 rollback assertion (store-level counts, no
+    // reliance on compensation): no agent row, zero residue
+    // in either binding set.
     let agents = store.list_agents(cid).await.expect("list agents");
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0].status.as_str(), "terminated");
-    assert_eq!(binding_count(&store, cid, agents[0].id).await, 0);
-    assert_eq!(declaration_count(&store, cid, agents[0].id).await, 0);
+    assert!(agents.is_empty(), "rolled-back create leaves no agent row");
+    assert_eq!(company_binding_count(&store, cid).await, 0);
+    assert_eq!(company_declaration_count(&store, cid).await, 0);
 }
 
 #[tokio::test]
@@ -1617,4 +1624,126 @@ async fn patch_second_sync_failure_restores_both_prior_sets() {
         new_config,
         "agent row keeps the new config (E24-2 posture)"
     );
+}
+
+// -- Phase 29 H1: hire-approval compensation (E29-5/E29-6/E29-8) ----
+
+/// Discriminating recipe (E29-8): pending company + one
+/// plain + one user binding, then a trigger aborting the
+/// `approvals` insert so `create_approval` fails AFTER both
+/// syncs succeeded. The E28-8 chain must terminate the
+/// pending agent and purge BOTH binding sets, preserving
+/// the original error. Pre-H1 the bindings remain.
+#[tokio::test]
+async fn hire_approval_failure_terminates_and_purges_both_binding_sets() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "hire_comp_secret", "company").await;
+    let _definition_id = make_definition(&store, cid, "hire_comp_key", None).await;
+    store
+        .update_company(cid, None, None, None, None, Some(true))
+        .await
+        .expect("enable hire gate");
+    sqlx::query(
+        "CREATE TRIGGER phase29_hire_approval_abort BEFORE INSERT ON approvals \
+         BEGIN SELECT RAISE(ABORT, 'phase29 hire approval abort'); END",
+    )
+    .execute(store.pool())
+    .await
+    .expect("install approval abort trigger");
+
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "HireFail",
+        json!({
+            "env": {
+                "PLAIN": plain_ref(secret_id),
+                "GREETING": user_ref("hire_comp_key")
+            }
+        }),
+    )
+    .await;
+
+    sqlx::query("DROP TRIGGER IF EXISTS phase29_hire_approval_abort")
+        .execute(store.pool())
+        .await
+        .expect("drop approval abort trigger");
+
+    // Original create_approval database error preserved: it
+    // surfaces as the generic internal 500.
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], "internal server error", "{body}");
+
+    let agents = store.list_agents(cid).await.expect("list agents");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].status.as_str(), "terminated");
+    assert_eq!(binding_count(&store, cid, agents[0].id).await, 0);
+    assert_eq!(declaration_count(&store, cid, agents[0].id).await, 0);
+}
+
+/// Second E29-8 pin: with `create_approval` aborting AND
+/// the terminate step itself aborting (`BEFORE UPDATE ON
+/// agents`), the terminate failure is COUNTED, both purges
+/// are still attempted (both sets reach 0), and the answer
+/// is the loud internal 500 — the agent is left
+/// `pending_approval`, never silently swallowed.
+#[tokio::test]
+async fn hire_compensation_terminate_failure_still_purges_bindings() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "hire_comp2_secret", "company").await;
+    let _definition_id = make_definition(&store, cid, "hire_comp2_key", None).await;
+    store
+        .update_company(cid, None, None, None, None, Some(true))
+        .await
+        .expect("enable hire gate");
+    sqlx::query(
+        "CREATE TRIGGER phase29_hire_approval_abort BEFORE INSERT ON approvals \
+         BEGIN SELECT RAISE(ABORT, 'phase29 hire approval abort'); END",
+    )
+    .execute(store.pool())
+    .await
+    .expect("install approval abort trigger");
+    sqlx::query(
+        "CREATE TRIGGER phase29_hire_terminate_abort BEFORE UPDATE ON agents \
+         BEGIN SELECT RAISE(ABORT, 'phase29 hire terminate abort'); END",
+    )
+    .execute(store.pool())
+    .await
+    .expect("install terminate abort trigger");
+
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "HireFail2",
+        json!({
+            "env": {
+                "PLAIN": plain_ref(secret_id),
+                "GREETING": user_ref("hire_comp2_key")
+            }
+        }),
+    )
+    .await;
+
+    sqlx::query("DROP TRIGGER IF EXISTS phase29_hire_terminate_abort")
+        .execute(store.pool())
+        .await
+        .expect("drop terminate abort trigger");
+    sqlx::query("DROP TRIGGER IF EXISTS phase29_hire_approval_abort")
+        .execute(store.pool())
+        .await
+        .expect("drop approval abort trigger");
+
+    // Chain failure: loud 500 (ApiError::internal answers
+    // the generic wire text; the hire-compensation label is
+    // the server-side detail).
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], "internal server error", "{body}");
+
+    let agents = store.list_agents(cid).await.expect("list agents");
+    assert_eq!(agents.len(), 1);
+    // Terminate was aborted, so the row is NOT terminated…
+    assert_eq!(agents[0].status.as_str(), "pending_approval");
+    // …but both purges still ran after it.
+    assert_eq!(binding_count(&store, cid, agents[0].id).await, 0);
+    assert_eq!(declaration_count(&store, cid, agents[0].id).await, 0);
 }

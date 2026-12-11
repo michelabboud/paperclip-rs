@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.31 — 2026-12-11
+
+- Hire-path compensation parity: create-pending approval
+  and portability import/teams sites run the counted
+  terminate+purge chain (loud 500 on chain failure).
+- Create shared-tx: agent row + both binding syncs in one
+  transaction (`create_agent_with_bindings`); failure rolls
+  back everything. Patch path stays compensated.
+- 1311 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase29-review.md.
+
 ## 0.1.30 — 2026-12-09
 
 - Provenance consumers (0 new routes): fork inherits

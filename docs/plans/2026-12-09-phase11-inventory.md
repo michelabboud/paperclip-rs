@@ -2347,3 +2347,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | skills-import-install — provenance consumers (P2) | 0 new | PRESENT DIVERGENT-BOUNDED (fork inherits access_source_id verbatim copy-through; public_link 403 guards shipped on PATCH + fork only — create-side guard no Rust correspondence recorded loud; import metadata.accessSourceId carry via COALESCE upsert; retain re-scope/clone + 409 CAS + producers + decideReads ABSENT-FEASIBLE deferred loud (E28-5/E28-6/E28-7)) |
 | secrets-widening (remainder) — compensation (T1) | 0 new | PRESENT DIVERGENT-BOUNDED (create sync-fail: terminate then purge BOTH plain+user sets, every step attempted, chain-fail ⇒ loud 500; patch: pre-write dual snapshot (new list_agent_user_secret_declarations read), restore-both only on second-sync failure, agent keeps new config; convergence not atomicity — upstream atomic via caller tx (E28-10), shared-tx ABSENT-FEASIBLE deferred loud; hire-approval path untouched recorded) |
+
+### 26. Phase 29 addendum (2026-12-09-phase29-contract)
+
+| Slice id | Routes | Phase-29 classification |
+|---|---|---|
+| secrets-widening (remainder) — hire parity (H1) | 0 new | PRESENT DIVERGENT-BOUNDED (create-pending approval branch + portability import/teams sibling run the E28-8 compensation chain: counted terminate, purge both binding sets, original error preserved, chain failure loud 500 "agent hire compensation failed"; swallowed-terminate holes closed at both sites; decide/approve Flow B runs zero syncs, untouched recorded) |
+| secrets-widening (remainder) — shared-tx create (X1) | 0 new | PRESENT DIVERGENT-BOUNDED (create_agent_with_bindings composes agent insert + plain sync + user sync in ONE tx via 3 private _on extractions, both PG lock keys fixed order; any step failure rolls back row+bindings entirely; create-path compensation invocation removed post-switch (helper kept for H1); patch path remains Phase-28 compensation ABSENT-FEASIBLE deferred loud pending executor extension; E24-2/E28-10 create-side discharged) |
