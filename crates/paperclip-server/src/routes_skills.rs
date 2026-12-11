@@ -2418,9 +2418,10 @@ fn walk_skill_files(
 }
 
 /// Local arm (§12-S; upstream `readLocalSkillImports` parity,
-/// std::fs only). The upstream boundary gate is omitted per
-/// E24-9 (recorded divergence — do not improvise a partial
-/// gate here).
+/// std::fs only). The Phase-25 boundary gate
+/// (`assert_local_import_source_allowed`) runs BEFORE this
+/// reader in the handler; the lexical missing-path error
+/// below stays untouched under the gate (contract E25-1).
 fn read_local_candidates(resolved: &str) -> Result<Vec<LocalSkillCandidate>, ApiError> {
     let abs = absolute_lexical(resolved);
     let meta = std::fs::metadata(&abs).map_err(|_| {
@@ -2479,6 +2480,238 @@ fn read_local_candidates(resolved: &str) -> Result<Vec<LocalSkillCandidate>, Api
     Ok(out)
 }
 
+/// Bespoke gate error bodies (contract E25-7; upstream
+/// hoisting in `error-handler.ts`): `{error, code, details}`
+/// plus `remediation` on the boundary denial. `ApiError`
+/// stays `{error}`-only elsewhere — no change there.
+fn gate_error_response(status: StatusCode, body: Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
+fn source_unavailable_response() -> Response {
+    gate_error_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({
+            "error": "Local skill source is not available",
+            "code": "skill_source_validation_failed",
+            "details": { "code": "skill_source_validation_failed" },
+        }),
+    )
+}
+
+fn package_cache_response() -> Response {
+    gate_error_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({
+            "error": "Skill package caches cannot be imported as local sources. Fork the installed skill to retain its access restrictions.",
+            "code": "skill_package_cache_import_denied",
+            "details": { "code": "skill_package_cache_import_denied" },
+        }),
+    )
+}
+
+fn workspace_boundary_response() -> Response {
+    gate_error_response(
+        StatusCode::FORBIDDEN,
+        json!({
+            "error": "Local skill source is outside approved company workspace roots",
+            "code": "skill_workspace_boundary_denied",
+            "remediation": "Import from a configured Paperclip workspace or the company managed-skill directory.",
+            "details": {
+                "code": "skill_workspace_boundary_denied",
+                "remediation": "Import from a configured Paperclip workspace or the company managed-skill directory.",
+            },
+        }),
+    )
+}
+
+/// Upstream `sanitizeFriendlyPathSegment` (`home-paths.ts:58-65`
+/// over `[^a-zA-Z0-9._-]+` `:3`): trim, empty ⇒ fallback; each
+/// run of disallowed chars ⇒ `-`; strip edge dashes; empty ⇒
+/// fallback.
+fn sanitize_friendly_path_segment(value: Option<&str>, fallback: &str) -> String {
+    let trimmed = value.map(str::trim).unwrap_or_default();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_run = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+            in_run = false;
+        } else if !in_run {
+            out.push('-');
+            in_run = true;
+        }
+    }
+    let stripped = out.trim_matches('-');
+    if stripped.is_empty() {
+        fallback.to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+/// `<paperclip_home>/instances/<instance_id>` (upstream
+/// `resolvePaperclipInstanceRoot`, `shared/home-paths.ts:30-35`;
+/// Rust home default is the server's own, `config.rs` doc).
+fn instance_root(config: &crate::config::Config) -> std::path::PathBuf {
+    config
+        .paperclip_home
+        .join("instances")
+        .join(&config.instance_id)
+}
+
+/// Company managed skills root (upstream
+/// `resolveManagedSkillsRoot`, `company-skills.ts:2478-2480`).
+fn managed_skills_root(config: &crate::config::Config, company_id: Uuid) -> std::path::PathBuf {
+    instance_root(config)
+        .join("skills")
+        .join(company_id.to_string())
+}
+
+/// Upstream `deriveRepoNameFromRepoUrl` (`projects.ts:278-289`):
+/// non-blank trimmed URL ⇒ last non-empty pathname segment sans
+/// trailing `.git` (case-insensitive); parse failure ⇒ `None`.
+/// Hand-rolled WHATWG pathname extraction (no url crate).
+fn derive_repo_name_from_repo_url(repo_url: Option<&str>) -> Option<String> {
+    let raw = repo_url?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let valid_scheme = |scheme: &str| {
+        scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    };
+    let path_part: &str = match raw.split_once("://") {
+        Some((scheme, rest)) if valid_scheme(scheme) => {
+            let start = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            if start == rest.len() || rest.as_bytes()[start] != b'/' {
+                return None;
+            }
+            &rest[start..]
+        }
+        _ => {
+            let (scheme, rest) = raw.split_once(':')?;
+            if !valid_scheme(scheme) {
+                return None;
+            }
+            rest
+        }
+    };
+    let end = path_part.find(['?', '#']).unwrap_or(path_part.len());
+    let cleaned = path_part[..end].trim_end_matches('/');
+    let last = cleaned.split('/').rfind(|s| !s.is_empty())?;
+    let name = if last.len() >= 4 && last[last.len() - 4..].eq_ignore_ascii_case(".git") {
+        &last[..last.len() - 4]
+    } else {
+        last
+    };
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+/// Server-derived managed project checkout dir (upstream
+/// `resolveManagedProjectWorkspaceDir`, `home-paths.ts:77-94`):
+/// `<instanceRoot>/projects/<san company>/<san project>/<san repo>`.
+fn managed_project_folder(
+    config: &crate::config::Config,
+    company_id: Uuid,
+    project_id: Uuid,
+    repo_name: Option<&str>,
+) -> std::path::PathBuf {
+    instance_root(config)
+        .join("projects")
+        .join(sanitize_friendly_path_segment(
+            Some(&company_id.to_string()),
+            "company",
+        ))
+        .join(sanitize_friendly_path_segment(
+            Some(&project_id.to_string()),
+            "project",
+        ))
+        .join(sanitize_friendly_path_segment(repo_name, "_default"))
+}
+
+/// Phase-25 G1 boundary gate (contract §4.1 + §12 E25-6/E25-7;
+/// upstream `assertLocalImportSourceAllowed`
+/// `company-skills.ts:3039-3067`): realpath availability →
+/// `__packages__` cache exclusion → approved roots (managed
+/// skills root + every non-blank workspace cwd + every
+/// project's derived managed folder), each root realpathed
+/// with failures dropped, equal-or-under allowed. The
+/// provenance half (`:3068-3086`) is DEFERRED LOUD per E25-2
+/// — no `access_source_id` substrate exists in Rust.
+async fn assert_local_import_source_allowed(
+    store: &paperclip_db::Store,
+    config: &crate::config::Config,
+    company_id: Uuid,
+    resolved: &str,
+) -> Result<(), Response> {
+    let source_real = std::fs::canonicalize(absolute_lexical(resolved))
+        .map_err(|_| source_unavailable_response())?;
+    let managed_root = managed_skills_root(config, company_id);
+    // Cache exclusion, ported verbatim from
+    // `skill-local-import-boundary.ts:11-22`: no-op when the
+    // managed root fails realpath; deny when either direction
+    // contains vs `<managed>/__packages__` (lexical + canonical
+    // roots) — ancestor imports denied too.
+    if let Ok(managed_canon) = std::fs::canonicalize(&managed_root) {
+        let reserved = managed_canon.join("__packages__");
+        let canonical_root = std::fs::canonicalize(&reserved).unwrap_or_else(|_| reserved.clone());
+        let denied = [reserved, canonical_root]
+            .iter()
+            .any(|root| source_real.starts_with(root) || root.starts_with(&source_real));
+        if denied {
+            return Err(package_cache_response());
+        }
+    }
+    let workspace_rows = store
+        .list_project_workspace_roots(company_id)
+        .await
+        .map_err(|e| ApiError::from(e).into_response())?;
+    let projects = store
+        .list_projects(company_id)
+        .await
+        .map_err(|e| ApiError::from(e).into_response())?;
+    let mut configured: Vec<std::path::PathBuf> = vec![managed_root];
+    for row in &workspace_rows {
+        if let Some(cwd) = row.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+            configured.push(std::path::PathBuf::from(cwd));
+        }
+    }
+    for project in &projects {
+        // Rows arrive ordered primary-first per project
+        // (E25-6 SQL), so the first row is the primary
+        // workspace (`pickPrimaryWorkspace`, `projects.ts:320-328`).
+        let primary = workspace_rows.iter().find(|r| r.project_id == project.id);
+        let repo_name = primary.and_then(|r| derive_repo_name_from_repo_url(r.repo_url.as_deref()));
+        configured.push(managed_project_folder(
+            config,
+            company_id,
+            project.id,
+            repo_name.as_deref(),
+        ));
+    }
+    let allowed = configured.iter().any(|root| {
+        std::fs::canonicalize(absolute_lexical(&root.to_string_lossy()))
+            .is_ok_and(|canon| source_real.starts_with(&canon))
+    });
+    if !allowed {
+        return Err(workspace_boundary_response());
+    }
+    Ok(())
+}
+
 async fn import_skills(
     State(state): State<AppState>,
     actor: Actor,
@@ -2489,27 +2722,39 @@ async fn import_skills(
         Ok(company_id) => company_id,
         Err(response) => return response,
     };
+    // Board gate, body validation, arm detection (sync
+    // prelude; remote arm keeps its loud 422 unchanged).
+    let (resolved, requested_slug) = match (|| -> Result<_, ApiError> {
+        require_company_board(&actor, company_id)?;
+        let object = write_body_object(&body, &["source"])?;
+        let source = match object.get("source") {
+            Some(Value::String(raw)) if !raw.is_empty() => raw.clone(),
+            _ => {
+                return Err(ApiError::validation(
+                    "field source must be a non-empty string",
+                ));
+            }
+        };
+        match classify_import_source(&source)? {
+            ImportArm::Remote => Err(ApiError::validation(REMOTE_IMPORT_DEFERRED)),
+            ImportArm::Local {
+                resolved,
+                requested_slug,
+            } => Ok((resolved, requested_slug)),
+        }
+    })() {
+        Ok(pair) => pair,
+        Err(error) => return error.into_response(),
+    };
+    // Phase-25 G1 boundary gate: bespoke error bodies, before
+    // any candidate read (contract E25-1/E25-7).
+    if let Err(response) =
+        assert_local_import_source_allowed(&state.store, &state.config, company_id, &resolved).await
+    {
+        return response;
+    }
     into_response(
-        async {
-            require_company_board(&actor, company_id)?;
-            let object = write_body_object(&body, &["source"])?;
-            let source = match object.get("source") {
-                Some(Value::String(raw)) if !raw.is_empty() => raw.clone(),
-                _ => {
-                    return Err(ApiError::validation(
-                        "field source must be a non-empty string",
-                    ));
-                }
-            };
-            let (resolved, requested_slug) = match classify_import_source(&source)? {
-                ImportArm::Remote => {
-                    return Err(ApiError::validation(REMOTE_IMPORT_DEFERRED));
-                }
-                ImportArm::Local {
-                    resolved,
-                    requested_slug,
-                } => (resolved, requested_slug),
-            };
+        async move {
             let candidates = read_local_candidates(&resolved)?;
             let filtered: Vec<LocalSkillCandidate> = candidates
                 .into_iter()

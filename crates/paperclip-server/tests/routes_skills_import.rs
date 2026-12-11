@@ -6,6 +6,14 @@
 //! 422 deferred, non-https scheme 422, body validation, and
 //! the board-only + cross-company gates.
 //!
+//! Phase 25 G1 boundary gate (contract §4.1/§12 E25-6/E25-7):
+//! realpath availability 422, `__packages__` cache exclusion
+//! 422, approved-roots 403 — all bespoke bodies verbatim.
+//! Happy-path fixtures sit under seeded approved roots
+//! (managed skills root / workspace cwd / managed folder
+//! under an injected `PAPERCLIP_HOME`); the one authorized
+//! flip is the missing-path body (availability, E25-1).
+//!
 //! Oneshot + in-memory SQLite only; no ports, no network.
 
 use std::net::{IpAddr, SocketAddr};
@@ -33,6 +41,64 @@ async fn setup() -> (Router, paperclip_db::Store) {
     let config = Config::from_getter(|_| None).expect("local_trusted config");
     let state = AppState::new(store.clone(), config);
     (skills_routes().with_state(state), store)
+}
+
+/// Phase-25 setup: `PAPERCLIP_HOME` injected via the Config
+/// getter (E25-7) so gate roots derive under a home the test
+/// created. Root dirs must actually exist — nonexistent roots
+/// are dropped/no-op'd by the gate.
+async fn setup_with_home(home: &Path) -> (Router, paperclip_db::Store) {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let home_text = home.to_string_lossy().into_owned();
+    let config =
+        Config::from_getter(move |key| (key == "PAPERCLIP_HOME").then(|| home_text.clone()))
+            .expect("local_trusted config");
+    let state = AppState::new(store.clone(), config);
+    (skills_routes().with_state(state), store)
+}
+
+/// Seed a project (returned id) plus one primary workspace row
+/// with the given cwd/repo_url (either may be NULL). There is
+/// no public workspace-insert op, so the row lands via the
+/// store pool, as in the db store tests.
+async fn seed_project_workspace(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    cwd: Option<&str>,
+    repo_url: Option<&str>,
+) -> Uuid {
+    let project = store
+        .create_project(company_id, None, "Approved project", None)
+        .await
+        .expect("project");
+    let stamp = "2026-01-01T00:00:00.000Z";
+    sqlx::query(
+        "INSERT INTO project_workspaces (id, company_id, project_id, name, \
+         source_type, cwd, repo_url, is_primary, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 'local_path', ?, ?, 1, ?, ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(company_id.to_string())
+    .bind(project.id.to_string())
+    .bind("Primary")
+    .bind(cwd)
+    .bind(repo_url)
+    .bind(stamp)
+    .bind(stamp)
+    .execute(store.pool())
+    .await
+    .expect("workspace row");
+    project.id
+}
+
+/// Approve the shared temp base as a workspace cwd so the
+/// pre-gate happy-path fixtures (temp roots by construction)
+/// pass the boundary gate unchanged.
+async fn seed_temp_approved_workspace(store: &paperclip_db::Store, company_id: Uuid) {
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    seed_project_workspace(store, company_id, Some(&cwd), None).await;
 }
 
 fn request(method: Method, uri: &str, bearer: Option<&str>, body: Value) -> Request<Body> {
@@ -134,6 +200,7 @@ async fn import(
 async fn file_arm_happy_path_and_reimport_upserts() {
     let (router, store) = setup().await;
     let company = store.create_company("Acme", "PIF").await.expect("company");
+    seed_temp_approved_workspace(&store, company.id).await;
     let root = temp_root("file");
     let skill_dir = root.join("gamma-dir");
     let file = skill_dir.join("NOTES.md");
@@ -207,6 +274,7 @@ async fn file_arm_happy_path_and_reimport_upserts() {
 async fn dir_arm_walk_filter_and_npx_unwrap() {
     let (router, store) = setup().await;
     let company = store.create_company("Acme", "PID").await.expect("company");
+    seed_temp_approved_workspace(&store, company.id).await;
     let root = temp_root("dir");
     write_file(
         &root.join("alpha/SKILL.md"),
@@ -276,6 +344,7 @@ async fn dir_arm_walk_filter_and_npx_unwrap() {
 async fn missing_path_and_no_skill_md_are_verbatim_422() {
     let (router, store) = setup().await;
     let company = store.create_company("Acme", "PIM").await.expect("company");
+    seed_temp_approved_workspace(&store, company.id).await;
     let root = temp_root("miss");
     let missing = root
         .join("does-not-exist")
@@ -284,9 +353,16 @@ async fn missing_path_and_no_skill_md_are_verbatim_422() {
         .into_owned();
     let (status, body) = import(router.clone(), company.id, None, json!(missing.clone())).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // Phase-25 flip (contract E25-1, authorized §12): the gate
+    // realpath-miss pre-empts the lexical echo on the import
+    // path. The no-SKILL.md half below is unchanged.
     assert_eq!(
         body,
-        json!({ "error": format!("Skill source path does not exist: {missing}") }),
+        json!({
+            "error": "Local skill source is not available",
+            "code": "skill_source_validation_failed",
+            "details": { "code": "skill_source_validation_failed" },
+        }),
         "{body}"
     );
 
@@ -394,6 +470,7 @@ async fn body_validation_and_gates() {
 async fn dot_segments_are_normalized_and_reimport_upserts() {
     let (router, store) = setup().await;
     let company = store.create_company("Acme", "PIN").await.expect("company");
+    seed_temp_approved_workspace(&store, company.id).await;
     let root = temp_root("dots");
     let skill_dir = root.join("gamma-dir");
     let file = skill_dir.join("NOTES.md");
@@ -443,6 +520,7 @@ async fn dot_segments_are_normalized_and_reimport_upserts() {
 async fn reserved_paperclip_key_import_rejected() {
     let (router, store) = setup().await;
     let company = store.create_company("Acme", "PIR2").await.expect("company");
+    seed_temp_approved_workspace(&store, company.id).await;
     let root = temp_root("reserved");
     for (tag, raw_key, normalized_key) in [
         (
@@ -496,6 +574,7 @@ async fn reserved_paperclip_key_import_rejected() {
 async fn import_then_fork_summaries_copy_source_fields() {
     let (router, store) = setup().await;
     let company = store.create_company("Acme", "PIF2").await.expect("company");
+    seed_temp_approved_workspace(&store, company.id).await;
     let root = temp_root("forksrc");
     let skill_dir = root.join("gamma-dir");
     let file = skill_dir.join("NOTES.md");
@@ -565,4 +644,259 @@ async fn import_then_fork_summaries_copy_source_fields() {
     assert_eq!(forks[0]["sourceType"], Value::Null, "{pre}");
     assert_eq!(forks[0]["sourceLocator"], Value::Null, "{pre}");
     cleanup(&root);
+}
+
+// -- Phase 25 G1 boundary gate (contract §5/§12 E25-6/E25-7) --
+
+fn boundary_denied_body() -> Value {
+    json!({
+        "error": "Local skill source is outside approved company workspace roots",
+        "code": "skill_workspace_boundary_denied",
+        "remediation": "Import from a configured Paperclip workspace or the company managed-skill directory.",
+        "details": {
+            "code": "skill_workspace_boundary_denied",
+            "remediation": "Import from a configured Paperclip workspace or the company managed-skill directory.",
+        },
+    })
+}
+
+fn package_cache_denied_body() -> Value {
+    json!({
+        "error": "Skill package caches cannot be imported as local sources. Fork the installed skill to retain its access restrictions.",
+        "code": "skill_package_cache_import_denied",
+        "details": { "code": "skill_package_cache_import_denied" },
+    })
+}
+
+#[tokio::test]
+async fn managed_skills_root_allowed_and_package_cache_denied() {
+    let home = temp_root("p25-home");
+    let (router, store) = setup_with_home(&home).await;
+    let company = store.create_company("Acme", "P25M").await.expect("company");
+    let managed_root = home
+        .join("instances/default/skills")
+        .join(company.id.to_string());
+    let skill_dir = managed_root.join("managed-skill");
+    write_file(
+        &skill_dir.join("SKILL.md"),
+        "---\nslug: managed-skill\ndescription: Managed skill\n---\n# Managed\n",
+    );
+
+    // Under the company managed skills root: allowed.
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(skill_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["imported"][0]["slug"],
+        json!("managed-skill"),
+        "{body}"
+    );
+
+    // Inside the `__packages__` cache: 422 cache body verbatim.
+    let cache_skill = managed_root.join("__packages__/pkg");
+    write_file(
+        &cache_skill.join("SKILL.md"),
+        "---\nslug: cached-skill\ndescription: Cached skill\n---\n# Cached\n",
+    );
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(cache_skill.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body, package_cache_denied_body(), "{body}");
+
+    // Ancestor of the cache (the managed root itself): denied too.
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(managed_root.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body, package_cache_denied_body(), "{body}");
+
+    assert_eq!(
+        store
+            .list_company_skills(company.id, None)
+            .await
+            .expect("list")
+            .len(),
+        1,
+        "denied imports persist nothing"
+    );
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn workspace_cwd_allowed_outside_and_symlink_escape_denied() {
+    let home = temp_root("p25-home-ws");
+    let (router, store) = setup_with_home(&home).await;
+    let company = store.create_company("Acme", "P25W").await.expect("company");
+    let workspace = temp_root("p25-workspace");
+    let skill_dir = workspace.join("allowed");
+    write_file(
+        &skill_dir.join("SKILL.md"),
+        "---\nslug: allowed-skill\ndescription: Allowed skill\n---\n# Allowed\n",
+    );
+    seed_project_workspace(&store, company.id, Some(&workspace.to_string_lossy()), None).await;
+
+    // Under a registered project workspace cwd: allowed.
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(skill_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["imported"][0]["slug"],
+        json!("allowed-skill"),
+        "{body}"
+    );
+
+    // Outside every approved root: 403 boundary body verbatim.
+    let outside = temp_root("p25-outside");
+    write_file(
+        &outside.join("SKILL.md"),
+        "---\nslug: outside-skill\ndescription: Outside skill\n---\n# Outside\n",
+    );
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(outside.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, boundary_denied_body(), "{body}");
+
+    // Symlink inside the root pointing outside: realpath
+    // resolution applies, so still 403.
+    #[cfg(unix)]
+    {
+        let link = workspace.join("escaped-link");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        let (status, body) = import(
+            router.clone(),
+            company.id,
+            None,
+            json!(link.to_string_lossy()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, boundary_denied_body(), "{body}");
+    }
+
+    assert_eq!(
+        store
+            .list_company_skills(company.id, None)
+            .await
+            .expect("list")
+            .len(),
+        1,
+        "denied imports persist nothing"
+    );
+    cleanup(&workspace);
+    cleanup(&outside);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn managed_project_folder_allowed_and_prefix_sibling_denied() {
+    let home = temp_root("p25-home-mf");
+    let (router, store) = setup_with_home(&home).await;
+    let company = store.create_company("Acme", "P25F").await.expect("company");
+    // Zero-workspace project: only the server-derived managed
+    // folder (`_default` repo segment) is an approved root.
+    let project = store
+        .create_project(company.id, None, "Managed project", None)
+        .await
+        .expect("project");
+    let managed_folder = home
+        .join("instances/default/projects")
+        .join(company.id.to_string())
+        .join(project.id.to_string())
+        .join("_default");
+    let skill_dir = managed_folder.join("managed-allowed");
+    write_file(
+        &skill_dir.join("SKILL.md"),
+        "---\nslug: managed-allowed\ndescription: Managed allowed\n---\n# Allowed\n",
+    );
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(skill_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["imported"][0]["slug"],
+        json!("managed-allowed"),
+        "{body}"
+    );
+
+    // Prefix-adjacent sibling is NOT under the managed folder.
+    let sibling = PathBuf::from(format!("{}-evil", managed_folder.display()));
+    write_file(
+        &sibling.join("SKILL.md"),
+        "---\nslug: managed-evil\ndescription: Managed evil\n---\n# Evil\n",
+    );
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(sibling.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, boundary_denied_body(), "{body}");
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn managed_folder_derives_repo_name_from_primary_workspace() {
+    let home = temp_root("p25-home-repo");
+    let (router, store) = setup_with_home(&home).await;
+    let company = store.create_company("Acme", "P25R").await.expect("company");
+    // Primary workspace carries only a repo_url (no cwd): the
+    // managed folder segment derives from the repo name
+    // (`repo.git` -> `repo`).
+    let project_id = seed_project_workspace(
+        &store,
+        company.id,
+        None,
+        Some("https://github.com/org/repo.git"),
+    )
+    .await;
+    let managed_folder = home
+        .join("instances/default/projects")
+        .join(company.id.to_string())
+        .join(project_id.to_string())
+        .join("repo");
+    let skill_dir = managed_folder.join("repo-skill");
+    write_file(
+        &skill_dir.join("SKILL.md"),
+        "---\nslug: repo-skill\ndescription: Repo skill\n---\n# Repo\n",
+    );
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(skill_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["imported"][0]["slug"], json!("repo-skill"), "{body}");
+    cleanup(&home);
 }

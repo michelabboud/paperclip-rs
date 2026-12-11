@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.27 — 2026-12-09
+
+- Skills-import boundary gate (0 new routes): realpath +
+  package-cache exclusion + approved workspace roots with
+  upstream 422/403 surfaces verbatim; provenance half
+  deferred loud (no access_source_id substrate).
+- Plain secret_ref twin sync (0 new routes): agent
+  create/update sync company bindings on 0026 beside user
+  declarations, with collector + validation parity; S7
+  GUID-gated (E25-10).
+- 1262 tests enumerated (1261 passed + 1 isolated-green
+  gemini flake); scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase25-review.md.
+
 ## 0.1.26 — 2026-12-09
 
 - Declaration sync writers (0 new routes): agent create/

@@ -8,6 +8,14 @@
 //! silently skipped; the S7 credential reject stays ordered
 //! before collect/resolve; inactive definitions sync.
 //!
+//! Phase 25 G2 additions (contract
+//! `docs/plans/2026-12-09-phase25-contract.md` section 12
+//! E25-8/E25-9): the plain `secret_ref` twin — collector
+//! parity, pre-commit configPath/class-3/existence
+//! validation, plain-before-user replace-all sync on
+//! migration 0026 `company_secret_bindings`, and the S7
+//! `secret_ref` reference exemption.
+//!
 //! Oneshot + in-memory SQLite only; fake fixtures only; no
 //! ports, no network. Env-var names deliberately avoid the
 //! S7 credential substrings (token/secret/...) except the
@@ -20,7 +28,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
-use paperclip_db::{NewUserSecretDefinition, Store, UserSecretDeclarationRow};
+use paperclip_db::{NewSecret, NewUserSecretDefinition, Store, UserSecretDeclarationRow};
 use paperclip_server::AppState;
 use paperclip_server::config::Config;
 use paperclip_server::routes_core;
@@ -597,4 +605,852 @@ async fn create_pending_approval_still_syncs() {
             .await
             .is_some()
     );
+}
+
+// -- Phase 25 G2: plain `secret_ref` twin (section 12 E25-9) ---------
+
+async fn make_secret(store: &Store, company_id: Uuid, name: &str, scope: &str) -> Uuid {
+    store
+        .create_secret_wide(NewSecret {
+            company_id,
+            name: name.to_owned(),
+            key: None,
+            scope: scope.to_owned(),
+            ciphertext: "fake-ciphertext".to_owned(),
+            created_by_user_id: Some("user-1".to_owned()),
+            provider: None,
+            description: None,
+            external_ref: None,
+            provider_config_id: None,
+            owner_user_id: (scope == "user").then(|| "user-1".to_owned()),
+            user_secret_definition_id: None,
+            owner_agent_id: None,
+            owner_project_id: None,
+            owner_plugin_id: None,
+            value_sha256: "fake-value-sha256".to_owned(),
+            fingerprint_sha256: "fake-fingerprint".to_owned(),
+        })
+        .await
+        .expect("create secret")
+        .id
+}
+
+fn plain_ref(secret_id: Uuid) -> Value {
+    json!({ "type": "secret_ref", "secretId": secret_id.to_string() })
+}
+
+async fn binding_rows(store: &Store, company_id: Uuid, agent_id: Uuid) -> Vec<Value> {
+    store
+        .list_agent_secret_bindings(company_id, agent_id)
+        .await
+        .expect("list agent secret bindings")
+}
+
+async fn binding_row(
+    store: &Store,
+    company_id: Uuid,
+    agent_id: Uuid,
+    config_path: &str,
+) -> Option<Value> {
+    binding_rows(store, company_id, agent_id)
+        .await
+        .into_iter()
+        .find(|row| row["configPath"].as_str() == Some(config_path))
+}
+
+async fn binding_count(store: &Store, company_id: Uuid, agent_id: Uuid) -> usize {
+    binding_rows(store, company_id, agent_id).await.len()
+}
+
+async fn company_binding_count(store: &Store, company_id: Uuid) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM company_secret_bindings WHERE company_id = ?",
+    )
+    .bind(company_id.to_string())
+    .fetch_one(store.pool())
+    .await
+    .expect("count company bindings")
+}
+
+async fn soft_delete_secret(store: &Store, secret_id: Uuid) {
+    sqlx::query("UPDATE company_secrets SET deleted_at = ? WHERE id = ?")
+        .bind("2026-06-01T12:00:00.000Z")
+        .bind(secret_id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("soft delete secret");
+}
+
+async fn stored_agent_config(store: &Store, company_id: Uuid, agent_id: Uuid) -> Value {
+    store
+        .list_agents(company_id)
+        .await
+        .expect("list agents")
+        .into_iter()
+        .find(|agent| agent.id == agent_id)
+        .expect("agent row")
+        .adapter_config
+}
+
+#[tokio::test]
+async fn create_env_secret_ref_writes_binding_with_store_defaults() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "greeting_secret", "company").await;
+
+    let (status, agent) = create_agent(
+        &router,
+        cid,
+        "Plain",
+        json!({
+            "env": {
+                "GREETING": plain_ref(secret_id),
+                "FEATURE": {
+                    "type": "secret_ref",
+                    "secretId": secret_id.to_string(),
+                    "version": 3,
+                    "required": false,
+                    "label": "collector-dropped"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = Uuid::parse_str(agent["id"].as_str().expect("agent id")).expect("uuid");
+
+    let row = binding_row(&store, cid, agent_id, "env.GREETING")
+        .await
+        .expect("binding at env.GREETING");
+    assert_eq!(row["secretId"], secret_id.to_string());
+    assert_eq!(row["targetType"], "agent");
+    assert_eq!(row["targetId"], agent_id.to_string());
+    assert_eq!(row["versionSelector"], "latest");
+    assert_eq!(row["required"], true);
+    assert_eq!(row["label"], Value::Null);
+    assert_eq!(row["projectionClass"], "unclassified");
+    assert_eq!(row["projectionAllowlistKey"], Value::Null);
+
+    // Collector row carries no required/label (E25-9): the
+    // store defaults fire even when the JSON claims values.
+    let feature = binding_row(&store, cid, agent_id, "env.FEATURE")
+        .await
+        .expect("binding at env.FEATURE");
+    assert_eq!(feature["versionSelector"], "3");
+    assert_eq!(feature["required"], true);
+    assert_eq!(feature["label"], Value::Null);
+    assert_eq!(binding_count(&store, cid, agent_id).await, 2);
+}
+
+#[tokio::test]
+async fn create_top_level_site_b_and_valid_access_alias() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "model_secret", "company").await;
+
+    let (status, agent) = create_agent(
+        &router,
+        cid,
+        "SiteB",
+        json!({
+            "model": plain_ref(secret_id),
+            "access.MYALIAS": plain_ref(secret_id)
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = Uuid::parse_str(agent["id"].as_str().expect("agent id")).expect("uuid");
+    assert!(
+        binding_row(&store, cid, agent_id, "model").await.is_some(),
+        "top-level site B binding"
+    );
+    assert!(
+        binding_row(&store, cid, agent_id, "access.MYALIAS")
+            .await
+            .is_some(),
+        "valid access alias binding"
+    );
+    assert_eq!(binding_count(&store, cid, agent_id).await, 2);
+}
+
+#[tokio::test]
+async fn collector_skips_invalid_plain_bindings_agent_still_created() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "good_secret", "company").await;
+    let long_key = "k".repeat(161);
+
+    // Non-GUID `secretId` values are rejected by S7 BEFORE
+    // the collector runs (security fix: the exemption now
+    // requires a GUID-shaped `secretId`, so a stashed token
+    // cannot ride the collector-skip path into
+    // `adapterConfig`). Invalid bindings whose `secretId`
+    // IS a GUID still skip silently below.
+    for (label, bad_secret_id) in [
+        ("BAD_GUID", "not-a-guid".to_owned()),
+        ("TRIMMED_GUID", format!(" {secret_id} ")),
+    ] {
+        let (status, body) = create_agent(
+            &router,
+            cid,
+            label,
+            json!({
+                "env": {
+                    label: { "type": "secret_ref", "secretId": bad_secret_id }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{label}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error message")
+                .contains("adapterConfig contains credential-shaped field"),
+            "{label}: {body}"
+        );
+    }
+    assert!(
+        store
+            .list_agents(cid)
+            .await
+            .expect("list agents")
+            .is_empty(),
+        "S7 rejections write no agent"
+    );
+
+    let (status, agent) = create_agent(
+        &router,
+        cid,
+        "Skips",
+        json!({
+            "env": {
+                "NULL_VERSION": {
+                    "type": "secret_ref",
+                    "secretId": secret_id.to_string(),
+                    "version": null
+                },
+                "NULL_CLASS": {
+                    "type": "secret_ref",
+                    "secretId": secret_id.to_string(),
+                    "projectionClass": null
+                },
+                "BLANK_ALLOWLIST": {
+                    "type": "secret_ref",
+                    "secretId": secret_id.to_string(),
+                    "projectionAllowlistKey": "   "
+                },
+                "LONG_ALLOWLIST": {
+                    "type": "secret_ref",
+                    "secretId": secret_id.to_string(),
+                    "projectionAllowlistKey": long_key
+                },
+                "GOOD": plain_ref(secret_id)
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = Uuid::parse_str(agent["id"].as_str().expect("agent id")).expect("uuid");
+    assert!(
+        binding_row(&store, cid, agent_id, "env.GOOD")
+            .await
+            .is_some(),
+        "only the valid binding syncs"
+    );
+    assert_eq!(binding_count(&store, cid, agent_id).await, 1);
+}
+
+#[tokio::test]
+async fn access_alias_invalid_and_credential_rejected_zero_write() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "alias_secret", "company").await;
+
+    // Invalid env-name shape (upstream `assertSafeAccessAlias`).
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "BadAlias",
+        json!({ "access.9BAD": plain_ref(secret_id) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "Invalid agent secret access alias: 9BAD");
+
+    // Empty alias renders `(empty)`.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "EmptyAlias",
+        json!({ "access.": plain_ref(secret_id) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "Invalid agent secret access alias: (empty)");
+
+    // Credential-shaped alias (token pattern 1) fires first.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "CredAlias",
+        json!({ "access.ghp_1234567890abcdef": plain_ref(secret_id) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"],
+        "Secret access alias looks like a secret or API token. Put an alias name (for example GH_TOKEN) in Alias, not the token itself."
+    );
+
+    assert!(
+        store
+            .list_agents(cid)
+            .await
+            .expect("list agents")
+            .is_empty()
+    );
+    assert_eq!(company_binding_count(&store, cid).await, 0);
+
+    // Patch: same refusals leave the agent + bindings unchanged.
+    let (status, agent) = create_agent(
+        &router,
+        cid,
+        "Stable",
+        json!({ "env": { "FIRST": plain_ref(secret_id) } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = Uuid::parse_str(agent["id"].as_str().expect("agent id")).expect("uuid");
+
+    let (status, body) = patch_agent(
+        &router,
+        agent_id,
+        json!({ "adapterConfig": { "access.9BAD": plain_ref(secret_id) } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "Invalid agent secret access alias: 9BAD");
+    assert!(
+        binding_row(&store, cid, agent_id, "env.FIRST")
+            .await
+            .is_some()
+    );
+    assert_eq!(binding_count(&store, cid, agent_id).await, 1);
+    let stored = stored_agent_config(&store, cid, agent_id).await;
+    assert_eq!(stored["env"]["FIRST"]["type"], "secret_ref", "{stored}");
+}
+
+#[tokio::test]
+async fn class3_blank_and_outside_allowlist_rejected_zero_write() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "class3_secret", "company").await;
+
+    // Blank-after-trim (here: absent) allowlist key.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "BlankKey",
+        json!({
+            "env": {
+                "GREETING": {
+                    "type": "secret_ref",
+                    "secretId": secret_id.to_string(),
+                    "projectionClass": "class_3_static_lease"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"],
+        "Class-3 static lease bindings require an allowlist key"
+    );
+
+    // Right key, wrong config path: outside the 6-entry list.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "Outside",
+        json!({
+            "env": {
+                "GREETING": {
+                    "type": "secret_ref",
+                    "secretId": secret_id.to_string(),
+                    "projectionClass": "class_3_static_lease",
+                    "projectionAllowlistKey": "slack.bot_token"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"],
+        "Class-3 static lease binding is outside the approved allowlist"
+    );
+
+    assert!(
+        store
+            .list_agents(cid)
+            .await
+            .expect("list agents")
+            .is_empty()
+    );
+    assert_eq!(company_binding_count(&store, cid).await, 0);
+}
+
+#[tokio::test]
+async fn class3_slack_agent_allowed_with_trimmed_key() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "slack_secret", "company").await;
+
+    let (status, agent) = create_agent(
+        &router,
+        cid,
+        "Slacky",
+        json!({
+            "env": {
+                "SLACK_BOT_TOKEN": {
+                    "type": "secret_ref",
+                    "secretId": secret_id.to_string(),
+                    "projectionClass": "class_3_static_lease",
+                    "projectionAllowlistKey": "  slack.bot_token  "
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = Uuid::parse_str(agent["id"].as_str().expect("agent id")).expect("uuid");
+    let row = binding_row(&store, cid, agent_id, "env.SLACK_BOT_TOKEN")
+        .await
+        .expect("slack binding");
+    assert_eq!(row["projectionClass"], "class_3_static_lease");
+    // Collector trims the allowlist key (zod parity).
+    assert_eq!(row["projectionAllowlistKey"], "slack.bot_token");
+}
+
+#[tokio::test]
+async fn unknown_and_deleted_secret_404_zero_write() {
+    let (router, store, cid) = setup().await;
+    let deleted_id = make_secret(&store, cid, "doomed_secret", "company").await;
+    soft_delete_secret(&store, deleted_id).await;
+
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "UnknownSecret",
+        json!({ "env": { "GREETING": plain_ref(Uuid::new_v4()) } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "Secret not found");
+
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "DeletedSecret",
+        json!({ "env": { "GREETING": plain_ref(deleted_id) } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "Secret not found");
+
+    assert!(
+        store
+            .list_agents(cid)
+            .await
+            .expect("list agents")
+            .is_empty()
+    );
+    assert_eq!(company_binding_count(&store, cid).await, 0);
+}
+
+#[tokio::test]
+async fn cross_company_and_user_scope_secret_rejected_zero_write() {
+    let (router, store, cid) = setup().await;
+    let other = store
+        .create_company("Beta", "PXB")
+        .await
+        .expect("other company");
+    let foreign_id = make_secret(&store, other.id, "foreign_secret", "company").await;
+    let user_scope_id = make_secret(&store, cid, "user_secret", "user").await;
+
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "Foreign",
+        json!({ "env": { "GREETING": plain_ref(foreign_id) } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "Secret must belong to same company");
+
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "UserScope",
+        json!({ "env": { "GREETING": plain_ref(user_scope_id) } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"],
+        "Secret references require company-scoped secrets"
+    );
+
+    assert!(
+        store
+            .list_agents(cid)
+            .await
+            .expect("list agents")
+            .is_empty()
+    );
+    assert_eq!(company_binding_count(&store, cid).await, 0);
+}
+
+#[tokio::test]
+async fn update_replace_all_netting_and_no_adapter_config_no_plain_sync() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "net_secret", "company").await;
+
+    let (status, agent) = create_agent(
+        &router,
+        cid,
+        "Netting",
+        json!({
+            "env": {
+                "FIRST": plain_ref(secret_id),
+                "SECOND": plain_ref(secret_id)
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = Uuid::parse_str(agent["id"].as_str().expect("agent id")).expect("uuid");
+    assert_eq!(binding_count(&store, cid, agent_id).await, 2);
+
+    // Replacing env nets stale plain rows away (replaceAll).
+    let (status, body) = patch_agent(
+        &router,
+        agent_id,
+        json!({ "adapterConfig": { "env": { "FIRST": plain_ref(secret_id) } } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        binding_row(&store, cid, agent_id, "env.FIRST")
+            .await
+            .is_some()
+    );
+    assert!(
+        binding_row(&store, cid, agent_id, "env.SECOND")
+            .await
+            .is_none()
+    );
+    assert_eq!(binding_count(&store, cid, agent_id).await, 1);
+
+    // No adapterConfig in the body means no plain sync at all.
+    let (status, body) = patch_agent(&router, agent_id, json!({ "title": "Renamed" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(binding_count(&store, cid, agent_id).await, 1);
+
+    // An adapterConfig with no refs clears every plain binding.
+    let (status, body) = patch_agent(
+        &router,
+        agent_id,
+        json!({ "adapterConfig": { "env": { "PLAIN": "hello" } } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(binding_count(&store, cid, agent_id).await, 0);
+}
+
+#[tokio::test]
+async fn plain_sync_failure_on_create_terminates_agent() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "dup_secret", "company").await;
+
+    // Site A `env.GREETING` and a top-level `env.GREETING`
+    // key collect to the same config_path; the store sync
+    // unique constraint fails after the create commit.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "Duplicate",
+        json!({
+            "env": { "GREETING": plain_ref(secret_id) },
+            "env.GREETING": plain_ref(secret_id)
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error message")
+            .contains("secret binding already exists for config path env.GREETING"),
+        "{body}"
+    );
+
+    let agents = store.list_agents(cid).await.expect("list agents");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].status.as_str(), "terminated");
+    assert_eq!(binding_count(&store, cid, agents[0].id).await, 0);
+}
+
+#[tokio::test]
+async fn plain_sync_runs_before_user_sync_on_create() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "order_secret", "company").await;
+    let _definition_id = make_definition(&store, cid, "order_key", None).await;
+
+    // The plain sync fails (duplicate config path). Had the
+    // user sync run first, its declaration would persist on
+    // the terminated agent; plain-first leaves zero of both.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "Ordered",
+        json!({
+            "env": {
+                "GREETING": plain_ref(secret_id),
+                "WELCOME": user_ref("order_key")
+            },
+            "env.GREETING": plain_ref(secret_id)
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error message")
+            .contains("secret binding already exists for config path env.GREETING"),
+        "{body}"
+    );
+
+    let agents = store.list_agents(cid).await.expect("list agents");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].status.as_str(), "terminated");
+    assert_eq!(binding_count(&store, cid, agents[0].id).await, 0);
+    assert_eq!(declaration_count(&store, cid, agents[0].id).await, 0);
+}
+
+#[tokio::test]
+async fn patch_plain_sync_failure_keeps_new_config_and_old_bindings() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "patch_secret", "company").await;
+    let definition_id = make_definition(&store, cid, "patch_key", None).await;
+
+    let (status, agent) = create_agent(
+        &router,
+        cid,
+        "Stable",
+        json!({
+            "env": {
+                "FIRST": plain_ref(secret_id),
+                "SECOND": user_ref("patch_key")
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = Uuid::parse_str(agent["id"].as_str().expect("agent id")).expect("uuid");
+
+    // Duplicate plain config paths fail the plain sync; the
+    // user sync never runs. Per E24-2 the agent row keeps the
+    // new adapterConfig while both syncs roll back per-sync.
+    let (status, body) = patch_agent(
+        &router,
+        agent_id,
+        json!({
+            "adapterConfig": {
+                "env": { "NEW": plain_ref(secret_id) },
+                "env.NEW": plain_ref(secret_id)
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let stored = stored_agent_config(&store, cid, agent_id).await;
+    assert_eq!(stored["env"]["NEW"]["type"], "secret_ref", "{stored}");
+    assert!(
+        binding_row(&store, cid, agent_id, "env.FIRST")
+            .await
+            .is_some(),
+        "old plain bindings intact after rollback"
+    );
+    assert_eq!(binding_count(&store, cid, agent_id).await, 1);
+    assert!(
+        declaration(&store, cid, definition_id, agent_id, "env.SECOND")
+            .await
+            .is_some(),
+        "old declarations intact (user sync never ran)"
+    );
+}
+
+#[tokio::test]
+async fn s7_still_rejects_smuggled_credential_field_in_secret_ref() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "smuggle_secret", "company").await;
+
+    // The `secret_ref` exemption covers the reference fields
+    // only; an inline credential field smuggled into the same
+    // object still trips S7 before collect/resolve.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "Smuggled",
+        json!({
+            "env": {
+                "GREETING": {
+                    "type": "secret_ref",
+                    "secretId": secret_id.to_string(),
+                    "db_password": "inline-material"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error message")
+            .contains("adapterConfig contains credential-shaped field \"db_password\""),
+        "{body}"
+    );
+    assert!(
+        store
+            .list_agents(cid)
+            .await
+            .expect("list agents")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn s7_rejects_non_guid_secret_id_stashed_credential_create_and_patch() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "stash_secret", "company").await;
+
+    // Regression (security MEDIUM-1): a non-GUID token
+    // stashed as `secretId` must not ride the collector-skip
+    // path into `adapterConfig`. Benign parent key: the
+    // `secretId` field itself flags.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "StashedBenign",
+        json!({
+            "env": {
+                "GREETING": {
+                    "type": "secret_ref",
+                    "secretId": "plaintext-stashed-token-value"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error message")
+            .contains("adapterConfig contains credential-shaped field \"secretId\""),
+        "{body}"
+    );
+
+    // Credential-shaped parent key: the parent flags (the
+    // `ref_value` exemption requires a GUID `secretId` too).
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "StashedParent",
+        json!({
+            "env": {
+                "MY_SECRET_TOKEN": {
+                    "type": "secret_ref",
+                    "secretId": "plaintext-stashed-token-value"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error message")
+            .contains("adapterConfig contains credential-shaped field \"MY_SECRET_TOKEN\""),
+        "{body}"
+    );
+
+    // Top-level site B with a non-string `secretId` object:
+    // also material under a credential-shaped field name.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "StashedObject",
+        json!({
+            "api_token": {
+                "type": "secret_ref",
+                "secretId": { "nested": "plaintext-stashed-token-value" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        store
+            .list_agents(cid)
+            .await
+            .expect("list agents")
+            .is_empty(),
+        "no stashed agent persisted"
+    );
+    assert_eq!(company_binding_count(&store, cid).await, 0);
+
+    // Patch: same rejection, stored config + bindings unchanged.
+    let (status, agent) = create_agent(
+        &router,
+        cid,
+        "Stable",
+        json!({ "env": { "FIRST": plain_ref(secret_id) } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = Uuid::parse_str(agent["id"].as_str().expect("agent id")).expect("uuid");
+
+    let (status, body) = patch_agent(
+        &router,
+        agent_id,
+        json!({
+            "adapterConfig": {
+                "env": {
+                    "GREETING": {
+                        "type": "secret_ref",
+                        "secretId": "plaintext-stashed-token-value"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error message")
+            .contains("adapterConfig contains credential-shaped field"),
+        "{body}"
+    );
+    let stored = stored_agent_config(&store, cid, agent_id).await;
+    assert_eq!(stored["env"]["FIRST"]["type"], "secret_ref", "{stored}");
+    assert_eq!(
+        stored["env"]["FIRST"]["secretId"],
+        json!(secret_id.to_string()),
+        "{stored}"
+    );
+    assert_eq!(binding_count(&store, cid, agent_id).await, 1);
 }

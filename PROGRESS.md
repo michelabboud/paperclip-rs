@@ -421,3 +421,16 @@
   1236 tests enumerated, 0 failed; fmt/clippy clean, audit
   1 allowed; smokes PASS; scenarios 10/10 at 0.1.26.
   See docs/reviews/2026-12-09-phase24-review.md.
+- 2026-12-09 — Phase 25 built (11-agent workflow): G1
+  boundary gate PASS shipped halves (realpath + cache
+  exclusion + approved roots verbatim; provenance half
+  deferred loud E25-2; E24-9 MEDIUM discharged in part) +
+  G2 plain secret_ref twin PASS (sync op on 0026, collector
+  + validation parity; E24-1 discharged). INT compile-RED
+  (missing E25-6 read op) → gap-fix landed op + S7 GUID
+  gate, both mutation-proved; coordinator ratified E25-10/
+  E25-11. Coordinator clippy fix (.rfind). 1262 tests
+  enumerated, 1261 passed + 1 isolated-green gemini flake;
+  fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
+  10/10 at 0.1.27.
+  See docs/reviews/2026-12-09-phase25-review.md.

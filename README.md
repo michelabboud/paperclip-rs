@@ -228,6 +228,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   create/update + skills legacy substrate (0048, import
   local arm; remote arms SSRF-deferred loud). 1236 workspace
   tests; scenarios still 10/10.
+- **Phase 25 (done):** skills-import boundary gate (E24-9
+  shipped halves; provenance deferred loud) + plain
+  secret_ref twin sync on agent writes. 1262 workspace
+  tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

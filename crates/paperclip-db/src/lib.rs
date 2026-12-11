@@ -2995,6 +2995,29 @@ impl Store {
         rows.iter().map(project_from).collect()
     }
 
+    /// Workspace roots for a company (Phase 25 G1, contract
+    /// section 12 E25-6): every `project_workspaces` row for
+    /// the company, ordered `project_id, is_primary DESC,
+    /// created_at ASC, id ASC` (mirrors upstream
+    /// `projects.ts:356-360`) so the first row per project is
+    /// its primary workspace. Projects with no workspace rows
+    /// yield no rows (the caller still enumerates a managed
+    /// folder for them via `list_projects`).
+    pub async fn list_project_workspace_roots(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ProjectWorkspaceRootRow>> {
+        let rows = sqlx::query(
+            "SELECT project_id, cwd, repo_url FROM project_workspaces \
+             WHERE company_id = ? \
+             ORDER BY project_id, is_primary DESC, created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(project_workspace_root_from).collect()
+    }
+
     // -- issues ------------------------------------------------------------
 
     /// Shared in-transaction issue insert (Phase 14 U2, contract
@@ -6437,6 +6460,43 @@ pub struct UserSecretDeclarationRef {
     pub label: Option<String>,
 }
 
+/// One plain secret ref for `sync_secret_refs_for_target`
+/// (Phase 25 G2, migration 0026 `company_secret_bindings`):
+/// the secret id is already resolved by the caller;
+/// `version_selector`/`required`/`label`/
+/// `projection_class`/`projection_allowlist_key` `None`
+/// take the upstream defaults (`latest` / true / NULL /
+/// `unclassified` / NULL). There is deliberately no
+/// blank-`config_path` rejection (upstream has none).
+pub struct SecretRef {
+    pub secret_id: Uuid,
+    pub config_path: String,
+    pub version_selector: Option<String>,
+    pub required: Option<bool>,
+    pub label: Option<String>,
+    pub projection_class: Option<String>,
+    pub projection_allowlist_key: Option<String>,
+}
+
+/// One `project_workspaces` root row for the Phase 25 G1
+/// import boundary gate (contract section 12 E25-6):
+/// `cwd`/`repo_url` are projected by no other op, and the
+/// caller derives approved roots (cwds + per-project
+/// managed folders) from rows ordered primary-first.
+pub struct ProjectWorkspaceRootRow {
+    pub project_id: Uuid,
+    pub cwd: Option<String>,
+    pub repo_url: Option<String>,
+}
+
+fn project_workspace_root_from(row: &sqlx::any::AnyRow) -> StoreResult<ProjectWorkspaceRootRow> {
+    Ok(ProjectWorkspaceRootRow {
+        project_id: parse_uuid("project_id", &text(row, "project_id")?)?,
+        cwd: opt_text(row, "cwd")?,
+        repo_url: opt_text(row, "repo_url")?,
+    })
+}
+
 fn user_secret_declaration_from(row: &sqlx::any::AnyRow) -> StoreResult<UserSecretDeclarationRow> {
     Ok(UserSecretDeclarationRow {
         id: parse_uuid("id", &text(row, "id")?)?,
@@ -9488,6 +9548,204 @@ impl Store {
                 "required": required,
                 "allowMissingOverride": allow_missing_override,
                 "label": reference.label,
+            }));
+        }
+        tx.commit().await?;
+        Ok(Value::Array(normalized))
+    }
+
+    /// Sync one target's plain secret bindings in ONE
+    /// serialized transaction (`BEGIN IMMEDIATE` on SQLite,
+    /// per-company `pg_advisory_xact_lock` on Postgres —
+    /// the `sync_user_secret_declarations_for_target`
+    /// house pattern), mirroring upstream
+    /// `syncSecretRefsForTarget` (secrets.ts) against
+    /// migration 0026 `company_secret_bindings`.
+    /// Signature: `sync_secret_refs_for_target(&self,
+    /// company_id: Uuid, target_type: &str, target_id: &str,
+    /// refs: &[SecretRef], replace_all: bool)
+    /// -> StoreResult<Value>` returning the normalized refs
+    /// as a JSON array (`{secretId, configPath,
+    /// versionSelector, required, label, projectionClass,
+    /// projectionAllowlistKey}` — upstream
+    /// `normalizedRefs`). Defaults: `version_selector`
+    /// None ⇒ `latest`, `required` None ⇒ true, `label`
+    /// None ⇒ NULL, `projection_class` None ⇒
+    /// `unclassified`, `projection_allowlist_key` None ⇒
+    /// NULL (upstream `??` only — a blank version string
+    /// is stored verbatim, unlike the declarations twin).
+    /// Before any delete, the sorted-deduped secret ids
+    /// are asserted in-tx (upstream
+    /// `lockCompanySecretsForBindings`): missing or
+    /// deleted (`status = 'deleted'` or `deleted_at` set)
+    /// ⇒ `NotFound("Secret not found")` — a non-deleted
+    /// inactive secret passes; cross-company ⇒
+    /// `InvalidData` `"Secret must belong to same
+    /// company"`; `scope != 'company'` ⇒ `InvalidData`
+    /// `"Secret references require company-scoped
+    /// secrets"` (backstop only; the route pre-checks own
+    /// the wire). The upstream `systemPurpose` 403 is
+    /// omitted-vacuous: no such column is adopted
+    /// (0036 header). The DELETE then follows the upstream
+    /// three branches: `replace_all` ⇒ all rows for
+    /// `(company, target)`; else, per distinct
+    /// first-segment prefix of the refs' config paths,
+    /// rows whose `config_path` equals the prefix or is
+    /// under `'{prefix}.'` (exact substr equality, NOT
+    /// LIKE — see the declarations twin); else (empty
+    /// refs, no `replace_all`) ⇒ all rows for
+    /// `(company, target)`. All refs then insert (empty
+    /// refs = delete-only); a unique `(company, target,
+    /// config_path)` collision ⇒ `Conflict` via
+    /// `constraint_conflict` and the whole transaction
+    /// rolls back. There is no blank-`config_path`
+    /// rejection. Ids/timestamps are store-generated.
+    pub async fn sync_secret_refs_for_target(
+        &self,
+        company_id: Uuid,
+        target_type: &str,
+        target_id: &str,
+        refs: &[SecretRef],
+        replace_all: bool,
+    ) -> StoreResult<Value> {
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("sync_secret_refs:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let conn = &mut *tx;
+        // Sorted-deduped secret asserts first, in-tx
+        // (upstream `lockCompanySecretsForBindings`):
+        // every distinct secret id is checked before any
+        // delete, so a refusal leaves prior rows intact.
+        let distinct_secrets: std::collections::BTreeSet<Uuid> =
+            refs.iter().map(|reference| reference.secret_id).collect();
+        for secret_id in distinct_secrets {
+            let row = sqlx::query(
+                "SELECT company_id, scope, status, deleted_at \
+                 FROM company_secrets WHERE id = ?",
+            )
+            .bind(secret_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some(row) = row else {
+                return Err(StoreError::NotFound("Secret not found".to_owned()));
+            };
+            if text(&row, "status")? == "deleted" || opt_text(&row, "deleted_at")?.is_some() {
+                return Err(StoreError::NotFound("Secret not found".to_owned()));
+            }
+            if text(&row, "company_id")? != company_id.to_string() {
+                return Err(StoreError::InvalidData(
+                    "secretId".to_owned(),
+                    "Secret must belong to same company".to_owned(),
+                ));
+            }
+            if text(&row, "scope")? != "company" {
+                return Err(StoreError::InvalidData(
+                    "scope".to_owned(),
+                    "Secret references require company-scoped secrets".to_owned(),
+                ));
+            }
+        }
+        // Upstream three-branch delete. The prefix branch
+        // derives each prefix from the refs themselves
+        // (first config-path segment, deduped in first-seen
+        // order) and removes the exact-prefix row plus
+        // `'{prefix}.%'` rows via substr equality, NOT
+        // LIKE (SQLite LIKE is ASCII case-insensitive
+        // while Postgres LIKE is not).
+        let delete_all = sqlx::query(
+            "DELETE FROM company_secret_bindings \
+             WHERE company_id = ? AND target_type = ? AND target_id = ?",
+        );
+        if replace_all || refs.is_empty() {
+            delete_all
+                .bind(company_id.to_string())
+                .bind(target_type)
+                .bind(target_id)
+                .execute(&mut *conn)
+                .await?;
+        } else {
+            let mut prefixes: Vec<&str> = Vec::new();
+            for reference in refs {
+                let prefix = reference.config_path.split('.').next().unwrap_or_default();
+                if !prefixes.contains(&prefix) {
+                    prefixes.push(prefix);
+                }
+            }
+            for prefix in prefixes {
+                sqlx::query(
+                    "DELETE FROM company_secret_bindings \
+                     WHERE company_id = ? AND target_type = ? AND target_id = ? \
+                     AND (config_path = ? \
+                     OR substr(config_path, 1, length(?) + 1) = ? || '.')",
+                )
+                .bind(company_id.to_string())
+                .bind(target_type)
+                .bind(target_id)
+                .bind(prefix)
+                .bind(prefix)
+                .bind(prefix)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+        let stamp = fmt_time(now());
+        let mut normalized: Vec<Value> = Vec::with_capacity(refs.len());
+        for reference in refs {
+            let version_selector = reference
+                .version_selector
+                .clone()
+                .unwrap_or_else(|| "latest".to_owned());
+            let required = reference.required.unwrap_or(true);
+            let projection_class = reference
+                .projection_class
+                .clone()
+                .unwrap_or_else(|| "unclassified".to_owned());
+            sqlx::query(
+                "INSERT INTO company_secret_bindings (id, company_id, \
+                 secret_id, target_type, target_id, config_path, \
+                 version_selector, required, label, projection_class, \
+                 projection_allowlist_key, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(reference.secret_id.to_string())
+            .bind(target_type)
+            .bind(target_id)
+            .bind(&reference.config_path)
+            .bind(&version_selector)
+            .bind(i64::from(required))
+            .bind(&reference.label)
+            .bind(&projection_class)
+            .bind(&reference.projection_allowlist_key)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                constraint_conflict(
+                    e,
+                    format!(
+                        "secret binding already exists for config path {}",
+                        reference.config_path
+                    ),
+                )
+            })?;
+            normalized.push(serde_json::json!({
+                "secretId": reference.secret_id.to_string(),
+                "configPath": reference.config_path,
+                "versionSelector": version_selector,
+                "required": required,
+                "label": reference.label,
+                "projectionClass": projection_class,
+                "projectionAllowlistKey": reference.projection_allowlist_key,
             }));
         }
         tx.commit().await?;

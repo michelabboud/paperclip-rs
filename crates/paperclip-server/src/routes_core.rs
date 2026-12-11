@@ -16,7 +16,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
-use paperclip_db::{AgentUpdate, Store, UserSecretDeclarationRef};
+use paperclip_db::{AgentUpdate, SecretRef, Store, UserSecretDeclarationRef};
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
     DEFAULT_ISSUE_PREFIX, GoalLevel, GoalStatus, ProjectStatus,
@@ -453,14 +453,45 @@ const ADAPTER_CONFIG_CREDENTIAL_ALLOWLIST: &[&str] = &[
 /// number values carry no secret material, and a blank string is
 /// not material either). The key name only is reported — never
 /// the value.
+/// Whether `map` is a collector-valid plain `secret_ref`
+/// reference: `type == "secret_ref"` with a GUID-shaped
+/// string `secretId` (the collector's own untrimmed shape,
+/// `parse_plain_secret_binding`). Only such an object earns
+/// the S7 exemption below — a non-GUID `secretId` is inline
+/// material the collector silently skips, so exempting it
+/// would persist a plaintext credential in `adapterConfig`
+/// with no binding row.
+fn is_valid_secret_ref_object(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("type").and_then(Value::as_str) == Some("secret_ref")
+        && map
+            .get("secretId")
+            .and_then(Value::as_str)
+            .is_some_and(is_guid_shape)
+}
+
 fn credential_adapter_config_key(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
+            // Phase 25 G2: a typed `secret_ref` object carries
+            // an id reference, not credential material, so its
+            // parent key (e.g. `env.SLACK_BOT_TOKEN` or an
+            // `access.<ALIAS>` site) and its own `secretId`
+            // field are not flagged here; every other field
+            // still walks normally, and `user_secret_ref`
+            // posture is unchanged (Phase 24 S7 pin). The
+            // exemption requires a GUID-shaped `secretId`
+            // (see `is_valid_secret_ref_object`): a non-GUID
+            // value flags `secretId` itself and its parent key.
+            let ref_object = is_valid_secret_ref_object(map);
             for (key, val) in map {
                 let lower = key.to_lowercase();
                 let material = !matches!(val, Value::Null | Value::Number(_))
                     && !matches!(val, Value::String(text) if text.trim().is_empty());
+                let ref_value = val.as_object().is_some_and(is_valid_secret_ref_object);
+                let ref_field = ref_object && key == "secretId";
                 if material
+                    && !ref_value
+                    && !ref_field
                     && !ADAPTER_CONFIG_CREDENTIAL_ALLOWLIST.contains(&lower.as_str())
                     && ADAPTER_CONFIG_CREDENTIAL_KEY_PARTS
                         .iter()
@@ -671,6 +702,472 @@ async fn sync_agent_user_secret_declarations(
     Ok(())
 }
 
+/// `SECRET_SHAPED_ACCESS_ALIAS_ERROR` verbatim (upstream
+/// `packages/shared/src/validators/secret.ts:59-60`).
+const SECRET_SHAPED_ACCESS_ALIAS_ERROR: &str = "Secret access alias looks like a secret or API token. Put an alias name (for example GH_TOKEN) in Alias, not the token itself.";
+
+/// `AGENT_ACCESS_CONFIG_PATH_PREFIX` (`secrets.ts:108`).
+const AGENT_ACCESS_CONFIG_PATH_PREFIX: &str = "access.";
+
+/// `SECRET_PROJECTION_CLASSES` (`constants.ts:955`).
+const SECRET_PROJECTION_CLASSES: [&str; 2] = ["unclassified", "class_3_static_lease"];
+
+/// `CLASS3_STATIC_LEASE_ALLOWLIST` (`constants.ts:958-1001`):
+/// exact `(key, targetType, configPath)` triples.
+const CLASS3_STATIC_LEASE_ALLOWLIST: [(&str, &str, &str); 6] = [
+    ("slack.bot_token", "agent", "env.SLACK_BOT_TOKEN"),
+    ("slack.bot_token", "routine", "env.SLACK_BOT_TOKEN"),
+    (
+        "slack.bot_token",
+        "tool_connection",
+        "credentials.bot_token",
+    ),
+    ("discord.bot_token", "agent", "env.DISCORD_BOT_TOKEN"),
+    ("discord.bot_token", "routine", "env.DISCORD_BOT_TOKEN"),
+    (
+        "discord.bot_token",
+        "tool_connection",
+        "credentials.bot_token",
+    ),
+];
+
+/// True when the bytes from `start` run to the end of `text`
+/// with at least `min` (and exactly `exact`, when given)
+/// characters from the class — hand-rolled equivalents of
+/// the anchored upstream patterns (no regex dependency).
+fn suffix_run(
+    text: &[u8],
+    start: usize,
+    min: usize,
+    exact: Option<usize>,
+    in_class: impl Fn(u8) -> bool,
+) -> bool {
+    if start > text.len() {
+        return false;
+    }
+    let run = text[start..]
+        .iter()
+        .take_while(|byte| in_class(**byte))
+        .count();
+    start + run == text.len() && run >= min && exact.is_none_or(|want| run == want)
+}
+
+/// One dotted segment: at least `min` class chars, whole part.
+fn segment_run(part: &[u8], min: usize, in_class: impl Fn(u8) -> bool) -> bool {
+    part.len() >= min && part.iter().all(|byte| in_class(*byte))
+}
+
+/// `looksLikeCredentialToken` (`validators/secret.ts:31-54`):
+/// the 16 `CREDENTIAL_TOKEN_PATTERNS`, trimmed first; the
+/// `PRIVATE KEY` pattern is an unanchored search and the
+/// `Bearer` pattern a case-insensitive prefix.
+fn looks_like_credential_token(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let text = trimmed.as_bytes();
+    let alnum = |byte: u8| byte.is_ascii_alphanumeric();
+    let alnum_us = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let dash_class = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    // `^gh[pousr]_[A-Za-z0-9_]{16,}$`
+    if text.len() > 4
+        && text.starts_with(b"gh")
+        && matches!(text[2], b'p' | b'o' | b'u' | b's' | b'r')
+        && text[3] == b'_'
+        && suffix_run(text, 4, 16, None, alnum_us)
+    {
+        return true;
+    }
+    // `^github_pat_[A-Za-z0-9_]{16,}$`
+    if text.starts_with(b"github_pat_") && suffix_run(text, 11, 16, None, alnum_us) {
+        return true;
+    }
+    // `^sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}$` — the
+    // optional prefixes are themselves in the trailing class,
+    // so the plain remainder run is equivalent.
+    if text.starts_with(b"sk-") && suffix_run(text, 3, 12, None, dash_class) {
+        return true;
+    }
+    // `^(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}$`
+    for prefix in [b"sk_live_", b"sk_test_", b"rk_live_", b"rk_test_"] {
+        if text.starts_with(prefix) && suffix_run(text, prefix.len(), 16, None, alnum) {
+            return true;
+        }
+    }
+    // `^xox[baprs]-[A-Za-z0-9-]{10,}$`
+    if text.len() > 5
+        && text.starts_with(b"xox")
+        && matches!(text[3], b'b' | b'a' | b'p' | b'r' | b's')
+        && text[4] == b'-'
+        && suffix_run(text, 5, 10, None, |byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-'
+        })
+    {
+        return true;
+    }
+    // `^(?:AKIA|ASIA)[0-9A-Z]{16}$`
+    if (text.starts_with(b"AKIA") || text.starts_with(b"ASIA"))
+        && suffix_run(text, 4, 16, Some(16), |byte| {
+            byte.is_ascii_digit() || byte.is_ascii_uppercase()
+        })
+    {
+        return true;
+    }
+    // `^AIza[0-9A-Za-z\-_]{20,}$`
+    if text.starts_with(b"AIza") && suffix_run(text, 4, 20, None, dash_class) {
+        return true;
+    }
+    // `^glpat-[A-Za-z0-9_-]{16,}$`
+    if text.starts_with(b"glpat-") && suffix_run(text, 6, 16, None, dash_class) {
+        return true;
+    }
+    // `^npm_[A-Za-z0-9]{20,}$`, `^hf_...`, `^sbp_...`
+    for prefix in [b"npm_".as_slice(), b"hf_", b"sbp_", b"lin_api_"] {
+        if text.starts_with(prefix) && suffix_run(text, prefix.len(), 20, None, alnum) {
+            return true;
+        }
+    }
+    // `^SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}$`
+    if let Some(rest) = text.strip_prefix(b"SG.".as_slice()) {
+        let parts: Vec<&[u8]> = rest.split(|byte| *byte == b'.').collect();
+        if parts.len() == 2
+            && segment_run(parts[0], 16, dash_class)
+            && segment_run(parts[1], 16, dash_class)
+        {
+            return true;
+        }
+    }
+    // `^eyJ[A-Za-z0-9-_]{8,}\.[A-Za-z0-9-_]{8,}\.[A-Za-z0-9-_]{8,}$`
+    if let Some(rest) = text.strip_prefix(b"eyJ") {
+        let parts: Vec<&[u8]> = rest.split(|byte| *byte == b'.').collect();
+        if parts.len() == 3 && parts.iter().all(|part| segment_run(part, 8, dash_class)) {
+            return true;
+        }
+    }
+    // `-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----` (unanchored)
+    if contains_private_key_header(text) {
+        return true;
+    }
+    // `^Bearer\s+\S+/i` (prefix only)
+    let lower_prefix: Vec<u8> = text.iter().take(6).map(u8::to_ascii_lowercase).collect();
+    if lower_prefix == b"bearer" {
+        let rest = &trimmed[6.min(trimmed.len())..];
+        let mut chars = rest.chars();
+        if let Some(first) = chars.next()
+            && first.is_whitespace()
+            && rest[first.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|next| !next.is_whitespace())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Unanchored `-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----`.
+fn contains_private_key_header(text: &[u8]) -> bool {
+    let needle = b"-----BEGIN ";
+    let tail = b"PRIVATE KEY-----";
+    if text.len() < needle.len() + tail.len() {
+        return false;
+    }
+    for start in 0..=text.len() - needle.len() {
+        if &text[start..start + needle.len()] != needle {
+            continue;
+        }
+        let rest = &text[start + needle.len()..];
+        if rest.starts_with(tail) {
+            return true;
+        }
+        let run = rest
+            .iter()
+            .take_while(|byte| byte.is_ascii_uppercase() || **byte == b' ')
+            .count();
+        for split in 1..=run {
+            if rest[split..].starts_with(tail) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `ENV_VAR_NAME_RE` (`validators/secret.ts:15`).
+fn is_env_var_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// `assertSafeAccessAlias` (`secrets.ts:908-915`): credential
+/// shape first, then the env-name shape.
+fn assert_safe_access_alias(alias: &str) -> Result<(), ApiError> {
+    if looks_like_credential_token(alias) {
+        return Err(ApiError::validation(SECRET_SHAPED_ACCESS_ALIAS_ERROR));
+    }
+    if !is_env_var_name(alias) {
+        let shown = if alias.is_empty() { "(empty)" } else { alias };
+        return Err(ApiError::validation(format!(
+            "Invalid agent secret access alias: {shown}"
+        )));
+    }
+    Ok(())
+}
+
+/// `assertSecretBindingConfigPath` (`secrets.ts:917-927`):
+/// only `access.*` paths are checked; the non-agent arm is
+/// unreachable on the agent routes but coded for parity.
+fn assert_secret_binding_config_path(target_type: &str, config_path: &str) -> Result<(), ApiError> {
+    let Some(alias) = config_path.strip_prefix(AGENT_ACCESS_CONFIG_PATH_PREFIX) else {
+        return Ok(());
+    };
+    if target_type != "agent" {
+        return Err(ApiError::validation(
+            "API-only secret access bindings must target an agent",
+        ));
+    }
+    assert_safe_access_alias(alias)
+}
+
+/// `assertClass3StaticLeaseAllowed` (`secrets.ts:826-854`):
+/// `projection_class` `None` defaults to `unclassified`;
+/// the allowlist key compares untrimmed (the collector has
+/// already trimmed it, zod parity).
+fn assert_class3_static_lease_allowed(
+    target_type: &str,
+    config_path: &str,
+    projection_class: Option<&str>,
+    projection_allowlist_key: Option<&str>,
+) -> Result<(), ApiError> {
+    if projection_class != Some("class_3_static_lease") {
+        return Ok(());
+    }
+    let Some(key) = projection_allowlist_key.filter(|key| !key.trim().is_empty()) else {
+        return Err(ApiError::validation(
+            "Class-3 static lease bindings require an allowlist key",
+        ));
+    };
+    if !CLASS3_STATIC_LEASE_ALLOWLIST.contains(&(key, target_type, config_path)) {
+        return Err(ApiError::validation(
+            "Class-3 static lease binding is outside the approved allowlist",
+        ));
+    }
+    Ok(())
+}
+
+/// GUID shape (`UUID_RE` upstream): stricter than
+/// `Uuid::parse_str` (no braced/urn forms).
+fn is_guid_shape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            *byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+/// One parsed plain `secret_ref` binding (collector-correct
+/// `envBindingSecretRefSchema`, `validators/secret.ts:67-73`):
+/// `secretId` is an UNTRIMMED guid, `version` absent/null
+/// diverges from the plugin parser (null SKIPS here),
+/// `projectionClass` null SKIPS, `projectionAllowlistKey`
+/// absent/null ⇒ `None`, else trimmed 1..=160. Any other
+/// shape is invalid and the collector silently skips it.
+/// Deliberately NOT `parse_secret_ref_binding` reuse
+/// (Phase 25 section 12 E25-9).
+struct ParsedPlainSecretBinding {
+    secret_id: Uuid,
+    version_selector: String,
+    projection_class: Option<String>,
+    projection_allowlist_key: Option<String>,
+}
+
+fn parse_plain_secret_binding(value: &Value) -> Option<ParsedPlainSecretBinding> {
+    let binding = value.as_object()?;
+    if binding.get("type").and_then(Value::as_str) != Some("secret_ref") {
+        return None;
+    }
+    let secret_text = binding.get("secretId")?.as_str()?;
+    if !is_guid_shape(secret_text) {
+        return None;
+    }
+    let secret_id = Uuid::parse_str(secret_text).ok()?;
+    let version_selector = match binding.get("version") {
+        None => "latest".to_owned(),
+        Some(Value::String(text)) if text == "latest" => "latest".to_owned(),
+        Some(Value::Number(number)) => {
+            if let Some(unsigned) = number.as_u64().filter(|version| *version > 0) {
+                unsigned.to_string()
+            } else if let Some(signed) = number.as_i64().filter(|version| *version > 0) {
+                signed.to_string()
+            } else {
+                let float = number.as_f64()?;
+                if float > 0.0 && float.fract() == 0.0 && float < 9_007_199_254_740_992.0 {
+                    (float as i64).to_string()
+                } else {
+                    return None;
+                }
+            }
+        }
+        Some(_) => return None,
+    };
+    let projection_class = match binding.get("projectionClass") {
+        None => None,
+        Some(Value::String(text)) if SECRET_PROJECTION_CLASSES.contains(&text.as_str()) => {
+            Some(text.clone())
+        }
+        Some(_) => return None,
+    };
+    let projection_allowlist_key = match binding.get("projectionAllowlistKey") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 160 {
+                return None;
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => return None,
+    };
+    Some(ParsedPlainSecretBinding {
+        secret_id,
+        version_selector,
+        projection_class,
+        projection_allowlist_key,
+    })
+}
+
+/// One collected plain ref before validation (upstream
+/// `collectSecretRefs` output row: no `required`/`label` —
+/// those hard-set `None` route→store so store defaults fire).
+struct CollectedPlainSecretRef {
+    secret_id: Uuid,
+    config_path: String,
+    version_selector: String,
+    projection_class: Option<String>,
+    projection_allowlist_key: Option<String>,
+}
+
+/// Upstream `collectSecretRefs` parity
+/// (`agent-secret-bindings.ts:44-92`): non-record config
+/// yields no refs; site A is each valid binding among the
+/// `env` record entries (`env.<key>`); site B is each valid
+/// binding among the remaining top-level entries (`<key>`).
+/// One level, A-then-B order, parse failures skipped.
+fn collect_secret_refs(adapter_config: &Value) -> Vec<CollectedPlainSecretRef> {
+    let Some(config) = adapter_config.as_object() else {
+        return Vec::new();
+    };
+    let mut refs = Vec::new();
+    if let Some(env) = config.get("env").and_then(Value::as_object) {
+        for (key, raw) in env {
+            if let Some(parsed) = parse_plain_secret_binding(raw) {
+                refs.push(CollectedPlainSecretRef {
+                    secret_id: parsed.secret_id,
+                    config_path: format!("env.{key}"),
+                    version_selector: parsed.version_selector,
+                    projection_class: parsed.projection_class,
+                    projection_allowlist_key: parsed.projection_allowlist_key,
+                });
+            }
+        }
+    }
+    for (key, raw) in config {
+        if key == "env" {
+            continue;
+        }
+        if let Some(parsed) = parse_plain_secret_binding(raw) {
+            refs.push(CollectedPlainSecretRef {
+                secret_id: parsed.secret_id,
+                config_path: key.clone(),
+                version_selector: parsed.version_selector,
+                projection_class: parsed.projection_class,
+                projection_allowlist_key: parsed.projection_allowlist_key,
+            });
+        }
+    }
+    refs
+}
+
+/// Validate + resolve every collected plain ref PRE-WRITE
+/// (Phase 25 section 12 E25-9): configPath + class-3 asserts
+/// for all refs first (upstream normalization order), then
+/// secret existence via `get_secret` (none/deleted ⇒ 404;
+/// cross-company / non-company scope ⇒ 422 verbatim). Wire
+/// is message-only `ApiError` (upstream `details.code`
+/// dropped, divergent-bounded); the store op re-asserts
+/// defensively in-tx.
+async fn resolve_secret_refs(
+    store: &Store,
+    company_id: Uuid,
+    collected: &[CollectedPlainSecretRef],
+) -> Result<Vec<SecretRef>, ApiError> {
+    for collected_ref in collected {
+        assert_secret_binding_config_path("agent", &collected_ref.config_path)?;
+        assert_class3_static_lease_allowed(
+            "agent",
+            &collected_ref.config_path,
+            collected_ref.projection_class.as_deref(),
+            collected_ref.projection_allowlist_key.as_deref(),
+        )?;
+    }
+    let mut refs = Vec::with_capacity(collected.len());
+    for collected_ref in collected {
+        let secret = store
+            .get_secret(collected_ref.secret_id)
+            .await
+            .map_err(ApiError::from)?;
+        let Some(secret) = secret.filter(|row| row.status != "deleted" && row.deleted_at.is_none())
+        else {
+            return Err(ApiError::not_found("Secret not found"));
+        };
+        if secret.company_id != company_id {
+            return Err(ApiError::validation("Secret must belong to same company"));
+        }
+        if secret.scope != "company" {
+            return Err(ApiError::validation(
+                "Secret references require company-scoped secrets",
+            ));
+        }
+        refs.push(SecretRef {
+            secret_id: collected_ref.secret_id,
+            config_path: collected_ref.config_path.clone(),
+            version_selector: Some(collected_ref.version_selector.clone()),
+            required: None,
+            label: None,
+            projection_class: collected_ref.projection_class.clone(),
+            projection_allowlist_key: collected_ref.projection_allowlist_key.clone(),
+        });
+    }
+    Ok(refs)
+}
+
+/// Replace-all sync of one agent target's plain secret
+/// bindings (`syncSecretRefsForTarget` parity).
+async fn sync_agent_secret_refs(
+    store: &Store,
+    company_id: Uuid,
+    agent_id: Uuid,
+    refs: &[SecretRef],
+) -> Result<(), ApiError> {
+    store
+        .sync_secret_refs_for_target(company_id, "agent", &agent_id.to_string(), refs, true)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(())
+}
+
 async fn create_agent(
     State(state): State<AppState>,
     actor: Actor,
@@ -705,6 +1202,12 @@ async fn create_agent(
         &collect_user_secret_refs(&adapter_config),
     )
     .await?;
+    // G2 (Phase 25 section 12 E25-9): collect + validate
+    // every plain `secret_ref` binding beside W1, still
+    // BEFORE any agent write, so a validation/existence
+    // refusal leaves zero writes.
+    let plain_refs =
+        resolve_secret_refs(&state.store, cid, &collect_secret_refs(&adapter_config)).await?;
     let title = present_str(&body, "title")?;
     let reports_to = present_uuid(&body, "reportsTo")?;
     let capabilities = present_str(&body, "capabilities")?;
@@ -723,9 +1226,15 @@ async fn create_agent(
             pending,
         )
         .await?;
-    // W1: sync immediately after the create commit (runs
-    // regardless of `pending`). A sync failure terminates the
-    // just-created agent rather than leaving it declared-less.
+    // G2 then W1: sync immediately after the create commit
+    // (runs regardless of `pending`), plain before user
+    // (upstream `syncAgentAdapterEnvBindings` order). Either
+    // sync failure terminates the just-created agent rather
+    // than leaving it binding-less.
+    if let Err(err) = sync_agent_secret_refs(&state.store, cid, agent.id, &plain_refs).await {
+        let _ = state.store.terminate_agent(agent.id).await;
+        return Err(err);
+    }
     if let Err(err) =
         sync_agent_user_secret_declarations(&state.store, cid, agent.id, &resolved_refs).await
     {
@@ -856,6 +1365,21 @@ async fn patch_agent(
         ),
         None => None,
     };
+    // G2: same pre-write resolve beside W1 — both resolves
+    // run before the agent write, so a validation/existence
+    // refusal leaves the agent unchanged. No `adapterConfig`
+    // means no plain sync either.
+    let plain_refs = match body.get("adapterConfig") {
+        Some(adapter_config) => Some(
+            resolve_secret_refs(
+                &state.store,
+                agent.company_id,
+                &collect_secret_refs(adapter_config),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     let upd = AgentUpdate {
         name: opt_str(&body, "name")?,
         title: present_str(&body, "title")?,
@@ -868,10 +1392,14 @@ async fn patch_agent(
         budget_monthly_cents: opt_i64(&body, "budgetMonthlyCents")?,
     };
     let updated = state.store.update_agent(id, upd).await?;
-    // W1: replace-all sync right after the update commit. A
-    // sync failure fails the request; declarations stay
-    // atomically unchanged (sync tx rollback) while the agent
-    // row keeps the new adapterConfig (E24-2 divergence).
+    // G2 then W1: replace-all syncs right after the update
+    // commit, plain before user. A sync failure fails the
+    // request; bindings/declarations stay atomically
+    // unchanged per-sync (tx rollback) while the agent row
+    // keeps the new adapterConfig (E24-2 divergence).
+    if let Some(refs) = &plain_refs {
+        sync_agent_secret_refs(&state.store, agent.company_id, id, refs).await?;
+    }
     if let Some(refs) = &resolved_refs {
         sync_agent_user_secret_declarations(&state.store, agent.company_id, id, refs).await?;
     }
