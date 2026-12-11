@@ -1047,6 +1047,30 @@ fn parse_categories_field(value: &Value) -> Result<Vec<String>, ApiError> {
     Ok(out)
 }
 
+/// Phase 28 E28-6 public_link guard (upstream
+/// `company-skills.ts:4624` update / `:4202` fork): a skill
+/// carrying `accessSourceId` (JS truthiness: non-null,
+/// non-empty string) can never be published through a public
+/// link. Checked BEFORE the standing 422s so restricted rows
+/// answer the verbatim 403; unrestricted `public_link` falls
+/// through to those 422s. The upstream `:4679`
+/// `createLocalSkill` fork-source branch has NO Rust
+/// correspondence (create has no `forkedFromSkillId`
+/// allowlist and lands NULL) — nothing ships for it (E28-6c).
+const PUBLIC_LINK_PROJECT_SKILL_FORBIDDEN: &str =
+    "Project skills cannot be published through a public link.";
+
+fn check_public_link_project_guard(row: &Value, raw_scope: Option<&Value>) -> Result<(), ApiError> {
+    let restricted = row
+        .get("accessSourceId")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    if restricted && matches!(raw_scope, Some(Value::String(scope)) if scope == "public_link") {
+        return Err(ApiError::forbidden(PUBLIC_LINK_PROJECT_SKILL_FORBIDDEN));
+    }
+    Ok(())
+}
+
 /// `private`/`company` only in the bounded slice: `public_link`
 /// needs a public-share substrate and answers 422 loud.
 fn parse_sharing_scope_field(value: &Value) -> Result<String, ApiError> {
@@ -1186,6 +1210,12 @@ async fn create_skill_managed(
                 None | Some(Value::Null) => Vec::new(),
                 Some(value) => parse_categories_field(value)?,
             };
+            // E28-6c (recorded loud, nothing ships): upstream
+            // `createLocalSkill`'s fork-source public_link guard
+            // (`:4679`) has no correspondence here — this create
+            // has no `forkedFromSkillId` allowlist (422 above via
+            // the strict body) and every row lands with NULL
+            // `access_source_id`.
             let sharing_scope = match object.get("sharingScope") {
                 None | Some(Value::Null) => "company".to_owned(),
                 Some(value) => parse_sharing_scope_field(value)?,
@@ -1243,7 +1273,7 @@ async fn update_skill_subset(
     into_response(
         async {
             require_company_board(&actor, company_id)?;
-            let (_row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
             let object = write_body_object(&body, &["description", "categories", "sharingScope"])?;
             let mut patch = serde_json::Map::new();
             if object.contains_key("description") {
@@ -1260,6 +1290,9 @@ async fn update_skill_subset(
             }
             if object.contains_key("sharingScope") {
                 let value = object.get("sharingScope").expect("checked contains");
+                // E28-6a: restricted + public_link answers the
+                // verbatim 403 before the standing 422 below.
+                check_public_link_project_guard(&row, Some(value))?;
                 let scope = parse_sharing_scope_field(value)?;
                 patch.insert("sharingScope".to_owned(), json!(scope));
             }
@@ -1919,6 +1952,10 @@ async fn fork_skill(
                     ));
                 }
             }
+            // E28-6b: restricted source + public_link answers
+            // the verbatim 403 before the generic non-company
+            // 422 below.
+            check_public_link_project_guard(&source, object.get("sharingScope"))?;
             if let Some(scope) = object.get("sharingScope").and_then(Value::as_str)
                 && scope != "company"
             {
@@ -2307,6 +2344,9 @@ struct LocalSkillCandidate {
     locator: String,
     metadata_json: String,
     markdown: String,
+    /// Phase 28 E28-7: frontmatter `metadata.accessSourceId`
+    /// (missing/blank ⇒ `None`; no existence validation).
+    access_source_id: Option<String>,
 }
 
 fn build_local_candidate(
@@ -2365,6 +2405,7 @@ fn build_local_candidate(
         locator: locator_text,
         metadata_json: Value::Object(metadata).to_string(),
         markdown: markdown.to_owned(),
+        access_source_id: fm_scalar(&frontmatter.metadata, "accessSourceId"),
     }
 }
 
@@ -2900,6 +2941,7 @@ async fn import_skills(
                         Some(&candidate.locator),
                         Some(&candidate.metadata_json),
                         &candidate.markdown,
+                        candidate.access_source_id.as_deref(),
                     )
                     .await
                     .map_err(ApiError::from)?;
@@ -3407,6 +3449,128 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// Phase 28 P2 (E28-5/E28-6): fork inherits
+    /// `accessSourceId`; `public_link` on restricted rows
+    /// answers the verbatim 403 on PATCH and fork, while
+    /// unrestricted rows fall through to the standing 422s.
+    #[tokio::test]
+    async fn p28_public_link_guards_and_fork_inheritance() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "P28P").await.expect("company");
+        let access_source_id = Uuid::now_v7();
+        let restricted_id = seed_company_skill(&store, company.id).await;
+        sqlx::query("UPDATE company_skills SET access_source_id = ? WHERE id = ?")
+            .bind(access_source_id.to_string())
+            .bind(restricted_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("stamp access_source_id");
+        let plain_id = store
+            .insert_company_skill(company.id, "plain-skill", "Plain Skill", "# Plain")
+            .await
+            .expect("plain skill");
+        let empty_id = store
+            .insert_company_skill(company.id, "empty-skill", "Empty Skill", "# Empty")
+            .await
+            .expect("empty skill");
+        sqlx::query("UPDATE company_skills SET access_source_id = '' WHERE id = ?")
+            .bind(empty_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("stamp empty access_source_id");
+
+        // PATCH restricted + public_link -> 403 verbatim.
+        let uri = format!("/api/companies/{}/skills/{restricted_id}", company.id);
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &uri,
+                json!({ "sharingScope": "public_link" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Project skills cannot be published through a public link."),
+            "{body}"
+        );
+
+        // PATCH unrestricted + public_link -> past the guard
+        // into the standing 422 (E28-6); empty-string stamp is
+        // JS-falsy, same fall-through.
+        for target in [plain_id, empty_id] {
+            let uri = format!("/api/companies/{}/skills/{target}", company.id);
+            let (status, body) = send(
+                router.clone(),
+                board_request(
+                    Method::PATCH,
+                    &uri,
+                    json!({ "sharingScope": "public_link" }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+
+        // Fork restricted source with public_link target -> 403.
+        let fork_uri = format!("/api/companies/{}/skills/{restricted_id}/fork", company.id);
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &fork_uri,
+                json!({ "sharingScope": "public_link" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Project skills cannot be published through a public link."),
+            "{body}"
+        );
+
+        // Fork unrestricted source with public_link -> standing
+        // generic non-company 422.
+        let plain_fork_uri = format!("/api/companies/{}/skills/{plain_id}/fork", company.id);
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &plain_fork_uri,
+                json!({ "sharingScope": "public_link" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Fork of the restricted skill (no scope target)
+        // inherits accessSourceId in the response and on
+        // store read-back (E28-5 verbatim copy).
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::POST, &fork_uri, json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(
+            body["skill"]["accessSourceId"],
+            json!(access_source_id.to_string()),
+            "{body}"
+        );
+        let fork_id = body["skill"]["id"].as_str().expect("fork id").to_owned();
+        let read_back = store
+            .get_company_skill(company.id, Uuid::parse_str(&fork_id).expect("fork uuid"))
+            .await
+            .expect("fork read-back");
+        assert_eq!(
+            read_back["accessSourceId"],
+            json!(access_source_id.to_string())
+        );
     }
 
     /// Phase 11 S6.1: files READ over the version inventory with

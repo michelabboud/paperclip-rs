@@ -2340,3 +2340,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | cross-cutting — path-segment log redaction (L2) | 0 new | PRESENT DIVERGENT-BOUNDED (request_log_uri drops secret segments on exactly 6 templates: board-claim{,/claim}, invites{,/accept,/onboarding,/onboarding.txt}; method-blind exact-template match, query redaction composes; non-canonical/deeper/advertised-unregistered shapes verbatim deferred loud (E27-1)) |
 | skills-import-install — provenance (P1) | 0 new (inside import gate) | PRESENT DIVERGENT-BOUNDED (0050 access_source_id + company_skill_sources/project_skill_sources + 2 read ops + accessSourceId projection; gate provenance scan: 3 protected roots (__versions__, __runtime__, locator for local_path/catalog), both-direction overlap, assert-first surfaces 404 Skill not found (invisible) / 422 provenance verbatim (visible, board bound = company-scope); decideReads project visibility + access_source_id producers ABSENT-FEASIBLE deferred loud (E27-2/E27-3); E25-2 discharged for gate+substrate) |
+
+### 25. Phase 28 addendum (2026-12-09-phase28-contract)
+
+| Slice id | Routes | Phase-28 classification |
+|---|---|---|
+| skills-import-install — provenance consumers (P2) | 0 new | PRESENT DIVERGENT-BOUNDED (fork inherits access_source_id verbatim copy-through; public_link 403 guards shipped on PATCH + fork only — create-side guard no Rust correspondence recorded loud; import metadata.accessSourceId carry via COALESCE upsert; retain re-scope/clone + 409 CAS + producers + decideReads ABSENT-FEASIBLE deferred loud (E28-5/E28-6/E28-7)) |
+| secrets-widening (remainder) — compensation (T1) | 0 new | PRESENT DIVERGENT-BOUNDED (create sync-fail: terminate then purge BOTH plain+user sets, every step attempted, chain-fail ⇒ loud 500; patch: pre-write dual snapshot (new list_agent_user_secret_declarations read), restore-both only on second-sync failure, agent keeps new config; convergence not atomicity — upstream atomic via caller tx (E28-10), shared-tx ABSENT-FEASIBLE deferred loud; hire-approval path untouched recorded) |

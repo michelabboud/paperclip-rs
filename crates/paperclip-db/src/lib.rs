@@ -12289,13 +12289,18 @@ impl Store {
     }
 
     /// Legacy skills import upsert (Phase 24 S1, migration
-    /// 0048; contract §12-S): insert by (company, key) or on
-    /// conflict update slug/name/description/markdown and the
-    /// three source fields plus `updated_at`, preserving id +
-    /// `created_at`. Returns the full `company_skill_from`
-    /// projection of the final row. Serialized begin (house
-    /// pattern). Bogus/absent company -> NotFound via
-    /// `get_company`.
+    /// 0048; contract §12-S; Phase 28 E28-7 widening):
+    /// insert by (company, key) or on conflict update
+    /// slug/name/description/markdown and the three source
+    /// fields plus `updated_at`, preserving id +
+    /// `created_at`. `access_source_id` binds on insert;
+    /// on conflict it is
+    /// `COALESCE(excluded.access_source_id, existing)`
+    /// (metadata string wins, else preserve, else NULL —
+    /// upstream `:6514` else-branch parity). Returns the
+    /// full `company_skill_from` projection of the final
+    /// row. Serialized begin (house pattern). Bogus/absent
+    /// company -> NotFound via `get_company`.
     #[allow(clippy::too_many_arguments)]
     pub async fn import_legacy_company_skill(
         &self,
@@ -12308,6 +12313,7 @@ impl Store {
         source_locator: Option<&str>,
         source_metadata_json: Option<&str>,
         markdown: &str,
+        access_source_id: Option<&str>,
     ) -> StoreResult<Value> {
         self.get_company(company_id).await?;
         let mut tx = if self.sqlite {
@@ -12326,8 +12332,8 @@ impl Store {
             "INSERT INTO company_skills \
                  (id, company_id, key, slug, name, description, markdown, \
                   categories_json, sharing_scope, source_type, source_locator, \
-                  source_metadata_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'company', ?, ?, ?, ?, ?) \
+                  source_metadata_json, access_source_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'company', ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (company_id, key) DO UPDATE SET \
                  slug = excluded.slug, \
                  name = excluded.name, \
@@ -12336,6 +12342,7 @@ impl Store {
                  source_type = excluded.source_type, \
                  source_locator = excluded.source_locator, \
                  source_metadata_json = excluded.source_metadata_json, \
+                 access_source_id = COALESCE(excluded.access_source_id, company_skills.access_source_id), \
                  updated_at = excluded.updated_at",
         )
         .bind(id.to_string())
@@ -12348,6 +12355,7 @@ impl Store {
         .bind(source_type)
         .bind(source_locator)
         .bind(source_metadata_json)
+        .bind(access_source_id)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *tx)
@@ -19325,6 +19333,33 @@ impl Store {
         rows.iter().map(secret_binding_from).collect()
     }
 
+    /// Direct agent user-secret declarations for the
+    /// Phase 28 T1 patch snapshot (contract §12 E28-9):
+    /// `target_type = 'agent'` rows whose `target_id` is
+    /// this agent's id, company-scoped in SQL. Signature:
+    /// `list_agent_user_secret_declarations(&self,
+    /// company_id: Uuid, agent_id: Uuid)
+    /// -> StoreResult<Vec<UserSecretDeclarationRow>>` —
+    /// `user_secret_declaration_from` rows ordered by
+    /// `config_path ASC, created_at ASC, id ASC`, mirroring
+    /// `list_agent_secret_bindings`.
+    pub async fn list_agent_user_secret_declarations(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<Vec<UserSecretDeclarationRow>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,user_secret_definition_id,target_type,target_id,config_path,env_key,version_selector,required,allow_missing_override,label,created_at,updated_at FROM user_secret_declarations \
+             WHERE company_id = ? AND target_type = 'agent' AND target_id = ? \
+             ORDER BY config_path ASC, created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(user_secret_declaration_from).collect()
+    }
+
     /// Bindings by id for the agent-me manifest half (Phase 16
     /// X2 pin 1). Signature: `list_secret_bindings_by_ids(
     /// &self, company_id: Uuid, binding_ids: &[String])
@@ -21587,6 +21622,12 @@ impl Store {
         Ok(pre_delete)
     }
 
+    /// Fork a skill DB-only (Phase 10; Phase 28 E28-5):
+    /// the INSERT binds `access_source_id` verbatim from
+    /// the source row read in the same tx (copy-through,
+    /// NULL included; upstream `retainProjectSkillAccess`
+    /// re-scope deferred loud with the skill-sources
+    /// producer family).
     pub async fn fork_skill_db_only(
         &self,
         company_id: Uuid,
@@ -21618,8 +21659,8 @@ impl Store {
             "INSERT INTO company_skills (id, company_id, key, slug, name, description, \
              markdown, categories_json, sharing_scope, star_count, fork_count, \
              current_version_id, forked_from_skill_id, forked_from_company_id, \
-             created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?, ?, ?)",
+             access_source_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -21632,6 +21673,7 @@ impl Store {
         .bind(text(&source, "sharing_scope")?)
         .bind(source_skill_id.to_string())
         .bind(company_id.to_string())
+        .bind(&opt_text(&source, "access_source_id")?)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *tx)

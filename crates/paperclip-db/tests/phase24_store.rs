@@ -44,6 +44,7 @@ fn upsert_insert_then_update_preserves_id_and_created_at() {
                 Some("/tmp/alpha"),
                 Some(r#"{"skillKey":"local/deadbeef00/alpha","sourceKind":"local_path"}"#),
                 "# Alpha v1",
+                None,
             )
             .await
             .expect("insert");
@@ -75,6 +76,7 @@ fn upsert_insert_then_update_preserves_id_and_created_at() {
                 Some("/tmp/alpha-two"),
                 Some(r#"{"skillKey":"local/deadbeef00/alpha","sourceKind":"local_path"}"#),
                 "# Alpha v2",
+                None,
             )
             .await
             .expect("update");
@@ -116,6 +118,7 @@ fn upsert_company_isolation() {
                 Some("/tmp/a"),
                 None,
                 "# A",
+                None,
             )
             .await
             .expect("insert a");
@@ -130,6 +133,7 @@ fn upsert_company_isolation() {
                 Some("/tmp/b"),
                 None,
                 "# B",
+                None,
             )
             .await
             .expect("insert b");
@@ -146,6 +150,7 @@ fn upsert_company_isolation() {
                 Some("/tmp/a2"),
                 None,
                 "# A2",
+                None,
             )
             .await
             .expect("update a");
@@ -194,6 +199,7 @@ fn upsert_bogus_company_is_not_found() {
                 None,
                 None,
                 "# Y",
+                None,
             )
             .await
             .expect_err("bogus company must fail");

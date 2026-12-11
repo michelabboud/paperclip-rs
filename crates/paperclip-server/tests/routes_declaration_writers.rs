@@ -1454,3 +1454,167 @@ async fn s7_rejects_non_guid_secret_id_stashed_credential_create_and_patch() {
     );
     assert_eq!(binding_count(&store, cid, agent_id).await, 1);
 }
+
+// -- Phase 28 T1 compensation (contract section 12 E28-8) -----------
+
+type PlainTuple = (
+    String,
+    String,
+    String,
+    bool,
+    Option<String>,
+    String,
+    Option<String>,
+);
+type DeclarationTuple = (Uuid, String, String, String, bool, bool, Option<String>);
+
+async fn plain_tuples(store: &Store, cid: Uuid, agent_id: Uuid) -> Vec<PlainTuple> {
+    binding_rows(store, cid, agent_id)
+        .await
+        .into_iter()
+        .map(|row| {
+            (
+                row["secretId"].as_str().expect("secretId").to_owned(),
+                row["configPath"].as_str().expect("configPath").to_owned(),
+                row["versionSelector"]
+                    .as_str()
+                    .expect("versionSelector")
+                    .to_owned(),
+                row["required"].as_bool().expect("required"),
+                row["label"].as_str().map(str::to_owned),
+                row["projectionClass"]
+                    .as_str()
+                    .expect("projectionClass")
+                    .to_owned(),
+                row["projectionAllowlistKey"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+async fn declaration_tuples(store: &Store, cid: Uuid, agent_id: Uuid) -> Vec<DeclarationTuple> {
+    store
+        .list_agent_user_secret_declarations(cid, agent_id)
+        .await
+        .expect("list agent declarations")
+        .into_iter()
+        .map(|row| {
+            (
+                row.user_secret_definition_id,
+                row.config_path,
+                row.env_key,
+                row.version_selector,
+                row.required,
+                row.allow_missing_override,
+                row.label,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn create_second_sync_failure_purges_both_binding_sets() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "purge_secret", "company").await;
+    let _definition_id = make_definition(&store, cid, "purge_key", None).await;
+
+    // The plain sync commits `env.PLAIN`; the user sync then
+    // fails on the duplicated `env.GREETING` config path.
+    // E28-8: terminate first, then purge BOTH sets, and the
+    // original 409 returns unchanged.
+    let (status, body) = create_agent(
+        &router,
+        cid,
+        "Purge",
+        json!({
+            "env": {
+                "PLAIN": plain_ref(secret_id),
+                "GREETING": user_ref("purge_key")
+            },
+            "env.GREETING": user_ref("purge_key")
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error message")
+            .contains("user secret declaration already exists for config path env.GREETING"),
+        "{body}"
+    );
+
+    let agents = store.list_agents(cid).await.expect("list agents");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].status.as_str(), "terminated");
+    assert_eq!(binding_count(&store, cid, agents[0].id).await, 0);
+    assert_eq!(declaration_count(&store, cid, agents[0].id).await, 0);
+}
+
+#[tokio::test]
+async fn patch_second_sync_failure_restores_both_prior_sets() {
+    let (router, store, cid) = setup().await;
+    let secret_id = make_secret(&store, cid, "restore_secret", "company").await;
+    let _definition_id = make_definition(&store, cid, "restore_key", None).await;
+
+    let (status, agent) = create_agent(
+        &router,
+        cid,
+        "Restore",
+        json!({
+            "env": {
+                "FIRST": plain_ref(secret_id),
+                "GREETING": user_ref("restore_key")
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = Uuid::parse_str(agent["id"].as_str().expect("agent id")).expect("uuid");
+    let prior_plain = plain_tuples(&store, cid, agent_id).await;
+    let prior_declarations = declaration_tuples(&store, cid, agent_id).await;
+    assert_eq!(prior_plain.len(), 1);
+    assert_eq!(prior_declarations.len(), 1);
+
+    // The plain sync commits the new set; the user sync then
+    // fails on the duplicated `env.WELCOME` config path.
+    // E28-8: restore BOTH snapshots, return the original
+    // 409, and the agent row keeps the NEW config.
+    let new_config = json!({
+        "env": {
+            "NEWPLAIN": plain_ref(secret_id),
+            "WELCOME": user_ref("restore_key")
+        },
+        "env.WELCOME": user_ref("restore_key")
+    });
+    let (status, body) = patch_agent(
+        &router,
+        agent_id,
+        json!({ "adapterConfig": new_config.clone() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error message")
+            .contains("user secret declaration already exists for config path env.WELCOME"),
+        "{body}"
+    );
+
+    assert_eq!(
+        plain_tuples(&store, cid, agent_id).await,
+        prior_plain,
+        "plain bindings restored tuple-identical"
+    );
+    assert_eq!(
+        declaration_tuples(&store, cid, agent_id).await,
+        prior_declarations,
+        "declarations restored tuple-identical"
+    );
+    assert_eq!(
+        stored_agent_config(&store, cid, agent_id).await,
+        new_config,
+        "agent row keeps the new config (E24-2 posture)"
+    );
+}

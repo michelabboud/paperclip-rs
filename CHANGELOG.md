@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.30 — 2026-12-09
+
+- Provenance consumers (0 new routes): fork inherits
+  access_source_id; public_link guards on PATCH/fork;
+  import metadata.accessSourceId carry.
+- Sync-failure compensation (0 new routes): create purges
+  both binding sets after terminate; patch restores prior
+  snapshots on second-sync failure (E28-8; shared-tx stays
+  deferred loud).
+- 1305 tests enumerated (1304 passed + 1 isolated-green
+  timing flake); scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase28-review.md.
+
 ## 0.1.29 — 2026-12-09
 
 - Path-segment log redaction: secret segments dropped on

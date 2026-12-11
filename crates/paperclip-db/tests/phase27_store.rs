@@ -349,6 +349,7 @@ fn projection_access_source_id_null_on_legacy_and_populated_when_seeded() {
                 Some("/tmp/alpha"),
                 None,
                 "# Alpha",
+                None,
             )
             .await
             .expect("import legacy skill");

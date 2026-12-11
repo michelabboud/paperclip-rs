@@ -454,3 +454,13 @@
   enumerated, 0 failed; fmt/clippy clean, audit 1 allowed;
   smokes PASS; scenarios 10/10 at 0.1.29.
   See docs/reviews/2026-12-09-phase27-review.md.
+- 2026-12-09 — Phase 28 built (11-agent workflow): P2
+  provenance consumers PASS (fork verbatim inherit, 2
+  public_link guards, import carry; E28-5/6/7) + T1
+  compensation PASS via gap-fix (T1 lane BLOCKED on
+  ordering → reviews caught → gap-fix landed on E28-9 op;
+  create purge-both, patch snapshot-restore; E28-10 parity
+  record). 1305 tests enumerated, 1304 passed + 1
+  isolated-green timing flake; fmt/clippy clean, audit 1
+  allowed; smokes PASS; scenarios 10/10 at 0.1.30.
+  See docs/reviews/2026-12-09-phase28-review.md.

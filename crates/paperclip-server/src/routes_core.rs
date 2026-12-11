@@ -16,7 +16,9 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
-use paperclip_db::{AgentUpdate, SecretRef, Store, UserSecretDeclarationRef};
+use paperclip_db::{
+    AgentUpdate, SecretRef, Store, UserSecretDeclarationRef, UserSecretDeclarationRow,
+};
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
     DEFAULT_ISSUE_PREFIX, GoalLevel, GoalStatus, ProjectStatus,
@@ -1168,6 +1170,95 @@ async fn sync_agent_secret_refs(
     Ok(())
 }
 
+/// Phase 28 T1 create compensation (contract section 12
+/// E28-8): after either sync failure on the just-created
+/// agent, terminate FIRST, then purge plain bindings, then
+/// purge user declarations — both sets on both branches.
+/// Every step is attempted even if an earlier one fails
+/// (a terminate failure counts as a compensation failure);
+/// any failure answers the explicit internal 500. The
+/// caller returns the original sync error unchanged only
+/// when this chain fully succeeds.
+async fn compensate_create_sync_failure(
+    store: &Store,
+    company_id: Uuid,
+    agent_id: Uuid,
+) -> Result<(), ApiError> {
+    let terminated = store
+        .terminate_agent(agent_id)
+        .await
+        .map_err(ApiError::from)
+        .map(|_| ());
+    let purged_plain = sync_agent_secret_refs(store, company_id, agent_id, &[]).await;
+    let purged_user = sync_agent_user_secret_declarations(store, company_id, agent_id, &[]).await;
+    for step in [terminated, purged_plain, purged_user] {
+        if let Err(err) = step {
+            return Err(ApiError::internal(format!(
+                "agent create compensation failed: {err}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Row→ref conversion for the T1 patch snapshot (E28-8):
+/// `list_agent_secret_bindings` projections back into
+/// `SecretRef`s over exactly the tuple fields (secretId,
+/// configPath, versionSelector, required, label,
+/// projectionClass, projectionAllowlistKey). A malformed
+/// stored row is a loud internal error, never a guess.
+fn secret_refs_from_binding_rows(rows: &[Value]) -> Result<Vec<SecretRef>, ApiError> {
+    let malformed = || ApiError::internal("stored secret binding row is malformed");
+    let mut refs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let secret_id = row["secretId"]
+            .as_str()
+            .and_then(|text| Uuid::parse_str(text).ok())
+            .ok_or_else(malformed)?;
+        refs.push(SecretRef {
+            secret_id,
+            config_path: row["configPath"].as_str().ok_or_else(malformed)?.to_owned(),
+            version_selector: Some(
+                row["versionSelector"]
+                    .as_str()
+                    .ok_or_else(malformed)?
+                    .to_owned(),
+            ),
+            required: Some(row["required"].as_bool().ok_or_else(malformed)?),
+            label: row["label"].as_str().map(str::to_owned),
+            projection_class: Some(
+                row["projectionClass"]
+                    .as_str()
+                    .ok_or_else(malformed)?
+                    .to_owned(),
+            ),
+            projection_allowlist_key: row["projectionAllowlistKey"].as_str().map(str::to_owned),
+        });
+    }
+    Ok(refs)
+}
+
+/// Row→ref conversion for the T1 patch snapshot (E28-8):
+/// declaration rows back into `UserSecretDeclarationRef`s
+/// over exactly the tuple fields (definitionId, configPath,
+/// envKey, versionSelector, required, allowMissingOverride,
+/// label).
+fn user_refs_from_declaration_rows(
+    rows: &[UserSecretDeclarationRow],
+) -> Vec<UserSecretDeclarationRef> {
+    rows.iter()
+        .map(|row| UserSecretDeclarationRef {
+            definition_id: row.user_secret_definition_id,
+            config_path: row.config_path.clone(),
+            env_key: row.env_key.clone(),
+            version_selector: Some(row.version_selector.clone()),
+            required: Some(row.required),
+            allow_missing_override: Some(row.allow_missing_override),
+            label: row.label.clone(),
+        })
+        .collect()
+}
+
 async fn create_agent(
     State(state): State<AppState>,
     actor: Actor,
@@ -1229,17 +1320,24 @@ async fn create_agent(
     // G2 then W1: sync immediately after the create commit
     // (runs regardless of `pending`), plain before user
     // (upstream `syncAgentAdapterEnvBindings` order). Either
-    // sync failure terminates the just-created agent rather
-    // than leaving it binding-less.
-    if let Err(err) = sync_agent_secret_refs(&state.store, cid, agent.id, &plain_refs).await {
-        let _ = state.store.terminate_agent(agent.id).await;
-        return Err(err);
-    }
-    if let Err(err) =
-        sync_agent_user_secret_declarations(&state.store, cid, agent.id, &resolved_refs).await
+    // sync failure runs the T1 compensation (contract
+    // section 12 E28-8): terminate first, then purge both
+    // binding sets; the original error returns unchanged
+    // only when the whole chain succeeds.
+    let sync_failure = match sync_agent_secret_refs(&state.store, cid, agent.id, &plain_refs).await
     {
-        let _ = state.store.terminate_agent(agent.id).await;
-        return Err(err);
+        Ok(()) => sync_agent_user_secret_declarations(&state.store, cid, agent.id, &resolved_refs)
+            .await
+            .err(),
+        Err(err) => Some(err),
+    };
+    if let Some(err) = sync_failure {
+        return Err(
+            match compensate_create_sync_failure(&state.store, cid, agent.id).await {
+                Ok(()) => err,
+                Err(compensation_err) => compensation_err,
+            },
+        );
     }
     // The store's create covers the identity fields; apply the optional
     // org-chart fields through the same update path PATCH uses.
@@ -1380,6 +1478,31 @@ async fn patch_agent(
         ),
         None => None,
     };
+    // Phase 28 T1 snapshot (contract section 12 E28-8):
+    // capture BOTH prior binding sets after the pre-write
+    // resolves and BEFORE `update_agent` commits, gated on
+    // `adapterConfig` present, so a second-sync failure
+    // below can restore them. A snapshot failure aborts
+    // here pre-write with the existing `?` posture (no
+    // update, no syncs).
+    let (prior_plain_refs, prior_user_refs) = if plain_refs.is_some() {
+        let binding_rows = state
+            .store
+            .list_agent_secret_bindings(agent.company_id, id)
+            .await
+            .map_err(ApiError::from)?;
+        let declaration_rows = state
+            .store
+            .list_agent_user_secret_declarations(agent.company_id, id)
+            .await
+            .map_err(ApiError::from)?;
+        (
+            secret_refs_from_binding_rows(&binding_rows)?,
+            user_refs_from_declaration_rows(&declaration_rows),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let upd = AgentUpdate {
         name: opt_str(&body, "name")?,
         title: present_str(&body, "title")?,
@@ -1393,15 +1516,40 @@ async fn patch_agent(
     };
     let updated = state.store.update_agent(id, upd).await?;
     // G2 then W1: replace-all syncs right after the update
-    // commit, plain before user. A sync failure fails the
-    // request; bindings/declarations stay atomically
-    // unchanged per-sync (tx rollback) while the agent row
-    // keeps the new adapterConfig (E24-2 divergence).
+    // commit, plain before user. A first-sync failure
+    // restores nothing (per-sync tx rollback already leaves
+    // both prior sets) while the agent row keeps the new
+    // adapterConfig (E24-2 divergence). A second-sync
+    // failure runs the T1 restore (contract section 12
+    // E28-8): re-sync BOTH snapshots, plain then user, every
+    // step attempted; the original error returns unchanged
+    // only when both restores succeed, else the explicit
+    // internal 500.
     if let Some(refs) = &plain_refs {
         sync_agent_secret_refs(&state.store, agent.company_id, id, refs).await?;
     }
-    if let Some(refs) = &resolved_refs {
-        sync_agent_user_secret_declarations(&state.store, agent.company_id, id, refs).await?;
+    if let Some(refs) = &resolved_refs
+        && let Err(err) =
+            sync_agent_user_secret_declarations(&state.store, agent.company_id, id, refs).await
+    {
+        let plain_restored =
+            sync_agent_secret_refs(&state.store, agent.company_id, id, &prior_plain_refs).await;
+        let user_restored = sync_agent_user_secret_declarations(
+            &state.store,
+            agent.company_id,
+            id,
+            &prior_user_refs,
+        )
+        .await;
+        return Err(match (plain_restored, user_restored) {
+            (Ok(()), Ok(())) => err,
+            (Err(restore_err), _) => ApiError::internal(format!(
+                "agent secret binding restore failed: {restore_err}"
+            )),
+            (_, Err(restore_err)) => ApiError::internal(format!(
+                "agent secret declaration restore failed: {restore_err}"
+            )),
+        });
     }
     ok(to_json(&updated)?)
 }

@@ -270,6 +270,59 @@ async fn file_arm_happy_path_and_reimport_upserts() {
     cleanup(&root);
 }
 
+/// Phase 28 P2 (E28-7): frontmatter
+/// `metadata.accessSourceId` stamps the column on the local
+/// import path (response + store read-back); a fixture
+/// without it lands NULL.
+#[tokio::test]
+async fn p28_import_metadata_access_source_id_stamps_column() {
+    let (router, store) = setup().await;
+    let company = store.create_company("Acme", "P28I").await.expect("company");
+    seed_temp_approved_workspace(&store, company.id).await;
+    let root = temp_root("p28-access-source");
+    let access_source_id = Uuid::now_v7().to_string();
+    let stamped_file = root.join("stamped/NOTES.md");
+    write_file(
+        &stamped_file,
+        &format!(
+            "---\nslug: stamped-skill\nname: Stamped Skill\nmetadata:\n  accessSourceId: {access_source_id}\n---\n# Stamped\n"
+        ),
+    );
+    let plain_file = root.join("plain/NOTES.md");
+    write_file(
+        &plain_file,
+        "---\nslug: plain-skill\nname: Plain Skill\n---\n# Plain\n",
+    );
+
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(stamped_file.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let row = &body["imported"][0];
+    assert_eq!(row["accessSourceId"], json!(access_source_id), "{body}");
+    let skill_id = Uuid::parse_str(row["id"].as_str().expect("skill id")).expect("uuid");
+    let read_back = store
+        .get_company_skill(company.id, skill_id)
+        .await
+        .expect("store read-back");
+    assert_eq!(read_back["accessSourceId"], json!(access_source_id));
+
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(plain_file.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["imported"][0]["accessSourceId"], json!(null), "{body}");
+    cleanup(&root);
+}
+
 #[tokio::test]
 async fn dir_arm_walk_filter_and_npx_unwrap() {
     let (router, store) = setup().await;
