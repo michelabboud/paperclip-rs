@@ -1173,18 +1173,26 @@ impl Store {
     /// bindings and user secret declarations in ONE
     /// transaction (Phase 29 X1, contract
     /// `docs/plans/2026-12-09-phase29-contract.md` section 12
-    /// E29-9/E29-10). Signature: `create_agent_with_bindings(
+    /// E29-9/E29-10; Phase 30 H2 approval-in-tx + org-fold,
+    /// contract `docs/plans/2026-12-09-phase30-contract.md`
+    /// section 12 E30-7). Signature:
+    /// `create_agent_with_bindings(
     /// &self, company_id: Uuid, name: &str, role: AgentRole,
     /// adapter_type: &AdapterType, adapter_config: &Value,
     /// created_by_user_id: Option<&str>,
-    /// pending_approval: bool, plain_refs: &[SecretRef],
+    /// pending_approval: bool,
+    /// hire_approval_requested_by_user: Option<&str>,
+    /// org_update: Option<AgentUpdate>,
+    /// plain_refs: &[SecretRef],
     /// user_refs: &[UserSecretDeclarationRef])
     /// -> StoreResult<Agent>`.
     ///
     /// Pre-transaction: the shared blank-ref validation of
     /// the user declarations sync (blank `config_path` /
     /// `env_key` ⇒ `InvalidData`, no lock taken, exactly as
-    /// the standalone sync today). The transaction then opens
+    /// the standalone sync today), plus the verbatim
+    /// negative-budget `Conflict` check for `org_update`
+    /// (E30-7). The transaction then opens
     /// with the serialized begin copied from the syncs (NOT
     /// `import_apply_atomic`'s deferred begin): SQLite
     /// `BEGIN IMMEDIATE`; Postgres `pg_advisory_xact_lock` on
@@ -1196,11 +1204,19 @@ impl Store {
     /// transaction, in order: the agent INSERT (caller-minted
     /// id via `create_agent_on`), the plain sync body
     /// (`sync_secret_refs_on` with `replace_all = true` on
-    /// target `("agent", id)`), then the user declarations
+    /// target `("agent", id)`), the user declarations
     /// sync body (`sync_user_secret_declarations_on` with
-    /// `replace_all = true`, path prefix `None`). Any failure
+    /// `replace_all = true`, path prefix `None`), the
+    /// pending-hire approval insert iff
+    /// `hire_approval_requested_by_user` is `Some`
+    /// (`create_approval_on`, payload built in-tx from the
+    /// tx-minted agent id), then the org-fields UPDATE iff
+    /// `org_update` is `Some` (`update_agent_on`). The
+    /// `pending_approval` bool is retained solely for status
+    /// selection in `create_agent_on`; the approval inserts
+    /// iff the explicit param is `Some`. Any failure
     /// drops the transaction: no agent row, no bindings of
-    /// either set. On commit the row is re-read via
+    /// either set, no approval row. On commit the row is re-read via
     /// `get_agent` on the pool (never pre-commit) and
     /// returned, mirroring `create_agent`.
     pub async fn create_agent_with_bindings(
@@ -1212,6 +1228,8 @@ impl Store {
         adapter_config: &Value,
         created_by_user_id: Option<&str>,
         pending_approval: bool,
+        hire_approval_requested_by_user: Option<&str>,
+        org_update: Option<AgentUpdate>,
         plain_refs: &[SecretRef],
         user_refs: &[UserSecretDeclarationRef],
     ) -> StoreResult<Agent> {
@@ -1225,6 +1243,15 @@ impl Store {
             if reference.env_key.trim().is_empty() {
                 return Err(p13_invalid("envKey", "envKey must be a non-empty string"));
             }
+        }
+        // Conflict (not InvalidData): API layers map InvalidData to 500,
+        // while a negative budget is a client error (409).
+        if let Some(budget) = org_update.as_ref().and_then(|upd| upd.budget_monthly_cents)
+            && budget < 0
+        {
+            return Err(StoreError::Conflict(
+                "budget_monthly_cents must not be negative".to_owned(),
+            ));
         }
         let mut tx = if self.sqlite {
             self.pool.begin_with("BEGIN IMMEDIATE").await?
@@ -1260,6 +1287,21 @@ impl Store {
             &mut tx, company_id, "agent", &target_id, user_refs, true, None,
         )
         .await?;
+        if let Some(requested_by) = hire_approval_requested_by_user {
+            Self::create_approval_on(
+                &mut tx,
+                new_id(),
+                company_id,
+                &ApprovalType::HireAgent,
+                None,
+                Some(requested_by),
+                &serde_json::json!({"agentId": id.to_string()}),
+            )
+            .await?;
+        }
+        if let Some(org_upd) = org_update {
+            Self::update_agent_on(&mut tx, id, org_upd).await?;
+        }
         tx.commit().await?;
         self.get_agent(id).await
     }
@@ -2989,9 +3031,23 @@ impl Store {
     }
 
     pub async fn get_agent(&self, id: Uuid) -> StoreResult<Agent> {
+        let mut conn = self.pool.acquire().await?;
+        Self::get_agent_on(&mut conn, id).await
+    }
+
+    /// Executor-bound read body of `get_agent` (Phase 30 U1,
+    /// contract `docs/plans/2026-12-09-phase30-contract.md`
+    /// section 12 E30-5): the verbatim SELECT + `agent_from`
+    /// mapping + NotFound `agent {id}` on the caller's
+    /// connection, so `update_agent_on` can read the current
+    /// row inside its transaction (read-your-tx after
+    /// `BEGIN IMMEDIATE`). The public `get_agent` wrapper
+    /// above delegates via an acquired connection (mirror
+    /// `create_agent`).
+    async fn get_agent_on(conn: &mut sqlx::AnyConnection, id: Uuid) -> StoreResult<Agent> {
         let row = sqlx::query("SELECT id,company_id,name,role,title,icon,status,lifecycle_state,reports_to,capabilities,adapter_type,adapter_config,runtime_config,default_environment_id,budget_monthly_cents,spend_month_utc,spent_sub_cents,pause_reason,paused_at,error_reason,permissions,last_heartbeat_at,metadata,created_by_user_id,created_at,updated_at FROM agents WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))?;
         agent_from(&row)
@@ -3928,6 +3984,41 @@ impl Store {
         payload: &Value,
     ) -> StoreResult<Approval> {
         let id = new_id();
+        {
+            let mut conn = self.pool.acquire().await?;
+            Self::create_approval_on(
+                &mut conn,
+                id,
+                company_id,
+                &approval_type,
+                requested_by_agent_id,
+                requested_by_user_id,
+                payload,
+            )
+            .await?;
+        }
+        self.get_approval(id).await
+    }
+
+    /// Executor-bound insert body of `create_approval`
+    /// (Phase 30 H2, contract
+    /// `docs/plans/2026-12-09-phase30-contract.md` section 12
+    /// E30-7): the verbatim INSERT (SQL and binds) on the
+    /// caller's connection with a caller-minted `id`, returns
+    /// `()`, so `create_agent_with_bindings` can fold the
+    /// pending-hire approval insert into its single
+    /// transaction. The public `create_approval` wrapper
+    /// above keeps its signature and autocommit behavior via
+    /// an acquired connection (mirror `create_agent`).
+    async fn create_approval_on(
+        conn: &mut sqlx::AnyConnection,
+        id: Uuid,
+        company_id: Uuid,
+        approval_type: &ApprovalType,
+        requested_by_agent_id: Option<Uuid>,
+        requested_by_user_id: Option<&str>,
+        payload: &Value,
+    ) -> StoreResult<()> {
         let stamp = fmt_time(now());
         sqlx::query(
             "INSERT INTO approvals (id, company_id, type, requested_by_agent_id, requested_by_user_id, payload, created_at, updated_at) \
@@ -3941,9 +4032,9 @@ impl Store {
         .bind(payload.to_string())
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
-        self.get_approval(id).await
+        Ok(())
     }
 
     pub async fn get_approval(&self, id: Uuid) -> StoreResult<Approval> {
@@ -6023,7 +6114,31 @@ impl Store {
                 "budget_monthly_cents must not be negative".to_owned(),
             ));
         }
-        let cur = self.get_agent(id).await?;
+        {
+            let mut conn = self.pool.acquire().await?;
+            Self::update_agent_on(&mut conn, id, upd).await?;
+        }
+        self.get_agent(id).await
+    }
+
+    /// Executor-bound update body of `update_agent` (Phase 30
+    /// U1, contract `docs/plans/2026-12-09-phase30-contract.md`
+    /// section 12 E30-5): the verbatim UPDATE (SQL and binds)
+    /// on the caller's connection, with the current row read
+    /// in-transaction via `get_agent_on` (read-your-tx after
+    /// `BEGIN IMMEDIATE` — pinned over the pool pre-tx read).
+    /// The negative-budget `Conflict` check stays OUT at the
+    /// public wrappers' pre-transaction level (mirror the
+    /// blank-ref check in `create_agent_with_bindings`). The
+    /// public `update_agent` wrapper above keeps its
+    /// signature and autocommit behavior via an acquired
+    /// connection (mirror `create_agent`).
+    async fn update_agent_on(
+        conn: &mut sqlx::AnyConnection,
+        id: Uuid,
+        upd: AgentUpdate,
+    ) -> StoreResult<()> {
+        let cur = Self::get_agent_on(conn, id).await?;
         sqlx::query(
             "UPDATE agents SET name = ?, title = ?, role = ?, status = ?, reports_to = ?,              capabilities = ?, adapter_config = ?, runtime_config = ?, budget_monthly_cents = ?, updated_at = ? WHERE id = ?",
         )
@@ -6038,9 +6153,96 @@ impl Store {
         .bind(upd.budget_monthly_cents.unwrap_or(cur.budget_monthly_cents))
         .bind(fmt_time(now()))
         .bind(id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
-        self.get_agent(id).await
+        Ok(())
+    }
+
+    /// Update one agent together with its plain secret
+    /// bindings and user secret declarations in ONE
+    /// transaction (Phase 30 U1, contract
+    /// `docs/plans/2026-12-09-phase30-contract.md` section 12
+    /// E30-5). Signature:
+    /// `update_agent_with_bindings(&self, company_id: Uuid,
+    /// agent_id: Uuid, upd: AgentUpdate,
+    /// plain_refs: &[SecretRef],
+    /// user_refs: &[UserSecretDeclarationRef])
+    /// -> StoreResult<Agent>`.
+    ///
+    /// Pre-transaction: the verbatim negative-budget
+    /// `Conflict` check (as in `update_agent`) and the shared
+    /// blank-ref validation of the user declarations sync
+    /// (blank `config_path` / `env_key` ⇒ `InvalidData`, no
+    /// lock taken). The transaction then opens with the
+    /// serialized begin copied from the syncs: SQLite
+    /// `BEGIN IMMEDIATE`; Postgres `pg_advisory_xact_lock` on
+    /// BOTH existing per-company keys in fixed order —
+    /// `sync_secret_refs:{company_id}` first, then
+    /// `sync_user_secret_declarations:{company_id}` (E29-9).
+    /// Inside the one transaction, in order: the row UPDATE
+    /// (`update_agent_on`), the plain sync body
+    /// (`sync_secret_refs_on` with `replace_all = true` on
+    /// target `("agent", agent_id)`), then the user
+    /// declarations sync body
+    /// (`sync_user_secret_declarations_on` with
+    /// `replace_all = true`, path prefix `None`). Both slices
+    /// are authoritative replace-all sets. Any failure drops
+    /// the transaction: old row, old plain bindings, and old
+    /// user declarations all intact. On commit the row is
+    /// re-read via `get_agent` on the pool (never pre-commit)
+    /// and returned.
+    pub async fn update_agent_with_bindings(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        upd: AgentUpdate,
+        plain_refs: &[SecretRef],
+        user_refs: &[UserSecretDeclarationRef],
+    ) -> StoreResult<Agent> {
+        // Conflict (not InvalidData): API layers map InvalidData to 500,
+        // while a negative budget is a client error (409).
+        if let Some(budget) = upd.budget_monthly_cents
+            && budget < 0
+        {
+            return Err(StoreError::Conflict(
+                "budget_monthly_cents must not be negative".to_owned(),
+            ));
+        }
+        for reference in user_refs {
+            if reference.config_path.trim().is_empty() {
+                return Err(p13_invalid(
+                    "configPath",
+                    "configPath must be a non-empty string",
+                ));
+            }
+            if reference.env_key.trim().is_empty() {
+                return Err(p13_invalid("envKey", "envKey must be a non-empty string"));
+            }
+        }
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("sync_secret_refs:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("sync_user_secret_declarations:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let target_id = agent_id.to_string();
+        Self::update_agent_on(&mut tx, agent_id, upd).await?;
+        Self::sync_secret_refs_on(&mut tx, company_id, "agent", &target_id, plain_refs, true)
+            .await?;
+        Self::sync_user_secret_declarations_on(
+            &mut tx, company_id, "agent", &target_id, user_refs, true, None,
+        )
+        .await?;
+        tx.commit().await?;
+        self.get_agent(agent_id).await
     }
 
     /// Terminate is the Phase-1 agent delete (FK-safe soft delete).

@@ -474,3 +474,12 @@
   fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
   10/10 at 0.1.31.
   See docs/reviews/2026-12-09-phase29-review.md.
+- 2026-12-11 — Phase 30 built (11-agent workflow, DB-first
+  ordering): U1 patch shared-tx PASS (composed update op,
+  snapshot/restore deleted; E24-2 discharged for patch) +
+  H2 approval-in-tx PASS create path (approval + org fold
+  into composed tx; portability excluded E30-8). Reviews
+  both COMPLIANT; gap-fix zero edits. 1315 tests enumerated,
+  0 failed (flakes passed in-run); fmt/clippy clean, audit
+  1 allowed; smokes PASS; scenarios 10/10 at 0.1.32.
+  See docs/reviews/2026-12-09-phase30-review.md.

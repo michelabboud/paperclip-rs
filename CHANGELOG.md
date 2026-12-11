@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.32 — 2026-12-11
+
+- Patch shared-tx: agent update + both binding syncs in
+  one transaction (rollback replaces snapshot/restore).
+- Approval-in-tx on create: hire approval + org fields
+  commit atomically with the agent and its bindings.
+- 1315 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase30-review.md.
+
 ## 0.1.31 — 2026-12-11
 
 - Hire-path compensation parity: create-pending approval

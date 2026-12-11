@@ -248,6 +248,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   create-path shared transaction (row + both syncs atomic;
   patch still compensated). 1311 workspace tests; scenarios
   still 10/10.
+- **Phase 30 (done):** patch shared-tx + approval-in-tx
+  (atomicity arc complete on agent writes; portability
+  sibling stays compensated). 1315 workspace tests;
+  scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

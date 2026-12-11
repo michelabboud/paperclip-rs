@@ -2354,3 +2354,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | secrets-widening (remainder) — hire parity (H1) | 0 new | PRESENT DIVERGENT-BOUNDED (create-pending approval branch + portability import/teams sibling run the E28-8 compensation chain: counted terminate, purge both binding sets, original error preserved, chain failure loud 500 "agent hire compensation failed"; swallowed-terminate holes closed at both sites; decide/approve Flow B runs zero syncs, untouched recorded) |
 | secrets-widening (remainder) — shared-tx create (X1) | 0 new | PRESENT DIVERGENT-BOUNDED (create_agent_with_bindings composes agent insert + plain sync + user sync in ONE tx via 3 private _on extractions, both PG lock keys fixed order; any step failure rolls back row+bindings entirely; create-path compensation invocation removed post-switch (helper kept for H1); patch path remains Phase-28 compensation ABSENT-FEASIBLE deferred loud pending executor extension; E24-2/E28-10 create-side discharged) |
+
+### 27. Phase 30 addendum (2026-12-09-phase30-contract)
+
+| Slice id | Routes | Phase-30 classification |
+|---|---|---|
+| secrets-widening (remainder) — shared-tx patch (U1) | 0 new | PRESENT DIVERGENT-BOUNDED (update_agent_with_bindings: in-tx cur-read + row update + plain sync + user sync, one tx, both PG keys fixed order; absent-adapterConfig PATCH takes plain update_agent (no empty-slice wipe); second-sync failure rolls back to old config+bindings; snapshot/restore deleted; E24-2 discharged for patch) |
+| secrets-widening (remainder) — approval-in-tx (H2) | 0 new | PRESENT DIVERGENT-BOUNDED (hire approval insert + org-field update folded into composed create tx, order create→plain→user→approval→org→commit; approval/org failure rolls back all; negative-budget create now pre-tx 409 zero-residue (E30-7 pinned surface change); portability sibling EXCLUDED (import batch tx shape) — H1b compensation retained there, asymmetry recorded loud) |
