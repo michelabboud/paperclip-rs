@@ -3490,9 +3490,12 @@ async fn delete_my_secret(
 // is one store transaction (GAP-FIX closing the pinned Y17-4
 // two-step orphan-secret race); quota is
 // count-then-insert with no advisory lock (Y17-7); the issue
-// interaction card, resolution notifications, user-scope
-// bindings (no declarations table), and non-`local_encrypted`
-// provider vaults on approve are deferred loud 422; and
+// interaction card, resolution notifications, and
+// non-`local_encrypted` provider vaults on approve are
+// deferred loud 422 (user-scope bindings are declaration-
+// mediated since Phase 21: proposer-keyed declaration
+// fallback at create, store definition-active gate at
+// approve); and
 // `proposedBy`/`target` project `{id, name}` only (Y17-6 — the
 // Rust agent row carries no icon/appearance).
 
@@ -3503,8 +3506,6 @@ const PROPOSAL_EXPIRY_DAYS: i64 = 14;
 const PROPOSAL_PAGE_DEFAULT: i64 = 100;
 const PROPOSAL_PAGE_MAX: i64 = 200;
 const PROPOSAL_SWEEP_LIMIT: i64 = 100;
-const DEFER_USER_SCOPE_BINDINGS: &str =
-    "user-scope secret bindings are deferred: user secret declarations are not available";
 
 fn proposal_now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
@@ -4175,7 +4176,29 @@ async fn create_binding_proposal_handler(
                     return Err(ApiError::not_found("Secret not found"));
                 }
             }
-            None => return Err(ApiError::not_found("Source secret binding not found")),
+            // Declaration fallback (Phase 21 amendment B21-2/
+            // B21-3, proposer keys): no company binding row
+            // for the source path — join declarations on the
+            // proposing run's agent + responsible user. A
+            // miss (undeclared, wrong owner, unlinked)
+            // answers the same 404 as a company-binding
+            // miss, never an oracle.
+            None => {
+                let declaration_secret_id = state
+                    .store
+                    .find_user_secret_declaration_source_secret_id(
+                        company_id,
+                        proposer_id,
+                        &ctx.actor.responsible_user_id,
+                        source,
+                    )
+                    .await
+                    .map_err(ApiError::from)?;
+                match declaration_secret_id {
+                    Some(secret_id) => resolved_secret_id = Some(secret_id),
+                    None => return Err(ApiError::not_found("Source secret binding not found")),
+                }
+            }
         }
     }
     if ref_present("secretId") {
@@ -4191,10 +4214,28 @@ async fn create_binding_proposal_handler(
             .map_err(ApiError::from)?
             .filter(|secret| secret.company_id == company_id)
             .ok_or_else(|| ApiError::not_found("Secret not found"))?;
-        if secret.scope == "user" && source_config_path.is_some() {
-            return Err(ApiError::validation(DEFER_USER_SCOPE_BINDINGS));
+        // Declaration-mediated arm (Phase 21): a user-scope
+        // secret reached through `sourceConfigPath` (company
+        // binding row or proposer-keyed declaration fallback
+        // above) proceeds when live and definition-linked;
+        // an unlinked user secret fails closed with the
+        // miss 404 (no oracle), and the definition-active
+        // gate re-checks at approve in the store (B21-4).
+        // The direct-`secretId` arm is NOT widened (B21-5):
+        // non-company scopes keep the 404 fallthrough.
+        let declaration_mediated = secret.scope == "user" && source_config_path.is_some();
+        if declaration_mediated
+            && secret
+                .user_secret_definition_id
+                .as_deref()
+                .is_none_or(|raw| Uuid::parse_str(raw).is_err())
+        {
+            return Err(ApiError::not_found("Source secret binding not found"));
         }
-        if secret.deleted_at.is_some() || secret.status == "deleted" || secret.scope != "company" {
+        if secret.deleted_at.is_some()
+            || secret.status == "deleted"
+            || (!declaration_mediated && secret.scope != "company")
+        {
             return Err(ApiError::not_found("Secret not found"));
         }
     }
@@ -4591,9 +4632,10 @@ async fn approve_secret_proposal_kind(
 /// Resolve the secret id for a binding approval (upstream
 /// `approve` binding arm): direct ref, approved prerequisite,
 /// or pending prerequisite approved first under `cascade=true`
-/// (re-gated to definition-admin). The user-scope pre-check
-/// stays here because the store op checks active/company but
-/// not scope.
+/// (re-gated to definition-admin). User-scope secrets resolve
+/// through the widened store apply (Phase 21 amendment
+/// B21-1/B21-4: definition-active gate, `user_secret_ref`
+/// write, in-tx declaration upsert, no binding row).
 async fn resolve_binding_secret(
     state: &AppState,
     actor: &Actor,
@@ -4658,17 +4700,7 @@ async fn resolve_binding_secret(
             "Binding proposal has no approved secret",
         ));
     };
-    let secret = state
-        .store
-        .get_secret(secret_id)
-        .await
-        .map_err(ApiError::from)?;
-    match secret {
-        Some(secret) if secret.company_id == company_id && secret.scope == "user" => {
-            Err(ApiError::validation(DEFER_USER_SCOPE_BINDINGS))
-        }
-        _ => Ok(secret_id),
-    }
+    Ok(secret_id)
 }
 
 /// Board approve (upstream route): board + company gate, lazy

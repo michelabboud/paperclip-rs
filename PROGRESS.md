@@ -362,3 +362,21 @@
   (§12). 1139 tests enumerated, 0 failed; fmt/clippy clean,
   audit 1 allowed; smokes PASS; scenarios 10/10 at 0.1.22.
   See docs/reviews/2026-12-09-phase20-review.md.
+- 2026-12-09 — Phase 21 built (11-agent workflow + §12
+  amendment + resume after BLOCKED/muse-wonder routing
+  failure): C1 secrets declarations mediation PASS
+  post-gap-fix (migration 0045; sync/get/find ops +
+  widened apply with verbatim user_secret_ref, serialized
+  begins; proposer-keyed create fallback with uniform
+  404 surface, DEFER const retired). DB lane correctly
+  BLOCKED on a third unlisted migration pin; coordinator
+  authorized the flip + V-diff rulings (B21-1..7) before
+  relaunch. C2=NONE ratified (chat staging ledger 0046 +
+  skills legacy import queued Phase 22+). Gap-fix
+  self-review fixed 1 MEDIUM (LIKE case-sensitivity),
+  mutation-proved. muse-wonder + muse-wonder-1.1 both
+  absent from session catalog — reviews fell back to
+  labeled self-review. 1158 tests enumerated, 0 failed;
+  fmt/clippy clean, audit 1 allowed; smokes PASS;
+  scenarios 10/10 at 0.1.23.
+  See docs/reviews/2026-12-09-phase21-review.md.

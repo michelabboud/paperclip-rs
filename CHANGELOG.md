@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.23 — 2026-12-09
+
+- Secrets declarations mediation (migration 0045):
+  `user_secret_declarations` table + sync/get/find store
+  ops + widened binding-approval apply (definition-active
+  409 verbatim, `user_secret_ref` write, in-tx declaration
+  upsert, no binding row); proposer-keyed create fallback
+  with uniform 404 surface; declaration DEFER retired.
+- Chat publications + skills import-install remain
+  deferred loud (C2=NONE; queued Phase 22+).
+- 1158 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase21-review.md.
+
 ## 0.1.22 — 2026-12-09
 
 - SELECT* closure: `routes_cases.rs:350` explicit 8-col list

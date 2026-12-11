@@ -212,6 +212,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   skills rename (new POST route, single-tx store with
   upstream append-version semantics). 1139 workspace tests;
   scenarios still 10/10.
+- **Phase 21 (done):** secrets declarations mediation
+  (0045 table + store ops + widened approval apply;
+  proposer-keyed fallback with uniform 404 surface).
+  1158 workspace tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

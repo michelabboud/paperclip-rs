@@ -196,6 +196,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0044_issue_conversation_trust",
         include_str!("../migrations/0044_issue_conversation_trust.sql"),
     ),
+    (
+        "0045_user_secret_declarations",
+        include_str!("../migrations/0045_user_secret_declarations.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -6385,6 +6389,63 @@ pub struct UserSecretDefinitionRow {
     pub updated_at: OffsetDateTime,
 }
 
+/// One user-secret-declaration row (Phase 21 C1,
+/// migration 0045). `required` / `allow_missing_override`
+/// are the 0045 INTEGER flags read as bools.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserSecretDeclarationRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub user_secret_definition_id: Uuid,
+    pub target_type: String,
+    pub target_id: String,
+    pub config_path: String,
+    pub env_key: String,
+    pub version_selector: String,
+    pub required: bool,
+    pub allow_missing_override: bool,
+    pub label: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+/// One ref for `sync_user_secret_declarations_for_target`
+/// (Phase 21 C1): the definition id is already resolved
+/// store-side (upstream resolves `definitionKey` before
+/// the sync); `version_selector`/`required`/
+/// `allow_missing_override`/`label` `None` take the
+/// upstream defaults (`latest` / true / false / NULL).
+pub struct UserSecretDeclarationRef {
+    pub definition_id: Uuid,
+    pub config_path: String,
+    pub env_key: String,
+    pub version_selector: Option<String>,
+    pub required: Option<bool>,
+    pub allow_missing_override: Option<bool>,
+    pub label: Option<String>,
+}
+
+fn user_secret_declaration_from(row: &sqlx::any::AnyRow) -> StoreResult<UserSecretDeclarationRow> {
+    Ok(UserSecretDeclarationRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        user_secret_definition_id: parse_uuid(
+            "user_secret_definition_id",
+            &text(row, "user_secret_definition_id")?,
+        )?,
+        target_type: text(row, "target_type")?,
+        target_id: text(row, "target_id")?,
+        config_path: text(row, "config_path")?,
+        env_key: text(row, "env_key")?,
+        version_selector: text(row, "version_selector")?,
+        required: int(row, "required")? != 0,
+        allow_missing_override: int(row, "allow_missing_override")? != 0,
+        label: opt_text(row, "label")?,
+        created_at: parse_time("created_at", &text(row, "created_at")?)?,
+        updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
+    })
+}
+
 /// Parameters for `create_user_secret_definition` (Phase 13
 /// T2). `status`/`provider`/`managed_mode` `None` take the
 /// 0039 defaults (`active` / `local_encrypted` /
@@ -9250,6 +9311,246 @@ impl Store {
             "inactiveCount": inactive_count,
             "missingCount": missing,
         })))
+    }
+
+    // -- user secret declarations (Phase 21 C1, migration 0045) -----
+    //
+    // Store row + sync/lookup ops mirroring upstream
+    // `syncUserSecretDeclarationsForTarget` (secrets.ts) and the
+    // declaration lookup inside `resolveUserSecretValue`. No
+    // route writes declarations this phase (contract pin 4):
+    // the sync op is seeded by tests / future writer slices.
+
+    /// Sync one target's declarations in ONE serialized
+    /// transaction (`BEGIN IMMEDIATE` on SQLite,
+    /// per-company `pg_advisory_xact_lock` on Postgres — the
+    /// Phase-20 `rename_company_skill` house pattern).
+    /// Signature: `sync_user_secret_declarations_for_target(
+    /// &self, company_id: Uuid, target_type: &str,
+    /// target_id: &str, refs: &[UserSecretDeclarationRef],
+    /// replace_all: bool, path_prefix: Option<&str>)
+    /// -> StoreResult<Value>` returning the normalized refs
+    /// as a JSON array (`{definitionId, configPath, envKey,
+    /// versionSelector, required, allowMissingOverride,
+    /// label}` — upstream `normalizedRefs`). Every
+    /// `definition_id` must name a live definition of the
+    /// company (absent/foreign/soft-deleted ⇒
+    /// `NotFound`, zero writes — upstream resolves-or-404s).
+    /// Defaults: `version_selector` None/blank ⇒ `latest`,
+    /// `required` None ⇒ true, `allow_missing_override`
+    /// None ⇒ false, `label` None ⇒ NULL. Blank
+    /// `config_path`/`env_key` ⇒ `InvalidData`. The DELETE
+    /// clears all rows for `(company, target)` when
+    /// `replace_all`, else only rows whose `config_path`
+    /// matches `'{path_prefix}.%'` (`path_prefix` None/blank
+    /// ⇒ `env`; exact case-sensitive prefix match, identical
+    /// on SQLite and Postgres). All refs then insert (empty refs =
+    /// delete-only); a unique `(company, target,
+    /// config_path)` collision ⇒ `Conflict` via
+    /// `constraint_conflict` and the whole transaction
+    /// rolls back. Ids/timestamps are store-generated.
+    pub async fn sync_user_secret_declarations_for_target(
+        &self,
+        company_id: Uuid,
+        target_type: &str,
+        target_id: &str,
+        refs: &[UserSecretDeclarationRef],
+        replace_all: bool,
+        path_prefix: Option<&str>,
+    ) -> StoreResult<Value> {
+        for reference in refs {
+            if reference.config_path.trim().is_empty() {
+                return Err(p13_invalid(
+                    "configPath",
+                    "configPath must be a non-empty string",
+                ));
+            }
+            if reference.env_key.trim().is_empty() {
+                return Err(p13_invalid("envKey", "envKey must be a non-empty string"));
+            }
+        }
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("sync_user_secret_declarations:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let conn = &mut *tx;
+        for reference in refs {
+            let found = sqlx::query(
+                "SELECT id FROM user_secret_definitions \
+                 WHERE company_id = ? AND id = ? AND deleted_at IS NULL",
+            )
+            .bind(company_id.to_string())
+            .bind(reference.definition_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if found.is_none() {
+                return Err(StoreError::NotFound(format!(
+                    "user secret definition {}",
+                    reference.definition_id
+                )));
+            }
+        }
+        if replace_all {
+            sqlx::query(
+                "DELETE FROM user_secret_declarations \
+                 WHERE company_id = ? AND target_type = ? AND target_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(target_type)
+            .bind(target_id)
+            .execute(&mut *conn)
+            .await?;
+        } else {
+            let prefix = path_prefix
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("env");
+            // Exact prefix match via substr equality, NOT LIKE:
+            // SQLite LIKE is ASCII case-insensitive while Postgres
+            // LIKE is not, so `LIKE '{prefix}.%'` would delete
+            // case-variant paths (`ENV.*`) on SQLite only.
+            sqlx::query(
+                "DELETE FROM user_secret_declarations \
+                 WHERE company_id = ? AND target_type = ? AND target_id = ? \
+                 AND substr(config_path, 1, length(?) + 1) = ? || '.'",
+            )
+            .bind(company_id.to_string())
+            .bind(target_type)
+            .bind(target_id)
+            .bind(prefix)
+            .bind(prefix)
+            .execute(&mut *conn)
+            .await?;
+        }
+        let stamp = fmt_time(now());
+        let mut normalized: Vec<Value> = Vec::with_capacity(refs.len());
+        for reference in refs {
+            let version_selector = reference
+                .version_selector
+                .clone()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| "latest".to_owned());
+            let required = reference.required.unwrap_or(true);
+            let allow_missing_override = reference.allow_missing_override.unwrap_or(false);
+            sqlx::query(
+                "INSERT INTO user_secret_declarations (id, company_id, \
+                 user_secret_definition_id, target_type, target_id, config_path, \
+                 env_key, version_selector, required, allow_missing_override, \
+                 label, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(reference.definition_id.to_string())
+            .bind(target_type)
+            .bind(target_id)
+            .bind(&reference.config_path)
+            .bind(&reference.env_key)
+            .bind(&version_selector)
+            .bind(i64::from(required))
+            .bind(i64::from(allow_missing_override))
+            .bind(&reference.label)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                constraint_conflict(
+                    e,
+                    format!(
+                        "user secret declaration already exists for config path {}",
+                        reference.config_path
+                    ),
+                )
+            })?;
+            normalized.push(serde_json::json!({
+                "definitionId": reference.definition_id.to_string(),
+                "configPath": reference.config_path,
+                "envKey": reference.env_key,
+                "versionSelector": version_selector,
+                "required": required,
+                "allowMissingOverride": allow_missing_override,
+                "label": reference.label,
+            }));
+        }
+        tx.commit().await?;
+        Ok(Value::Array(normalized))
+    }
+
+    /// One declaration by `(company, definition, target,
+    /// config_path)` — the mediation read (contract pin
+    /// 2(b)); explicit-column SELECT, company-scoped;
+    /// absent/cross-company ⇒ `None`.
+    pub async fn get_user_secret_declaration(
+        &self,
+        company_id: Uuid,
+        definition_id: Uuid,
+        target_type: &str,
+        target_id: &str,
+        config_path: &str,
+    ) -> StoreResult<Option<UserSecretDeclarationRow>> {
+        let row = sqlx::query(
+            "SELECT id,company_id,user_secret_definition_id,target_type,target_id,config_path,env_key,version_selector,required,allow_missing_override,label,created_at,updated_at FROM user_secret_declarations \
+             WHERE company_id = ? AND user_secret_definition_id = ? \
+             AND target_type = ? AND target_id = ? AND config_path = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(definition_id.to_string())
+        .bind(target_type)
+        .bind(target_id)
+        .bind(config_path)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(user_secret_declaration_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Proposer-keyed declaration fallback for a source
+    /// config path (coordinator amendment B21-2; upstream
+    /// `createBinding` declaration join,
+    /// secret-proposals.ts): the declaration for
+    /// `(company, 'agent', agent_id, config_path)` joined to
+    /// the responsible user's live active user-scope value
+    /// of that definition. Returns the value's secret id
+    /// (upstream `rows[0].secretId`); wrong owner / inactive
+    /// / absent ⇒ `None` (the route answers the upstream
+    /// 404, never an oracle).
+    pub async fn find_user_secret_declaration_source_secret_id(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        responsible_user_id: &str,
+        config_path: &str,
+    ) -> StoreResult<Option<Uuid>> {
+        let row = sqlx::query(
+            "SELECT cs.id AS secret_id FROM user_secret_declarations d \
+             JOIN company_secrets cs \
+               ON cs.company_id = ? AND cs.scope = 'user' \
+               AND cs.owner_user_id = ? \
+               AND cs.user_secret_definition_id = d.user_secret_definition_id \
+               AND cs.status = 'active' AND cs.deleted_at IS NULL \
+             WHERE d.company_id = ? AND d.target_type = 'agent' \
+               AND d.target_id = ? AND d.config_path = ? \
+             ORDER BY cs.created_at ASC, cs.id ASC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(responsible_user_id)
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(config_path)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(parse_uuid("secret_id", &text(&row, "secret_id")?)?)),
+            None => Ok(None),
+        }
     }
 
     // -- issue presence (Phase 13 T3 wave B, migration 0040) ---------
@@ -19392,6 +19693,23 @@ impl Store {
     /// the proposal flips approved with
     /// `applied_binding_config_path` set and ciphertext
     /// scrubbed. Activity logging is the server's.
+    ///
+    /// Phase 21 (coordinator amendment B21-1/B21-4, V1
+    /// shape): a user-scope secret takes the declaration
+    /// branch in the same serialized transaction
+    /// (`BEGIN IMMEDIATE` / per-company advisory lock) —
+    /// definition-active gate (NULL/inactive/deleted
+    /// definition ⇒
+    /// `Conflict("Binding proposal user secret definition
+    /// is not active")`, zero writes) → the target's
+    /// `adapter_config` gains the verbatim upstream
+    /// `user_secret_ref` value (`{type, key, version:
+    /// "latest", required: true, allowMissingOverride:
+    /// false}`) → the declaration is upserted in-tx →
+    /// NO `company_secret_bindings` row. The snapshot /
+    /// target / secret-active / adapter-occupied gates
+    /// are identical on both arms; expiry stays
+    /// route-gated (this op re-checks it as before).
     pub async fn apply_secret_binding_approval(
         &self,
         company_id: Uuid,
@@ -19399,7 +19717,20 @@ impl Store {
         secret_id: Uuid,
         resolved_by: &str,
     ) -> StoreResult<SecretProposalRow> {
-        let mut tx = self.pool.begin().await?;
+        // Serialized begin (Phase 21 amendment; Phase-20
+        // `rename_company_skill` house pattern): the
+        // guard-then-write sequence below must not race a
+        // concurrent apply on stale reads.
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("apply_secret_binding_approval:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
         let conn = &mut *tx;
         let proposal_row = sqlx::query(
             "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
@@ -19466,7 +19797,8 @@ impl Store {
             ));
         }
         let secret_row = sqlx::query(
-            "SELECT status, deleted_at FROM company_secrets \
+            "SELECT status, deleted_at, scope, user_secret_definition_id \
+             FROM company_secrets \
              WHERE id = ? AND company_id = ?",
         )
         .bind(secret_id.to_string())
@@ -19482,11 +19814,65 @@ impl Store {
                 "Binding proposal secret is not active".to_owned(),
             ));
         }
-        let binding_value = serde_json::json!({
-            "type": "secret_ref",
-            "secretId": secret_id.to_string(),
-            "version": "latest",
-        });
+        // User-scope branch (amendment B21-1/B21-4): the
+        // secret's definition must be live and `active`
+        // in-company, else the verbatim upstream Conflict
+        // with zero writes. The adapter value is the
+        // verbatim upstream `user_secret_ref` naming the
+        // definition KEY (never the secret id).
+        let (secret_scope, secret_definition_id) = match &secret_row {
+            Some(row) => (
+                text(row, "scope")?,
+                opt_text(row, "user_secret_definition_id")?,
+            ),
+            None => (String::new(), None),
+        };
+        let user_definition: Option<(Uuid, String)> = if secret_scope == "user" {
+            let not_active = || {
+                StoreError::Conflict(
+                    "Binding proposal user secret definition is not active".to_owned(),
+                )
+            };
+            let Some(definition_id) = secret_definition_id
+                .as_deref()
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+            else {
+                return Err(not_active());
+            };
+            let definition_row = sqlx::query(
+                "SELECT key, status, deleted_at FROM user_secret_definitions \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(definition_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            match definition_row {
+                Some(row)
+                    if text(&row, "status")? == "active"
+                        && opt_text(&row, "deleted_at")?.is_none() =>
+                {
+                    Some((definition_id, text(&row, "key")?))
+                }
+                _ => return Err(not_active()),
+            }
+        } else {
+            None
+        };
+        let binding_value = match &user_definition {
+            Some((_, definition_key)) => serde_json::json!({
+                "type": "user_secret_ref",
+                "key": definition_key,
+                "version": "latest",
+                "required": true,
+                "allowMissingOverride": false,
+            }),
+            None => serde_json::json!({
+                "type": "secret_ref",
+                "secretId": secret_id.to_string(),
+                "version": "latest",
+            }),
+        };
         let mut merged = match adapter_config {
             Value::Object(record) => record,
             _ => serde_json::Map::new(),
@@ -19536,43 +19922,78 @@ impl Store {
         if agent_updated.rows_affected() != 1 {
             return Err(StoreError::NotFound("Target agent not found".to_owned()));
         }
-        let binding_row = sqlx::query(
-            "SELECT secret_id FROM company_secret_bindings \
-             WHERE company_id = ? AND target_type = 'agent' \
-             AND target_id = ? AND config_path = ?",
-        )
-        .bind(company_id.to_string())
-        .bind(target_id.to_string())
-        .bind(&config_path)
-        .fetch_optional(&mut *conn)
-        .await?;
-        match binding_row {
-            Some(row) => {
-                if text(&row, "secret_id")? != secret_id.to_string() {
-                    return Err(StoreError::Conflict(format!(
-                        "secret binding already exists for config path {config_path} \
-                         with a different secret"
-                    )));
+        if let Some((definition_id, _)) = &user_definition {
+            // Declaration arm (amendment B21-1): upsert the
+            // declaration in-tx and write NO
+            // `company_secret_bindings` row.
+            let env_key = if key.is_empty() {
+                config_path.as_str()
+            } else {
+                key
+            };
+            sqlx::query(
+                "INSERT INTO user_secret_declarations (id, company_id, \
+                 user_secret_definition_id, target_type, target_id, config_path, \
+                 env_key, version_selector, required, allow_missing_override, \
+                 label, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'latest', 1, 0, NULL, ?, ?) \
+                 ON CONFLICT (company_id, target_type, target_id, config_path) \
+                 DO UPDATE SET \
+                 user_secret_definition_id = excluded.user_secret_definition_id, \
+                 env_key = excluded.env_key, version_selector = 'latest', \
+                 required = 1, allow_missing_override = 0, \
+                 updated_at = excluded.updated_at",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(definition_id.to_string())
+            .bind(proposal.target_type.as_deref().unwrap_or("agent"))
+            .bind(target_id.to_string())
+            .bind(&config_path)
+            .bind(env_key)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *conn)
+            .await?;
+        } else {
+            let binding_row = sqlx::query(
+                "SELECT secret_id FROM company_secret_bindings \
+                 WHERE company_id = ? AND target_type = 'agent' \
+                 AND target_id = ? AND config_path = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(target_id.to_string())
+            .bind(&config_path)
+            .fetch_optional(&mut *conn)
+            .await?;
+            match binding_row {
+                Some(row) => {
+                    if text(&row, "secret_id")? != secret_id.to_string() {
+                        return Err(StoreError::Conflict(format!(
+                            "secret binding already exists for config path {config_path} \
+                             with a different secret"
+                        )));
+                    }
                 }
-            }
-            None => {
-                sqlx::query(
-                    "INSERT INTO company_secret_bindings (id, company_id, secret_id, \
-                     target_type, target_id, config_path, version_selector, \
-                     required, label, projection_class, \
-                     projection_allowlist_key, created_at, updated_at) \
-                     VALUES (?, ?, ?, 'agent', ?, ?, 'latest', 1, NULL, \
-                     'unclassified', NULL, ?, ?)",
-                )
-                .bind(new_id().to_string())
-                .bind(company_id.to_string())
-                .bind(secret_id.to_string())
-                .bind(target_id.to_string())
-                .bind(&config_path)
-                .bind(&stamp)
-                .bind(&stamp)
-                .execute(&mut *conn)
-                .await?;
+                None => {
+                    sqlx::query(
+                        "INSERT INTO company_secret_bindings (id, company_id, secret_id, \
+                         target_type, target_id, config_path, version_selector, \
+                         required, label, projection_class, \
+                         projection_allowlist_key, created_at, updated_at) \
+                         VALUES (?, ?, ?, 'agent', ?, ?, 'latest', 1, NULL, \
+                         'unclassified', NULL, ?, ?)",
+                    )
+                    .bind(new_id().to_string())
+                    .bind(company_id.to_string())
+                    .bind(secret_id.to_string())
+                    .bind(target_id.to_string())
+                    .bind(&config_path)
+                    .bind(&stamp)
+                    .bind(&stamp)
+                    .execute(&mut *conn)
+                    .await?;
+                }
             }
         }
         let approved = sqlx::query(

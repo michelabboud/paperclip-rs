@@ -5,7 +5,9 @@
 //! definition-admin gating for secret-kind, lazy expiry
 //! sweep, quota, approval effects (secret create, binding +
 //! adapterConfig ref), and the deferred loud 422 rows
-//! (user-scope bindings, non-local provider vaults).
+//! (non-local provider vaults; the user-scope row flipped
+//! to declaration mediation in Phase 21, see
+//! `routes_secrets_phase21.rs`).
 //!
 //! Oneshot + in-memory SQLite only; fake fixtures only; no
 //! ports, no network, no real provider calls.
@@ -1776,7 +1778,10 @@ async fn quota_pending_cap_answers_422() {
 #[tokio::test]
 async fn deferred_user_scope_and_provider_vaults() {
     let (router, store, seed) = setup(false).await;
-    // User-scope source binding -> deferred loud 422 at create.
+    // User-scope source binding with no definition link ->
+    // fail-closed 404 at create (Phase 21 amendment B21-3/
+    // B21-4 supersedes the blanket deferred 422: declaration
+    // mediation lives in routes_secrets_phase21.rs).
     let (user_secret, _ct) = seed_secret(&store, seed.company_a, "USER_KEY", "user").await;
     seed_binding(
         &store,
@@ -1797,11 +1802,13 @@ async fn deferred_user_scope_and_provider_vaults() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(
-        error_text(&body).contains("deferred"),
-        "expected loud deferral: {body}"
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(error_text(&body), "Source secret binding not found");
+    let proposals = store
+        .list_secret_proposals_for_agent(seed.company_a, seed.agent_a, 100, 0)
+        .await
+        .expect("list proposals");
+    assert_eq!(proposals.len(), 0, "no proposal may be created: {body}");
 
     // Non-local provider vault override -> deferred loud 422;
     // unknown vault -> 404. The proposal stays pending.
