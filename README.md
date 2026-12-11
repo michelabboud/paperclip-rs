@@ -216,6 +216,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   (0045 table + store ops + widened approval apply;
   proposer-keyed fallback with uniform 404 surface).
   1158 workspace tests; scenarios still 10/10.
+- **Phase 22 (done):** chat publications staging ledger
+  (0046 table; create/status/replay/resolve staged, live
+  dispatch deferred loud). 1183 workspace tests; scenarios
+  still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

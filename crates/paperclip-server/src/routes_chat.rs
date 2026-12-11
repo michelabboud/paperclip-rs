@@ -22,8 +22,13 @@
 //! - Discord/Microsoft Teams/Telegram/iMessage-Photon ingress is
 //!   DEFERRED LOUD (422, nothing admitted): upstream verifies
 //!   those inside the Chat SDK adapters, which the bounded core
-//!   does not port. Outbound publications are likewise DEFERRED
-//!   LOUD (422, nothing sent, no publication row).
+//!   does not port.
+//! - Outbound publications (Phase 22 D1): create/replay/resolve/
+//!   status stage `pending` rows in `chat_publications` (0046)
+//!   with upstream keys, batch-head, and counter rules, but
+//!   live provider dispatch is DEFERRED LOUD — no worker ever
+//!   claims a row, `redactedError` carries the dispatch-deferred
+//!   string, and no `published` state is ever produced.
 //!
 //! Recorded divergences from upstream:
 //! - No `tool_connections` row: `connectionId` is a generated
@@ -76,7 +81,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
-use paperclip_db::{ChatEndpointRow, ChatEndpointUpdate, NewIssue};
+use paperclip_db::{
+    CHAT_PUBLICATION_DISPATCH_DEFERRED, ChatEndpointRow, ChatEndpointUpdate, ChatPublicationRow,
+    NewIssue,
+};
 use paperclip_domain::{AgentStatus, IssuePriority};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -110,7 +118,19 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/chat-endpoints/{id}/conversations/{conversationId}/publications",
-            post(create_chat_publication_deferred),
+            post(create_chat_publication),
+        )
+        .route(
+            "/api/chat-endpoints/{id}/publications/{publicationId}/replay",
+            post(replay_chat_publication),
+        )
+        .route(
+            "/api/chat-endpoints/{id}/publications/{publicationId}/resolve",
+            post(resolve_chat_publication),
+        )
+        .route(
+            "/api/chat-endpoints/{id}/conversations/{conversationId}/publications/{publicationId}/status",
+            get(get_chat_publication_status),
         )
         .route("/api/issues/{id}/chat-binding", get(get_issue_chat_binding))
         // Public provider ingress (no Actor): the handler itself
@@ -861,15 +881,1333 @@ async fn get_issue_chat_binding(
     })))
 }
 
-/// Outbound publication creation is DEFERRED LOUD in the bounded
-/// core: the endpoint/conversation must exist (404 otherwise),
-/// then every well-formed request answers 422 and sends nothing.
-async fn create_chat_publication_deferred(
+/// Attachment-bearing board sends are refused pre-write this
+/// phase (D22-3): no comment, no publication, no receipt row.
+const CHAT_ATTACHMENTS_DEFERRED: &str =
+    "chat board message attachments are deferred loud in the bounded core; no message was sent";
+
+/// Teams file-transfer resolution is absent this phase (D22-4).
+const CHAT_FILE_TRANSFER_DEFERRED: &str =
+    "Teams file transfer resolution is deferred loud in the bounded core; no transfer was resolved";
+
+fn publication_json(row: &ChatPublicationRow) -> Value {
+    json!({
+        "id": row.id.to_string(),
+        "companyId": row.company_id.to_string(),
+        "endpointId": row.endpoint_id.to_string(),
+        "conversationId": row.conversation_id.to_string(),
+        "issueId": row.issue_id.to_string(),
+        "commentId": row.comment_id.map(|id| id.to_string()),
+        "idempotencyKey": row.idempotency_key,
+        "state": row.state,
+        "providerMessageId": row.provider_message_id,
+        "providerUrl": row.provider_url,
+        "attempts": row.attempts,
+        "redactedError": row.redacted_error,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+        "publishedAt": row.published_at,
+    })
+}
+
+fn publication_summary_json(row: &ChatPublicationRow) -> Value {
+    json!({
+        "id": row.id.to_string(),
+        "state": row.state,
+        "providerUrl": row.provider_url,
+        "attempts": row.attempts,
+        "redactedError": row.redacted_error,
+        "nextAttemptAt": row.next_attempt_at,
+        "publishedAt": row.published_at,
+    })
+}
+
+/// Create-return head (upstream requests.ts): first part whose
+/// state is not `published`, else the last part.
+fn create_batch_head(parts: &[ChatPublicationRow]) -> Option<&ChatPublicationRow> {
+    parts
+        .iter()
+        .find(|part| part.state != "published")
+        .or_else(|| parts.last())
+}
+
+/// Status head (`projectChatPublicationBatch`): first part neither
+/// published nor cancelled, else first cancelled, else last.
+fn status_batch_head(parts: &[ChatPublicationRow]) -> Option<&ChatPublicationRow> {
+    parts
+        .iter()
+        .find(|part| part.state != "published" && part.state != "cancelled")
+        .or_else(|| parts.iter().find(|part| part.state == "cancelled"))
+        .or_else(|| parts.last())
+}
+
+async fn publication_batch_head(
+    state: &AppState,
+    endpoint: &ChatEndpointRow,
+    conversation_id: Uuid,
+    anchor: &ChatPublicationRow,
+) -> Result<ChatPublicationRow, ApiError> {
+    let parts = state
+        .store
+        .list_chat_publications_for_batch(
+            endpoint.company_id,
+            endpoint.id,
+            conversation_id,
+            anchor.comment_id,
+            anchor.id,
+        )
+        .await?;
+    match create_batch_head(&parts) {
+        Some(head) => Ok(head.clone()),
+        None => Ok(anchor.clone()),
+    }
+}
+
+/// Board comment author: the acting board user's id, with the
+/// house local-implicit fallback (`routes_core`/`routes_issues`
+/// `board_user_id` precedent for a nil local board actor).
+fn board_comment_author(actor: &Actor) -> String {
+    board_user_id(actor).unwrap_or_else(|| "local-board".to_owned())
+}
+
+// -- publication text projection (gap-fix F2) ------------------------------
+//
+// Hand-scanned analogue of upstream `projectSafeChatPublicationText`
+// (`chat-publication-projection.ts`), applied to both staging arms
+// before the payload is stored: strips hidden blocks/sections,
+// sanitizes URLs to public HTTPS only, redacts credentials, and
+// neutralizes provider broadcasts. Scanners mirror the upstream
+// patterns and pass order (no regex dependency — zero-new-deps
+// rule; `redaction.rs` in paperclip-domain is the hand-scan
+// precedent). Only the outbound payload is projected: the issue
+// comment itself always stores the verbatim body (upstream parity:
+// `addComment` stores `body`, the publication stores the projected
+// `comment.body`). Credential passes reuse the domain redactor
+// first (its `***REDACTED***` marker survives for Bearer/Basic/JWT
+// spans); the projection-owned passes use upstream's `[REDACTED]`.
+
+fn proj_lower(input: &str) -> String {
+    input.to_ascii_lowercase()
+}
+
+fn proj_is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn proj_strip_pipe_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if input[i..].starts_with("<|")
+            && let Some(rel) = input[i + 2..].find("|>")
+        {
+            let inner = &input[i + 2..i + 2 + rel];
+            if (1..=80).contains(&rel)
+                && !inner.contains('|')
+                && !inner.contains('\n')
+                && !inner.contains('\r')
+            {
+                i += 2 + rel + 2;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Hidden tag names, longest first so `tool_trace` wins over `tool`.
+const PROJ_HIDDEN_TAGS: &[&str] = &[
+    "chain_of_thought",
+    "tool_result",
+    "tool_trace",
+    "tool_call",
+    "analysis",
+    "thinking",
+    "reasoning",
+    "internal",
+    "debug",
+    "logs",
+    "log",
+    "tool",
+];
+
+fn proj_same_tag_family(open: &str, close: &str) -> bool {
+    if open == close {
+        return true;
+    }
+    let tool = ["tool", "tool_trace", "tool_call", "tool_result"];
+    let logs = ["internal", "debug", "log", "logs"];
+    (tool.contains(&open) && tool.contains(&close))
+        || (logs.contains(&open) && logs.contains(&close))
+}
+
+/// Parse `<tag...>` at `lt` in the lowercased text; returns
+/// (name length, index just past `>`).
+fn proj_parse_open_tag(lower: &str, lt: usize) -> Option<(usize, usize)> {
+    let rest = &lower[lt + 1..];
+    for name in PROJ_HIDDEN_TAGS {
+        if let Some(stripped) = rest.strip_prefix(name) {
+            match stripped.as_bytes().first() {
+                Some(b'>') => return Some((name.len(), lt + 1 + name.len() + 1)),
+                Some(byte) if byte.is_ascii_whitespace() => {
+                    let gt = rest[name.len()..].find('>')?;
+                    return Some((name.len(), lt + 1 + name.len() + gt + 1));
+                }
+                _ => continue,
+            }
+        }
+    }
+    None
+}
+
+/// Find `</name>` (same family as `open`) at or after `from`;
+/// returns the index just past the closing `>`.
+fn proj_find_close_tag(lower: &str, open: &str, from: usize) -> Option<usize> {
+    let mut scan = from;
+    while let Some(rel) = lower[scan..].find("</") {
+        let lt = scan + rel;
+        let rest = &lower[lt + 2..];
+        for candidate in PROJ_HIDDEN_TAGS {
+            if let Some(stripped) = rest.strip_prefix(candidate)
+                && stripped.starts_with('>')
+                && proj_same_tag_family(open, candidate)
+            {
+                return Some(lt + 2 + candidate.len() + 1);
+            }
+        }
+        scan = lt + 2;
+    }
+    None
+}
+
+fn proj_strip_hidden_tags(input: &str) -> String {
+    let lower = proj_lower(input);
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    loop {
+        let mut scan = cursor;
+        let mut pair: Option<(usize, usize)> = None;
+        while let Some(rel) = lower[scan..].find('<') {
+            let lt = scan + rel;
+            if lower[lt..].starts_with("</") {
+                scan = lt + 2;
+                continue;
+            }
+            let Some((name_len, after_open)) = proj_parse_open_tag(&lower, lt) else {
+                scan = lt + 1;
+                continue;
+            };
+            let open_name = &lower[lt + 1..lt + 1 + name_len];
+            match proj_find_close_tag(&lower, open_name, after_open) {
+                Some(end) => {
+                    pair = Some((lt, end));
+                    break;
+                }
+                None => {
+                    // No closing tag for this family remains; the
+                    // unclosed pass removes from here to EOF.
+                    break;
+                }
+            }
+        }
+        match pair {
+            Some((lt, end)) => {
+                out.push_str(&input[cursor..lt]);
+                cursor = end;
+            }
+            None => {
+                out.push_str(&input[cursor..]);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn proj_strip_unclosed_tags(input: &str) -> String {
+    let lower = proj_lower(input);
+    let mut scan = 0usize;
+    while let Some(rel) = lower[scan..].find('<') {
+        let lt = scan + rel;
+        if lower[lt..].starts_with("</") {
+            scan = lt + 2;
+            continue;
+        }
+        if proj_parse_open_tag(&lower, lt).is_some() {
+            return input[..lt].to_owned();
+        }
+        scan = lt + 1;
+    }
+    input.to_owned()
+}
+
+/// Fence info words (upstream: analysis|thinking|reasoning|
+/// chain[-_ ]?of[-_ ]?thought|tool([-_ ]?(trace|call|result))?|
+/// trace|internal|debug|logs?|console|stdout|stderr).
+const PROJ_FENCE_WORDS: &[&str] = &[
+    "chain_of_thought",
+    "chain-of-thought",
+    "chain of thought",
+    "chain_of-thought",
+    "chain-of_thought",
+    "chain of-thought",
+    "chain-of thought",
+    "chain_of thought",
+    "chainofthought",
+    "chain-ofthought",
+    "chainof-thought",
+    "chain ofthought",
+    "chainof thought",
+    "tool_result",
+    "tool-result",
+    "tool result",
+    "toolresult",
+    "tool_trace",
+    "tool-trace",
+    "tool trace",
+    "tooltrace",
+    "tool_call",
+    "tool-call",
+    "tool call",
+    "toolcall",
+    "analysis",
+    "thinking",
+    "reasoning",
+    "internal",
+    "console",
+    "stdout",
+    "stderr",
+    "trace",
+    "debug",
+    "tool",
+    "logs",
+    "log",
+];
+
+/// Hidden fence info word at `at` (lowercased text) with a word
+/// boundary after it; returns the word length.
+fn proj_fence_info_at(lower: &str, at: usize) -> Option<usize> {
+    for word in PROJ_FENCE_WORDS {
+        if lower[at..].starts_with(word) {
+            let boundary = match lower[at + word.len()..].chars().next() {
+                None => true,
+                Some(ch) => !ch.is_ascii_alphanumeric() && ch != '_',
+            };
+            if boundary {
+                return Some(word.len());
+            }
+        }
+    }
+    None
+}
+
+fn proj_strip_hidden_fences(input: &str) -> String {
+    let lower = proj_lower(input);
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    loop {
+        let mut scan = cursor;
+        let mut pair: Option<(usize, usize)> = None;
+        while let Some(rel) = lower[scan..].find("```") {
+            let at = scan + rel;
+            let Some(word_len) = proj_fence_info_at(&lower, at + 3) else {
+                scan = at + 3;
+                continue;
+            };
+            // Rest of the info line up to a required newline.
+            let Some(nl_rel) = lower[at + 3 + word_len..].find('\n') else {
+                scan = at + 3;
+                continue;
+            };
+            let content_start = at + 3 + word_len + nl_rel + 1;
+            match lower[content_start..].find("```") {
+                Some(crel) => {
+                    pair = Some((at, content_start + crel + 3));
+                    break;
+                }
+                None => break,
+            }
+        }
+        match pair {
+            Some((at, end)) => {
+                out.push_str(&input[cursor..at]);
+                cursor = end;
+            }
+            None => {
+                out.push_str(&input[cursor..]);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn proj_strip_unclosed_fences(input: &str) -> String {
+    let lower = proj_lower(input);
+    let mut scan = 0usize;
+    while let Some(rel) = lower[scan..].find("```") {
+        let at = scan + rel;
+        if let Some(word_len) = proj_fence_info_at(&lower, at + 3)
+            && lower[at + 3 + word_len..].contains('\n')
+        {
+            return input[..at].to_owned();
+        }
+        scan = at + 3;
+    }
+    input.to_owned()
+}
+
+fn proj_strip_html_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(open_rel) = input[cursor..].find("<!--") {
+        let open = cursor + open_rel;
+        let Some(close_rel) = input[open + 4..].find("-->") else {
+            break;
+        };
+        out.push_str(&input[cursor..open]);
+        cursor = open + 4 + close_rel + 3;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+const PROJ_HIDDEN_HEADING_WORDS: &[&str] = &[
+    "analysis",
+    "thinking",
+    "reasoning",
+    "chain of thought",
+    "chain-of-thought",
+    "chainofthought",
+    "chain-ofthought",
+    "chain ofthought",
+    "chainof-thought",
+    "chain of-thought",
+    "chain-of thought",
+    "chainof thought",
+    "chain_of thought",
+    "internal",
+    "internal note",
+    "internal notes",
+    "tool trace",
+    "tool call",
+    "tool calls",
+    "tool result",
+    "tool results",
+    "debug",
+    "debug log",
+    "debug logs",
+    "raw log",
+    "raw logs",
+];
+
+fn proj_leading_hashes(line: &str) -> Option<usize> {
+    let count = line.bytes().take_while(|byte| *byte == b'#').count();
+    if count == 0 || count > 6 {
+        None
+    } else {
+        Some(count)
+    }
+}
+
+fn proj_is_hidden_heading(line: &str) -> Option<usize> {
+    let level = proj_leading_hashes(line)?;
+    let rest = line[level..].trim_start_matches([' ', '\t']);
+    let mut rest = rest.trim_end_matches([' ', '\t']);
+    if let Some(stripped) = rest.strip_suffix(':') {
+        rest = stripped.trim_end_matches([' ', '\t']);
+    }
+    let normalized = rest
+        .split_ascii_whitespace()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if PROJ_HIDDEN_HEADING_WORDS.contains(&normalized.as_str()) {
+        Some(level)
+    } else {
+        None
+    }
+}
+
+fn proj_any_heading_level(line: &str) -> Option<usize> {
+    let level = proj_leading_hashes(line)?;
+    match line[level..].chars().next() {
+        Some(' ' | '\t') => Some(level),
+        _ => None,
+    }
+}
+
+fn proj_starts_with_word<'a>(lower_rest: &'a str, word: &str) -> Option<&'a str> {
+    lower_rest.strip_prefix(word)
+}
+
+fn proj_is_hidden_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let lower = proj_lower(trimmed);
+    for bracket in ["[trace]", "[debug]", "[internal]", "[tool]"] {
+        if lower.starts_with(bracket) {
+            return true;
+        }
+    }
+    for word in ["trace", "debug", "internal"] {
+        if let Some(rest) = proj_starts_with_word(&lower, word) {
+            let rest_trimmed = rest.trim_start_matches([' ', '\t']);
+            if rest_trimmed.len() < rest.len() && rest_trimmed.starts_with('|') {
+                return true;
+            }
+        }
+    }
+    for word in [
+        "chain of thought",
+        "chain-of-thought",
+        "chainofthought",
+        "chain-ofthought",
+        "chain ofthought",
+        "chainof-thought",
+        "chain of-thought",
+        "chain-of thought",
+        "chainof thought",
+        "chain_of thought",
+        "internal note",
+        "internal",
+        "tool call",
+        "tool result",
+        "tool trace",
+        "tool",
+        "thinking",
+        "thought",
+        "reasoning",
+        "stdout",
+        "stderr",
+    ] {
+        if let Some(rest) = proj_starts_with_word(&lower, word) {
+            let rest_trimmed = rest.trim_start_matches([' ', '\t']);
+            if rest_trimmed.starts_with(':') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn proj_is_structured_log_line(line: &str) -> bool {
+    let mut rest = line.trim_start_matches([' ', '\t']);
+    // Optional `YYYY-MM-DD[T ]<time-ish>\s+` prefix (upstream
+    // `[0-9:.+-]+` run — deliberately loose, mirrored).
+    let bytes = rest.as_bytes();
+    let stamp_ok = bytes.len() > 20
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+        && (bytes[10] == b'T' || bytes[10] == b' ');
+    if stamp_ok {
+        let mut idx = 11;
+        while idx < bytes.len()
+            && (bytes[idx].is_ascii_digit() || matches!(bytes[idx], b':' | b'.' | b'+' | b'-'))
+        {
+            idx += 1;
+        }
+        if idx > 11 {
+            let mut after = idx;
+            while after < bytes.len() && (bytes[after] == b' ' || bytes[after] == b'\t') {
+                after += 1;
+            }
+            if after > idx {
+                rest = &rest[after..];
+            }
+        }
+    }
+    let lower = proj_lower(rest);
+    if lower.starts_with("[trace]") || lower.starts_with("[debug]") {
+        return true;
+    }
+    for word in ["stdout", "stderr"] {
+        if let Some(tail) = lower.strip_prefix(word) {
+            let tail_trimmed = tail.trim_start_matches([' ', '\t']);
+            if tail_trimmed.starts_with(':') {
+                return true;
+            }
+        }
+    }
+    for word in ["trace", "debug"] {
+        if let Some(tail) = lower.strip_prefix(word)
+            && matches!(tail.chars().next(), Some(':' | ' '))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn proj_strip_hidden_sections(input: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut hidden_level: Option<usize> = None;
+    for raw_line in input.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(level) = proj_is_hidden_heading(line) {
+            hidden_level = Some(level);
+            continue;
+        }
+        if let Some(level) = hidden_level {
+            match proj_any_heading_level(line) {
+                Some(next) if next <= level => hidden_level = None,
+                _ => continue,
+            }
+        }
+        if proj_is_hidden_line(line) || proj_is_structured_log_line(line) {
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+/// Upstream `sanitizeExternalChatUrl`: public HTTPS only, no
+/// userinfo, no private/loopback hosts; query and fragment are
+/// discarded (signed URLs carry tokens there). Hand-parsed (no
+/// URL crate); interior whitespace rejects (stricter than the JS
+/// URL parser for bare text — token-bearing links are removed
+/// either way, which is the safe direction).
+fn proj_sanitize_external_url(candidate: &str) -> Option<String> {
+    let c = candidate.trim();
+    if c.is_empty() || c.len() > 2048 {
+        return None;
+    }
+    if c.bytes().any(|byte| byte <= 0x1f || byte == 0x7f) || c.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let bytes = c.as_bytes();
+    if bytes.len() < 8 || !bytes[..8].eq_ignore_ascii_case(b"https://") {
+        return None;
+    }
+    let rest = &c[8..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let after = &rest[auth_end..];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let is_ipv6 = authority.starts_with('[');
+    let (host_raw, port_raw): (&str, Option<&str>) = if is_ipv6 {
+        let stripped = &authority[1..];
+        let close = stripped.find(']')?;
+        let host = &stripped[..close];
+        let tail = &stripped[close + 1..];
+        if tail.is_empty() {
+            (host, None)
+        } else {
+            let port = tail.strip_prefix(':')?;
+            (host, Some(port))
+        }
+    } else {
+        match authority.find(':') {
+            Some(idx) => (&authority[..idx], Some(&authority[idx + 1..])),
+            None => (authority, None),
+        }
+    };
+    if host_raw.is_empty() {
+        return None;
+    }
+    let mut port_part = String::new();
+    if let Some(port) = port_raw
+        && !port.is_empty()
+    {
+        if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let value: u32 = port.parse().ok()?;
+        if value > 65535 {
+            return None;
+        }
+        if value != 443 {
+            port_part = format!(":{value}");
+        }
+    }
+    let host = host_raw.to_ascii_lowercase();
+    let h = host.as_str();
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h == "::1"
+    {
+        return None;
+    }
+    if is_ipv6 {
+        for prefix in ["fc", "fd", "fe8", "fe9", "fea", "feb"] {
+            if let Some(tail) = h.strip_prefix(prefix)
+                && tail
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
+            {
+                return None;
+            }
+        }
+    }
+    if h.starts_with("127.")
+        || h.starts_with("10.")
+        || h.starts_with("0.")
+        || h.starts_with("169.254.")
+        || h.starts_with("192.168.")
+    {
+        return None;
+    }
+    if let Some(mid) = h.strip_prefix("172.")
+        && let Some((second, _)) = mid.split_once('.')
+        && let Ok(second) = second.parse::<u32>()
+        && (16..=31).contains(&second)
+    {
+        return None;
+    }
+    if !is_ipv6
+        && h.bytes().any(|byte| {
+            matches!(
+                byte,
+                b'<' | b'>'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b'/'
+                    | b'?'
+                    | b'#'
+                    | b'@'
+                    | b':'
+                    | b'['
+                    | b']'
+                    | b'\\'
+            )
+        })
+    {
+        return None;
+    }
+    let path_end = after.find(['?', '#']).unwrap_or(after.len());
+    let path = &after[..path_end];
+    let display_host = if is_ipv6 {
+        format!("[{h}]")
+    } else {
+        host.clone()
+    };
+    if path.is_empty() {
+        Some(format!("https://{display_host}{port_part}/"))
+    } else {
+        Some(format!("https://{display_host}{port_part}{path}"))
+    }
+}
+
+fn proj_sanitize_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if input.as_bytes()[i] == b'['
+            && let Some(rel) = input[i + 1..].find("](")
+        {
+            let label = &input[i + 1..i + 1 + rel];
+            let label_ok = !label.is_empty()
+                && label.chars().count() <= 500
+                && !label.contains(']')
+                && !label.contains('\n')
+                && !label.contains('\r');
+            let href_start = i + 1 + rel + 2;
+            if label_ok
+                && href_start < input.len()
+                && let Some(crel) = input[href_start..].find(')')
+            {
+                let href = &input[href_start..href_start + crel];
+                if !href.is_empty() && !href.contains('\n') && !href.contains('\r') {
+                    match proj_sanitize_external_url(href) {
+                        Some(safe) => {
+                            out.push('[');
+                            out.push_str(label);
+                            out.push_str("](");
+                            out.push_str(&safe);
+                            out.push(')');
+                        }
+                        None => out.push_str(label),
+                    }
+                    i = href_start + crel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn proj_sanitize_autolinks(input: &str) -> String {
+    let lower = proj_lower(input);
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if input.as_bytes()[i] == b'<' {
+            let rest_lower = &lower[i + 1..];
+            let scheme_len = if rest_lower.starts_with("https://") {
+                Some(8)
+            } else if rest_lower.starts_with("http://") {
+                Some(7)
+            } else {
+                None
+            };
+            if let Some(scheme_len) = scheme_len
+                && let Some(rel) = input[i + 1..].find('>')
+            {
+                let inner = &input[i + 1..i + 1 + rel];
+                let inner_ok = inner.len() > scheme_len
+                    && !inner.chars().any(|ch| ch.is_whitespace() || ch == '<');
+                if inner_ok {
+                    match proj_sanitize_external_url(inner) {
+                        Some(safe) => {
+                            out.push('<');
+                            out.push_str(&safe);
+                            out.push('>');
+                        }
+                        None => out.push_str("[link removed]"),
+                    }
+                    i += 1 + rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn proj_sanitize_plain_urls(input: &str) -> String {
+    let lower = proj_lower(input);
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let mut found: Option<usize> = None;
+        let mut scan = i;
+        while let Some(rel) = lower[scan..].find("http") {
+            let at = scan + rel;
+            if lower[at..].starts_with("https://") || lower[at..].starts_with("http://") {
+                found = Some(at);
+                break;
+            }
+            scan = at + 4;
+        }
+        let Some(at) = found else {
+            out.push_str(&input[i..]);
+            break;
+        };
+        out.push_str(&input[i..at]);
+        let mut end = at;
+        while end < input.len() {
+            let ch = input[end..].chars().next().expect("char boundary");
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        let run = &input[at..end];
+        let trailing_len = run
+            .bytes()
+            .rev()
+            .take_while(|byte| matches!(byte, b'.' | b',' | b';' | b':' | b'!' | b'?'))
+            .count();
+        let candidate = &run[..run.len() - trailing_len];
+        let trailing = &run[run.len() - trailing_len..];
+        match proj_sanitize_external_url(candidate) {
+            Some(safe) => out.push_str(&safe),
+            None => out.push_str("[link removed]"),
+        }
+        out.push_str(trailing);
+        i = end;
+    }
+    out
+}
+
+fn proj_strip_unsafe_schemes(input: &str) -> String {
+    let lower = proj_lower(input);
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let boundary = i == 0 || !proj_is_word_byte(bytes[i - 1]);
+        let mut replaced = false;
+        if boundary {
+            for scheme in ["javascript", "vbscript", "data", "file", "ssh"] {
+                if lower[i..].starts_with(scheme) && lower[i + scheme.len()..].starts_with(':') {
+                    let mut end = i + scheme.len() + 1;
+                    let mut count = 0usize;
+                    while end < input.len() {
+                        let ch = input[end..].chars().next().expect("char boundary");
+                        if ch.is_whitespace()
+                            || matches!(ch, '<' | '>' | '"' | '\'' | '`' | ')' | ']')
+                        {
+                            break;
+                        }
+                        end += ch.len_utf8();
+                        count += 1;
+                    }
+                    if count > 0 {
+                        out.push_str("[link removed]");
+                        i = end;
+                        replaced = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if replaced {
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn proj_sanitize_urls(input: &str) -> String {
+    let after_markdown = proj_sanitize_markdown_links(input);
+    let after_autolink = proj_sanitize_autolinks(&after_markdown);
+    let after_plain = proj_sanitize_plain_urls(&after_autolink);
+    proj_strip_unsafe_schemes(&after_plain)
+}
+
+fn proj_redact_private_keys(input: &str) -> String {
+    fn between_ok(between: &str) -> bool {
+        between.is_empty()
+            || (between.len() > 1
+                && between.starts_with(' ')
+                && between[1..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = input[search..].find("-----BEGIN") {
+        let begin = search + rel;
+        // The space before PRIVATE KEY is part of the marker (the
+        // optional ` [A-Z0-9]+` group sits between BEGIN and it).
+        let Some(priv_rel) = input[begin + 10..].find(" PRIVATE KEY-----") else {
+            break;
+        };
+        let priv_start = begin + 10 + priv_rel;
+        if !between_ok(&input[begin + 10..priv_start]) {
+            search = begin + 10;
+            continue;
+        }
+        let after_begin = priv_start + " PRIVATE KEY-----".len();
+        let Some(end_rel) = input[after_begin..].find("-----END") else {
+            break;
+        };
+        let end_begin = after_begin + end_rel;
+        let Some(end_priv_rel) = input[end_begin + 8..].find(" PRIVATE KEY-----") else {
+            break;
+        };
+        let end_priv = end_begin + 8 + end_priv_rel;
+        if !between_ok(&input[end_begin + 8..end_priv]) {
+            search = begin + 10;
+            continue;
+        }
+        let end = end_priv + " PRIVATE KEY-----".len();
+        out.push_str(&input[cursor..begin]);
+        out.push_str("[REDACTED]");
+        cursor = end;
+        search = end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn proj_known_credential_len(rest: &str) -> Option<usize> {
+    fn run(bytes: &[u8], mut idx: usize, pred: fn(u8) -> bool) -> usize {
+        let start = idx;
+        while idx < bytes.len() && pred(bytes[idx]) {
+            idx += 1;
+        }
+        idx - start
+    }
+    let bytes = rest.as_bytes();
+    let next_is_word = |at: usize| at < bytes.len() && proj_is_word_byte(bytes[at]);
+    if let Some(stripped) = rest.strip_prefix("sk-") {
+        let len = run(stripped.as_bytes(), 0, |b| {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+        });
+        if len >= 16 {
+            return Some(3 + len);
+        }
+    }
+    if rest.starts_with("xox")
+        && bytes.len() > 4
+        && matches!(bytes[3], b'b' | b'a' | b'p' | b'r' | b's')
+        && bytes[4] == b'-'
+    {
+        let len = run(bytes, 5, |b| b.is_ascii_alphanumeric() || b == b'-');
+        if len >= 10 && !next_is_word(5 + len) {
+            return Some(5 + len);
+        }
+    }
+    if rest.starts_with("gh")
+        && bytes.len() > 4
+        && matches!(bytes[2], b'p' | b'o' | b'u' | b's' | b'r')
+        && bytes[3] == b'_'
+    {
+        let len = run(bytes, 4, |b| b.is_ascii_alphanumeric());
+        if len >= 20 && !next_is_word(4 + len) {
+            return Some(4 + len);
+        }
+    }
+    if let Some(stripped) = rest.strip_prefix("github_pat_") {
+        let len = run(stripped.as_bytes(), 0, |b| {
+            b.is_ascii_alphanumeric() || b == b'_'
+        });
+        if len >= 20 {
+            return Some("github_pat_".len() + len);
+        }
+    }
+    if let Some(stripped) = rest.strip_prefix("npm_") {
+        let len = run(stripped.as_bytes(), 0, |b| b.is_ascii_alphanumeric());
+        if len >= 20 && !next_is_word(4 + len) {
+            return Some(4 + len);
+        }
+    }
+    if let Some(stripped) = rest.strip_prefix("AIza") {
+        let len = run(stripped.as_bytes(), 0, |b| {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+        });
+        if len >= 20 {
+            return Some(4 + len);
+        }
+    }
+    if let Some(stripped) = rest.strip_prefix("AKIA") {
+        let len = run(stripped.as_bytes(), 0, |b| {
+            b.is_ascii_digit() || b.is_ascii_uppercase()
+        });
+        if len == 16 && !next_is_word(4 + len) {
+            return Some(4 + len);
+        }
+    }
+    None
+}
+
+fn proj_redact_known_credentials(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < input.len() {
+        let boundary = i == 0 || !proj_is_word_byte(bytes[i - 1]);
+        if boundary && let Some(len) = proj_known_credential_len(&input[i..]) {
+            out.push_str(&input[cursor..i]);
+            out.push_str("[REDACTED]");
+            i += len;
+            cursor = i;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("char boundary");
+        i += ch.len_utf8();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+const PROJ_CREDENTIAL_LABELS: &[&str] = &[
+    "webhook secret",
+    "webhook-secret",
+    "webhook_secret",
+    "access token",
+    "access-token",
+    "access_token",
+    "refresh token",
+    "refresh-token",
+    "refresh_token",
+    "client secret",
+    "client-secret",
+    "client_secret",
+    "auth token",
+    "auth-token",
+    "auth_token",
+    "credential",
+    "password",
+    "api-key",
+    "api_key",
+    "api key",
+    "apikey",
+    "passwd",
+    "secret",
+    "token",
+];
+
+fn proj_redact_labeled_credentials(input: &str) -> String {
+    let lower = proj_lower(input);
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < input.len() {
+        let boundary = i == 0 || !proj_is_word_byte(bytes[i - 1]);
+        let mut matched: Option<(usize, usize)> = None;
+        if boundary {
+            for label in PROJ_CREDENTIAL_LABELS {
+                if !lower[i..].starts_with(label) {
+                    continue;
+                }
+                let mut pos = i + label.len();
+                while pos < input.len()
+                    && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+                {
+                    pos += 1;
+                }
+                if pos >= input.len() || (bytes[pos] != b'=' && bytes[pos] != b':') {
+                    continue;
+                }
+                pos += 1;
+                while pos < input.len()
+                    && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+                {
+                    pos += 1;
+                }
+                if input[pos..].starts_with("[REDACTED]") {
+                    continue;
+                }
+                let value_end = if pos < input.len() && matches!(bytes[pos], b'"' | b'\'' | b'`') {
+                    let quote = bytes[pos];
+                    match input[pos + 1..].find(quote as char) {
+                        Some(rel) => pos + 1 + rel + 1,
+                        None => {
+                            let mut end = pos;
+                            while end < input.len() {
+                                let ch = input[end..].chars().next().expect("char boundary");
+                                if ch.is_whitespace() || matches!(ch, ',' | ';' | '}' | ']') {
+                                    break;
+                                }
+                                end += ch.len_utf8();
+                            }
+                            end
+                        }
+                    }
+                } else {
+                    let mut end = pos;
+                    while end < input.len() {
+                        let ch = input[end..].chars().next().expect("char boundary");
+                        if ch.is_whitespace() || matches!(ch, ',' | ';' | '}' | ']') {
+                            break;
+                        }
+                        end += ch.len_utf8();
+                    }
+                    end
+                };
+                if value_end > pos {
+                    matched = Some((pos, value_end));
+                    break;
+                }
+            }
+        }
+        match matched {
+            Some((value_start, value_end)) => {
+                out.push_str(&input[cursor..value_start]);
+                out.push_str("[REDACTED]");
+                cursor = value_end;
+                i = value_end;
+            }
+            None => {
+                let ch = input[i..].chars().next().expect("char boundary");
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn proj_redact_connection_strings(input: &str) -> String {
+    const SCHEMES: &[&str] = &[
+        "mongodb+srv",
+        "postgresql",
+        "postgres",
+        "mongodb",
+        "mysql",
+        "redis",
+        "amqps",
+        "amqp",
+        "sftp",
+        "ftp",
+    ];
+    let lower = proj_lower(input);
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("://") {
+        let at = search + rel;
+        let mut scheme_start: Option<usize> = None;
+        for scheme in SCHEMES {
+            if at >= scheme.len() && lower[..at].ends_with(scheme) {
+                let start = at - scheme.len();
+                let boundary = start == 0 || !proj_is_word_byte(lower.as_bytes()[start - 1]);
+                if boundary {
+                    scheme_start = Some(start);
+                }
+                break;
+            }
+        }
+        let Some(start) = scheme_start else {
+            search = at + 3;
+            continue;
+        };
+        let mut end = at + 3;
+        while end < input.len() {
+            let ch = input[end..].chars().next().expect("char boundary");
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '(' | ')') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        if end > at + 3 {
+            out.push_str(&input[cursor..start]);
+            out.push_str("[REDACTED]");
+            cursor = end;
+            search = end;
+        } else {
+            search = at + 3;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn proj_sanitize_credentials(input: &str) -> String {
+    let after_domain = paperclip_domain::redaction::redact_text(input);
+    let after_keys = proj_redact_private_keys(&after_domain);
+    let after_known = proj_redact_known_credentials(&after_keys);
+    let after_labeled = proj_redact_labeled_credentials(&after_known);
+    proj_redact_connection_strings(&after_labeled)
+}
+
+fn proj_neutralize_broadcasts(input: &str) -> String {
+    // Slack form first (upstream order): `<!channel>` etc.
+    let lower = proj_lower(input);
+    let mut slack_done = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("<!") {
+        let at = search + rel;
+        let mut hit: Option<usize> = None;
+        for name in ["everyone", "channel", "group", "here"] {
+            if lower[at + 2..].starts_with(name) && lower[at + 2 + name.len()..].starts_with('>') {
+                hit = Some(at + 2 + name.len() + 1);
+                slack_done.push_str(&input[cursor..at]);
+                slack_done.push('@');
+                slack_done.push('\u{200b}');
+                slack_done.push_str(&input[at + 2..at + 2 + name.len()]);
+                cursor = hit.expect("hit");
+                search = cursor;
+                break;
+            }
+        }
+        if hit.is_none() {
+            search = at + 2;
+        }
+    }
+    slack_done.push_str(&input[cursor..]);
+    // Provider form: `@channel` / `@here` / `@everyone` / `@all`.
+    let lower2 = proj_lower(&slack_done);
+    let bytes2 = slack_done.as_bytes();
+    let mut out = String::with_capacity(slack_done.len());
+    let mut cursor2 = 0usize;
+    let mut i = 0usize;
+    while i < slack_done.len() {
+        if bytes2[i] == b'@' {
+            let mut hit_len: Option<usize> = None;
+            for name in ["channel", "everyone", "here", "all"] {
+                if lower2[i + 1..].starts_with(name) {
+                    let after = i + 1 + name.len();
+                    let boundary = after >= slack_done.len() || !proj_is_word_byte(bytes2[after]);
+                    if boundary {
+                        hit_len = Some(name.len());
+                        break;
+                    }
+                }
+            }
+            if let Some(name_len) = hit_len {
+                out.push_str(&slack_done[cursor2..i]);
+                out.push('@');
+                out.push('\u{200b}');
+                out.push_str(&slack_done[i + 1..i + 1 + name_len]);
+                i += 1 + name_len;
+                cursor2 = i;
+                continue;
+            }
+        }
+        let ch = slack_done[i..].chars().next().expect("char boundary");
+        i += ch.len_utf8();
+    }
+    out.push_str(&slack_done[cursor2..]);
+    out
+}
+
+/// Project outbound publication text (gap-fix F2): the only text
+/// allowed to cross into a provider payload. Mirrors upstream
+/// `projectSafeChatPublicationText` pass order for the single-part
+/// text payloads staged this phase (cards/attachments/progress
+/// are dispatch-slice shapes, pin 4). Upstream processing-limit
+/// throws are not ported: board text is already bounded to
+/// 100k characters by the route validator and the scanners are
+/// linear; every input yields a safe projected string.
+fn project_publication_text(input: &str) -> String {
+    let mut output = proj_strip_pipe_tokens(input);
+    output = proj_strip_hidden_tags(&output);
+    output = proj_strip_unclosed_tags(&output);
+    output = proj_strip_hidden_fences(&output);
+    output = proj_strip_unclosed_fences(&output);
+    output = proj_strip_html_comments(&output);
+    output = proj_strip_hidden_sections(&output);
+    output = proj_sanitize_urls(&output);
+    output = proj_sanitize_credentials(&output);
+    output = proj_neutralize_broadcasts(&output);
+    // Trailing inline whitespace before newlines, then 3+ newlines
+    // collapse to 2 (upstream cleanup), then trim.
+    let trimmed_lines: Vec<&str> = output
+        .split('\n')
+        .map(|line| line.trim_end_matches([' ', '\t']))
+        .collect();
+    output = trimmed_lines.join("\n");
+    let mut collapsed = String::with_capacity(output.len());
+    let mut run = 0usize;
+    for ch in output.chars() {
+        if ch == '\n' {
+            run += 1;
+            if run <= 2 {
+                collapsed.push(ch);
+            }
+        } else {
+            run = 0;
+            collapsed.push(ch);
+        }
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        "Update available in Paperclip.".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Stage a publication (Phase 22 D1): strict union body —
+/// `{commentId}` XOR `{body, idempotencyKey, attachmentIds?}` —
+/// inserts one `pending` row and answers 201 with the batch
+/// head. Live dispatch is deferred loud (pin 4): no worker or
+/// provider call happens on this path, ever.
+async fn create_chat_publication(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, conversation_id)): Path<(String, String)>,
-    Json(_body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
     actor.require_board()?;
@@ -886,9 +2224,291 @@ async fn create_chat_publication_deferred(
     if owner != Some(endpoint.id) {
         return Err(ApiError::not_found("chat conversation not found"));
     }
-    Err(validation(
-        "outbound chat delivery is deferred loud in the bounded core; no message was sent",
-    ))
+    let issue_id = conversation
+        .get("issueId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(|| ApiError::internal("chat conversation row missing issueId"))?;
+
+    let map = obj(&body)?;
+    reject_unknown_keys(
+        map,
+        &["commentId", "body", "idempotencyKey", "attachmentIds"],
+    )?;
+    let comment_arm = map.contains_key("commentId");
+    let comment_id = if comment_arm {
+        if map.len() != 1 {
+            return Err(validation(
+                "commentId cannot be combined with body, idempotencyKey or attachmentIds",
+            ));
+        }
+        let text = map
+            .get("commentId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| validation("commentId must be a UUID"))?;
+        Some(Uuid::parse_str(text).map_err(|_| validation("commentId must be a UUID"))?)
+    } else {
+        None
+    };
+    let board_text = if comment_arm {
+        None
+    } else {
+        let raw = map
+            .get("body")
+            .and_then(Value::as_str)
+            .ok_or_else(|| validation("body is required"))?;
+        let trimmed = raw.trim();
+        let chars = trimmed.chars().count();
+        if chars == 0 || chars > 100_000 {
+            return Err(validation("body must be 1..=100000 characters"));
+        }
+        Some(trimmed.to_owned())
+    };
+    let client_key = if comment_arm {
+        None
+    } else {
+        let raw = map
+            .get("idempotencyKey")
+            .and_then(Value::as_str)
+            .ok_or_else(|| validation("idempotencyKey is required"))?;
+        let trimmed = raw.trim();
+        let chars = trimmed.chars().count();
+        if !(16..=200).contains(&chars) {
+            return Err(validation("idempotencyKey must be 16..=200 characters"));
+        }
+        Some(trimmed.to_owned())
+    };
+    let attachment_count = match map.get("attachmentIds") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Array(items)) => {
+            if items.len() > 20 {
+                return Err(validation("attachmentIds must be at most 20 entries"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for item in items {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| validation("attachmentIds must be UUIDs"))?;
+                let parsed =
+                    Uuid::parse_str(text).map_err(|_| validation("attachmentIds must be UUIDs"))?;
+                if !seen.insert(parsed) {
+                    return Err(validation("attachmentIds must be unique"));
+                }
+            }
+            items.len()
+        }
+        Some(_) => return Err(validation("attachmentIds must be an array")),
+    };
+
+    if endpoint.publication_mode == "explicit" {
+        return Err(validation("Use an explicit email send action"));
+    }
+    if attachment_count > 0 {
+        return Err(validation(CHAT_ATTACHMENTS_DEFERRED));
+    }
+
+    if let Some(comment_id) = comment_id {
+        let issue_text = issue_id.to_string();
+        let comment = state
+            .store
+            .get_issue_comment(comment_id)
+            .await?
+            .filter(|row| row.get("issueId").and_then(Value::as_str) == Some(issue_text.as_str()))
+            .ok_or_else(|| ApiError::not_found("Task comment not found"))?;
+        let text = comment
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        // Projected before staging (gap-fix F2); the stored
+        // comment itself is never rewritten.
+        let text = project_publication_text(&text);
+        let key = format!("explicit:{comment_id}:{endpoint_id}");
+        let (row, _) = state
+            .store
+            .create_chat_publication(
+                endpoint.company_id,
+                endpoint.id,
+                conversation_uuid,
+                issue_id,
+                Some(comment_id),
+                &key,
+                &json!({ "text": text }),
+            )
+            .await?;
+        let head = publication_batch_head(&state, &endpoint, conversation_uuid, &row).await?;
+        return Ok((StatusCode::CREATED, Json(publication_json(&head))));
+    }
+
+    let text = board_text.expect("board arm carries body");
+    let client_key = client_key.expect("board arm carries idempotencyKey");
+    let key = format!("explicit-board:{endpoint_id}:{conversation_uuid}:{client_key}");
+    let author = board_comment_author(&actor);
+    // Atomic staging (gap-fix F1): existing-key check, comment,
+    // publication, and activity log commit together in one store
+    // transaction, so a duplicate or failed insert writes NO new
+    // comment. The payload text is projected first (gap-fix F2);
+    // the comment body itself stores verbatim.
+    let projected = project_publication_text(&text);
+    let (row, ..) = state
+        .store
+        .create_board_chat_publication(
+            endpoint.company_id,
+            endpoint.id,
+            conversation_uuid,
+            issue_id,
+            &author,
+            &text,
+            &key,
+            &json!({ "text": projected }),
+        )
+        .await?;
+    let head = publication_batch_head(&state, &endpoint, conversation_uuid, &row).await?;
+    Ok((StatusCode::CREATED, Json(publication_json(&head))))
+}
+
+/// Batch status for one staged publication (Phase 22 D1):
+/// counters and head follow `projectChatPublicationBatch`
+/// verbatim; with staged rows this honestly yields zero settled.
+async fn get_chat_publication_status(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, conversation_id, publication_id)): Path<(String, String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let conversation_uuid = path_uuid(&conversation_id)?;
+    let publication_uuid = path_uuid(&publication_id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    require_board_or_assigned(&actor, &endpoint)?;
+    let anchor = state
+        .store
+        .get_chat_publication(
+            endpoint.company_id,
+            endpoint.id,
+            Some(conversation_uuid),
+            publication_uuid,
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("Chat publication not found"))?;
+    let parts = state
+        .store
+        .list_chat_publications_for_batch(
+            endpoint.company_id,
+            endpoint.id,
+            conversation_uuid,
+            anchor.comment_id,
+            anchor.id,
+        )
+        .await?;
+    let head = status_batch_head(&parts)
+        .cloned()
+        .unwrap_or_else(|| anchor.clone());
+    let published = parts.iter().filter(|p| p.state == "published").count();
+    let awaiting_consent = parts
+        .iter()
+        .filter(|p| p.state == "awaiting_consent")
+        .count();
+    let cancelled = parts.iter().filter(|p| p.state == "cancelled").count();
+    // Declined/expired are Teams file-transfer phases; no
+    // fileTransfer is ever projected this phase (D22-4).
+    let consistent = {
+        let mut seen = std::collections::HashSet::new();
+        parts.iter().all(|p| seen.insert(p.id))
+    };
+    let settled = published + cancelled;
+    let can_dismiss = consistent && settled == parts.len();
+    Ok(Json(json!({
+        "publication": publication_summary_json(&head),
+        "parts": parts.iter().map(publication_summary_json).collect::<Vec<_>>(),
+        "total": parts.len(),
+        "published": published,
+        "awaitingConsent": awaiting_consent,
+        "declined": 0,
+        "expired": 0,
+        "cancelled": cancelled,
+        "settled": settled,
+        "canDismiss": can_dismiss,
+    })))
+}
+
+/// Replay: only a `failed` publication may replay (409 guard);
+/// the retry transition itself stays deferred loud (pin 4).
+async fn replay_chat_publication(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, publication_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let publication_uuid = path_uuid(&publication_id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    actor.require_board()?;
+    let row = state
+        .store
+        .get_chat_publication(endpoint.company_id, endpoint.id, None, publication_uuid)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Publication not found"))?;
+    if row.state != "failed" {
+        return Err(ApiError::conflict(
+            "Only a failed publication can be replayed",
+        ));
+    }
+    Err(validation(CHAT_PUBLICATION_DISPATCH_DEFERRED))
+}
+
+/// Resolve: only a `delivery_unknown` publication needs an
+/// operator resolution (409 guard); no transition is coded this
+/// phase, and `fileTransfer` is refused loud (D22-4).
+async fn resolve_chat_publication(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, publication_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint_id = path_uuid(&id)?;
+    let publication_uuid = path_uuid(&publication_id)?;
+    let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
+    actor.require_board()?;
+    let map = obj(&body)?;
+    reject_unknown_keys(map, &["action", "fileTransfer"])?;
+    let action = map
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| validation("action is required"))?;
+    if !matches!(action, "mark_delivered" | "retry_anyway" | "cancel") {
+        return Err(validation(
+            "action must be one of mark_delivered, retry_anyway, cancel",
+        ));
+    }
+    if let Some(transfer) = map.get("fileTransfer") {
+        let transfer_map = transfer
+            .as_object()
+            .ok_or_else(|| validation("fileTransfer must be an object"))?;
+        reject_unknown_keys(transfer_map, &["phase", "version"])?;
+        let phase = transfer_map
+            .get("phase")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| validation("fileTransfer.phase is required"))?;
+        let _ = phase;
+        let version = transfer_map
+            .get("version")
+            .and_then(Value::as_i64)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| validation("fileTransfer.version must be a positive integer"))?;
+        let _ = version;
+        return Err(validation(CHAT_FILE_TRANSFER_DEFERRED));
+    }
+    let row = state
+        .store
+        .get_chat_publication(endpoint.company_id, endpoint.id, None, publication_uuid)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Publication not found"))?;
+    if row.state != "delivery_unknown" {
+        return Err(ApiError::conflict(
+            "Only an unconfirmed publication needs an operator resolution",
+        ));
+    }
+    Err(validation(CHAT_PUBLICATION_DISPATCH_DEFERRED))
 }
 
 // -- signed provider ingress ---------------------------------------------
@@ -2003,5 +3623,124 @@ mod tests {
             sig.trim_start_matches("sha256=")
         ));
         assert!(!github_signature_valid("whsec", body, ""));
+    }
+
+    #[test]
+    fn projection_plain_text_passthrough_and_cleanup() {
+        assert_eq!(project_publication_text("hello staged"), "hello staged");
+        assert_eq!(
+            project_publication_text("  hello staged  \n\n\n\nworld  \n"),
+            "hello staged\n\nworld"
+        );
+        assert_eq!(
+            project_publication_text(""),
+            "Update available in Paperclip."
+        );
+        assert_eq!(
+            project_publication_text("<thinking>only hidden</thinking>"),
+            "Update available in Paperclip."
+        );
+    }
+
+    #[test]
+    fn projection_strips_hidden_blocks_and_sections() {
+        let input = "visible <thinking>secret-thought</thinking> tail\n\
+                     <analysis>hidden analysis</analysis>\n\
+                     ```reasoning\nfenced reasoning\n```\n\
+                     <!-- hidden comment -->\n\
+                     <|tool_call|>shown\n\
+                     ## Internal notes:\n\
+                     hidden section body\n\
+                     # Results\n\
+                     kept line\n\
+                     thought: hidden line";
+        let out = project_publication_text(input);
+        assert!(out.contains("visible"), "{out}");
+        assert!(out.contains("tail"), "{out}");
+        assert!(out.contains("shown"), "{out}");
+        assert!(out.contains("# Results"), "{out}");
+        assert!(out.contains("kept line"), "{out}");
+        for hidden in [
+            "secret-thought",
+            "hidden analysis",
+            "fenced reasoning",
+            "hidden comment",
+            "hidden section body",
+            "hidden line",
+            "tool_call",
+        ] {
+            assert!(!out.contains(hidden), "{hidden} leaked into {out:?}");
+        }
+        // Unclosed hidden tag drops the tail (upstream `$` patterns).
+        assert_eq!(project_publication_text("keep <thinking>drop"), "keep");
+    }
+
+    #[test]
+    fn projection_sanitizes_urls_to_public_https() {
+        let input = "see https://example.com/path?token=abc123 and \
+                     http://example.com/plain and \
+                     [docs](https://example.com/a?sig=xyz) and \
+                     [local](http://127.0.0.1:8080/x) and \
+                     javascript:alert(1) end";
+        let out = project_publication_text(input);
+        assert!(out.contains("https://example.com/path"), "{out}");
+        assert!(!out.contains("token=abc123"), "{out}");
+        assert!(!out.contains("http://example.com/plain"), "{out}");
+        assert!(out.contains("[link removed]"), "{out}");
+        assert!(out.contains("[docs](https://example.com/a)"), "{out}");
+        assert!(!out.contains("sig=xyz"), "{out}");
+        assert!(out.contains("local"), "{out}");
+        assert!(!out.contains("127.0.0.1"), "{out}");
+        assert!(!out.contains("javascript:"), "{out}");
+        // Userinfo-bearing URLs are removed, query stripped.
+        let out = project_publication_text("go https://user:pass@example.com/x?q=1 now");
+        assert!(!out.contains("user:pass"), "{out}");
+        assert!(out.contains("[link removed]"), "{out}");
+        // Trailing sentence punctuation survives outside the URL.
+        assert_eq!(
+            project_publication_text("see https://example.com/a."),
+            "see https://example.com/a."
+        );
+    }
+
+    #[test]
+    fn projection_redacts_credentials() {
+        let sk = format!("sk-{}", "a".repeat(24));
+        let gh = format!("ghp_{}", "b".repeat(24));
+        let input = format!(
+            "key {sk} other {gh} password: \"my secret phrase\" \
+             postgres://user:pw@db.internal:5432/app done"
+        );
+        let out = project_publication_text(&input);
+        assert!(!out.contains(&sk), "{out}");
+        assert!(!out.contains(&gh), "{out}");
+        assert!(!out.contains("my secret phrase"), "{out}");
+        assert!(!out.contains("postgres://"), "{out}");
+        assert!(!out.contains("user:pw"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+        // Private key blocks collapse to the marker.
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nabc123\n-----END RSA PRIVATE KEY-----";
+        let out = project_publication_text(&format!("before {pem} after"));
+        assert!(!out.contains("abc123"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+        assert!(out.contains("before"), "{out}");
+        assert!(out.contains("after"), "{out}");
+        // Domain bearer redaction still applies.
+        let out = project_publication_text("Authorization: Bearer abcdefghij0123456789 end");
+        assert!(!out.contains("abcdefghij0123456789"), "{out}");
+        assert!(out.contains("***REDACTED***"), "{out}");
+    }
+
+    #[test]
+    fn projection_neutralizes_broadcasts() {
+        let out = project_publication_text("hi @channel and <!here> folks @all");
+        assert!(out.contains("@\u{200b}channel"), "{out:?}");
+        assert!(out.contains("@\u{200b}here"), "{out:?}");
+        assert!(out.contains("@\u{200b}all"), "{out:?}");
+        assert!(!out.contains("@channel"), "{out:?}");
+        // Ordinary mentions and words containing broadcast names stay.
+        let out = project_publication_text("hi @alice, see @allergy notes");
+        assert!(out.contains("@alice"), "{out}");
+        assert!(out.contains("@allergy"), "{out}");
     }
 }

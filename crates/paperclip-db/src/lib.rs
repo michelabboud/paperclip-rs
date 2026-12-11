@@ -200,6 +200,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0045_user_secret_declarations",
         include_str!("../migrations/0045_user_secret_declarations.sql"),
     ),
+    (
+        "0046_chat_publications",
+        include_str!("../migrations/0046_chat_publications.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -23161,6 +23165,61 @@ fn chat_delivery_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     }))
 }
 
+/// Dispatch-deferred marker preset as `redacted_error` on
+/// every staged publication row (Phase 22 D1, D22-1): rows are
+/// staged `pending` and no worker ever claims them this phase.
+/// The string stays stored per row; a future rewording never
+/// backfills.
+pub const CHAT_PUBLICATION_DISPATCH_DEFERRED: &str = "outbound dispatch is deferred loud in the bounded core; publication is staged pending and no message was sent";
+
+/// One `chat_publications` row (Phase 22 D1, migration 0046;
+/// explicit 17-column list, no star selects). `payload` is the
+/// parsed safe-payload JSON (single-part `{"text": ...}` text
+/// staged this phase). Provider fields stay NULL until a
+/// dispatch slice exists.
+#[derive(Debug, Clone)]
+pub struct ChatPublicationRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub endpoint_id: Uuid,
+    pub conversation_id: Uuid,
+    pub issue_id: Uuid,
+    pub comment_id: Option<Uuid>,
+    pub idempotency_key: String,
+    pub payload: Value,
+    pub state: String,
+    pub provider_message_id: Option<String>,
+    pub provider_url: Option<String>,
+    pub attempts: i64,
+    pub redacted_error: Option<String>,
+    pub next_attempt_at: Option<String>,
+    pub published_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn chat_publication_from(row: &sqlx::any::AnyRow) -> StoreResult<ChatPublicationRow> {
+    Ok(ChatPublicationRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        endpoint_id: parse_uuid("endpoint_id", &text(row, "endpoint_id")?)?,
+        conversation_id: parse_uuid("conversation_id", &text(row, "conversation_id")?)?,
+        issue_id: parse_uuid("issue_id", &text(row, "issue_id")?)?,
+        comment_id: opt_uuid(row, "comment_id")?,
+        idempotency_key: text(row, "idempotency_key")?,
+        payload: json_text(row, "payload")?,
+        state: text(row, "state")?,
+        provider_message_id: opt_text(row, "provider_message_id")?,
+        provider_url: opt_text(row, "provider_url")?,
+        attempts: int(row, "attempts")?,
+        redacted_error: opt_text(row, "redacted_error")?,
+        next_attempt_at: opt_text(row, "next_attempt_at")?,
+        published_at: opt_text(row, "published_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
 impl Store {
     /// Create a chat endpoint in `draft` status. `public_id` is 64
     /// hex chars from two UUIDs (upstream: base64url of 32 random
@@ -23616,6 +23675,323 @@ impl Store {
             )
         })?;
         Ok(id)
+    }
+
+    /// Stage one `pending` publication row (Phase 22 D1) in a
+    /// serialized transaction (`BEGIN IMMEDIATE` on SQLite,
+    /// per-company `pg_advisory_xact_lock` on Postgres — the
+    /// Phase-20/21 house pattern), so the idempotency
+    /// check-then-insert is race-free on both dialects.
+    /// `UNIQUE (company_id, idempotency_key)` conflict repeats
+    /// the upstream `onConflictDoNothing` semantics: the
+    /// pre-existing row is returned with `inserted=false`
+    /// (the `insert_chat_delivery` precedent shape) and no
+    /// second row is written; the caller re-reads the batch
+    /// for the head. `state`/`attempts` take DDL defaults
+    /// (`pending`/`0`); provider fields stay NULL and
+    /// `redacted_error` carries
+    /// [`CHAT_PUBLICATION_DISPATCH_DEFERRED`] — no worker ever
+    /// claims the row this phase. FK misses (endpoint /
+    /// conversation / issue / comment) surface as `Conflict`
+    /// via `constraint_conflict`, never a raw driver error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_chat_publication(
+        &self,
+        company_id: Uuid,
+        endpoint_id: Uuid,
+        conversation_id: Uuid,
+        issue_id: Uuid,
+        comment_id: Option<Uuid>,
+        idempotency_key: &str,
+        payload_json: &Value,
+    ) -> StoreResult<(ChatPublicationRow, bool)> {
+        let encoded = p10_encode(payload_json)?;
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("create_chat_publication:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let conn = &mut *tx;
+        let existing = sqlx::query(
+            "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND idempotency_key = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(idempotency_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(row) = existing {
+            let existing = chat_publication_from(&row)?;
+            tx.commit().await?;
+            return Ok((existing, false));
+        }
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(endpoint_id.to_string())
+        .bind(conversation_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(comment_id.map(|u| u.to_string()))
+        .bind(idempotency_key)
+        .bind(&encoded)
+        .bind(CHAT_PUBLICATION_DISPATCH_DEFERRED)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "chat publication references a missing endpoint, conversation, issue or comment"
+                    .to_owned(),
+            )
+        })?;
+        let row = sqlx::query(
+            "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(endpoint_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        let created = chat_publication_from(&row)?;
+        tx.commit().await?;
+        Ok((created, true))
+    }
+
+    /// Stage a board-arm publication AND its issue comment in one
+    /// serialized transaction (gap-fix F1): the existing-key check,
+    /// comment insert, publication insert, and the
+    /// `chat.publication_requested` activity row commit or roll
+    /// back together, mirroring upstream `publishBoardMessage`
+    /// (one `db.transaction` under a conversation row lock) — a
+    /// failed or duplicate insert can never leave an orphan
+    /// comment behind. Serialization reuses the
+    /// `create_chat_publication` pattern (`BEGIN IMMEDIATE` on
+    /// SQLite, per-company advisory lock on Postgres, same lock
+    /// key so both ops exclude each other). Duplicate key ⇒ the
+    /// pre-existing row is returned with `inserted=false` and
+    /// `comment_id=None`: NO new comment and NO new activity row
+    /// are written (the pinned replay guarantee, now atomic
+    /// under concurrency, not only sequentially). The comment
+    /// body is stored verbatim (upstream `addComment` parity);
+    /// callers pass the already-projected payload text. The
+    /// comment INSERT mirrors `create_comment_attributed` with
+    /// `author_agent_id=None` (board arm always acts as a user).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_board_chat_publication(
+        &self,
+        company_id: Uuid,
+        endpoint_id: Uuid,
+        conversation_id: Uuid,
+        issue_id: Uuid,
+        author_user_id: &str,
+        comment_body: &str,
+        idempotency_key: &str,
+        payload_json: &Value,
+    ) -> StoreResult<(ChatPublicationRow, bool, Option<Uuid>)> {
+        let encoded = p10_encode(payload_json)?;
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("create_chat_publication:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let conn = &mut *tx;
+        let existing = sqlx::query(
+            "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND idempotency_key = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(idempotency_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(row) = existing {
+            let existing = chat_publication_from(&row)?;
+            tx.commit().await?;
+            return Ok((existing, false, None));
+        }
+        let stamp = fmt_time(now());
+        let comment_id = new_id();
+        sqlx::query(
+            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
+             author_type, created_by_run_id, client_request_id, body, source_trust, \
+             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(comment_id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(None::<String>)
+        .bind(author_user_id)
+        .bind("user")
+        .bind(None::<String>)
+        .bind(None::<&str>)
+        .bind(comment_body)
+        .bind(None::<&str>)
+        .bind(None::<&str>)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
+                "duplicate client_request_id for this issue/author".to_owned(),
+            ),
+            other => StoreError::Database(other),
+        })?;
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(endpoint_id.to_string())
+        .bind(conversation_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(comment_id.to_string())
+        .bind(idempotency_key)
+        .bind(&encoded)
+        .bind(CHAT_PUBLICATION_DISPATCH_DEFERRED)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                "chat publication references a missing endpoint, conversation, issue or comment"
+                    .to_owned(),
+            )
+        })?;
+        let details = serde_json::json!({
+            "endpointId": endpoint_id.to_string(),
+            "conversationId": conversation_id.to_string(),
+            "commentId": comment_id.to_string(),
+            "source": "explicit_board_send",
+        });
+        sqlx::query(
+            "INSERT INTO activity_log (id, company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, details, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind("user")
+        .bind(author_user_id)
+        .bind("chat.publication_requested")
+        .bind("chat_publication")
+        .bind(id.to_string())
+        .bind(None::<String>)
+        .bind(None::<String>)
+        .bind(paperclip_domain::redaction::redact_value(&details).to_string())
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(endpoint_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        let created = chat_publication_from(&row)?;
+        tx.commit().await?;
+        Ok((created, true, Some(comment_id)))
+    }
+
+    /// Scoped publication lookup by `id`: company + endpoint
+    /// always; conversation too when `Some` (status anchor —
+    /// all three must match). Replay/resolve pass `None`.
+    /// Absent (or foreign-scoped) ⇒ `None`, never a cross-tenant
+    /// leak.
+    pub async fn get_chat_publication(
+        &self,
+        company_id: Uuid,
+        endpoint_id: Uuid,
+        conversation_id: Option<Uuid>,
+        id: Uuid,
+    ) -> StoreResult<Option<ChatPublicationRow>> {
+        let row = match conversation_id {
+            Some(conversation_id) => {
+                sqlx::query(
+                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(endpoint_id.to_string())
+                .bind(conversation_id.to_string())
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(endpoint_id.to_string())
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        };
+        match row {
+            Some(row) => Ok(Some(chat_publication_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Batch parts for the status read: when `comment_id` is
+    /// `Some`, every part staged for that comment in this
+    /// endpoint/conversation (comment-anchor batch); when
+    /// `None`, the anchor row alone (by `anchor_id`). Ordered
+    /// `created_at ASC, id ASC` — the upstream transport order
+    /// key, which never distinguishes parts while staging
+    /// writes single-part rows (recorded divergence).
+    pub async fn list_chat_publications_for_batch(
+        &self,
+        company_id: Uuid,
+        endpoint_id: Uuid,
+        conversation_id: Uuid,
+        comment_id: Option<Uuid>,
+        anchor_id: Uuid,
+    ) -> StoreResult<Vec<ChatPublicationRow>> {
+        let rows = match comment_id {
+            Some(comment_id) => {
+                sqlx::query(
+                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND comment_id = ? ORDER BY created_at ASC, id ASC",
+                )
+                .bind(company_id.to_string())
+                .bind(endpoint_id.to_string())
+                .bind(conversation_id.to_string())
+                .bind(comment_id.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND id = ? ORDER BY created_at ASC, id ASC",
+                )
+                .bind(company_id.to_string())
+                .bind(endpoint_id.to_string())
+                .bind(conversation_id.to_string())
+                .bind(anchor_id.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(chat_publication_from).collect()
     }
 }
 

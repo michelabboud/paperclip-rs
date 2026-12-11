@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.24 — 2026-12-09
+
+- Chat publications staging ledger (migration 0046, +3
+  routes, catalog 269/353): create widened (comment + board
+  arms, upstream idempotency keys, atomic staging,
+  projected payloads), status/replay/resolve with upstream
+  guards verbatim; live dispatch deferred loud (rows stay
+  pending, deferred string in `redacted_error`).
+- Heartbeat runtime guard deferred by sequencing (V2
+  pinned feasible bounded; pairs with sync writers).
+- 1183 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase22-review.md.
+
 ## 0.1.23 — 2026-12-09
 
 - Secrets declarations mediation (migration 0045):

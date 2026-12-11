@@ -853,6 +853,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Publish to a chat conversation (deferred loud)",
     ),
     (
+        "/api/chat-endpoints/{id}/publications/{publicationId}/replay",
+        &["post"],
+        "Replay a failed chat publication (staged; dispatch deferred loud)",
+    ),
+    (
+        "/api/chat-endpoints/{id}/publications/{publicationId}/resolve",
+        &["post"],
+        "Resolve an unconfirmed chat publication (staged; dispatch deferred loud)",
+    ),
+    (
+        "/api/chat-endpoints/{id}/conversations/{conversationId}/publications/{publicationId}/status",
+        &["get"],
+        "Get chat publication batch status (staged; dispatch deferred loud)",
+    ),
+    (
         "/api/issues/{id}/chat-binding",
         &["get"],
         "Get an issue's chat binding",

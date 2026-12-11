@@ -380,3 +380,17 @@
   fmt/clippy clean, audit 1 allowed; smokes PASS;
   scenarios 10/10 at 0.1.23.
   See docs/reviews/2026-12-09-phase21-review.md.
+- 2026-12-09 — Phase 22 built (11-agent workflow): D1 chat
+  publications staging ledger PASS post-gap-fix (migration
+  0046; create widened + status/replay/resolve new, catalog
+  269/353; dispatch deferred loud via redacted_error preset,
+  rows never worker-claimed). Reviews: security 2 MEDIUM +
+  correctness COMPLIANT; gap-fix fixed both MEDIUMs at root
+  (atomic board-arm staging op + staging payload projection,
+  both mutation-proved). D2 heartbeat guard deferred by
+  sequencing (V2 pinned feasible; pairs with sync writers
+  next phase). Coordinator ratified D22-1..7 + projected
+  payload + local-board fallback (§13). 1183 tests
+  enumerated, 0 failed; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.24.
+  See docs/reviews/2026-12-09-phase22-review.md.

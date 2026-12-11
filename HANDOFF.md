@@ -1,14 +1,14 @@
 # Handoff
 
-Current seam: migration Phases 8-21 done + live scenarios 10/10.
+Current seam: migration Phases 8-22 done + live scenarios 10/10.
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.23 (see VERSION). 1158 workspace tests
+HEAD: checkpoint/0.1.24 (see VERSION). 1183 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
-phase21-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
+phase22-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
 (script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
 
 Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;
@@ -28,8 +28,9 @@ muse-wonder-1.1 are NOT in this session's model catalog
 admission in Phase 21 and review lanes fell back to a
 labeled gap-fix self-review. If the session model is
 switched to a catalogued muse-wonder id, routing resumes.
+Phase 22 reviews ran as independent session-model lanes.
 
-Next: Phase 22+ in SMALLER chunks from BACKLOG.md
+Next: Phase 23+ in SMALLER chunks from BACKLOG.md
 (2-3 slices each; cleanup after every phase: cargo clean +
 /tmp sweep + df check). Method per phase:
 6 research lanes -> contract docs/plans/<date>-phaseN-contract.md

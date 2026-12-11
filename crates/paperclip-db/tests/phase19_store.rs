@@ -66,7 +66,7 @@ async fn scalar_text(store: &Store, sql: &'static str, bind: Uuid) -> Option<Str
 
 /// Temp-file DB brought to schema 0043 only; pool A (pinned
 /// single connection) runs the store read paths; a second
-/// `Store::connect` on the same file applies 0044+0045;
+/// `Store::connect` on the same file applies 0044+0045+0046;
 /// pool A re-runs the same reads and they MUST succeed.
 /// Post-A1 the pre-0044 reads fail loudly at prepare (the
 /// explicit lists name 0044 columns that do not exist yet)
@@ -159,20 +159,20 @@ fn explicit_lists_survive_0043_to_0044_upgrade_on_same_connection() {
             store_a.get_issue(issue_id).await.is_err(),
             "pre-0044 explicit list must fail at prepare"
         );
-        // Second store on the same file applies 0044+0045.
+        // Second store on the same file applies 0044+0045+0046.
         let store_b = Store::connect(&url).await.expect("connect B");
         let ledger: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
             .fetch_one(store_b.pool())
             .await
             .expect("ledger count");
-        assert_eq!(ledger, 45);
+        assert_eq!(ledger, 46);
         let latest: String = sqlx::query_scalar(
             "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
         )
         .fetch_one(store_b.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0045_user_secret_declarations");
+        assert_eq!(latest, "0046_chat_publications");
         // Pool A re-runs the same reads on the same pinned
         // connection: they MUST succeed now.
         let company = store_a

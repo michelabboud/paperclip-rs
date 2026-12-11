@@ -1381,8 +1381,9 @@ async fn deferred_providers_and_publications_are_loud() {
         0
     );
 
-    // Publication creation: existing conversation -> 422 loud,
-    // unknown conversation -> 404, nothing is sent either way.
+    // Publication creation (Phase 22 D1): stages a pending row
+    // (dispatch deferred loud, nothing sent); unknown
+    // conversation -> 404.
     let secret_id = make_secret(
         &state,
         &store,
@@ -1432,9 +1433,10 @@ async fn deferred_providers_and_publications_are_loud() {
         json!({ "body": "reply", "idempotencyKey": "0123456789abcdef" }),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["state"], "pending", "{body}");
     assert!(
-        body["error"]
+        body["redactedError"]
             .as_str()
             .is_some_and(|m| m.contains("deferred loud")),
         "{body}"
