@@ -381,35 +381,75 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
     }
 }
 
-/// URI as written to the request log span. Credential-bearing
-/// queries are dropped (path only) for live-events handshakes
-/// and the identity-link preview, whose `?token=` is a one-time
-/// capability a log reader could replay at confirm within its
-/// TTL. On every other path, secret-bearing query pairs
-/// (`token`, `code`) are dropped entirely while all other pairs
-/// are preserved verbatim; if every pair drops, the bare path
-/// is logged.
+/// URI as written to the request log span. Secret-bearing
+/// path segments on the six pinned templates (board-claim,
+/// invite accept/onboarding) are dropped first; credential-
+/// bearing queries are dropped (path only) for live-events
+/// handshakes and the identity-link preview, whose `?token=`
+/// is a one-time capability a log reader could replay at
+/// confirm within its TTL. On every other path, secret-bearing
+/// query pairs (`token`, `code`) are dropped entirely while
+/// all other pairs are preserved verbatim; if every pair
+/// drops, the bare path is logged.
 fn request_log_uri(uri: &axum::http::Uri) -> String {
-    if is_live_events_path(uri.path()) || is_identity_link_preview_path(uri.path()) {
-        return uri.path().to_owned();
+    let path = redact_secret_path_segment(uri.path());
+    if is_live_events_path(&path) || is_identity_link_preview_path(&path) {
+        return path;
     }
     let Some(query) = uri.query() else {
-        return uri.path().to_owned();
+        return path;
     };
     if !query.split('&').any(is_secret_query_pair) {
-        return uri
-            .path_and_query()
-            .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned());
+        if path.as_str() == uri.path() {
+            return uri
+                .path_and_query()
+                .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned());
+        }
+        return format!("{path}?{query}");
     }
     let kept: Vec<&str> = query
         .split('&')
         .filter(|&pair| !is_secret_query_pair(pair))
         .collect();
     if kept.is_empty() {
-        uri.path().to_owned()
+        path
     } else {
-        format!("{}?{}", uri.path(), kept.join("&"))
+        format!("{path}?{}", kept.join("&"))
     }
+}
+
+/// Drop a credential-bearing path segment for exactly the six
+/// pinned raw-path templates below; every other path is
+/// returned verbatim. The segment is one non-empty raw
+/// segment (`[^/]+`), so a trailing slash, an empty segment,
+/// and deeper shapes never match; a raw `%2F` stays inside
+/// the segment and drops with it.
+fn redact_secret_path_segment(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/api/board-claim/") {
+        if rest.is_empty() {
+            return path.to_owned();
+        }
+        return match rest.split_once('/') {
+            None => "/api/board-claim".to_owned(),
+            Some((seg, "claim")) if !seg.is_empty() => "/api/board-claim/claim".to_owned(),
+            Some(_) => path.to_owned(),
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/api/invites/") {
+        if rest.is_empty() {
+            return path.to_owned();
+        }
+        return match rest.split_once('/') {
+            None => "/api/invites".to_owned(),
+            Some((seg, "accept")) if !seg.is_empty() => "/api/invites/accept".to_owned(),
+            Some((seg, "onboarding")) if !seg.is_empty() => "/api/invites/onboarding".to_owned(),
+            Some((seg, "onboarding.txt")) if !seg.is_empty() => {
+                "/api/invites/onboarding.txt".to_owned()
+            }
+            Some(_) => path.to_owned(),
+        };
+    }
+    path.to_owned()
 }
 
 /// True iff the pair's key — percent-decoded for comparison
@@ -2098,9 +2138,10 @@ mod tests {
 
     #[test]
     fn request_log_uri_redacts_token_on_arbitrary_paths() {
-        // Invite-style shape.
+        // Invite-style shape: the query pair drops and the
+        // segment matches pinned template 3.
         let uri: axum::http::Uri = "/api/invites/pending?token=SECRET".parse().expect("uri");
-        assert_eq!(request_log_uri(&uri), "/api/invites/pending");
+        assert_eq!(request_log_uri(&uri), "/api/invites");
         // CLI-auth-poll-style shape.
         let uri: axum::http::Uri =
             "/api/cli-auth/challenges/123e4567-e89b-12d3-a456-426614174000?token=SECRET"
@@ -2127,9 +2168,84 @@ mod tests {
         let uri: axum::http::Uri = "/api/board-claim/abc?code=SECRET&next=/home"
             .parse()
             .expect("uri");
-        assert_eq!(request_log_uri(&uri), "/api/board-claim/abc?next=/home");
+        assert_eq!(request_log_uri(&uri), "/api/board-claim?next=/home");
         let uri: axum::http::Uri = "/api/board-claim/abc?CODE=SECRET".parse().expect("uri");
-        assert_eq!(request_log_uri(&uri), "/api/board-claim/abc");
+        assert_eq!(request_log_uri(&uri), "/api/board-claim");
+    }
+
+    #[test]
+    fn request_log_uri_redacts_secret_path_segments() {
+        // All six pinned templates drop the segment, bare and
+        // with a composing query.
+        for (input, expected) in [
+            ("/api/board-claim/SECRETTOKEN", "/api/board-claim"),
+            (
+                "/api/board-claim/SECRETTOKEN?next=/home",
+                "/api/board-claim?next=/home",
+            ),
+            (
+                "/api/board-claim/SECRETTOKEN?token=SECRET&next=/home",
+                "/api/board-claim?next=/home",
+            ),
+            (
+                "/api/board-claim/SECRETTOKEN/claim",
+                "/api/board-claim/claim",
+            ),
+            (
+                "/api/board-claim/SECRETTOKEN/claim?next=/home",
+                "/api/board-claim/claim?next=/home",
+            ),
+            (
+                "/api/board-claim/SECRETTOKEN/claim?code=SECRET",
+                "/api/board-claim/claim",
+            ),
+            ("/api/invites/SECRETTOKEN", "/api/invites"),
+            (
+                "/api/invites/SECRETTOKEN?status=active",
+                "/api/invites?status=active",
+            ),
+            ("/api/invites/SECRETTOKEN/accept", "/api/invites/accept"),
+            (
+                "/api/invites/SECRETTOKEN/accept?token=SECRET",
+                "/api/invites/accept",
+            ),
+            (
+                "/api/invites/SECRETTOKEN/onboarding",
+                "/api/invites/onboarding",
+            ),
+            (
+                "/api/invites/SECRETTOKEN/onboarding?next=/home",
+                "/api/invites/onboarding?next=/home",
+            ),
+            (
+                "/api/invites/SECRETTOKEN/onboarding.txt",
+                "/api/invites/onboarding.txt",
+            ),
+            (
+                "/api/invites/SECRETTOKEN/onboarding.txt?code=SECRET&next=/home",
+                "/api/invites/onboarding.txt?next=/home",
+            ),
+            // A raw `%2F` stays inside the segment and drops whole.
+            ("/api/board-claim/a%2Fb", "/api/board-claim"),
+        ] {
+            let uri: axum::http::Uri = input.parse().expect("uri");
+            assert_eq!(request_log_uri(&uri), expected, "{input}");
+            assert!(!request_log_uri(&uri).contains("SECRETTOKEN"), "{input}");
+        }
+        // Unpinned shapes stay verbatim.
+        for input in [
+            "/api/invites/123e4567-e89b-12d3-a456-426614174000/revoke",
+            "/api/invites/123e4567-e89b-12d3-a456-426614174000/revoke?status=active",
+            "/api/companies/123e4567-e89b-12d3-a456-426614174000/events/ws",
+            "/api/board-claim/SECRETTOKEN/",
+            "/api/board-claim/a/b",
+            "/api/invites/SECRETTOKEN/skills/index",
+            "/api/board-claim/",
+            "/api/board-claim//claim",
+        ] {
+            let uri: axum::http::Uri = input.parse().expect("uri");
+            assert_eq!(request_log_uri(&uri), input, "{input}");
+        }
     }
 
     #[test]

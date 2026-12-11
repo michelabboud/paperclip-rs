@@ -236,6 +236,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   query pairs dropped everywhere) + chat endpoint lifecycle
   finish/test-status (0049). 1287 workspace tests; scenarios
   still 10/10.
+- **Phase 27 (done):** path-segment log redaction (6 pinned
+  templates) + skills provenance substrate/gate (0050;
+  producers deferred loud). 1298 workspace tests; scenarios
+  still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.29 — 2026-12-09
+
+- Path-segment log redaction: secret segments dropped on
+  the six pinned board-claim/invite templates.
+- Skills provenance substrate (migration 0050, 0 new
+  routes): access_source_id + skill-source tables, gate
+  provenance scan with upstream 404/422 surfaces; producers
+  deferred loud.
+- 1298 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase27-review.md.
+
 ## 0.1.28 — 2026-12-09
 
 - Log-redaction sweep: request logs drop `token`/`code`

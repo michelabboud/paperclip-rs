@@ -216,6 +216,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0049_chat_endpoint_test_started_at",
         include_str!("../migrations/0049_chat_endpoint_test_started_at.sql"),
     ),
+    (
+        "0050_skill_provenance",
+        include_str!("../migrations/0050_skill_provenance.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -6501,6 +6505,49 @@ fn project_workspace_root_from(row: &sqlx::any::AnyRow) -> StoreResult<ProjectWo
     })
 }
 
+/// One restricted company skill for the Phase 27 P1 import
+/// gate provenance scan (contract section 12 E27-6):
+/// `access_source_id IS NOT NULL` rows only.
+/// `source_type`/`source_locator` stay `Option` (0048
+/// columns nullable); `access_source_id` is a plain `String`
+/// (the WHERE predicate guarantees non-NULL).
+pub struct RestrictedCompanySkillRow {
+    pub id: Uuid,
+    pub key: String,
+    pub slug: String,
+    pub source_type: Option<String>,
+    pub source_locator: Option<String>,
+    pub access_source_id: String,
+}
+
+fn restricted_company_skill_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<RestrictedCompanySkillRow> {
+    Ok(RestrictedCompanySkillRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        key: text(row, "key")?,
+        slug: text(row, "slug")?,
+        source_type: opt_text(row, "source_type")?,
+        source_locator: opt_text(row, "source_locator")?,
+        access_source_id: text(row, "access_source_id")?,
+    })
+}
+
+/// One `company_skill_sources` row for the Phase 27 P1
+/// board-visibility bound (contract section 12 E27-6):
+/// only `id` + `access_scope` feed the gate.
+pub struct CompanySkillSourceRow {
+    pub id: Uuid,
+    pub access_scope: String,
+}
+
+fn company_skill_source_from(row: &sqlx::any::AnyRow) -> StoreResult<CompanySkillSourceRow> {
+    Ok(CompanySkillSourceRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        access_scope: text(row, "access_scope")?,
+    })
+}
+
 fn user_secret_declaration_from(row: &sqlx::any::AnyRow) -> StoreResult<UserSecretDeclarationRow> {
     Ok(UserSecretDeclarationRow {
         id: parse_uuid("id", &text(row, "id")?)?,
@@ -12184,7 +12231,7 @@ impl Store {
             format!("%{}%", escaped.to_lowercase())
         });
         let rows = sqlx::query(
-            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE company_id = ? \
+            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? \
              AND (? IS NULL OR LOWER(name) LIKE ? ESCAPE '\\' \
                   OR LOWER(key) LIKE ? ESCAPE '\\' \
                   OR LOWER(slug) LIKE ? ESCAPE '\\' \
@@ -12306,7 +12353,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query(
-            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE company_id = ? AND key = ?",
+            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? AND key = ?",
         )
         .bind(company_id.to_string())
         .bind(key)
@@ -12320,7 +12367,7 @@ impl Store {
     /// One skill scoped to its company; absent or cross-company
     /// is `NotFound` (pinned return is `Value`, not `Option`).
     pub async fn get_company_skill(&self, company_id: Uuid, skill_id: Uuid) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE company_id = ? AND id = ?")
+        let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? AND id = ?")
             .bind(company_id.to_string())
             .bind(skill_id.to_string())
             .fetch_optional(&self.pool)
@@ -12376,7 +12423,7 @@ impl Store {
     ) -> StoreResult<Option<Value>> {
         let company_text = company_id.to_string();
         if let Ok(skill_uuid) = Uuid::parse_str(reference) {
-            let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE company_id = ? AND id = ?")
+            let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? AND id = ?")
                 .bind(&company_text)
                 .bind(skill_uuid.to_string())
                 .fetch_optional(&self.pool)
@@ -12386,7 +12433,7 @@ impl Store {
             }
         }
         let row = sqlx::query(
-            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE company_id = ? AND (key = ? OR slug = ?) \
+            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? AND (key = ? OR slug = ?) \
              ORDER BY key ASC, id ASC",
         )
         .bind(&company_text)
@@ -12398,6 +12445,44 @@ impl Store {
             Some(row) => Ok(Some(company_skill_from(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// Restricted-row scan for the Phase 27 P1 import gate
+    /// (contract section 12 E27-6): skills whose
+    /// `access_source_id` is set (migration 0050), id order
+    /// (first-overlap-wins in the gate). Read-only; no
+    /// producers populate the column this phase (E27-3).
+    pub async fn list_restricted_company_skills(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<RestrictedCompanySkillRow>> {
+        let rows = sqlx::query(
+            "SELECT id,key,slug,source_type,source_locator,access_source_id \
+             FROM company_skills WHERE company_id = ? \
+             AND access_source_id IS NOT NULL ORDER BY id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(restricted_company_skill_from).collect()
+    }
+
+    /// Source-scope lookup for the Phase 27 P1 board
+    /// visibility bound (contract section 12 E27-6):
+    /// every `company_skill_sources` row in the company,
+    /// id order. Read-only.
+    pub async fn list_company_skill_sources(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<CompanySkillSourceRow>> {
+        let rows = sqlx::query(
+            "SELECT id,access_scope FROM company_skill_sources \
+             WHERE company_id = ? ORDER BY id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(company_skill_source_from).collect()
     }
 
     // -- execution workspaces (Phase 8 contract section 3.6,
@@ -20770,7 +20855,7 @@ impl Store {
     ) -> StoreResult<Value> {
         let (author_agent_id, author_user_id) = Self::skill_version_author(author_kind, author_id)?;
         let mut tx = self.pool.begin().await?;
-        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -20941,7 +21026,7 @@ impl Store {
         };
         let (author_agent_id, author_user_id) = Self::skill_version_author(author_kind, author_id)?;
         let mut tx = self.pool.begin().await?;
-        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -21432,7 +21517,7 @@ impl Store {
     ) -> StoreResult<Value> {
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
-        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *conn)
@@ -21510,7 +21595,7 @@ impl Store {
         slug: &str,
     ) -> StoreResult<Value> {
         let mut tx = self.pool.begin().await?;
-        let source = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE id = ? AND company_id = ?")
+        let source = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(source_skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -21678,7 +21763,7 @@ impl Store {
             tx
         };
         let conn = &mut *tx;
-        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *conn)
@@ -23110,6 +23195,9 @@ fn company_skill_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "sourceType": opt_text(row, "source_type")?,
         "sourceLocator": opt_text(row, "source_locator")?,
         "metadata": opt_json_or_null(row, "source_metadata_json")?,
+        // Phase 27 P1 widening (migration 0050): provenance
+        // source pointer; NULL legacy rows project null.
+        "accessSourceId": opt_text(row, "access_source_id")?,
         "createdAt": text(row, "created_at")?,
         "updatedAt": text(row, "updated_at")?,
     }))

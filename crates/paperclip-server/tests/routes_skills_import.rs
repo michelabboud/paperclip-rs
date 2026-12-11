@@ -900,3 +900,353 @@ async fn managed_folder_derives_repo_name_from_primary_workspace() {
     assert_eq!(body["imported"][0]["slug"], json!("repo-skill"), "{body}");
     cleanup(&home);
 }
+
+// -- Phase 27 P1 provenance half (contract §12 E27-2/E27-4/E27-7) --
+
+fn provenance_denied_body() -> Value {
+    json!({
+        "error": "Project-derived skill files cannot be imported as a company-wide local source. Fork the installed skill to retain project access.",
+        "code": "skill_project_provenance_required",
+        "details": { "code": "skill_project_provenance_required" },
+    })
+}
+
+const PROVENANCE_STAMP: &str = "2026-12-09T00:00:00.000Z";
+
+/// Seed one `company_skill_sources` row via the store pool
+/// (no producer op ships, E27-3). `scope: None` omits the
+/// column (DDL DEFAULT `'company'`).
+async fn seed_skill_source(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    scope: Option<&str>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    match scope {
+        Some(scope) => {
+            sqlx::query(
+                "INSERT INTO company_skill_sources (id, company_id, access_scope, created_at) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .bind(scope)
+            .bind(PROVENANCE_STAMP)
+            .execute(store.pool())
+            .await
+            .expect("seed company skill source");
+        }
+        None => {
+            sqlx::query(
+                "INSERT INTO company_skill_sources (id, company_id, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .bind(PROVENANCE_STAMP)
+            .execute(store.pool())
+            .await
+            .expect("seed company skill source (default scope)");
+        }
+    }
+    id
+}
+
+/// Seed a restricted company skill through the store op
+/// (`insert_company_skill`), then stamp the 0050 provenance
+/// fields via the pool (no writer op ships, E27-3).
+/// `insert_company_skill` mirrors key into slug, so the
+/// stamp also sets the slug the fixture needs.
+async fn seed_restricted_skill(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    key: &str,
+    slug: &str,
+    access_source_id: Uuid,
+    source_type: Option<&str>,
+    source_locator: Option<&str>,
+) -> Uuid {
+    let skill_id = store
+        .insert_company_skill(company_id, key, "Seeded restricted", "# Seeded")
+        .await
+        .expect("seed restricted skill");
+    sqlx::query(
+        "UPDATE company_skills \
+         SET slug = ?, access_source_id = ?, source_type = ?, source_locator = ? WHERE id = ?",
+    )
+    .bind(slug)
+    .bind(access_source_id.to_string())
+    .bind(source_type)
+    .bind(source_locator)
+    .bind(skill_id.to_string())
+    .execute(store.pool())
+    .await
+    .expect("stamp provenance on seeded skill");
+    skill_id
+}
+
+#[tokio::test]
+async fn provenance_locator_overlap_company_scope_is_422_verbatim() {
+    let home = temp_root("p27-home-loc");
+    let (router, store) = setup_with_home(&home).await;
+    let company = store.create_company("Acme", "P27L").await.expect("company");
+    let workspace = temp_root("p27-workspace-loc");
+    seed_project_workspace(&store, company.id, Some(&workspace.to_string_lossy()), None).await;
+
+    let skill_dir = workspace.join("protected-skill");
+    write_file(
+        &skill_dir.join("SKILL.md"),
+        "---\nslug: protected-skill\ndescription: Protected skill\n---\n# Protected\n",
+    );
+    let source_id = seed_skill_source(&store, company.id, Some("company")).await;
+    // Locator in SKILL.md-file form: the protected root is
+    // its dirname (normalizeSourceLocatorDirectory).
+    seed_restricted_skill(
+        &store,
+        company.id,
+        "company/seeded/protected-skill",
+        "protected-skill",
+        source_id,
+        Some("local_path"),
+        Some(&skill_dir.join("SKILL.md").to_string_lossy()),
+    )
+    .await;
+
+    // Import the protected dir itself: overlap, visible
+    // (company-scope source) => 422 provenance verbatim.
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(skill_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body, provenance_denied_body(), "{body}");
+
+    // Ancestor direction: importing the workspace root
+    // (ancestor of the protected root) overlaps too.
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(workspace.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body, provenance_denied_body(), "{body}");
+
+    // Only the seeded row exists: denied imports persist
+    // nothing beyond it.
+    assert_eq!(
+        store
+            .list_company_skills(company.id, None)
+            .await
+            .expect("list")
+            .len(),
+        1,
+        "denied imports persist nothing"
+    );
+    cleanup(&workspace);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn provenance_overlap_project_scope_and_orphan_are_404() {
+    let home = temp_root("p27-home-404");
+    let (router, store) = setup_with_home(&home).await;
+    let company = store.create_company("Acme", "P27N").await.expect("company");
+    let workspace = temp_root("p27-workspace-404");
+    seed_project_workspace(&store, company.id, Some(&workspace.to_string_lossy()), None).await;
+
+    // Project-scope source: invisible under the board bound
+    // (decideReads deferred loud, fail-closed) => 404, NOT
+    // the 422 (E27-2: assertSkill throws first upstream).
+    let project_dir = workspace.join("project-skill");
+    write_file(
+        &project_dir.join("SKILL.md"),
+        "---\nslug: project-skill\ndescription: Project skill\n---\n# Project\n",
+    );
+    let project_source = seed_skill_source(&store, company.id, Some("projects")).await;
+    seed_restricted_skill(
+        &store,
+        company.id,
+        "company/seeded/project-skill",
+        "project-skill",
+        project_source,
+        Some("local_path"),
+        Some(&project_dir.to_string_lossy()),
+    )
+    .await;
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(project_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "Skill not found" }), "{body}");
+
+    // Orphaned access_source_id (no source row): fail-closed
+    // invisible => 404 as well.
+    let orphan_dir = workspace.join("orphan-skill");
+    write_file(
+        &orphan_dir.join("SKILL.md"),
+        "---\nslug: orphan-skill\ndescription: Orphan skill\n---\n# Orphan\n",
+    );
+    seed_restricted_skill(
+        &store,
+        company.id,
+        "company/seeded/orphan-skill",
+        "orphan-skill",
+        Uuid::new_v4(),
+        Some("catalog"),
+        Some(&orphan_dir.to_string_lossy()),
+    )
+    .await;
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(orphan_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "Skill not found" }), "{body}");
+
+    assert_eq!(
+        store
+            .list_company_skills(company.id, None)
+            .await
+            .expect("list")
+            .len(),
+        2,
+        "denied imports persist nothing beyond the seeds"
+    );
+    cleanup(&workspace);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn provenance_versions_and_runtime_roots_overlap_block_import() {
+    let home = temp_root("p27-home-roots");
+    let (router, store) = setup_with_home(&home).await;
+    let company = store.create_company("Acme", "P27R").await.expect("company");
+    let managed_root = home
+        .join("instances/default/skills")
+        .join(company.id.to_string());
+    let source_id = seed_skill_source(&store, company.id, None).await;
+
+    // `__versions__/<skillId>` root: a restricted skill with
+    // no locator still protects its version snapshot dir.
+    let version_skill = seed_restricted_skill(
+        &store,
+        company.id,
+        "company/seeded/versioned-skill",
+        "versioned-skill",
+        source_id,
+        None,
+        None,
+    )
+    .await;
+    let version_dir = managed_root
+        .join("__versions__")
+        .join(version_skill.to_string())
+        .join("snapshot-skill");
+    write_file(
+        &version_dir.join("SKILL.md"),
+        "---\nslug: snapshot-skill\ndescription: Snapshot skill\n---\n# Snapshot\n",
+    );
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(version_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body, provenance_denied_body(), "{body}");
+
+    // `__runtime__/<name>` root: `paperclipai/paperclip/`
+    // key => runtime name is the bare slug.
+    seed_restricted_skill(
+        &store,
+        company.id,
+        "paperclipai/paperclip/runtime-skill",
+        "runtime-skill",
+        source_id,
+        None,
+        None,
+    )
+    .await;
+    let runtime_dir = managed_root.join("__runtime__/runtime-skill");
+    write_file(
+        &runtime_dir.join("SKILL.md"),
+        "---\nslug: runtime-skill\ndescription: Runtime skill\n---\n# Runtime\n",
+    );
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(runtime_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body, provenance_denied_body(), "{body}");
+
+    assert_eq!(
+        store
+            .list_company_skills(company.id, None)
+            .await
+            .expect("list")
+            .len(),
+        2,
+        "denied imports persist nothing beyond the seeds"
+    );
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn provenance_non_overlapping_restricted_skill_allows_import() {
+    let home = temp_root("p27-home-free");
+    let (router, store) = setup_with_home(&home).await;
+    let company = store.create_company("Acme", "P27F").await.expect("company");
+    let workspace = temp_root("p27-workspace-free");
+    seed_project_workspace(&store, company.id, Some(&workspace.to_string_lossy()), None).await;
+
+    // Restricted skill whose protected roots are disjoint
+    // from the imported source: import proceeds.
+    let elsewhere = workspace.join("elsewhere");
+    write_file(
+        &elsewhere.join("SKILL.md"),
+        "---\nslug: elsewhere\ndescription: Elsewhere\n---\n# Elsewhere\n",
+    );
+    let source_id = seed_skill_source(&store, company.id, Some("company")).await;
+    seed_restricted_skill(
+        &store,
+        company.id,
+        "company/seeded/elsewhere",
+        "elsewhere",
+        source_id,
+        Some("local_path"),
+        Some(&elsewhere.to_string_lossy()),
+    )
+    .await;
+
+    let free_dir = workspace.join("free-skill");
+    write_file(
+        &free_dir.join("SKILL.md"),
+        "---\nslug: free-skill\ndescription: Free skill\n---\n# Free\n",
+    );
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(free_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["imported"][0]["slug"], json!("free-skill"), "{body}");
+    cleanup(&workspace);
+    cleanup(&home);
+}

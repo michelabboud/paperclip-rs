@@ -444,3 +444,13 @@
   (flake absent); fmt/clippy clean, audit 1 allowed;
   smokes PASS; scenarios 10/10 at 0.1.28.
   See docs/reviews/2026-12-09-phase26-review.md.
+- 2026-12-09 — Phase 27 built (11-agent workflow): L2
+  path-segment log redaction PASS exact (6 templates,
+  E27-1) + P1 provenance substrate/gate PASS (0050 +
+  2 read ops + 3-root scan, E27-2 surface order; producers
+  + decideReads deferred loud; E25-2 discharged for
+  gate+substrate). Reviews both COMPLIANT; gap-fix zero
+  edits (LOWs only, §12-bound STOPs respected). 1298 tests
+  enumerated, 0 failed; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.29.
+  See docs/reviews/2026-12-09-phase27-review.md.

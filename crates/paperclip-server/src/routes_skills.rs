@@ -2286,6 +2286,19 @@ fn sha256_hex_first10(value: &str) -> String {
     hex[..10].to_owned()
 }
 
+/// Upstream `buildSkillRuntimeName` (`company-skills.ts:653-656`
+/// over `hashSkillValue` `:601-603`): `paperclipai/paperclip/`
+/// keys keep the bare slug; every other key gets
+/// `{slug}--{sha256(key)[0:10]}`. Derivation only — no
+/// `__runtime__` materialization needed (contract E27-4).
+fn build_skill_runtime_name(key: &str, slug: &str) -> String {
+    if key.starts_with("paperclipai/paperclip/") {
+        slug.to_owned()
+    } else {
+        format!("{slug}--{}", sha256_hex_first10(key))
+    }
+}
+
 struct LocalSkillCandidate {
     slug: String,
     name: String,
@@ -2510,6 +2523,17 @@ fn package_cache_response() -> Response {
     )
 }
 
+fn provenance_response() -> Response {
+    gate_error_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({
+            "error": "Project-derived skill files cannot be imported as a company-wide local source. Fork the installed skill to retain project access.",
+            "code": "skill_project_provenance_required",
+            "details": { "code": "skill_project_provenance_required" },
+        }),
+    )
+}
+
 fn workspace_boundary_response() -> Response {
     gate_error_response(
         StatusCode::FORBIDDEN,
@@ -2642,15 +2666,42 @@ fn managed_project_folder(
         .join(sanitize_friendly_path_segment(repo_name, "_default"))
 }
 
+/// Upstream `normalizeSourceLocatorDirectory`
+/// (`company-skills.ts:2426-2430`): `path.resolve` parity via
+/// `absolute_lexical`, then basename `skill.md`
+/// (case-insensitive) ⇒ dirname. The caller applies the
+/// `source_type ∈ {local_path, catalog}` predicate (`:3074`).
+fn normalize_source_locator_directory(source_locator: Option<&str>) -> Option<std::path::PathBuf> {
+    let locator = source_locator.filter(|s| !s.is_empty())?;
+    let resolved = absolute_lexical(locator);
+    let is_skill_md = resolved
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("skill.md"));
+    if is_skill_md {
+        resolved.parent().map(std::path::Path::to_path_buf)
+    } else {
+        Some(resolved)
+    }
+}
+
 /// Phase-25 G1 boundary gate (contract §4.1 + §12 E25-6/E25-7;
 /// upstream `assertLocalImportSourceAllowed`
 /// `company-skills.ts:3039-3067`): realpath availability →
 /// `__packages__` cache exclusion → approved roots (managed
 /// skills root + every non-blank workspace cwd + every
 /// project's derived managed folder), each root realpathed
-/// with failures dropped, equal-or-under allowed. The
-/// provenance half (`:3068-3086`) is DEFERRED LOUD per E25-2
-/// — no `access_source_id` substrate exists in Rust.
+/// with failures dropped, equal-or-under allowed; then the
+/// Phase-27 provenance half (`:3068-3086`, contract §12
+/// E27-2/E27-4/E27-7): restricted rows (`access_source_id`
+/// set, migration 0050) whose protected roots
+/// (`__versions__/<id>`, runtime-materialized,
+/// source-locator directory) overlap the source in either
+/// direction deny — invisible under the board bound (no
+/// matching company-scope source row) ⇒ 404
+/// `Skill not found` (upstream `assertSkill` throws first),
+/// visible ⇒ 422 provenance verbatim. E25-2 discharged for
+/// gate+substrate; producers + project `decideReads`
+/// visibility deferred loud (E27-2/E27-3, fail-closed).
 async fn assert_local_import_source_allowed(
     store: &paperclip_db::Store,
     config: &crate::config::Config,
@@ -2683,7 +2734,7 @@ async fn assert_local_import_source_allowed(
         .list_projects(company_id)
         .await
         .map_err(|e| ApiError::from(e).into_response())?;
-    let mut configured: Vec<std::path::PathBuf> = vec![managed_root];
+    let mut configured: Vec<std::path::PathBuf> = vec![managed_root.clone()];
     for row in &workspace_rows {
         if let Some(cwd) = row.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
             configured.push(std::path::PathBuf::from(cwd));
@@ -2708,6 +2759,58 @@ async fn assert_local_import_source_allowed(
     });
     if !allowed {
         return Err(workspace_boundary_response());
+    }
+    // Provenance half (contract §12 E27-7; upstream
+    // `:3068-3086`): scan restricted rows in id order —
+    // first overlap wins. Board visibility bound (E27-2):
+    // visible iff a same-company source row with
+    // `access_scope == 'company'` matches the skill's
+    // `access_source_id`; project-scope, orphaned, or
+    // cross-company ids are invisible (fail closed —
+    // `decideReads` deferred loud). Upstream asserts skill
+    // visibility BEFORE the 422 throw, so invisible ⇒ 404
+    // `Skill not found`, visible ⇒ 422 verbatim; this fn
+    // returns `Result<(), Response>`, never remapped.
+    let restricted = store
+        .list_restricted_company_skills(company_id)
+        .await
+        .map_err(|e| ApiError::from(e).into_response())?;
+    if restricted.is_empty() {
+        return Ok(());
+    }
+    let sources = store
+        .list_company_skill_sources(company_id)
+        .await
+        .map_err(|e| ApiError::from(e).into_response())?;
+    for skill in &restricted {
+        let mut protected_roots = vec![
+            managed_root.join("__versions__").join(skill.id.to_string()),
+            managed_root
+                .join("__runtime__")
+                .join(build_skill_runtime_name(&skill.key, &skill.slug)),
+        ];
+        if matches!(skill.source_type.as_deref(), Some("local_path" | "catalog"))
+            && let Some(root) = normalize_source_locator_directory(skill.source_locator.as_deref())
+        {
+            protected_roots.push(root);
+        }
+        let overlaps = protected_roots.iter().any(|root| {
+            std::fs::canonicalize(absolute_lexical(&root.to_string_lossy())).is_ok_and(|canon| {
+                source_real == canon
+                    || source_real.starts_with(&canon)
+                    || canon.starts_with(&source_real)
+            })
+        });
+        if !overlaps {
+            continue;
+        }
+        let visible = sources.iter().any(|source| {
+            source.access_scope == "company" && source.id.to_string() == skill.access_source_id
+        });
+        if !visible {
+            return Err(ApiError::not_found("Skill not found").into_response());
+        }
+        return Err(provenance_response());
     }
     Ok(())
 }
