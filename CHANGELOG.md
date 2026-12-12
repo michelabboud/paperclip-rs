@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.34 — 2026-12-11
+
+- Connections substrate, store-only (migration 0052):
+  exact minimal `tool_connections` DDL (no
+  `application_id`) + credential-bindings apply op
+  (in-tx row read, normalization/dedup, manual company
+  arm, both Postgres sync keys). Zero routes.
+- Skill-sources sync-worker op, store-only: pending
+  GitHub bindings processed in one transaction (admit
+  caps, reuse-or-create, guarded link, exact-match
+  access-source stamp as recorded divergence). Zero routes.
+- 1344 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase32-review.md.
+
 ## 0.1.33 — 2026-12-11
 
 - Skill-sources DB subset (migration 0051, +4 routes,

@@ -100,14 +100,14 @@ fn migration_0050_ledger_and_tables_roundtrip() {
             .fetch_one(store.pool())
             .await
             .expect("migration count");
-        assert_eq!(count, 51);
+        assert_eq!(count, 52);
         let latest: String = sqlx::query_scalar(
             "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
         )
         .fetch_one(store.pool())
         .await
         .expect("latest migration");
-        assert_eq!(latest, "0051_skill_source_columns");
+        assert_eq!(latest, "0052_tool_connections");
 
         let company_id = make_company(&store, "P27A").await;
         let project = store

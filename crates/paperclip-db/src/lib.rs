@@ -224,6 +224,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0051_skill_source_columns",
         include_str!("../migrations/0051_skill_source_columns.sql"),
     ),
+    (
+        "0052_tool_connections",
+        include_str!("../migrations/0052_tool_connections.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -6853,6 +6857,116 @@ pub struct SecretRef {
     pub projection_allowlist_key: Option<String>,
 }
 
+/// One normalized connection credential binding
+/// (Phase 32 K1, contract section 12 E32-1a): the
+/// internal shape `apply_connection_credential_bindings`
+/// builds from the 0052 JSON columns plus grant refs
+/// before dedup/classification. `version_selector` is
+/// deliberately absent (dropped like upstream).
+struct ConnectionBindingRef {
+    secret_id: Uuid,
+    config_path: String,
+    required: bool,
+    label: Option<String>,
+    projection_class: String,
+    projection_allowlist_key: Option<String>,
+}
+
+/// Verbatim port of upstream
+/// `connectionCredentialConfigPath` (`app-definitions.ts:
+/// 260-264`, opened): keep `name` iff it matches
+/// `^(credentials|headers|oauth|remote)\.`, else prefix
+/// `credentials.`.
+fn connection_credential_config_path(name: &str) -> String {
+    if name.starts_with("credentials.")
+        || name.starts_with("headers.")
+        || name.starts_with("oauth.")
+        || name.starts_with("remote.")
+    {
+        name.to_owned()
+    } else {
+        format!("credentials.{name}")
+    }
+}
+
+/// One stored secret-ref JSON entry → normalized
+/// binding (Phase 32 K1, contract section 12 E32-1a,
+/// upstream `connection-credential-bindings.ts:39-46`):
+/// `required ?? true`, `label ?? null`,
+/// `projectionClass ?? 'unclassified'`,
+/// `projectionAllowlistKey ?? null`;
+/// `versionSelector`/`keyScope`/`expiresAt` dropped.
+/// Missing `secretId`/`configPath` or a wrongly-typed
+/// optional ⇒ `InvalidData`.
+fn connection_binding_from_json(entry: &Value, column: &str) -> StoreResult<ConnectionBindingRef> {
+    let Some(entry) = entry.as_object() else {
+        return Err(p13_invalid(column, "secret ref must be an object"));
+    };
+    let Some(secret_id_raw) = entry.get("secretId").and_then(Value::as_str) else {
+        return Err(p13_invalid(column, "secret ref secretId is required"));
+    };
+    let Some(config_path) = entry.get("configPath").and_then(Value::as_str) else {
+        return Err(p13_invalid(column, "secret ref configPath is required"));
+    };
+    let required = match entry.get("required") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(p13_invalid(column, "secret ref required must be a boolean")),
+    };
+    let label = match entry.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(p13_invalid(column, "secret ref label must be a string")),
+    };
+    let projection_class = match entry.get("projectionClass") {
+        None | Some(Value::Null) => "unclassified".to_owned(),
+        Some(Value::String(value)) => value.clone(),
+        Some(_) => {
+            return Err(p13_invalid(
+                column,
+                "secret ref projectionClass must be a string",
+            ));
+        }
+    };
+    let projection_allowlist_key = match entry.get("projectionAllowlistKey") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return Err(p13_invalid(
+                column,
+                "secret ref projectionAllowlistKey must be a string",
+            ));
+        }
+    };
+    Ok(ConnectionBindingRef {
+        secret_id: parse_uuid("secretId", secret_id_raw)?,
+        config_path: config_path.to_owned(),
+        required,
+        label,
+        projection_class,
+        projection_allowlist_key,
+    })
+}
+
+/// Dedup normalized bindings by `secretId:configPath`,
+/// LAST wins, first-seen position retained (upstream
+/// JS `Map` semantics, `:52-55`).
+fn dedup_connection_bindings(bindings: Vec<ConnectionBindingRef>) -> Vec<ConnectionBindingRef> {
+    let mut out: Vec<ConnectionBindingRef> = Vec::with_capacity(bindings.len());
+    let mut positions: std::collections::HashMap<(Uuid, String), usize> =
+        std::collections::HashMap::new();
+    for binding in bindings {
+        let key = (binding.secret_id, binding.config_path.clone());
+        if let Some(&index) = positions.get(&key) {
+            out[index] = binding;
+        } else {
+            positions.insert(key, out.len());
+            out.push(binding);
+        }
+    }
+    out
+}
+
 /// One `project_workspaces` root row for the Phase 25 G1
 /// import boundary gate (contract section 12 E25-6):
 /// `cwd`/`repo_url` are projected by no other op, and the
@@ -10524,6 +10638,373 @@ impl Store {
         Ok(Value::Array(normalized))
     }
 
+    /// Apply one tool connection's credential bindings
+    /// in ONE transaction (Phase 32 K1, contract
+    /// `docs/plans/2026-12-09-phase32-contract.md` section
+    /// 12 E32-1a/E32-1b).
+    /// Signature: `apply_connection_credential_bindings(
+    /// &self, company_id: Uuid, connection_id: Uuid,
+    /// grant_refs: &[SecretRef]) -> StoreResult<Value>`
+    /// returning the normalized combined bindings as a
+    /// JSON array (`{secretId, configPath, required,
+    /// label, projectionClass, projectionAllowlistKey}`).
+    ///
+    /// Upstream `syncConnectionCredentialBindings`
+    /// (`connection-credential-bindings.ts:6-112`, opened)
+    /// reads `credentialRefs` + `credentialSecretRefs` off
+    /// the connection row plus a `grantSecretRefs` param;
+    /// the active-grants arm is DEFERRED LOUD (no
+    /// `connection_grants` substrate; `grant_refs` is the
+    /// only grant source). The 0052 row is read in-tx
+    /// (company-scoped; unknown/cross-company ⇒
+    /// `NotFound`). Normalization: credential-refs entries
+    /// `{name, secretId}` → config path via
+    /// `connectionCredentialConfigPath` (keep `name` iff
+    /// it matches `^(credentials|headers|oauth|remote)\.`,
+    /// else prefix `credentials.`), `required=true`,
+    /// `label=null`, projection `unclassified`/null;
+    /// secret-refs and grant entries keep their stored
+    /// `configPath`, `required ?? true`, `label ?? null`,
+    /// `projectionClass ?? 'unclassified'`,
+    /// `projectionAllowlistKey ?? null`, with
+    /// `versionSelector`/`keyScope`/`expiresAt` dropped.
+    /// Malformed JSON or an entry missing
+    /// `name`/`secretId`/`configPath` ⇒ error, whole tx
+    /// rolls back. Dedup `secretId:configPath`, last
+    /// wins (first-seen position retained, JS `Map`
+    /// semantics).
+    ///
+    /// Resolution in-tx uses company-scoped maps ONLY —
+    /// `company_secrets` by id (`scope`,
+    /// `user_secret_definition_id`; NO deleted/status
+    /// filter, upstream parity) and
+    /// `user_secret_definitions` by id (NO deleted
+    /// filter). Declarations: ONLY `scope == 'user'`
+    /// refs whose definition resolves ⇒ declaration
+    /// `{definition_id, configPath, envKey: configPath,
+    /// versionSelector: 'latest', required, label}`,
+    /// deduped `definitionId:configPath`; user-scope
+    /// refs with missing/cross-company/null definition
+    /// are dropped entirely (upstream parity). Deleted
+    /// definitions are NOT pre-skipped: they resolve,
+    /// enter the list, and
+    /// `sync_user_secret_declarations_on` raises
+    /// `NotFound` ⇒ rollback (bounded divergence
+    /// recorded in E32-1a).
+    ///
+    /// Company arm: refs whose secret is NOT user-scope
+    /// (missing secret row classifies company-side
+    /// upstream) use a MANUAL delete+insert (NOT
+    /// `sync_secret_refs_on`, whose asserts are stricter
+    /// than upstream), requiring the secret in the
+    /// company-scoped map else `NotFound` ⇒ rollback
+    /// (bounded divergence: upstream attempts the insert
+    /// and fails on FK; same net tx outcome).
+    /// `version_selector` stays unset ⇒ column DEFAULT
+    /// `'latest'` (0026). Order in-tx: delete company
+    /// bindings for the target → declarations
+    /// `replaceAll` → insert company bindings (upstream
+    /// order). Blank `config_path` in `grant_refs` ⇒
+    /// pre-tx `InvalidData` (no lock taken, mirroring
+    /// `create_agent_with_bindings`); row-derived blank
+    /// config paths fail the same way in-tx before any
+    /// write. Locks: SQLite `BEGIN IMMEDIATE`; Postgres
+    /// `pg_advisory_xact_lock('sync_secret_refs:{cid}')`
+    /// then `('sync_user_secret_declarations:{cid}')`
+    /// (`create_agent_with_bindings` order). Any error
+    /// ⇒ rollback both arms; no partial state.
+    pub async fn apply_connection_credential_bindings(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        grant_refs: &[SecretRef],
+    ) -> StoreResult<Value> {
+        for reference in grant_refs {
+            if reference.config_path.trim().is_empty() {
+                return Err(p13_invalid(
+                    "configPath",
+                    "configPath must be a non-empty string",
+                ));
+            }
+        }
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("sync_secret_refs:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("sync_user_secret_declarations:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let row = sqlx::query(
+            "SELECT credential_refs, credential_secret_refs \
+             FROM tool_connections WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("tool connection {connection_id}")))?;
+        let credential_refs_raw = text(&row, "credential_refs")?;
+        let credential_secret_refs_raw = text(&row, "credential_secret_refs")?;
+
+        // Normalization (upstream :30-55): credential
+        // refs first, then stored secret refs, then
+        // grant refs; dedup last-wins.
+        let mut bindings: Vec<ConnectionBindingRef> = Vec::new();
+        let credential_refs: Value = serde_json::from_str(&credential_refs_raw)
+            .map_err(|e| StoreError::InvalidJson("credential_refs".to_owned(), e.to_string()))?;
+        let Some(credential_refs) = credential_refs.as_array() else {
+            return Err(p13_invalid(
+                "credential_refs",
+                "credentialRefs must be a JSON array",
+            ));
+        };
+        for entry in credential_refs {
+            let Some(entry) = entry.as_object() else {
+                return Err(p13_invalid(
+                    "credential_refs",
+                    "credential ref must be an object",
+                ));
+            };
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                return Err(p13_invalid(
+                    "credential_refs",
+                    "credential ref name is required",
+                ));
+            };
+            let Some(secret_id_raw) = entry.get("secretId").and_then(Value::as_str) else {
+                return Err(p13_invalid(
+                    "credential_refs",
+                    "credential ref secretId is required",
+                ));
+            };
+            bindings.push(ConnectionBindingRef {
+                secret_id: parse_uuid("secretId", secret_id_raw)?,
+                config_path: connection_credential_config_path(name),
+                required: true,
+                label: None,
+                projection_class: "unclassified".to_owned(),
+                projection_allowlist_key: None,
+            });
+        }
+        let credential_secret_refs: Value = serde_json::from_str(&credential_secret_refs_raw)
+            .map_err(|e| {
+                StoreError::InvalidJson("credential_secret_refs".to_owned(), e.to_string())
+            })?;
+        let Some(credential_secret_refs) = credential_secret_refs.as_array() else {
+            return Err(p13_invalid(
+                "credential_secret_refs",
+                "credentialSecretRefs must be a JSON array",
+            ));
+        };
+        for entry in credential_secret_refs {
+            bindings.push(connection_binding_from_json(
+                entry,
+                "credential_secret_refs",
+            )?);
+        }
+        for reference in grant_refs {
+            bindings.push(ConnectionBindingRef {
+                secret_id: reference.secret_id,
+                config_path: reference.config_path.clone(),
+                required: reference.required.unwrap_or(true),
+                label: reference.label.clone(),
+                projection_class: reference
+                    .projection_class
+                    .clone()
+                    .unwrap_or_else(|| "unclassified".to_owned()),
+                projection_allowlist_key: reference.projection_allowlist_key.clone(),
+            });
+        }
+        let bindings = dedup_connection_bindings(bindings);
+        for binding in &bindings {
+            if binding.config_path.trim().is_empty() {
+                return Err(p13_invalid(
+                    "configPath",
+                    "configPath must be a non-empty string",
+                ));
+            }
+        }
+
+        // Company-scoped maps ONLY (upstream :56-76):
+        // secrets by id (scope + definition id, no
+        // deleted/status filter), definitions by id
+        // (no deleted filter).
+        let mut secret_by_id: std::collections::HashMap<Uuid, (String, Option<String>)> =
+            std::collections::HashMap::new();
+        let mut definition_ids: Vec<String> = Vec::new();
+        for binding in &bindings {
+            if secret_by_id.contains_key(&binding.secret_id) {
+                continue;
+            }
+            let secret = sqlx::query(
+                "SELECT scope, user_secret_definition_id FROM company_secrets \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(binding.secret_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(secret) = secret {
+                let definition_id = opt_text(&secret, "user_secret_definition_id")?;
+                if let Some(definition_id) = &definition_id
+                    && !definition_ids.iter().any(|id| id == definition_id)
+                {
+                    definition_ids.push(definition_id.clone());
+                }
+                secret_by_id.insert(binding.secret_id, (text(&secret, "scope")?, definition_id));
+            }
+        }
+        let mut definition_present: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for definition_id in &definition_ids {
+            let found = sqlx::query(
+                "SELECT id FROM user_secret_definitions \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(definition_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if found.is_some() {
+                definition_present.insert(definition_id.clone());
+            }
+        }
+
+        // Classification (upstream :77-99): user-scope
+        // refs with a resolving definition become
+        // declarations (deduped below); everything else
+        // is company-side.
+        let mut declarations: Vec<UserSecretDeclarationRef> = Vec::new();
+        let mut declaration_positions: std::collections::HashMap<(Uuid, String), usize> =
+            std::collections::HashMap::new();
+        let mut company_bindings: Vec<&ConnectionBindingRef> = Vec::new();
+        for binding in &bindings {
+            let resolved_definition = match secret_by_id.get(&binding.secret_id) {
+                Some((scope, definition_id)) if scope == "user" => match definition_id {
+                    Some(definition_id) if definition_present.contains(definition_id) => {
+                        Some(definition_id.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(definition_id_raw) = resolved_definition {
+                let definition_id = parse_uuid("user_secret_definition_id", &definition_id_raw)?;
+                let declaration = UserSecretDeclarationRef {
+                    definition_id,
+                    config_path: binding.config_path.clone(),
+                    env_key: binding.config_path.clone(),
+                    version_selector: Some("latest".to_owned()),
+                    required: Some(binding.required),
+                    allow_missing_override: None,
+                    label: binding.label.clone(),
+                };
+                let key = (definition_id, binding.config_path.clone());
+                if let Some(&index) = declaration_positions.get(&key) {
+                    declarations[index] = declaration;
+                } else {
+                    declaration_positions.insert(key, declarations.len());
+                    declarations.push(declaration);
+                }
+            } else if matches!(secret_by_id.get(&binding.secret_id), Some((scope, _)) if scope == "user")
+            {
+                // User-scope but definition missing /
+                // cross-company / null: dropped
+                // entirely (upstream parity).
+            } else {
+                company_bindings.push(binding);
+            }
+        }
+
+        let target_id = connection_id.to_string();
+        // Order (upstream :13-21, :93-111): delete
+        // company bindings → declarations replaceAll →
+        // insert company bindings.
+        sqlx::query(
+            "DELETE FROM company_secret_bindings \
+             WHERE company_id = ? AND target_type = 'tool_connection' \
+             AND target_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(&target_id)
+        .execute(&mut *tx)
+        .await?;
+        Self::sync_user_secret_declarations_on(
+            &mut tx,
+            company_id,
+            "tool_connection",
+            &target_id,
+            &declarations,
+            true,
+            None,
+        )
+        .await?;
+        let stamp = fmt_time(now());
+        for binding in &company_bindings {
+            // Manual insert (E32-1a): the secret must
+            // exist in the company-scoped map, else
+            // NotFound ⇒ rollback (bounded divergence
+            // from upstream's FK failure, same net
+            // outcome). version_selector unset ⇒
+            // column DEFAULT 'latest' (0026).
+            if !secret_by_id.contains_key(&binding.secret_id) {
+                return Err(StoreError::NotFound("Secret not found".to_owned()));
+            }
+            sqlx::query(
+                "INSERT INTO company_secret_bindings (id, company_id, \
+                 secret_id, target_type, target_id, config_path, \
+                 required, label, projection_class, \
+                 projection_allowlist_key, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'tool_connection', ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(binding.secret_id.to_string())
+            .bind(&target_id)
+            .bind(&binding.config_path)
+            .bind(i64::from(binding.required))
+            .bind(&binding.label)
+            .bind(&binding.projection_class)
+            .bind(&binding.projection_allowlist_key)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                constraint_conflict(
+                    e,
+                    format!(
+                        "secret binding already exists for config path {}",
+                        binding.config_path
+                    ),
+                )
+            })?;
+        }
+        tx.commit().await?;
+        Ok(Value::Array(
+            bindings
+                .iter()
+                .map(|binding| {
+                    serde_json::json!({
+                        "secretId": binding.secret_id.to_string(),
+                        "configPath": binding.config_path,
+                        "required": binding.required,
+                        "label": binding.label,
+                        "projectionClass": binding.projection_class,
+                        "projectionAllowlistKey": binding.projection_allowlist_key,
+                    })
+                })
+                .collect(),
+        ))
+    }
+
     /// One declaration by `(company, definition, target,
     /// config_path)` — the mediation read (contract pin
     /// 2(b)); explicit-column SELECT, company-scoped;
@@ -13704,6 +14185,351 @@ impl Store {
 
         tx.commit().await?;
         Ok(binding_id)
+    }
+
+    /// Process up to 10 pending project skill-source
+    /// bindings for one company in ONE serialized
+    /// transaction (Phase 32 S3, contract
+    /// `docs/plans/2026-12-09-phase32-contract.md` section
+    /// 12 E32-4a..E32-4d). Signature:
+    /// `process_pending_project_skill_source_bindings(
+    /// &self, company_id: Uuid) -> StoreResult<usize>`
+    /// returning the number of bindings linked. NO
+    /// network scan occurs (E32-3: every adoptable
+    /// binding is a github.com URL); the worker
+    /// loop/trigger, per-binding retry/backoff,
+    /// 403-deactivation and lease-claim sequence are
+    /// DEFERRED LOUD with the future worker slice.
+    ///
+    /// Tx/locks (E32-4d): SQLite `BEGIN IMMEDIATE`;
+    /// Postgres `pg_advisory_xact_lock(
+    /// 'process_pending_project_skill_sources:{cid}')`.
+    /// Any conflict (link zero rows) rolls the WHOLE
+    /// tx back; no per-binding error rows. Re-run ⇒
+    /// no GitHub pending rows ⇒ no-op (idempotent).
+    ///
+    /// PRE-STEP admit (E32-4a, upstream
+    /// `admitDeferredSkillImports`,
+    /// `skill-source-import-queue.ts:22-49`, opened):
+    /// activate capacity-waiting rows (`active=0`,
+    /// `source_id IS NULL`, `status='pending'`,
+    /// `last_error='Waiting for earlier repository
+    /// imports to finish.'`, `workspace_id IS NOT
+    /// NULL`) in `created_at` order under the company
+    /// cap (100 active source-less rows) and
+    /// per-project cap (20; full projects skipped)
+    /// ⇒ `active=1, last_error=NULL,
+    /// next_sync_at=now`.
+    ///
+    /// Selection (E32-4a, upstream `sweep`
+    /// `skill-source-sync.ts:256-266`, opened):
+    /// `company_id` scope, `active=1`,
+    /// `source_id IS NULL`, `next_sync_at` NULL-or-due
+    /// (NULL admitted, 0051 nullable divergence),
+    /// lease free, `ORDER BY (next_sync_at IS NULL)
+    /// first, next_sync_at, created_at LIMIT 10`;
+    /// per row an in-tx re-check (`active=1`,
+    /// `source_id IS NULL`, lease free) no-ops
+    /// concurrently-claimed rows. Non-GitHub
+    /// `repository_url` rows (raw-SQL seeds only;
+    /// `parse_github_skill_repository_url` fails,
+    /// including NULL) are SKIPPED individually, row
+    /// byte-identical — the ONLY stays-pending
+    /// behavior; no marker column exists or is
+    /// invented (E32-4a).
+    ///
+    /// Per GitHub binding (E32-4b): SELECT-then-INSERT
+    /// by `(company_id, repository_url verbatim,
+    /// tracking_ref verbatim, removed_at IS NULL)`
+    /// (no company partial uniques in Rust, 0051(b));
+    /// reuse ⇒ stamp still runs. Else INSERT with
+    /// `package_mode='repository'`,
+    /// `access_scope='projects'`, `import_new_skills=1`,
+    /// `full_name=owner/repo` from the URL path,
+    /// `repository_id`/`last_scan_*`/
+    /// `repository_package` NULL, `excluded_folders=
+    /// '[]'`, `enabled=1`, `automatic_updates=1`,
+    /// `revision=0` (explicit; no scan/publish
+    /// occurs), `failure_count=0`, `last_error=NULL`,
+    /// `last_attempt_at=now`, `last_success_at=NULL`,
+    /// `next_sync_at=now+5min`,
+    /// `automatic_budget_at=now`, refresh/connection
+    /// fields verbatim from the binding. Budget
+    /// reserve/settle DEFERRED LOUD (no budget tables
+    /// in Rust, 0051(c)). Then the guarded link
+    /// UPDATE (`source_id`, `status='ready'`,
+    /// `last_error=NULL`, `failure_count=0`, lease
+    /// cleared; `active=1 AND source_id IS NULL`
+    /// guard; zero rows ⇒ rollback).
+    ///
+    /// Stamp (E32-4c, bounded divergence, NO upstream
+    /// parity claimed — upstream has no stamp sweep;
+    /// its stamp is publish()-only,
+    /// `skill-sources.ts:171`, opened): `UPDATE
+    /// company_skills SET access_source_id=?,
+    /// updated_at=now WHERE company_id=? AND
+    /// source_type='github' AND source_locator=?`
+    /// with the binding `repository_url` verbatim
+    /// (exact match). Nothing else is touched.
+    pub async fn process_pending_project_skill_source_bindings(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<usize> {
+        const CAPACITY_WAIT: &str = "Waiting for earlier repository imports to finish.";
+        const COMPANY_CAP: i64 = 100;
+        const PROJECT_CAP: i64 = 20;
+        let now_dt = now();
+        let stamp = fmt_time(now_dt);
+        let source_next_sync = fmt_time(now_dt + time::Duration::minutes(5));
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!(
+                    "process_pending_project_skill_sources:{company_id}"
+                ))
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+
+        // PRE-STEP admit (E32-4a): counts snapshot
+        // in-tx, then waiting rows in created_at
+        // order under both caps.
+        let company_active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_skill_sources \
+             WHERE company_id = ? AND active = 1 AND source_id IS NULL",
+        )
+        .bind(company_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if company_active < COMPANY_CAP {
+            let count_rows = sqlx::query(
+                "SELECT project_id, COUNT(*) AS cnt FROM project_skill_sources \
+                 WHERE company_id = ? AND active = 1 AND source_id IS NULL \
+                 GROUP BY project_id",
+            )
+            .bind(company_id.to_string())
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut per_project: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
+            for row in &count_rows {
+                per_project.insert(text(row, "project_id")?, int(row, "cnt")?);
+            }
+            let waiting = sqlx::query(
+                "SELECT id, project_id FROM project_skill_sources \
+                 WHERE company_id = ? AND active = 0 AND source_id IS NULL \
+                 AND status = 'pending' AND last_error = ? \
+                 AND workspace_id IS NOT NULL \
+                 ORDER BY created_at ASC",
+            )
+            .bind(company_id.to_string())
+            .bind(CAPACITY_WAIT)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut count = company_active;
+            for row in &waiting {
+                if count >= COMPANY_CAP {
+                    break;
+                }
+                let project_id = text(row, "project_id")?;
+                if per_project.get(&project_id).copied().unwrap_or(0) >= PROJECT_CAP {
+                    continue;
+                }
+                sqlx::query(
+                    "UPDATE project_skill_sources \
+                     SET active = 1, last_error = NULL, next_sync_at = ? \
+                     WHERE company_id = ? AND id = ? \
+                     AND workspace_id IS NOT NULL AND active = 0 \
+                     AND source_id IS NULL AND status = 'pending' \
+                     AND last_error = ?",
+                )
+                .bind(&stamp)
+                .bind(company_id.to_string())
+                .bind(text(row, "id")?)
+                .bind(CAPACITY_WAIT)
+                .execute(&mut *tx)
+                .await?;
+                count += 1;
+                *per_project.entry(project_id).or_insert(0) += 1;
+            }
+        }
+
+        // Selection (E32-4a): own projection carrying
+        // the binding fields the create step needs
+        // (beyond `ProjectSkillSourceRow`).
+        struct PendingBinding {
+            id: Uuid,
+            repository_url: Option<String>,
+            tracking_ref: Option<String>,
+            connection_id: Option<String>,
+            refresh_user_id: Option<String>,
+            refresh_agent_id: Option<String>,
+            refresh_local_trusted: bool,
+            refresh_grant_id: Option<String>,
+        }
+        let rows = sqlx::query(
+            "SELECT id, repository_url, tracking_ref, connection_id, \
+             refresh_user_id, refresh_agent_id, refresh_local_trusted, \
+             refresh_grant_id FROM project_skill_sources \
+             WHERE company_id = ? AND active = 1 AND source_id IS NULL \
+             AND (next_sync_at IS NULL OR next_sync_at <= ?) \
+             AND (lease_token IS NULL OR lease_expires_at IS NULL \
+             OR lease_expires_at <= ?) \
+             ORDER BY CASE WHEN next_sync_at IS NULL THEN 0 ELSE 1 END, \
+             next_sync_at ASC, created_at ASC LIMIT 10",
+        )
+        .bind(company_id.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut pending: Vec<PendingBinding> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            pending.push(PendingBinding {
+                id: parse_uuid("id", &text(row, "id")?)?,
+                repository_url: opt_text(row, "repository_url")?,
+                tracking_ref: opt_text(row, "tracking_ref")?,
+                connection_id: opt_text(row, "connection_id")?,
+                refresh_user_id: opt_text(row, "refresh_user_id")?,
+                refresh_agent_id: opt_text(row, "refresh_agent_id")?,
+                refresh_local_trusted: int(row, "refresh_local_trusted")? != 0,
+                refresh_grant_id: opt_text(row, "refresh_grant_id")?,
+            });
+        }
+
+        let mut processed: usize = 0;
+        for binding in &pending {
+            // In-tx re-check (E32-4a): a concurrent
+            // run that claimed/linked this row no-ops
+            // it here.
+            let still_pending: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM project_skill_sources \
+                 WHERE id = ? AND company_id = ? AND active = 1 \
+                 AND source_id IS NULL \
+                 AND (lease_token IS NULL OR lease_expires_at IS NULL \
+                 OR lease_expires_at <= ?)",
+            )
+            .bind(binding.id.to_string())
+            .bind(company_id.to_string())
+            .bind(&stamp)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if still_pending.is_none() {
+                continue;
+            }
+            // Non-GitHub rows stay pending,
+            // byte-identical (E32-4a).
+            let Some(repository_url) = binding.repository_url.clone() else {
+                continue;
+            };
+            let Some(parsed) = parse_github_skill_repository_url(&repository_url) else {
+                continue;
+            };
+            let Some(full_name) = parsed
+                .repository_url
+                .strip_prefix("https://github.com/")
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+
+            // Create-or-reuse (E32-4b): verbatim
+            // (company_id, repository_url,
+            // tracking_ref, removed_at IS NULL).
+            let existing_raw: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM company_skill_sources \
+                 WHERE company_id = ? AND repository_url = ? \
+                 AND (tracking_ref = ? \
+                 OR (tracking_ref IS NULL AND ? IS NULL)) \
+                 AND removed_at IS NULL \
+                 ORDER BY created_at ASC, id ASC LIMIT 1",
+            )
+            .bind(company_id.to_string())
+            .bind(&repository_url)
+            .bind(binding.tracking_ref.as_deref())
+            .bind(binding.tracking_ref.as_deref())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let source_id = match existing_raw {
+                Some(raw) => parse_uuid("source_id", &raw)?,
+                None => {
+                    let source_id = new_id();
+                    sqlx::query(
+                        "INSERT INTO company_skill_sources (id, company_id, \
+                         access_scope, created_at, repository_url, \
+                         full_name, tracking_ref, connection_id, \
+                         package_mode, excluded_folders, enabled, \
+                         automatic_updates, import_new_skills, \
+                         refresh_user_id, refresh_agent_id, \
+                         refresh_local_trusted, refresh_grant_id, \
+                         next_sync_at, failure_count, revision, \
+                         last_attempt_at, automatic_budget_at) \
+                         VALUES (?, ?, 'projects', ?, ?, ?, ?, ?, \
+                         'repository', '[]', 1, 1, 1, ?, ?, ?, ?, ?, \
+                         0, 0, ?, ?)",
+                    )
+                    .bind(source_id.to_string())
+                    .bind(company_id.to_string())
+                    .bind(&stamp)
+                    .bind(&repository_url)
+                    .bind(&full_name)
+                    .bind(binding.tracking_ref.as_deref())
+                    .bind(binding.connection_id.as_deref())
+                    .bind(binding.refresh_user_id.as_deref())
+                    .bind(binding.refresh_agent_id.as_deref())
+                    .bind(i64::from(binding.refresh_local_trusted))
+                    .bind(binding.refresh_grant_id.as_deref())
+                    .bind(&source_next_sync)
+                    .bind(&stamp)
+                    .bind(&stamp)
+                    .execute(&mut *tx)
+                    .await?;
+                    source_id
+                }
+            };
+
+            // Guarded link (E32-4b): zero rows ⇒
+            // whole-tx rollback (E32-4d).
+            let linked = sqlx::query(
+                "UPDATE project_skill_sources \
+                 SET source_id = ?, status = 'ready', last_error = NULL, \
+                 failure_count = 0, lease_token = NULL, \
+                 lease_expires_at = NULL \
+                 WHERE id = ? AND company_id = ? AND active = 1 \
+                 AND source_id IS NULL",
+            )
+            .bind(source_id.to_string())
+            .bind(binding.id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            if linked.rows_affected() == 0 {
+                return Err(StoreError::Conflict(
+                    "project skill source binding changed during processing".to_owned(),
+                ));
+            }
+
+            // Stamp (E32-4c): exact verbatim-locator
+            // match; touches nothing else.
+            sqlx::query(
+                "UPDATE company_skills \
+                 SET access_source_id = ?, updated_at = ? \
+                 WHERE company_id = ? AND source_type = 'github' \
+                 AND source_locator = ?",
+            )
+            .bind(source_id.to_string())
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(&repository_url)
+            .execute(&mut *tx)
+            .await?;
+            processed += 1;
+        }
+        tx.commit().await?;
+        Ok(processed)
     }
 
     // -- execution workspaces (Phase 8 contract section 3.6,

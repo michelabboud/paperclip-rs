@@ -494,3 +494,18 @@
   clean, audit 1 allowed; smokes PASS; scenarios 10/10 at
   0.1.33.
   See docs/reviews/2026-12-09-phase31-review.md.
+- 2026-12-11 — Phase 32 built (11-agent workflow, DB-first):
+  K1 connections substrate PASS store-only (0052 exact DDL,
+  no application_id; apply op with in-tx row read,
+  normalization, manual company arm, both PG keys) + S3
+  sync-worker op PASS store-only (GitHub-only corrected
+  reading; admit caps → selection → reuse-or-create →
+  guarded link → exact-match stamp as recorded divergence).
+  Zero routes. Reviews: security LOW-only; correctness one
+  process MEDIUM (fifth ledger file) ratified E32-9;
+  gap-fix zero edits. 1344 tests enumerated, 0 failed at
+  coordinator gates; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.34 (S8 500s on first
+  runs traced to disk pressure — 12G free — not a regression;
+  three clean reruns).
+  See docs/reviews/2026-12-09-phase32-review.md.
