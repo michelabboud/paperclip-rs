@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.36 — 2026-12-11
+
+- Authorization substrate tranche (migration 0053):
+  pure `decide()` for `project:read` and
+  `skill_config:update` over preloaded membership, grant,
+  and project-visibility inputs, with the upstream
+  protected-grant tri-state and privacy overlay.
+- Worker platform re-decide arm: stored setup actors are
+  re-authorized per binding with verbatim upstream denial
+  semantics (instance-admin residual accepted loud).
+- Adopt route `project:read` gate: pre-tx decide with
+  masked 404 plus an in-transaction callback arm.
+- 1395 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase34-review.md.
+
 ## 0.1.35 — 2026-12-11
 
 - Skill-source worker trigger: 5s ticker with global

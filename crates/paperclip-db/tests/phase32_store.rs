@@ -22,8 +22,8 @@
 use std::future::Future;
 
 use paperclip_db::{
-    NewSecret, NewUserSecretDefinition, ProjectSkillSourceSetup, SecretRef, Store, StoreError,
-    WorkerBindingAuth,
+    AdoptProjectAuth, AuthorizationInputs, NewSecret, NewUserSecretDefinition,
+    ProjectSkillSourceSetup, SecretRef, Store, StoreError, WorkerBindingAuth,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -193,7 +193,9 @@ fn migration_0052_roundtrip_defaults_and_ledger() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0052_tool_connections");
+        // Phase 34: 0053 is now the latest ledger row
+        // (0052 round-trip below unchanged).
+        assert_eq!(latest, "0053_project_access_members");
 
         let company_id = make_company(&store, "P32M").await;
         let id = Uuid::new_v4();
@@ -722,6 +724,12 @@ fn allow_all() -> impl FnMut(&WorkerBindingAuth) -> Result<(), String> {
     |_| Ok(())
 }
 
+/// Allow-all adopt authorize closure (Phase 34 E34-18
+/// mechanical signature update): every adopt authorized.
+fn allow_adopt() -> impl FnMut(&AdoptProjectAuth) -> Result<(), String> {
+    |_| Ok(())
+}
+
 fn board_setup() -> ProjectSkillSourceSetup {
     ProjectSkillSourceSetup {
         refresh_user_id: Some("board-user-1".to_owned()),
@@ -880,7 +888,13 @@ async fn setup_adopted(
         .expect("project");
     let workspace_id = seed_workspace(store, company_id, project.id, "WS", Some(repo_url)).await;
     let binding_id = store
-        .adopt_project_skill_source(company_id, workspace_id, &board_setup())
+        .adopt_project_skill_source(
+            company_id,
+            workspace_id,
+            &board_setup(),
+            &AuthorizationInputs::default(),
+            &mut allow_adopt(),
+        )
         .await
         .expect("adopt");
     let skill_id = seed_skill(store, company_id, "repo-skill", "github", locator).await;
@@ -1055,7 +1069,13 @@ fn process_reuses_company_source_without_stamp() {
         )
         .await;
         let binding_id = store
-            .adopt_project_skill_source(company_id, workspace_id, &board_setup())
+            .adopt_project_skill_source(
+                company_id,
+                workspace_id,
+                &board_setup(),
+                &AuthorizationInputs::default(),
+                &mut allow_adopt(),
+            )
             .await
             .expect("adopt");
         let skill_id = seed_skill(
@@ -1209,7 +1229,13 @@ fn process_non_github_stays_pending_byte_identical() {
         )
         .await;
         store
-            .adopt_project_skill_source(company_id, ws, &board_setup())
+            .adopt_project_skill_source(
+                company_id,
+                ws,
+                &board_setup(),
+                &AuthorizationInputs::default(),
+                &mut allow_adopt(),
+            )
             .await
             .expect("adopt github");
         assert_eq!(
@@ -1455,7 +1481,13 @@ fn process_reuses_projects_source_and_stamps() {
         )
         .await;
         let binding_id = store
-            .adopt_project_skill_source(company_id, workspace_id, &board_setup())
+            .adopt_project_skill_source(
+                company_id,
+                workspace_id,
+                &board_setup(),
+                &AuthorizationInputs::default(),
+                &mut allow_adopt(),
+            )
             .await
             .expect("adopt");
         let skill_id = seed_skill(

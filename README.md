@@ -263,6 +263,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   budget, authorize callback, stamp guard, per-binding
   isolation) + tool-connection reads (2 routes, catalog
   285/370). 1363 workspace tests; scenarios still 10/10.
+- **Phase 34 (done):** authorization substrate (0053,
+  decide() tranche) + worker platform re-decide arm +
+  adopt project:read gate. 1395 workspace tests;
+  scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

@@ -2382,3 +2382,11 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | skills-import-install — worker trigger (W) | 0 new | PRESENT DIVERGENT-BOUNDED (process_pending hardened: projects-only stamp guard + per-binding tx isolation + skills.import actor callback over stored setup; 5s ticker, global-10 company-order budget; platform project:read/skill_config re-decide ABSENT-BLOCKED on authorization substrate; scan/publish/lease/backoff ABSENT-FEASIBLE deferred loud) |
 | access Tier C — connection reads (C) | 2 new (GET list, GET one) | PRESENT DIVERGENT-BOUNDED (bounded 6-key projection over 0052, board-only gates; CRUD/grants/writes/platform-capability ABSENT-FEASIBLE deferred loud — parent substrates absent) |
+
+### 31. Phase 34 addendum (2026-12-09-phase34-contract)
+
+| Slice id | Routes | Phase-34 classification |
+|---|---|---|
+| access Tier C — authorization substrate (A) | 0 new | PRESENT DIVERGENT-BOUNDED (pure sync decide() for project:read + skill_config:update over DB-preloaded inputs; board arms + protected tri-state + responsible intersection + privacy overlay; migration 0053 project_access_members; authorizing-user intersection + keyScope/low-trust arms ABSENT-BLOCKED on Actor extensions; decideReads consumers ABSENT-FEASIBLE deferred) |
+| skills-import-install — worker platform arm (W) | 0 new | PRESENT DIVERGENT-BOUNDED (stored-setup re-decide project:read fatal + skill_config:update fatal-except-tolerated, verbatim messages, E33-6 discharged for ordinary revocation; instance-admin non-member residual D-W2 accepted loud; 403-deactivation ABSENT-FEASIBLE) |
+| skills-import-install — adopt gate (AD) | 0 new | PRESENT DIVERGENT-BOUNDED (pre-tx project:read decide with masked 404 + in-tx callback arm; skills.import policy evaluate at adopt ABSENT-FEASIBLE deferred loud per E34-19) |

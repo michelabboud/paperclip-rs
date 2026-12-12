@@ -19,7 +19,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
 use paperclip_domain::{AdapterType, AgentRole};
 use paperclip_server::AppState;
-use paperclip_server::auth::hash_agent_key;
+use paperclip_server::auth::{hash_agent_key, sha256_hex};
 use paperclip_server::config::Config;
 use paperclip_server::routes_skill_sources::routes as skill_source_routes;
 use serde_json::{Value, json};
@@ -153,6 +153,53 @@ async fn seed_workspace(
     .await
     .expect("seed workspace");
     id
+}
+
+/// Session-cookie request (no `Authorization` header, so
+/// the extractor takes the session arm; Phase 34 AD tests
+/// need a non-local board actor the privacy overlay gates).
+fn session_request(method: Method, uri: &str, raw_session: &str, body: Value) -> Request<Body> {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("cookie", format!("pc_session={raw_session}"))
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let mut req = req;
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::from([127, 0, 0, 1]),
+        49152,
+    )));
+    req
+}
+
+/// Seed a board user with an active company membership and
+/// a live session; returns `(user_id, raw_session)`.
+async fn seed_member_session(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    email: &str,
+) -> (Uuid, String) {
+    let user = store
+        .create_user("Member", email, None)
+        .await
+        .expect("member user");
+    store
+        .ensure_membership(company_id, "user", &user.id.to_string(), Some("operator"))
+        .await
+        .expect("member membership");
+    let raw = format!("test-session-{}", Uuid::new_v4());
+    store
+        .create_session(
+            user.id,
+            &sha256_hex(&raw),
+            paperclip_domain::now() + time::Duration::hours(4),
+        )
+        .await
+        .expect("member session");
+    (user.id, raw)
 }
 
 async fn seed_agent(store: &paperclip_db::Store, company_id: Uuid, raw_key: &str) -> Uuid {
@@ -695,4 +742,82 @@ async fn gates_agent_403_mutations_empty_repositories_and_cross_company_404() {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{status} {body}");
     }
+}
+
+/// Phase 34 AD lane (E34-17/E34-18): a session member board
+/// adopting into a PRIVATE project without an access row
+/// answers the verbatim masked 404 and creates no binding
+/// or activity; inserting the access row flips the same
+/// request to 202. The local-implicit harness actor would
+/// bypass the privacy overlay, hence the session member.
+#[tokio::test]
+async fn adopt_private_project_masks_404_until_access_row() {
+    let (router, store) = setup().await;
+    let company_id = make_company(&store, "L34A").await;
+    let (user_id, raw_session) = seed_member_session(&store, company_id, "member@l34.test").await;
+    let project = store
+        .create_project(company_id, None, "Private Proj", None)
+        .await
+        .expect("project");
+    sqlx::query("UPDATE projects SET visibility = 'private' WHERE id = ?")
+        .bind(project.id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("make private");
+    let workspace_id = seed_workspace(
+        &store,
+        company_id,
+        project.id,
+        Some("git@github.com:Owner/Repo.git"),
+        Some("dev"),
+    )
+    .await;
+    let adopt_uri = format!("{}/adopt-project", sources_uri(company_id));
+    let payload = json!({"workspaceId": workspace_id.to_string()});
+
+    let (status, body) = send(
+        router.clone(),
+        session_request(Method::POST, &adopt_uri, &raw_session, payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        body["error"],
+        json!("Project repository not found"),
+        "{body}"
+    );
+
+    // No binding and no activity were created.
+    let bindings: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_skill_sources WHERE company_id = ?")
+            .bind(company_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("binding count");
+    assert_eq!(bindings, 0);
+    let activity: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activity_log \
+         WHERE action = 'project.skills_import_requested' AND entity_id = ?",
+    )
+    .bind(project.id.to_string())
+    .fetch_one(store.pool())
+    .await
+    .expect("activity count");
+    assert_eq!(activity, 0);
+
+    // Grant the access row: the same request now adopts.
+    store
+        .insert_project_access_member(company_id, project.id, "user", &user_id.to_string())
+        .await
+        .expect("access row");
+    let (status, body) = send(
+        router.clone(),
+        session_request(Method::POST, &adopt_uri, &raw_session, payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(
+        Uuid::parse_str(body["bindingId"].as_str().expect("bindingId")).is_ok(),
+        "{body}"
+    );
 }

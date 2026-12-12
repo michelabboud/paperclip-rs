@@ -1,0 +1,1394 @@
+//! Authorization `decide()` substrate, first tranche
+//! (Phase 34 contract E34-1..E34-11): board + standard-agent
+//! arms for exactly two actions (`project:read`,
+//! `skill_config:update`), the protected skill-grant
+//! tri-state, the responsible-user intersection (incl. the
+//! skill exception), and the project-privacy overlay.
+//!
+//! `decide()` is PURE and synchronous (E34-1): it performs
+//! no store I/O; every read arrives preloaded in
+//! [`AuthorizationInputs`] (E34-12, DB lane). Port of
+//! upstream `server/src/services/authorization.ts`
+//! (`decideBase` board/agent branches,
+//! `decideWithProtectedChangeGrants`, `decidePrincipalGrant`,
+//! `applyResponsibleUserIntersection`, privacy gate in
+//! `decide()`), reduced to the two tranche actions.
+//!
+//! Recorded absences/divergences (contract section 8):
+//! - Authorizing-user intersection absent (E34-9): Rust
+//!   `Actor` has no authorizing field.
+//! - Interaction denial is an exact no-op (E34-10): both
+//!   tranche actions map to no upstream operation.
+//! - Shadow/off env modes not ported (E34-8/E34-11):
+//!   enforce-only equals the upstream default.
+//! - Instance-admin DB source is the `"user".is_instance_admin`
+//!   column, not upstream `instance_user_roles` (E34-21).
+//! - Agent key-scope / low-trust pre-arms absent (E34-22).
+//! - Unscoped `scopeAllows` reduction: upstream
+//!   `authorization.ts:500-501` denies ANY non-empty grant
+//!   scope when no requested scope is supplied (both
+//!   tranche callers pass none), whatever its keys.
+
+use paperclip_db::{AuthorizationInputs, GrantSnapshot, MembershipSnapshot, WorkerBindingAuth};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::auth::{Actor, BoardSource};
+
+/// Direct skill-change permission (E34-6).
+const SKILLS_CREATE: &str = "skills:create";
+/// Suggest-changes skill permission (E34-6).
+const SKILLS_SUGGEST: &str = "skills:suggest-changes";
+
+/// The two tranche actions (E34-1). Every other upstream
+/// action is out of scope this phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecideAction {
+    ProjectRead,
+    SkillConfigUpdate,
+}
+
+impl DecideAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectRead => "project:read",
+            Self::SkillConfigUpdate => "skill_config:update",
+        }
+    }
+}
+
+/// The two tranche resource kinds (E34-1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecideResource {
+    Company {
+        company_id: Uuid,
+    },
+    Project {
+        company_id: Uuid,
+        project_id: Option<Uuid>,
+    },
+}
+
+impl DecideResource {
+    pub fn company_id(&self) -> Uuid {
+        match self {
+            Self::Company { company_id } => *company_id,
+            Self::Project { company_id, .. } => *company_id,
+        }
+    }
+}
+
+/// Actor shape `decide()` consumes (E34-2). Board reuses
+/// `crate::auth::BoardSource` directly.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecideActor {
+    Board {
+        user_id: Option<String>,
+        source: BoardSource,
+        is_instance_admin: bool,
+        ignore_instance_admin: bool,
+    },
+    Agent {
+        agent_id: String,
+        company_id: Uuid,
+        on_behalf_of_user_id: Option<String>,
+    },
+    None,
+}
+
+/// Grant echo on allow/deny-scope outcomes where upstream
+/// echoes the matched grant (E34-3/E34-5/E34-6). `scope` is
+/// the DB scope verbatim (`None` = no scope stored).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantEcho {
+    pub principal_type: &'static str,
+    pub principal_id: String,
+    pub permission_key: String,
+    pub scope: Option<Value>,
+}
+
+/// One authorization verdict (E34-3), mirroring upstream
+/// `AuthorizationDecision` minus the non-tranche fields.
+/// `code` is set only by the responsible-user intersection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthorizationDecision {
+    pub allowed: bool,
+    pub action: &'static str,
+    pub reason: &'static str,
+    pub explanation: String,
+    pub code: Option<&'static str>,
+    pub grant: Option<GrantEcho>,
+}
+
+fn allow(
+    action: DecideAction,
+    reason: &'static str,
+    explanation: impl Into<String>,
+    grant: Option<GrantEcho>,
+) -> AuthorizationDecision {
+    AuthorizationDecision {
+        allowed: true,
+        action: action.as_str(),
+        reason,
+        explanation: explanation.into(),
+        code: None,
+        grant,
+    }
+}
+
+fn deny(
+    action: DecideAction,
+    reason: &'static str,
+    explanation: impl Into<String>,
+    grant: Option<GrantEcho>,
+) -> AuthorizationDecision {
+    AuthorizationDecision {
+        allowed: false,
+        action: action.as_str(),
+        reason,
+        explanation: explanation.into(),
+        code: None,
+        grant,
+    }
+}
+
+/// Pure authorization decision (E34-1): base arms →
+/// responsible-user intersection → project-privacy overlay.
+/// Authorizing-user intersection (E34-9) and interaction
+/// (E34-10) are exact no-ops in this tranche.
+pub fn decide(
+    actor: &DecideActor,
+    action: DecideAction,
+    resource: &DecideResource,
+    inputs: &AuthorizationInputs,
+) -> AuthorizationDecision {
+    let company_id = resource.company_id();
+    let base = decide_base(actor, action, company_id, inputs);
+    let intersected = apply_responsible_user_intersection(actor, action, company_id, base, inputs);
+    apply_project_privacy(actor, action, resource, intersected, inputs)
+}
+
+fn membership_active(membership: &Option<MembershipSnapshot>) -> bool {
+    membership
+        .as_ref()
+        .is_some_and(|membership| membership.status == "active")
+}
+
+/// Upstream `decideBase` reduced to the tranche (E34-4,
+/// E34-7): board and agent branches only.
+fn decide_base(
+    actor: &DecideActor,
+    action: DecideAction,
+    company_id: Uuid,
+    inputs: &AuthorizationInputs,
+) -> AuthorizationDecision {
+    match actor {
+        DecideActor::None => {
+            // E34-7 step 1 / register R1: explanation pinned
+            // inert (no Phase-34 caller reaches decide None).
+            deny(
+                action,
+                "deny_unauthenticated",
+                "Authentication required.",
+                None,
+            )
+        }
+        DecideActor::Board {
+            user_id,
+            source,
+            is_instance_admin,
+            ignore_instance_admin,
+        } => {
+            // E34-4 step 1: local implicit board first.
+            if *source == BoardSource::LocalImplicit {
+                return allow(
+                    action,
+                    "allow_local_board",
+                    "Allowed because the actor is the local implicit board.",
+                    None,
+                );
+            }
+            // E34-4 step 2 / E34-21: extractor flag OR the
+            // DB-loaded inputs flag, unless ignored.
+            if !ignore_instance_admin && (*is_instance_admin || inputs.is_instance_admin) {
+                return allow(
+                    action,
+                    "allow_instance_admin",
+                    "Allowed because the actor is an instance admin.",
+                    None,
+                );
+            }
+            let Some(user_id) = user_id.as_ref().filter(|id| !id.trim().is_empty()) else {
+                return deny(
+                    action,
+                    "deny_unauthenticated",
+                    "Board user id is required.",
+                    None,
+                );
+            };
+            match action {
+                DecideAction::ProjectRead => {
+                    if membership_active(&inputs.membership) {
+                        allow(
+                            action,
+                            "allow_simple_company_member",
+                            "Allowed by standard same-company board membership visibility.",
+                            None,
+                        )
+                    } else {
+                        deny(
+                            action,
+                            "deny_missing_membership",
+                            "This user is not an active member of this company.",
+                            None,
+                        )
+                    }
+                }
+                DecideAction::SkillConfigUpdate => protected_skill_grants(
+                    action,
+                    "user",
+                    user_id,
+                    &inputs.membership,
+                    &inputs.grants,
+                ),
+            }
+        }
+        DecideActor::Agent {
+            agent_id,
+            company_id: actor_company_id,
+            ..
+        } => {
+            if agent_id.trim().is_empty() {
+                return deny(
+                    action,
+                    "deny_unauthenticated",
+                    "Agent authentication required.",
+                    None,
+                );
+            }
+            if *actor_company_id != company_id {
+                return deny(
+                    action,
+                    "deny_company_boundary",
+                    "Agent key cannot access another company.",
+                    None,
+                );
+            }
+            let loaded_company = company_id.to_string();
+            if inputs.agent_company_id.as_deref() != Some(loaded_company.as_str()) {
+                return deny(
+                    action,
+                    "deny_company_boundary",
+                    "Actor agent was not found in the target company.",
+                    None,
+                );
+            }
+            match action {
+                DecideAction::ProjectRead => allow(
+                    action,
+                    "allow_company_agent",
+                    "Allowed by standard same-company agent visibility.",
+                    None,
+                ),
+                DecideAction::SkillConfigUpdate => protected_skill_grants(
+                    action,
+                    "agent",
+                    agent_id,
+                    &inputs.membership,
+                    &inputs.grants,
+                ),
+            }
+        }
+    }
+}
+
+fn grant_echo(
+    principal_type: &'static str,
+    principal_id: &str,
+    permission_key: &str,
+    scope: &Option<Value>,
+) -> GrantEcho {
+    GrantEcho {
+        principal_type,
+        principal_id: principal_id.to_owned(),
+        permission_key: permission_key.to_owned(),
+        scope: scope.clone(),
+    }
+}
+
+/// Upstream `decidePrincipalGrant` minus the `tools:*`
+/// role-default arm (unreachable: tranche keys are
+/// `skills:*` only, E34-5).
+fn decide_principal_grant(
+    action: DecideAction,
+    principal_type: &'static str,
+    principal_id: &str,
+    permission_key: &str,
+    membership: &Option<MembershipSnapshot>,
+    grants: &[GrantSnapshot],
+) -> AuthorizationDecision {
+    if !membership_active(membership) {
+        let explanation = if principal_type == "agent" {
+            "This agent is not an active member of this company."
+        } else {
+            "This user is not an active member of this company."
+        };
+        return deny(action, "deny_missing_membership", explanation, None);
+    }
+    let Some(grant) = grants
+        .iter()
+        .find(|grant| grant.permission_key == permission_key)
+    else {
+        return deny(
+            action,
+            "deny_missing_grant",
+            format!("Missing permission: {permission_key}."),
+            None,
+        );
+    };
+    if !scope_allows_unscoped(&grant.scope) {
+        return deny(
+            action,
+            "deny_scope",
+            format!("Permission {permission_key} does not cover the requested scope."),
+            Some(grant_echo(
+                principal_type,
+                principal_id,
+                permission_key,
+                &grant.scope,
+            )),
+        );
+    }
+    allow(
+        action,
+        "allow_explicit_grant",
+        format!("Allowed by explicit grant {permission_key}."),
+        Some(grant_echo(
+            principal_type,
+            principal_id,
+            permission_key,
+            &grant.scope,
+        )),
+    )
+}
+
+/// Upstream `decideWithProtectedChangeGrants` for the
+/// skill keys, order pinned verbatim (E34-6). With no
+/// requested scope, `allow_consented_change` is
+/// unreachable in this tranche.
+fn protected_skill_grants(
+    action: DecideAction,
+    principal_type: &'static str,
+    principal_id: &str,
+    membership: &Option<MembershipSnapshot>,
+    grants: &[GrantSnapshot],
+) -> AuthorizationDecision {
+    let direct = decide_principal_grant(
+        action,
+        principal_type,
+        principal_id,
+        SKILLS_CREATE,
+        membership,
+        grants,
+    );
+    if direct.allowed {
+        return allow(
+            action,
+            "allow_direct_change",
+            format!("Allowed by direct change permission {SKILLS_CREATE}."),
+            direct.grant,
+        );
+    }
+    if direct.reason == "deny_missing_membership" {
+        return direct;
+    }
+    let suggest = decide_principal_grant(
+        action,
+        principal_type,
+        principal_id,
+        SKILLS_SUGGEST,
+        membership,
+        grants,
+    );
+    if suggest.allowed {
+        return deny(
+            action,
+            "deny_missing_consent",
+            format!(
+                "Permission {SKILLS_SUGGEST} requires accepted change consent before applying this mutation."
+            ),
+            suggest.grant,
+        );
+    }
+    if suggest.reason == "deny_missing_membership" {
+        return suggest;
+    }
+    if direct.reason == "deny_scope" {
+        return direct;
+    }
+    if suggest.reason == "deny_scope" {
+        return suggest;
+    }
+    deny(
+        action,
+        "deny_no_grant",
+        format!("Missing permission: {SKILLS_CREATE} or {SKILLS_SUGGEST}."),
+        None,
+    )
+}
+
+/// `scopeAllows` reduced EXACTLY for the no-requested-scope
+/// case (E34-1 carries no scope parameter; both tranche
+/// callers pass none upstream). Upstream
+/// `authorization.ts:500-501`: an absent/null/empty grant
+/// scope allows, and ANY non-empty scope denies when
+/// `!requestedScope` — whatever its keys or values
+/// (unknown keys and empty lists included).
+fn scope_allows_unscoped(scope: &Option<Value>) -> bool {
+    match scope {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(object)) => object.is_empty(),
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(Value::String(text)) => text.is_empty(),
+        Some(_) => false,
+    }
+}
+
+fn action_phrase(action: DecideAction) -> &'static str {
+    match action {
+        DecideAction::ProjectRead => "view this project",
+        DecideAction::SkillConfigUpdate => "change skills",
+    }
+}
+
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Upstream `plainDelegatedUserDenial` for tranche reasons.
+fn plain_delegated_denial(subject: &str, reason: &str, action: DecideAction) -> String {
+    let phrase = action_phrase(action);
+    match reason {
+        "deny_missing_membership" => {
+            format!("{subject} is no longer an active member of this company.")
+        }
+        "deny_company_boundary" => format!("{subject} cannot act in this company."),
+        "deny_unauthenticated" => {
+            format!(
+                "Paperclip could not confirm who {} is.",
+                lower_first(subject)
+            )
+        }
+        "deny_missing_grant" | "deny_no_grant" | "deny_scope" => {
+            format!("{subject} does not have permission to {phrase}.")
+        }
+        "deny_missing_consent" => {
+            format!(
+                "{subject} can propose this change, but it needs approval before it is applied."
+            )
+        }
+        "deny_project_private" => format!("{subject} cannot see this private project."),
+        _ => format!("{subject} does not have permission to {phrase}."),
+    }
+}
+
+/// Upstream `applyResponsibleUserIntersection` (E34-8),
+/// enforce-mode only. Runs when the actor is an agent, the
+/// base decision allowed, and `on_behalf_of` is non-blank.
+fn apply_responsible_user_intersection(
+    actor: &DecideActor,
+    action: DecideAction,
+    company_id: Uuid,
+    base: AuthorizationDecision,
+    inputs: &AuthorizationInputs,
+) -> AuthorizationDecision {
+    let (agent_id, on_behalf_of) = match actor {
+        DecideActor::Agent {
+            agent_id,
+            on_behalf_of_user_id,
+            ..
+        } => (agent_id, on_behalf_of_user_id),
+        _ => return base,
+    };
+    if !base.allowed {
+        return base;
+    }
+    let Some(responsible_id) = on_behalf_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return base;
+    };
+    let responsible = inputs.responsible.as_ref();
+    let user_exists = responsible.is_some_and(|snapshot| snapshot.user_exists);
+    let responsible_membership = responsible.and_then(|snapshot| snapshot.membership.as_ref());
+    let responsible_active =
+        membership_active(&responsible.and_then(|snapshot| snapshot.membership.clone()));
+    // E34-8 step 1: skill exception — the agent's own direct
+    // grant plus an active NON-VIEWER responsible user
+    // suffices; no duplicate board grant required.
+    let skill_exception = action == DecideAction::SkillConfigUpdate
+        && responsible_active
+        && responsible_membership
+            .is_none_or(|membership| membership.role.as_deref() != Some("viewer"))
+        && base.reason == "allow_direct_change"
+        && base.grant.as_ref().is_some_and(|grant| {
+            grant.principal_type == "agent"
+                && grant.principal_id == *agent_id
+                && (grant.permission_key == SKILLS_CREATE || grant.permission_key == SKILLS_SUGGEST)
+        });
+    if skill_exception {
+        return base;
+    }
+    // E34-8 step 2: board re-decide over the responsible
+    // snapshot (decideBase only), only when the user exists
+    // with an active membership.
+    let user_decision = if user_exists && responsible_active {
+        let snapshot = responsible.expect("responsible snapshot present");
+        let mut responsible_inputs = inputs.clone();
+        responsible_inputs.membership = snapshot.membership.clone();
+        responsible_inputs.grants = snapshot.grants.clone();
+        responsible_inputs.is_instance_admin = false;
+        let board_actor = DecideActor::Board {
+            user_id: Some(responsible_id.to_owned()),
+            source: BoardSource::Session,
+            is_instance_admin: false,
+            ignore_instance_admin: true,
+        };
+        decide_base(&board_actor, action, company_id, &responsible_inputs)
+    } else {
+        deny(
+            action,
+            "deny_missing_membership",
+            "The person this agent acts for is no longer an active member of this company.",
+            None,
+        )
+    };
+    if user_decision.allowed {
+        return base;
+    }
+    // E34-8 step 4: deny carrying the user decision's reason
+    // and grant, coded by snapshot availability.
+    let unavailable = !(user_exists && responsible_active);
+    let mut denied = deny(
+        action,
+        user_decision.reason,
+        if unavailable {
+            "The person this agent acts for is no longer an active member of this company."
+                .to_owned()
+        } else {
+            plain_delegated_denial(
+                "The person this agent acts for",
+                user_decision.reason,
+                action,
+            )
+        },
+        user_decision.grant,
+    );
+    denied.code = Some(if unavailable {
+        "RESPONSIBLE_USER_UNAVAILABLE"
+    } else {
+        "RESPONSIBLE_USER_UNAUTHORIZED"
+    });
+    denied
+}
+
+fn subject_present(inputs: &AuthorizationInputs, subject_type: &str, subject_id: &str) -> bool {
+    inputs
+        .project_access_subjects
+        .iter()
+        .any(|(kind, id)| kind == subject_type && id == subject_id)
+}
+
+/// Upstream post-intersection project-privacy gate (E34-11),
+/// enforce-mode only.
+fn apply_project_privacy(
+    actor: &DecideActor,
+    action: DecideAction,
+    resource: &DecideResource,
+    decision: AuthorizationDecision,
+    inputs: &AuthorizationInputs,
+) -> AuthorizationDecision {
+    let DecideResource::Project {
+        project_id: Some(_),
+        ..
+    } = resource
+    else {
+        return decision;
+    };
+    if action != DecideAction::ProjectRead
+        || !decision.allowed
+        || matches!(
+            decision.reason,
+            "allow_instance_admin" | "allow_local_board"
+        )
+    {
+        return decision;
+    }
+    let Some(visibility) = inputs.project_visibility.as_deref() else {
+        return decision;
+    };
+    let open = visibility == "open";
+    let readable = match actor {
+        DecideActor::Board { user_id, .. } => {
+            open || user_id
+                .as_ref()
+                .is_some_and(|id| subject_present(inputs, "user", id))
+        }
+        DecideActor::Agent {
+            agent_id,
+            on_behalf_of_user_id,
+            ..
+        } => {
+            let own = open || subject_present(inputs, "agent", agent_id);
+            if !own {
+                false
+            } else {
+                match on_behalf_of_user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    None => true,
+                    Some(delegate_id) => {
+                        let delegate_readable =
+                            open || subject_present(inputs, "user", delegate_id);
+                        let delegate_active = membership_active(
+                            &inputs
+                                .responsible
+                                .as_ref()
+                                .and_then(|snapshot| snapshot.membership.clone()),
+                        );
+                        delegate_readable && delegate_active
+                    }
+                }
+            }
+        }
+        DecideActor::None => false,
+    };
+    if readable {
+        decision
+    } else {
+        deny(
+            action,
+            "deny_project_private",
+            "Project is private and the actor is not an access member.",
+            None,
+        )
+    }
+}
+
+/// Stored-setup actor conversion (E34-2), verbatim mirror of
+/// upstream `setupActor` (`skill-source-sync.ts:102-106`):
+/// agent setups carry the refresh user as `on_behalf_of`
+/// unless it is `"local-board"`; board setups are session
+/// (or local-implicit when trusted).
+pub fn stored_setup_actor(auth: &WorkerBindingAuth) -> DecideActor {
+    match &auth.refresh_agent_id {
+        Some(agent_id) => DecideActor::Agent {
+            agent_id: agent_id.clone(),
+            company_id: auth.company_id,
+            on_behalf_of_user_id: auth
+                .refresh_user_id
+                .clone()
+                .filter(|user_id| user_id != "local-board"),
+        },
+        None => DecideActor::Board {
+            user_id: auth.refresh_user_id.clone(),
+            source: if auth.refresh_local_trusted {
+                BoardSource::LocalImplicit
+            } else {
+                BoardSource::Session
+            },
+            is_instance_admin: false,
+            ignore_instance_admin: false,
+        },
+    }
+}
+
+/// HTTP actor conversion (E34-2): the nil-UUID local board
+/// keeps its string id (the `LocalImplicit` arm short-circuits
+/// before any lookup; the loader tolerates the miss).
+pub fn http_actor(actor: &Actor) -> DecideActor {
+    match actor {
+        Actor::Board {
+            user_id,
+            source,
+            instance_admin,
+            ..
+        } => DecideActor::Board {
+            user_id: Some(user_id.to_string()),
+            source: *source,
+            is_instance_admin: *instance_admin,
+            ignore_instance_admin: false,
+        },
+        Actor::Agent {
+            agent_id,
+            company_id,
+            responsible_user_id,
+            ..
+        } => DecideActor::Agent {
+            agent_id: agent_id.to_string(),
+            company_id: *company_id,
+            on_behalf_of_user_id: Some(responsible_user_id.trim())
+                .filter(|id| !id.is_empty())
+                .map(ToOwned::to_owned),
+        },
+        Actor::None => DecideActor::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paperclip_db::ResponsibleSnapshot;
+    use serde_json::json;
+
+    const COMPANY: &str = "11111111-1111-1111-1111-111111111111";
+    const OTHER_COMPANY: &str = "22222222-2222-2222-2222-222222222222";
+    const USER: &str = "33333333-3333-3333-3333-333333333333";
+    const RESPONSIBLE: &str = "44444444-4444-4444-4444-444444444444";
+    const AGENT: &str = "55555555-5555-5555-5555-555555555555";
+    const PROJECT: &str = "66666666-6666-6666-6666-666666666666";
+
+    fn company() -> Uuid {
+        Uuid::parse_str(COMPANY).unwrap()
+    }
+
+    fn project_resource() -> DecideResource {
+        DecideResource::Project {
+            company_id: company(),
+            project_id: Some(Uuid::parse_str(PROJECT).unwrap()),
+        }
+    }
+
+    fn company_resource() -> DecideResource {
+        DecideResource::Company {
+            company_id: company(),
+        }
+    }
+
+    fn membership(status: &str, role: Option<&str>) -> Option<MembershipSnapshot> {
+        Some(MembershipSnapshot {
+            status: status.to_owned(),
+            role: role.map(ToOwned::to_owned),
+        })
+    }
+
+    fn grant(key: &str, scope: Option<Value>) -> GrantSnapshot {
+        GrantSnapshot {
+            permission_key: key.to_owned(),
+            scope,
+        }
+    }
+
+    fn board_actor(source: BoardSource) -> DecideActor {
+        DecideActor::Board {
+            user_id: Some(USER.to_owned()),
+            source,
+            is_instance_admin: false,
+            ignore_instance_admin: false,
+        }
+    }
+
+    fn agent_actor(on_behalf_of: Option<&str>) -> DecideActor {
+        DecideActor::Agent {
+            agent_id: AGENT.to_owned(),
+            company_id: company(),
+            on_behalf_of_user_id: on_behalf_of.map(ToOwned::to_owned),
+        }
+    }
+
+    fn agent_inputs() -> AuthorizationInputs {
+        AuthorizationInputs {
+            agent_company_id: Some(COMPANY.to_owned()),
+            ..AuthorizationInputs::default()
+        }
+    }
+
+    #[test]
+    fn local_board_allows_both_actions_with_empty_inputs() {
+        let board = DecideActor::Board {
+            user_id: None,
+            source: BoardSource::LocalImplicit,
+            is_instance_admin: false,
+            ignore_instance_admin: false,
+        };
+        let inputs = AuthorizationInputs::default();
+        for (action, resource) in [
+            (DecideAction::ProjectRead, project_resource()),
+            (DecideAction::SkillConfigUpdate, company_resource()),
+        ] {
+            let decision = decide(&board, action, &resource, &inputs);
+            assert!(decision.allowed, "{action:?}");
+            assert_eq!(decision.reason, "allow_local_board");
+            assert_eq!(decision.action, action.as_str());
+        }
+    }
+
+    #[test]
+    fn instance_admin_via_actor_flag_inputs_flag_and_ignore() {
+        let inputs = AuthorizationInputs::default();
+        let mut flagged = board_actor(BoardSource::Session);
+        if let DecideActor::Board {
+            is_instance_admin, ..
+        } = &mut flagged
+        {
+            *is_instance_admin = true;
+        }
+        let decision = decide(
+            &flagged,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert_eq!(decision.reason, "allow_instance_admin");
+
+        let admin_inputs = AuthorizationInputs {
+            is_instance_admin: true,
+            ..AuthorizationInputs::default()
+        };
+        let decision = decide(
+            &board_actor(BoardSource::Session),
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &admin_inputs,
+        );
+        assert_eq!(decision.reason, "allow_instance_admin");
+
+        let ignored = DecideActor::Board {
+            user_id: Some(USER.to_owned()),
+            source: BoardSource::Session,
+            is_instance_admin: true,
+            ignore_instance_admin: true,
+        };
+        let decision = decide(
+            &ignored,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &admin_inputs,
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_missing_membership");
+    }
+
+    #[test]
+    fn board_project_read_viewer_active_allows_suspended_and_missing_deny() {
+        let board = board_actor(BoardSource::Session);
+        let viewer_inputs = AuthorizationInputs {
+            membership: membership("active", Some("viewer")),
+            ..AuthorizationInputs::default()
+        };
+        let decision = decide(
+            &board,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &viewer_inputs,
+        );
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, "allow_simple_company_member");
+
+        for inputs in [
+            AuthorizationInputs {
+                membership: membership("suspended", Some("member")),
+                ..AuthorizationInputs::default()
+            },
+            AuthorizationInputs::default(),
+        ] {
+            let decision = decide(
+                &board,
+                DecideAction::ProjectRead,
+                &project_resource(),
+                &inputs,
+            );
+            assert!(!decision.allowed);
+            assert_eq!(decision.reason, "deny_missing_membership");
+            assert_eq!(
+                decision.explanation,
+                "This user is not an active member of this company."
+            );
+        }
+    }
+
+    fn skill_decide(grants: Vec<GrantSnapshot>) -> AuthorizationDecision {
+        let inputs = AuthorizationInputs {
+            membership: membership("active", Some("member")),
+            grants,
+            ..AuthorizationInputs::default()
+        };
+        decide(
+            &board_actor(BoardSource::Session),
+            DecideAction::SkillConfigUpdate,
+            &company_resource(),
+            &inputs,
+        )
+    }
+
+    #[test]
+    fn skill_protected_tri_state_matrix() {
+        // Direct unscoped ⇒ allow_direct_change + echo.
+        let decision = skill_decide(vec![grant("skills:create", None)]);
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, "allow_direct_change");
+        let echo = decision.grant.expect("grant echo");
+        assert_eq!(echo.principal_type, "user");
+        assert_eq!(echo.principal_id, USER);
+        assert_eq!(echo.permission_key, "skills:create");
+        assert_eq!(echo.scope, None);
+
+        // Suggest-only ⇒ deny_missing_consent + echo.
+        let decision = skill_decide(vec![grant("skills:suggest-changes", None)]);
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_missing_consent");
+        assert_eq!(
+            decision.grant.expect("grant echo").permission_key,
+            "skills:suggest-changes"
+        );
+
+        // Neither ⇒ deny_no_grant, no echo.
+        let decision = skill_decide(vec![]);
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_no_grant");
+        assert!(decision.grant.is_none());
+        assert_eq!(
+            decision.explanation,
+            "Missing permission: skills:create or skills:suggest-changes."
+        );
+    }
+
+    #[test]
+    fn skill_non_member_propagates_missing_membership() {
+        let inputs = AuthorizationInputs {
+            grants: vec![grant("skills:create", None)],
+            ..AuthorizationInputs::default()
+        };
+        let decision = decide(
+            &board_actor(BoardSource::Session),
+            DecideAction::SkillConfigUpdate,
+            &company_resource(),
+            &inputs,
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_missing_membership");
+    }
+
+    #[test]
+    fn skill_scope_pins_and_ordering() {
+        // Direct grant with each pinned scope shape.
+        let cases: Vec<(Value, bool)> = vec![
+            (json!({}), true),
+            (json!({"unknownKey": 1}), false),
+            (json!({"projectId": "x"}), false),
+            (json!({"allow": ["project:x"]}), false),
+            (json!({"userIds": []}), false),
+            (json!({"provider": "x"}), false),
+        ];
+        for (scope, allowed) in cases {
+            let decision = skill_decide(vec![grant("skills:create", Some(scope.clone()))]);
+            assert_eq!(decision.allowed, allowed, "scope {scope}");
+            if allowed {
+                assert_eq!(decision.reason, "allow_direct_change", "scope {scope}");
+            } else {
+                assert_eq!(decision.reason, "deny_scope", "scope {scope}");
+                assert_eq!(decision.grant.expect("deny_scope echo").scope, Some(scope));
+            }
+        }
+
+        // Ordering pin (E34-6 step 3 vs 5): direct deny_scope
+        // + suggest allowed ⇒ deny_missing_consent.
+        let decision = skill_decide(vec![
+            grant("skills:create", Some(json!({"projectId": "x"}))),
+            grant("skills:suggest-changes", None),
+        ]);
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_missing_consent");
+        assert_eq!(
+            decision.grant.expect("suggest echo").permission_key,
+            "skills:suggest-changes"
+        );
+    }
+
+    #[test]
+    fn agent_project_read_same_company_allow_and_boundaries() {
+        let decision = decide(
+            &agent_actor(None),
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &agent_inputs(),
+        );
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, "allow_company_agent");
+
+        // Cross-company actor.
+        let cross = DecideActor::Agent {
+            agent_id: AGENT.to_owned(),
+            company_id: Uuid::parse_str(OTHER_COMPANY).unwrap(),
+            on_behalf_of_user_id: None,
+        };
+        let decision = decide(
+            &cross,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &agent_inputs(),
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_company_boundary");
+        assert_eq!(
+            decision.explanation,
+            "Agent key cannot access another company."
+        );
+
+        // Missing loaded-agent row.
+        let inputs = AuthorizationInputs::default();
+        let decision = decide(
+            &agent_actor(None),
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_company_boundary");
+        assert_eq!(
+            decision.explanation,
+            "Actor agent was not found in the target company."
+        );
+    }
+
+    fn responsible_snapshot(
+        user_exists: bool,
+        membership: Option<MembershipSnapshot>,
+        grants: Vec<GrantSnapshot>,
+    ) -> Option<ResponsibleSnapshot> {
+        Some(ResponsibleSnapshot {
+            user_exists,
+            membership,
+            grants,
+        })
+    }
+
+    #[test]
+    fn responsible_skill_exception_allows_without_board_grant() {
+        let mut inputs = agent_inputs();
+        inputs.membership = membership("active", Some("member"));
+        inputs.grants = vec![grant("skills:create", None)];
+        inputs.responsible =
+            responsible_snapshot(true, membership("active", Some("admin")), vec![]);
+        let decision = decide(
+            &agent_actor(Some(RESPONSIBLE)),
+            DecideAction::SkillConfigUpdate,
+            &company_resource(),
+            &inputs,
+        );
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, "allow_direct_change");
+        assert_eq!(decision.code, None);
+        let echo = decision.grant.expect("agent grant echo");
+        assert_eq!(echo.principal_type, "agent");
+        assert_eq!(echo.principal_id, AGENT);
+    }
+
+    #[test]
+    fn responsible_viewer_denies_unauthorized_with_plain_explanation() {
+        let mut inputs = agent_inputs();
+        inputs.membership = membership("active", Some("member"));
+        inputs.grants = vec![grant("skills:create", None)];
+        inputs.responsible =
+            responsible_snapshot(true, membership("active", Some("viewer")), vec![]);
+        let decision = decide(
+            &agent_actor(Some(RESPONSIBLE)),
+            DecideAction::SkillConfigUpdate,
+            &company_resource(),
+            &inputs,
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_no_grant");
+        assert_eq!(decision.code, Some("RESPONSIBLE_USER_UNAUTHORIZED"));
+        assert_eq!(
+            decision.explanation,
+            "The person this agent acts for does not have permission to change skills."
+        );
+    }
+
+    #[test]
+    fn responsible_missing_denies_unavailable_verbatim() {
+        // No responsible snapshot at all: userExists=false.
+        let decision = decide(
+            &agent_actor(Some(RESPONSIBLE)),
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &agent_inputs(),
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_missing_membership");
+        assert_eq!(decision.code, Some("RESPONSIBLE_USER_UNAVAILABLE"));
+        assert_eq!(
+            decision.explanation,
+            "The person this agent acts for is no longer an active member of this company."
+        );
+    }
+
+    #[test]
+    fn responsible_no_on_behalf_of_base_stands() {
+        let mut inputs = agent_inputs();
+        inputs.membership = membership("active", Some("member"));
+        inputs.grants = vec![grant("skills:create", None)];
+        let decision = decide(
+            &agent_actor(None),
+            DecideAction::SkillConfigUpdate,
+            &company_resource(),
+            &inputs,
+        );
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, "allow_direct_change");
+        assert_eq!(decision.code, None);
+    }
+
+    #[test]
+    fn project_privacy_board_matrix() {
+        let board = board_actor(BoardSource::Session);
+        let base = AuthorizationInputs {
+            membership: membership("active", Some("member")),
+            ..AuthorizationInputs::default()
+        };
+        // Private + subject row ⇒ allow.
+        let mut inputs = base.clone();
+        inputs.project_visibility = Some("private".to_owned());
+        inputs.project_access_subjects = vec![("user".to_owned(), USER.to_owned())];
+        let decision = decide(
+            &board,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert!(decision.allowed, "{decision:?}");
+
+        // Private, no row ⇒ deny_project_private.
+        let mut inputs = base.clone();
+        inputs.project_visibility = Some("private".to_owned());
+        let decision = decide(
+            &board,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_project_private");
+        assert_eq!(
+            decision.explanation,
+            "Project is private and the actor is not an access member."
+        );
+
+        // Open, no row ⇒ allow.
+        let mut inputs = base.clone();
+        inputs.project_visibility = Some("open".to_owned());
+        let decision = decide(
+            &board,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert!(decision.allowed);
+
+        // Missing project row (visibility None) ⇒ allow stands.
+        let decision = decide(
+            &board,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &base,
+        );
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, "allow_simple_company_member");
+
+        // Instance-admin private-no-row ⇒ exempt allow.
+        let mut admin_board = board_actor(BoardSource::Session);
+        if let DecideActor::Board {
+            is_instance_admin, ..
+        } = &mut admin_board
+        {
+            *is_instance_admin = true;
+        }
+        let mut inputs = base;
+        inputs.project_visibility = Some("private".to_owned());
+        let decision = decide(
+            &admin_board,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, "allow_instance_admin");
+    }
+
+    #[test]
+    fn project_privacy_agent_delegate_matrix() {
+        // Private: own agent row + responsible active + delegate
+        // user row ⇒ intersection passes, then privacy allows.
+        let mut inputs = agent_inputs();
+        inputs.project_visibility = Some("private".to_owned());
+        inputs.project_access_subjects = vec![
+            ("agent".to_owned(), AGENT.to_owned()),
+            ("user".to_owned(), RESPONSIBLE.to_owned()),
+        ];
+        inputs.responsible =
+            responsible_snapshot(true, membership("active", Some("member")), vec![]);
+        let decision = decide(
+            &agent_actor(Some(RESPONSIBLE)),
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert!(decision.allowed, "{decision:?}");
+        assert_eq!(decision.reason, "allow_company_agent");
+
+        // Responsible inactive ⇒ denied even on an OPEN project
+        // (intersection denies UNAVAILABLE; the overlay's
+        // delegate-membership AND would deny likewise).
+        let mut inputs = agent_inputs();
+        inputs.project_visibility = Some("open".to_owned());
+        inputs.responsible =
+            responsible_snapshot(true, membership("suspended", Some("member")), vec![]);
+        let decision = decide(
+            &agent_actor(Some(RESPONSIBLE)),
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.code, Some("RESPONSIBLE_USER_UNAVAILABLE"));
+    }
+
+    #[test]
+    fn project_privacy_agent_private_deny_own_and_delegate_rows() {
+        // Private, delegate user row present but NO own agent
+        // row ⇒ deny_project_private (own-row branch). The
+        // responsible intersection passes (active member), so
+        // only the privacy overlay can deny.
+        let mut inputs = agent_inputs();
+        inputs.project_visibility = Some("private".to_owned());
+        inputs.project_access_subjects = vec![("user".to_owned(), RESPONSIBLE.to_owned())];
+        inputs.responsible =
+            responsible_snapshot(true, membership("active", Some("member")), vec![]);
+        let decision = decide(
+            &agent_actor(Some(RESPONSIBLE)),
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert!(!decision.allowed, "{decision:?}");
+        assert_eq!(decision.reason, "deny_project_private");
+        assert_eq!(decision.code, None);
+
+        // Private, own agent row present but NO delegate user
+        // row ⇒ deny_project_private (delegate-readable
+        // branch), likewise past the intersection.
+        let mut inputs = agent_inputs();
+        inputs.project_visibility = Some("private".to_owned());
+        inputs.project_access_subjects = vec![("agent".to_owned(), AGENT.to_owned())];
+        inputs.responsible =
+            responsible_snapshot(true, membership("active", Some("member")), vec![]);
+        let decision = decide(
+            &agent_actor(Some(RESPONSIBLE)),
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &inputs,
+        );
+        assert!(!decision.allowed, "{decision:?}");
+        assert_eq!(decision.reason, "deny_project_private");
+        assert_eq!(decision.code, None);
+    }
+
+    #[test]
+    fn none_actor_denies_unauthenticated() {
+        let decision = decide(
+            &DecideActor::None,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &AuthorizationInputs::default(),
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_unauthenticated");
+    }
+
+    #[test]
+    fn actor_conversions_match_e34_2() {
+        // http_actor: blank responsible ⇒ None; board-key style
+        // board actor keeps its flag and source.
+        let agent_http = Actor::Agent {
+            agent_id: Uuid::parse_str(AGENT).unwrap(),
+            company_id: company(),
+            responsible_user_id: "  ".to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        assert_eq!(
+            http_actor(&agent_http),
+            DecideActor::Agent {
+                agent_id: AGENT.to_owned(),
+                company_id: company(),
+                on_behalf_of_user_id: None,
+            }
+        );
+        assert_eq!(http_actor(&Actor::None), DecideActor::None);
+        let board_http = Actor::Board {
+            user_id: Uuid::nil(),
+            source: BoardSource::LocalImplicit,
+            company_scope: None,
+            instance_admin: true,
+            memberships: vec![],
+            read_only: false,
+        };
+        assert_eq!(
+            http_actor(&board_http),
+            DecideActor::Board {
+                user_id: Some(Uuid::nil().to_string()),
+                source: BoardSource::LocalImplicit,
+                is_instance_admin: true,
+                ignore_instance_admin: false,
+            }
+        );
+
+        // stored_setup_actor: agent setup with "local-board"
+        // refresh user ⇒ on_behalf_of None.
+        let auth = WorkerBindingAuth {
+            binding_id: Uuid::nil(),
+            company_id: company(),
+            project_id: Uuid::parse_str(PROJECT).unwrap(),
+            workspace_id: None,
+            repository_url: "https://github.com/owner/repo".to_owned(),
+            tracking_ref: None,
+            connection_id: None,
+            refresh_user_id: Some("local-board".to_owned()),
+            refresh_agent_id: Some(AGENT.to_owned()),
+            refresh_local_trusted: false,
+            inputs: AuthorizationInputs::default(),
+        };
+        assert_eq!(
+            stored_setup_actor(&auth),
+            DecideActor::Agent {
+                agent_id: AGENT.to_owned(),
+                company_id: company(),
+                on_behalf_of_user_id: None,
+            }
+        );
+        let board_auth = WorkerBindingAuth {
+            refresh_agent_id: None,
+            refresh_user_id: Some(USER.to_owned()),
+            refresh_local_trusted: true,
+            ..auth
+        };
+        assert_eq!(
+            stored_setup_actor(&board_auth),
+            DecideActor::Board {
+                user_id: Some(USER.to_owned()),
+                source: BoardSource::LocalImplicit,
+                is_instance_admin: false,
+                ignore_instance_admin: false,
+            }
+        );
+    }
+}

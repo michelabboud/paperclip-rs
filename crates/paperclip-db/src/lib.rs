@@ -228,6 +228,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0052_tool_connections",
         include_str!("../migrations/0052_tool_connections.sql"),
     ),
+    (
+        "0053_project_access_members",
+        include_str!("../migrations/0053_project_access_members.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -7216,6 +7220,95 @@ pub struct WorkerBindingAuth {
     pub refresh_user_id: Option<String>,
     pub refresh_agent_id: Option<String>,
     pub refresh_local_trusted: bool,
+    /// Preloaded authorization inputs for this binding
+    /// (Phase 34 E34-14): snapshot loaded on the pool
+    /// during the selection phase, consumed by the
+    /// pure `decide()` in the server closure.
+    pub inputs: AuthorizationInputs,
+}
+
+/// One company-membership snapshot for `decide()`
+/// (Phase 34 E34-12): status kept verbatim (the decide
+/// layer filters `status == "active"`), role verbatim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MembershipSnapshot {
+    pub status: String,
+    pub role: Option<String>,
+}
+
+/// One permission-grant snapshot for `decide()`
+/// (Phase 34 E34-12): key plus the DB scope verbatim
+/// (`None` = no scope stored).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantSnapshot {
+    pub permission_key: String,
+    pub scope: Option<Value>,
+}
+
+/// Responsible-user snapshot for `decide()` (Phase 34
+/// E34-12): existence, membership, and grants of the
+/// user an agent acts for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponsibleSnapshot {
+    pub user_exists: bool,
+    pub membership: Option<MembershipSnapshot>,
+    pub grants: Vec<GrantSnapshot>,
+}
+
+/// All inputs the pure authorization `decide()` needs,
+/// preloaded in one pool read (Phase 34 E34-12, loader
+/// `load_authorization_inputs`): principal membership
+/// and grants, instance-admin flag, loaded-agent
+/// company, responsible-user snapshot, project
+/// visibility, and access-member subjects as
+/// `(subject_type, subject_id)` pairs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AuthorizationInputs {
+    pub membership: Option<MembershipSnapshot>,
+    pub grants: Vec<GrantSnapshot>,
+    pub is_instance_admin: bool,
+    pub agent_company_id: Option<String>,
+    pub responsible: Option<ResponsibleSnapshot>,
+    pub project_visibility: Option<String>,
+    pub project_access_subjects: Vec<(String, String)>,
+}
+
+/// One `project_access_members` row (Phase 34 E34-13,
+/// migration 0053): house TEXT style, timestamps
+/// verbatim TEXT.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectAccessMemberRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub project_id: Uuid,
+    pub subject_type: String,
+    pub subject_id: String,
+    pub created_at: String,
+}
+
+fn project_access_member_from(row: &sqlx::any::AnyRow) -> StoreResult<ProjectAccessMemberRow> {
+    Ok(ProjectAccessMemberRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        project_id: parse_uuid("project_id", &text(row, "project_id")?)?,
+        subject_type: text(row, "subject_type")?,
+        subject_id: text(row, "subject_id")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// Per-adopt actor context handed to the adopt
+/// authorize callback (Phase 34 E34-18), built from
+/// the in-tx workspace re-read after the repo-compare.
+/// Callback `Err(String)` = denial message returned
+/// verbatim as `StoreError::NotFound`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdoptProjectAuth {
+    pub company_id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub repository_url: String,
+    pub tracking_ref: Option<String>,
 }
 
 /// Parsed GitHub skill-repository URL (Phase 31 S2,
@@ -13951,6 +14044,199 @@ impl Store {
         Ok(updated)
     }
 
+    /// Preload every input the pure authorization
+    /// `decide()` needs (Phase 34 E34-12): principal
+    /// membership + grants, instance-admin flag (user
+    /// principals), loaded-agent company (agent
+    /// principals), responsible-user snapshot, and
+    /// project visibility + access-member subjects.
+    /// Principal ids bind verbatim as TEXT — non-UUID
+    /// strings simply miss, never error. The domain
+    /// `Project` carries no visibility field, so the
+    /// project read selects `company_id, visibility`
+    /// directly (company mismatch reads as absent).
+    /// `project_memberships` is never read — it is not
+    /// an authz input.
+    pub async fn load_authorization_inputs(
+        &self,
+        company_id: Uuid,
+        principal_type: &str,
+        principal_id: &str,
+        responsible_user_id: Option<&str>,
+        project_id: Option<Uuid>,
+    ) -> StoreResult<AuthorizationInputs> {
+        fn membership_snapshot(value: &Value) -> MembershipSnapshot {
+            MembershipSnapshot {
+                status: value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                role: value
+                    .get("membershipRole")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            }
+        }
+        fn grant_snapshots(values: Vec<Value>) -> Vec<GrantSnapshot> {
+            values
+                .iter()
+                .map(|value| GrantSnapshot {
+                    permission_key: value
+                        .get("permissionKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    scope: match value.get("scope") {
+                        Some(Value::Null) | None => None,
+                        Some(scope) => Some(scope.clone()),
+                    },
+                })
+                .collect()
+        }
+        let membership = self
+            .find_membership(company_id, principal_type, principal_id)
+            .await?
+            .as_ref()
+            .map(membership_snapshot);
+        let grants = grant_snapshots(
+            self.list_principal_grants(company_id, principal_type, principal_id)
+                .await?,
+        );
+        let is_instance_admin = if principal_type == "user" {
+            match Uuid::parse_str(principal_id) {
+                Ok(user_id) => match self.get_user(user_id).await {
+                    Ok(user) => user.is_instance_admin,
+                    Err(StoreError::NotFound(_)) => false,
+                    Err(error) => return Err(error),
+                },
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        let agent_company_id = if principal_type == "agent" {
+            match Uuid::parse_str(principal_id) {
+                Ok(agent_id) => match self.get_agent(agent_id).await {
+                    Ok(agent) => Some(agent.company_id.to_string()),
+                    Err(StoreError::NotFound(_)) => None,
+                    Err(error) => return Err(error),
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let responsible = match responsible_user_id {
+            Some(user_id) if !user_id.trim().is_empty() => {
+                let user_exists = match Uuid::parse_str(user_id) {
+                    Ok(parsed) => match self.get_user(parsed).await {
+                        Ok(_) => true,
+                        Err(StoreError::NotFound(_)) => false,
+                        Err(error) => return Err(error),
+                    },
+                    Err(_) => false,
+                };
+                Some(ResponsibleSnapshot {
+                    user_exists,
+                    membership: self
+                        .find_membership(company_id, "user", user_id)
+                        .await?
+                        .as_ref()
+                        .map(membership_snapshot),
+                    grants: grant_snapshots(
+                        self.list_principal_grants(company_id, "user", user_id)
+                            .await?,
+                    ),
+                })
+            }
+            _ => None,
+        };
+        let (project_visibility, project_access_subjects) = match project_id {
+            Some(project_id) => {
+                let row = sqlx::query("SELECT company_id, visibility FROM projects WHERE id = ?")
+                    .bind(project_id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?;
+                let in_company = row.as_ref().is_some_and(|row| {
+                    text(row, "company_id").ok().as_deref() == Some(company_id.to_string().as_str())
+                });
+                if in_company {
+                    let visibility =
+                        text(row.as_ref().expect("in-company project row"), "visibility")?;
+                    let subjects = self
+                        .list_project_access_members(company_id, project_id)
+                        .await?
+                        .iter()
+                        .map(|member| (member.subject_type.clone(), member.subject_id.clone()))
+                        .collect();
+                    (Some(visibility), subjects)
+                } else {
+                    (None, Vec::new())
+                }
+            }
+            None => (None, Vec::new()),
+        };
+        Ok(AuthorizationInputs {
+            membership,
+            grants,
+            is_instance_admin,
+            agent_company_id,
+            responsible,
+            project_visibility,
+            project_access_subjects,
+        })
+    }
+
+    /// Access-member rows for one project (Phase 34
+    /// E34-13), `created_at, id` order.
+    pub async fn list_project_access_members(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+    ) -> StoreResult<Vec<ProjectAccessMemberRow>> {
+        let rows = sqlx::query(
+            "SELECT id, company_id, project_id, subject_type, subject_id, created_at \
+             FROM project_access_members \
+             WHERE company_id = ? AND project_id = ? \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(project_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(project_access_member_from).collect()
+    }
+
+    /// Insert one access-member row idempotently
+    /// (Phase 34 E34-13): duplicate subject inserts
+    /// no-op via the `(project_id, subject_type,
+    /// subject_id)` unique. Seeding/future writer
+    /// only — no route this phase.
+    pub async fn insert_project_access_member(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+        subject_type: &str,
+        subject_id: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO project_access_members \
+             (id, company_id, project_id, subject_type, subject_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (project_id, subject_type, subject_id) DO NOTHING",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(project_id.to_string())
+        .bind(subject_type)
+        .bind(subject_id)
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Project-repositories workspace read (Phase 31 S2,
     /// contract section 12 E31-8): workspaces ⋈ projects
     /// in the company, ORDER BY project name, workspace
@@ -13978,6 +14264,35 @@ impl Store {
         rows.iter()
             .map(project_skill_repository_workspace_from)
             .collect()
+    }
+
+    /// Single project-repositories workspace read
+    /// (Phase 34 E34-17): same workspace⋈project
+    /// projection as the list read, keyed by workspace
+    /// in the company. Missing (incl. cross-company)
+    /// ⇒ `None`.
+    pub async fn get_project_skill_workspace(
+        &self,
+        company_id: Uuid,
+        workspace_id: Uuid,
+    ) -> StoreResult<Option<ProjectSkillRepositoryWorkspaceRow>> {
+        let row = sqlx::query(
+            "SELECT w.id AS workspace_id, w.project_id, \
+             p.name AS project_name, p.visibility AS project_visibility, \
+             w.repo_url, w.repo_ref, w.default_ref \
+             FROM project_workspaces w \
+             JOIN projects p ON p.id = w.project_id AND p.company_id = ? \
+             WHERE w.company_id = ? AND w.id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(project_skill_repository_workspace_from(&row)?)),
+            None => Ok(None),
+        }
     }
 
     /// All project skill-source bindings in the company
@@ -14025,7 +14340,15 @@ impl Store {
         company_id: Uuid,
         workspace_id: Uuid,
         setup: &ProjectSkillSourceSetup,
+        inputs: &AuthorizationInputs,
+        authorize: &mut (dyn FnMut(&AdoptProjectAuth) -> Result<(), String> + Send),
     ) -> StoreResult<Uuid> {
+        // E34-14/E34-18 snapshot: `inputs` is consumed
+        // by the caller's authorize closure (the pure
+        // decide runs there, in-tx, on this snapshot);
+        // the op itself never re-reads membership,
+        // grants, or privacy inside the tx.
+        let _ = inputs;
         const NOT_FOUND: &str = "Project repository not found";
         const CAPACITY_WAIT: &str = "Waiting for earlier repository imports to finish.";
         // Pre-tx read + derivation (upstream :57-60): the
@@ -14069,6 +14392,26 @@ impl Store {
             ));
         }
         let (repository_url, tracking_ref) = first_repo;
+
+        // In-tx authorize gate (Phase 34 E34-18): runs
+        // AFTER the in-tx workspace re-read and
+        // repo-compare (conflict beats denial, upstream
+        // precedence), BEFORE detach/capacity/enqueue.
+        // Denial drops the tx and surfaces verbatim as
+        // NotFound (the handler answers 404). The
+        // closure decides on the handler-preloaded
+        // snapshot — no in-tx freshness is claimed
+        // (E34-14 divergence, pinned loud).
+        let adopt_auth = AdoptProjectAuth {
+            company_id,
+            project_id,
+            workspace_id,
+            repository_url: repository_url.clone(),
+            tracking_ref: Some(tracking_ref.clone()),
+        };
+        if let Err(message) = authorize(&adopt_auth) {
+            return Err(StoreError::NotFound(message));
+        }
 
         // Removed-source detach: a previous binding for
         // this (workspace, url, ref) joined to a removed
@@ -14580,6 +14923,7 @@ impl Store {
             refresh_agent_id: Option<String>,
             refresh_local_trusted: bool,
             refresh_grant_id: Option<String>,
+            inputs: AuthorizationInputs,
         }
         let budget_limit = i64::try_from(budget).unwrap_or(i64::MAX);
         let rows = sqlx::query(
@@ -14613,7 +14957,47 @@ impl Store {
                 refresh_agent_id: opt_text(row, "refresh_agent_id")?,
                 refresh_local_trusted: int(row, "refresh_local_trusted")? != 0,
                 refresh_grant_id: opt_text(row, "refresh_grant_id")?,
+                inputs: AuthorizationInputs::default(),
             });
+        }
+
+        // Phase 2 preload (Phase 34 E34-14): load
+        // authorization inputs PER SELECTED BINDING on
+        // the pool (budget-bounded, no cache) and
+        // attach them for `WorkerBindingAuth.inputs`.
+        // Agent setup ⇒ agent principal with the
+        // refresh user as responsible (unless
+        // "local-board"); board setup ⇒ user principal,
+        // no responsible. A loader error propagates
+        // and aborts this company's call (mirrors the
+        // selection-failure propagation, E33-7).
+        for binding in &mut pending {
+            binding.inputs = match &binding.refresh_agent_id {
+                Some(agent_id) => {
+                    let responsible = binding
+                        .refresh_user_id
+                        .as_deref()
+                        .filter(|user_id| *user_id != "local-board");
+                    self.load_authorization_inputs(
+                        company_id,
+                        "agent",
+                        agent_id,
+                        responsible,
+                        Some(binding.project_id),
+                    )
+                    .await?
+                }
+                None => {
+                    self.load_authorization_inputs(
+                        company_id,
+                        "user",
+                        binding.refresh_user_id.as_deref().unwrap_or_default(),
+                        None,
+                        Some(binding.project_id),
+                    )
+                    .await?
+                }
+            };
         }
 
         // Phase 3 (E33-7): one tx per binding. The
@@ -14708,6 +15092,7 @@ impl Store {
                     refresh_user_id: binding.refresh_user_id.clone(),
                     refresh_agent_id: binding.refresh_agent_id.clone(),
                     refresh_local_trusted: binding.refresh_local_trusted,
+                    inputs: binding.inputs.clone(),
                 };
                 if let Err(message) = authorize(&worker_auth) {
                     sqlx::query(

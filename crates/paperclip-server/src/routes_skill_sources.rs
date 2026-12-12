@@ -5,8 +5,13 @@
 //! :sourceId/settings over migration 0051.
 //!
 //! Pins: reads use `require_company`; adopt/settings are
-//! board-only (`require_company_board`, upstream policy
-//! evaluate unwired — recorded divergence E31-8). Adopt is
+//! board-only (`require_company_board`). Phase 34 wires
+//! the adopt `project:read` decides (pre-tx + in-tx
+//! closure, E34-17/E34-18; denial masks as the verbatim
+//! 404 "Project repository not found"); the upstream
+//! `skills.import` authorize between them (skill_config
+//! fatal-except + company policy evaluate) stays
+//! deferred loud (E34-19, stands from E31-8). Adopt is
 //! binding-only (no source row, no `access_source_id`
 //! stamp; the stamp is deferred loud with the sync
 //! worker, E31-5). Settings is DB-only: a `connectionId`
@@ -26,11 +31,14 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use paperclip_db::{CompanySkillSourceDetailRow, ProjectSkillSourceRow, ProjectSkillSourceSetup};
+use paperclip_db::{
+    AdoptProjectAuth, CompanySkillSourceDetailRow, ProjectSkillSourceRow, ProjectSkillSourceSetup,
+};
 
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::services::authorization::{DecideAction, DecideResource, decide, http_actor};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -322,6 +330,17 @@ fn adopt_setup(actor: &Actor) -> ProjectSkillSourceSetup {
 /// in-tx inside the store op (E31-10, WS fan-out
 /// deferred loud). Body mirrors upstream
 /// `projectSkillSourceAdoptSchema` (`{workspaceId}` uuid).
+///
+/// `project:read` gate (Phase 34 E34-17/E34-18): after
+/// the board gate, the workspace read, the preloaded
+/// inputs, and the pre-tx `decide()` all mask any
+/// miss/denial as the verbatim 404 "Project repository
+/// not found" (upstream `:58`). The in-tx closure
+/// re-decides on the SAME snapshot (no in-tx freshness
+/// claimed, E34-14/D-A1); its denial surfaces as that
+/// 404 via `StoreError::NotFound` after conflict
+/// precedence. The `skills.import` policy arm stays
+/// deferred loud (E34-19).
 async fn adopt_project(
     State(state): State<AppState>,
     actor: Actor,
@@ -335,10 +354,79 @@ async fn adopt_project(
         .and_then(Value::as_str)
         .and_then(|text| Uuid::parse_str(text).ok())
         .ok_or_else(|| ApiError::validation("workspaceId must be a UUID"))?;
+    // E34-17 step 1: workspace read; missing (incl.
+    // cross-company) masks as the verbatim 404.
+    let workspace = state
+        .store
+        .get_project_skill_workspace(company_id, workspace_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Project repository not found"))?;
+    // E34-17 step 2: preload inputs for the board
+    // principal (nil-UUID local board included; the
+    // loader tolerates the miss).
+    let principal_id = match &actor {
+        Actor::Board { user_id, .. } => user_id.to_string(),
+        // Unreachable behind `require_company_board`.
+        _ => "local-board".to_owned(),
+    };
+    let inputs = state
+        .store
+        .load_authorization_inputs(
+            company_id,
+            "user",
+            &principal_id,
+            None,
+            Some(workspace.project_id),
+        )
+        .await?;
+    let decide_actor = http_actor(&actor);
+    // E34-17 step 3: pre-tx decide; denial masks as
+    // the same 404 (indistinguishable from missing).
+    let pre_decision = decide(
+        &decide_actor,
+        DecideAction::ProjectRead,
+        &DecideResource::Project {
+            company_id,
+            project_id: Some(workspace.project_id),
+        },
+        &inputs,
+    );
+    if !pre_decision.allowed {
+        return Err(ApiError::not_found("Project repository not found"));
+    }
+    // E34-17 step 4: repo derivation; None masks as
+    // the same 404 (the store op re-derives in-tx).
+    if paperclip_db::project_skill_repository(
+        workspace.repo_url.as_deref(),
+        workspace.default_ref.as_deref(),
+        workspace.repo_ref.as_deref(),
+    )
+    .is_none()
+    {
+        return Err(ApiError::not_found("Project repository not found"));
+    }
     let setup = adopt_setup(&actor);
+    // E34-18 in-tx closure: decides on the handler
+    // snapshot; denial is the verbatim 404 message.
+    let mut authorize = |auth: &AdoptProjectAuth| -> Result<(), String> {
+        let decision = decide(
+            &decide_actor,
+            DecideAction::ProjectRead,
+            &DecideResource::Project {
+                company_id: auth.company_id,
+                project_id: Some(auth.project_id),
+            },
+            &inputs,
+        );
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err("Project repository not found".to_owned())
+        }
+    };
     let binding_id = state
         .store
-        .adopt_project_skill_source(company_id, workspace_id, &setup)
+        .adopt_project_skill_source(company_id, workspace_id, &setup, &inputs, &mut authorize)
         .await?;
     Ok((
         StatusCode::ACCEPTED,

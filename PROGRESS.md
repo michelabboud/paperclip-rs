@@ -522,3 +522,17 @@
   coordinator gates; fmt/clippy clean, audit 1 allowed;
   smokes PASS; scenarios 10/10 at 0.1.35.
   See docs/reviews/2026-12-09-phase33-review.md.
+- 2026-12-11 — Phase 34 built (14-agent workflow, DB-first):
+  A authorization substrate PASS as bounded (pure decide()
+  for project:read + skill_config:update over preloaded
+  inputs; 0053 project_access_members) + W worker platform
+  arm PASS with D-W2 carve-out (E33-6 MEDIUM discharged for
+  ordinary revocation) + AD adopt project:read gate PASS
+  (masked 404 pre-tx + in-tx callback). Correctness 2
+  BLOCKERs on E34-5 scope reduction — gap-fix flipped to
+  upstream :500-501 deny, amendment ratified; security
+  agent-privacy MEDIUM fixed test-only; D-W2 accepted loud.
+  1395 tests enumerated, 0 failed at coordinator gates;
+  fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
+  10/10 at 0.1.36.
+  See docs/reviews/2026-12-09-phase34-review.md.

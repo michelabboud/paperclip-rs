@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use paperclip_db::{
-    ProjectSkillSourceSetup, Store, StoreError, parse_github_skill_repository_url,
-    project_skill_repository,
+    AdoptProjectAuth, AuthorizationInputs, ProjectSkillSourceSetup, Store, StoreError,
+    parse_github_skill_repository_url, project_skill_repository,
 };
 use serde_json::json;
 use sqlx::Executor as _;
@@ -51,6 +51,12 @@ fn board_setup() -> ProjectSkillSourceSetup {
         connection_id: None,
         refresh_grant_id: None,
     }
+}
+
+/// Allow-all adopt authorize closure (Phase 34 E34-18
+/// mechanical signature update): every adopt authorized.
+fn allow_adopt() -> impl FnMut(&AdoptProjectAuth) -> Result<(), String> {
+    |_| Ok(())
 }
 
 async fn seed_workspace(
@@ -212,14 +218,14 @@ fn migration_0051_defaults_on_0050_upgraded_db_and_constraints() {
             .fetch_one(store.pool())
             .await
             .expect("ledger count");
-        assert_eq!(count, 52);
+        assert_eq!(count, 53);
         let latest: String = sqlx::query_scalar(
             "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
         )
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0052_tool_connections");
+        assert_eq!(latest, "0053_project_access_members");
 
         // 0051 defaults materialize on the 0050 rows.
         let detail = store
@@ -551,7 +557,13 @@ fn adopt_binding_only_idempotent_deactivates_others_and_activity() {
         .expect("seed stale binding");
 
         let binding_id = store
-            .adopt_project_skill_source(company_id, workspace_id, &board_setup())
+            .adopt_project_skill_source(
+                company_id,
+                workspace_id,
+                &board_setup(),
+                &AuthorizationInputs::default(),
+                &mut allow_adopt(),
+            )
             .await
             .expect("adopt");
         let bindings = store
@@ -632,7 +644,13 @@ fn adopt_binding_only_idempotent_deactivates_others_and_activity() {
         // Idempotent re-adopt: same binding id, still one
         // binding for the exact triple.
         let again = store
-            .adopt_project_skill_source(company_id, workspace_id, &board_setup())
+            .adopt_project_skill_source(
+                company_id,
+                workspace_id,
+                &board_setup(),
+                &AuthorizationInputs::default(),
+                &mut allow_adopt(),
+            )
             .await
             .expect("re-adopt");
         assert_eq!(again, binding_id);
@@ -652,7 +670,13 @@ fn adopt_binding_only_idempotent_deactivates_others_and_activity() {
         // Cross-company + unparseable workspaces ⇒ 404
         // verbatim (no trailing period).
         let cross = store
-            .adopt_project_skill_source(other_company, workspace_id, &board_setup())
+            .adopt_project_skill_source(
+                other_company,
+                workspace_id,
+                &board_setup(),
+                &AuthorizationInputs::default(),
+                &mut allow_adopt(),
+            )
             .await;
         match cross {
             Err(StoreError::NotFound(message)) => {
@@ -671,7 +695,13 @@ fn adopt_binding_only_idempotent_deactivates_others_and_activity() {
         )
         .await;
         let bad = store
-            .adopt_project_skill_source(company_id, bad_ws, &board_setup())
+            .adopt_project_skill_source(
+                company_id,
+                bad_ws,
+                &board_setup(),
+                &AuthorizationInputs::default(),
+                &mut allow_adopt(),
+            )
             .await;
         match bad {
             Err(StoreError::NotFound(message)) => {
@@ -725,7 +755,13 @@ fn adopt_capacity_wait_and_removed_source_detach() {
         )
         .await;
         let binding_id = store
-            .adopt_project_skill_source(company_id, workspace_id, &board_setup())
+            .adopt_project_skill_source(
+                company_id,
+                workspace_id,
+                &board_setup(),
+                &AuthorizationInputs::default(),
+                &mut allow_adopt(),
+            )
             .await
             .expect("adopt at capacity");
         let waiting: (i64, Option<String>, String) = sqlx::query_as(
@@ -788,7 +824,13 @@ fn adopt_removed_source_detaches_previous_binding() {
         .expect("seed previous binding");
 
         let binding_id = store
-            .adopt_project_skill_source(company_id, workspace_id, &board_setup())
+            .adopt_project_skill_source(
+                company_id,
+                workspace_id,
+                &board_setup(),
+                &AuthorizationInputs::default(),
+                &mut allow_adopt(),
+            )
             .await
             .expect("adopt after removal");
         assert_ne!(binding_id, previous_id);

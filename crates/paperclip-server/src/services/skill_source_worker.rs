@@ -13,11 +13,17 @@
 //!   (`list_companies` order), NOT upstream global
 //!   `nextSyncAt`; a busy early company can starve later
 //!   ones until its queue drains (bounded by the budget).
-//! - The actor gate is setup-shape + `skills.import`
-//!   policy only: upstream platform re-decides
-//!   (`project:read`, `skill_config:update`) are BLOCKED
-//!   on a Rust authorization-decide substrate that does
-//!   not exist yet (contract section 9).
+//! - Platform re-decides landed in Phase 34 (E34-15):
+//!   `project:read` over the stored setup actor, then
+//!   `skill_config:update` fatal-except, then the
+//!   `skills.import` policy evaluate. Recorded
+//!   divergences: D-W1 multi-fault precedence (setup-shape
+//!   rules 1-2 run before the platform arms; upstream
+//!   `importBinding` decides `project:read` first), D-W2
+//!   instance-admin non-member stored setups pass
+//!   (upstream setup liveness would deny), E34-16
+//!   403-deactivation deferred (the E33-8 retry/error-row
+//!   shape stands for every denial).
 
 use std::time::Duration;
 
@@ -25,6 +31,7 @@ use paperclip_db::{Store, StoreError, WorkerBindingAuth};
 use paperclip_domain::CompanyStatus;
 use serde_json::{Value, json};
 
+use crate::services::authorization::{DecideAction, DecideResource, decide, stored_setup_actor};
 use crate::services::skill_policy::{SkillPolicyPrincipal, evaluate};
 
 /// Linked bindings per sweep across all companies
@@ -39,6 +46,11 @@ const AGENT_SETUP_DENY: &str =
 const MISSING_SETUP_DENY: &str = "Choose a GitHub connection to enable automatic updates.";
 /// E33-6 rule 3 verbatim (upstream `skill-source-sync.ts:143`).
 const POLICY_DENY: &str = "Automatic skill updates are denied by company policy.";
+/// E34-15 arm 3 verbatim (upstream `skill-source-sync.ts:204`).
+const PROJECT_ACCESS_DENY: &str =
+    "Project access changed. Choose an authorized GitHub connection to retry.";
+/// E34-15 arm 4 verbatim (upstream `skill-source-sync.ts:140`).
+const PLATFORM_DENY: &str = "Automatic skill updates are unavailable for the setup identity.";
 
 /// Errors returned by the skill-source worker service.
 #[derive(Debug, thiserror::Error)]
@@ -75,8 +87,10 @@ pub async fn tick_once(store: &Store) -> Result<usize, SkillWorkerError> {
     Ok(linked_total)
 }
 
-/// E33-6 closure rules, in order: agent-setup deny,
-/// missing-setup deny, then `skills.import` policy
+/// E33-6 + E34-15 closure rules, in order: agent-setup
+/// deny, missing-setup deny, `project:read` re-decide over
+/// the stored setup actor, `skill_config:update`
+/// fatal-except re-decide, then `skills.import` policy
 /// evaluation as the stored setup's board principal.
 fn authorize_binding(policy: &Value, auth: &WorkerBindingAuth) -> Result<(), String> {
     if auth.refresh_agent_id.is_some() {
@@ -84,6 +98,35 @@ fn authorize_binding(policy: &Value, auth: &WorkerBindingAuth) -> Result<(), Str
     }
     if auth.refresh_user_id.is_none() && !auth.refresh_local_trusted {
         return Err(MISSING_SETUP_DENY.to_owned());
+    }
+    let actor = stored_setup_actor(auth);
+    let project_decision = decide(
+        &actor,
+        DecideAction::ProjectRead,
+        &DecideResource::Project {
+            company_id: auth.company_id,
+            project_id: Some(auth.project_id),
+        },
+        &auth.inputs,
+    );
+    if !project_decision.allowed {
+        return Err(PROJECT_ACCESS_DENY.to_owned());
+    }
+    let platform_decision = decide(
+        &actor,
+        DecideAction::SkillConfigUpdate,
+        &DecideResource::Company {
+            company_id: auth.company_id,
+        },
+        &auth.inputs,
+    );
+    if !platform_decision.allowed
+        && !matches!(
+            platform_decision.reason,
+            "deny_no_grant" | "deny_missing_consent" | "deny_missing_grant"
+        )
+    {
+        return Err(PLATFORM_DENY.to_owned());
     }
     let principal = SkillPolicyPrincipal::board(
         auth.refresh_user_id
@@ -449,5 +492,244 @@ mod tests {
         );
         assert_eq!(row.source_id, None);
         assert_eq!(source_count(&store, company_id).await, 0);
+    }
+
+    /// Real seeded user (fake fixture) for the E34-15
+    /// platform-arm tests: `local_trusted: false` setups
+    /// decide through membership/grants, not local board.
+    async fn make_user(store: &Store, slug: &str) -> (Uuid, String) {
+        let user = store
+            .create_user(
+                &format!("User {slug}"),
+                &format!("{slug}@example.test"),
+                None,
+            )
+            .await
+            .unwrap();
+        (user.id, user.id.to_string())
+    }
+
+    async fn make_member(
+        store: &Store,
+        company_id: Uuid,
+        slug: &str,
+        role: &str,
+    ) -> (Uuid, String) {
+        let (user_id, user_id_text) = make_user(store, slug).await;
+        store
+            .ensure_membership(company_id, "user", &user_id_text, Some(role))
+            .await
+            .unwrap();
+        (user_id, user_id_text)
+    }
+
+    fn real_setup(user: &str) -> Setup<'_> {
+        Setup {
+            user: Some(user),
+            agent: None,
+            local_trusted: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_revoked_member_denied_project_access_changed() {
+        let store = Store::connect_memory().await.unwrap();
+        let company_id = make_company(&store, "W5").await;
+        let project_id = make_project(&store, company_id).await;
+        let (_user_id, user_id_text) = make_member(&store, company_id, "w5", "member").await;
+        sqlx::query("UPDATE company_memberships SET status = 'inactive' WHERE principal_id = ?")
+            .bind(&user_id_text)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let binding_id = seed_binding(
+            &store,
+            company_id,
+            project_id,
+            "https://github.com/owner/repo",
+            real_setup(&user_id_text),
+        )
+        .await;
+
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        let row = binding_row(&store, company_id, binding_id).await;
+        assert_eq!(row.status, "error");
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("Project access changed. Choose an authorized GitHub connection to retry.")
+        );
+        // E34-16 pin: denial keeps the E33-8 retry shape.
+        assert!(row.active);
+        assert_eq!(row.source_id, None);
+        assert_eq!(source_count(&store, company_id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn tick_user_without_membership_denied_project_access_changed() {
+        let store = Store::connect_memory().await.unwrap();
+        let company_id = make_company(&store, "W6").await;
+        let project_id = make_project(&store, company_id).await;
+        let (_user_id, user_id_text) = make_user(&store, "w6").await;
+        let binding_id = seed_binding(
+            &store,
+            company_id,
+            project_id,
+            "https://github.com/owner/repo",
+            real_setup(&user_id_text),
+        )
+        .await;
+
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        let row = binding_row(&store, company_id, binding_id).await;
+        assert_eq!(row.status, "error");
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("Project access changed. Choose an authorized GitHub connection to retry.")
+        );
+        assert!(row.active);
+        assert_eq!(row.source_id, None);
+        assert_eq!(source_count(&store, company_id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn tick_viewer_member_open_project_links_via_tolerated_deny_no_grant() {
+        let store = Store::connect_memory().await.unwrap();
+        let company_id = make_company(&store, "W7").await;
+        let project_id = make_project(&store, company_id).await;
+        let (_user_id, user_id_text) = make_member(&store, company_id, "w7", "viewer").await;
+        let binding_id = seed_binding(
+            &store,
+            company_id,
+            project_id,
+            "https://github.com/owner/repo",
+            real_setup(&user_id_text),
+        )
+        .await;
+
+        // project:read allows a viewer; skill_config:update
+        // denies deny_no_grant (no grants), which the
+        // fatal-except arm tolerates through to policy.
+        assert_eq!(tick_once(&store).await.unwrap(), 1);
+        let row = binding_row(&store, company_id, binding_id).await;
+        assert!(row.source_id.is_some());
+        assert_eq!(row.status, "ready");
+        assert_eq!(source_count(&store, company_id).await, 1);
+    }
+
+    #[tokio::test]
+    async fn tick_scoped_skills_create_grant_denied_platform_verbatim() {
+        let store = Store::connect_memory().await.unwrap();
+        let company_id = make_company(&store, "W8").await;
+        let project_id = make_project(&store, company_id).await;
+        let (_user_id, user_id_text) = make_member(&store, company_id, "w8", "member").await;
+        store
+            .set_principal_grants(
+                company_id,
+                "user",
+                &user_id_text,
+                &[(
+                    "skills:create".to_owned(),
+                    Some(json!({"projectId": project_id.to_string()})),
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+        let binding_id = seed_binding(
+            &store,
+            company_id,
+            project_id,
+            "https://github.com/owner/repo",
+            real_setup(&user_id_text),
+        )
+        .await;
+
+        // Scoped direct grant ⇒ deny_scope, not in the
+        // fatal-except set ⇒ platform denial verbatim.
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        let row = binding_row(&store, company_id, binding_id).await;
+        assert_eq!(row.status, "error");
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("Automatic skill updates are unavailable for the setup identity.")
+        );
+        assert!(row.active);
+        assert_eq!(row.source_id, None);
+        assert_eq!(source_count(&store, company_id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn tick_private_project_access_member_flow() {
+        let store = Store::connect_memory().await.unwrap();
+        let company_id = make_company(&store, "W9").await;
+        let project_id = make_project(&store, company_id).await;
+        let (_user_id, user_id_text) = make_member(&store, company_id, "w9", "member").await;
+        sqlx::query("UPDATE projects SET visibility = 'private' WHERE id = ?")
+            .bind(project_id.to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let binding_id = seed_binding(
+            &store,
+            company_id,
+            project_id,
+            "https://github.com/owner/repo",
+            real_setup(&user_id_text),
+        )
+        .await;
+
+        // Member but not a project access member ⇒ denied.
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        let row = binding_row(&store, company_id, binding_id).await;
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("Project access changed. Choose an authorized GitHub connection to retry.")
+        );
+        assert_eq!(row.source_id, None);
+
+        // Grant the access row, make the parked row due
+        // again, and the next sweep links.
+        store
+            .insert_project_access_member(company_id, project_id, "user", &user_id_text)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE project_skill_sources SET next_sync_at = ? WHERE id = ?")
+            .bind(PAST)
+            .bind(binding_id.to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(tick_once(&store).await.unwrap(), 1);
+        let row = binding_row(&store, company_id, binding_id).await;
+        assert!(row.source_id.is_some());
+        assert_eq!(row.status, "ready");
+        assert_eq!(source_count(&store, company_id).await, 1);
+    }
+
+    #[tokio::test]
+    async fn tick_instance_admin_nonmember_setup_links_d_w2() {
+        let store = Store::connect_memory().await.unwrap();
+        let company_id = make_company(&store, "W10").await;
+        let project_id = make_project(&store, company_id).await;
+        let (user_id, user_id_text) = make_user(&store, "w10").await;
+        store.set_user_instance_admin(user_id, true).await.unwrap();
+        let binding_id = seed_binding(
+            &store,
+            company_id,
+            project_id,
+            "https://github.com/owner/repo",
+            real_setup(&user_id_text),
+        )
+        .await;
+
+        // D-W2 pin: an instance-admin stored user without
+        // company membership passes both platform arms
+        // (allow_instance_admin) and links; upstream setup
+        // liveness would deny. Recorded, not hidden.
+        assert_eq!(tick_once(&store).await.unwrap(), 1);
+        let row = binding_row(&store, company_id, binding_id).await;
+        assert!(row.source_id.is_some());
+        assert_eq!(row.status, "ready");
+        assert_eq!(source_count(&store, company_id).await, 1);
     }
 }
