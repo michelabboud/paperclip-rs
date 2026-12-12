@@ -17882,6 +17882,126 @@ pub struct NewSkillSourceEntry {
     pub error: Option<String>,
 }
 
+/// Phase 38 DL-B publish input types (contract
+/// `docs/plans/2026-12-09-phase38-contract.md` section 3):
+/// db-native shapes for `publish_skill_source_scan`. The
+/// op does no policy (no hash, no selection derivation, no
+/// key minting - the server lane computes those); it owns
+/// the tx and all SQL. `Existing` carries `source_id`
+/// (the contract snippet omitted it; a refresh target is
+/// unaddressable without it).
+#[allow(clippy::large_enum_variant)]
+pub enum PublishSourceTarget {
+    Insert(NewSkillSourceForPublish),
+    Existing {
+        source_id: Uuid,
+        expected_revision: i64,
+        expected_lease_token: Option<String>,
+    },
+}
+
+pub struct NewSkillSourceForPublish {
+    pub id: Uuid,
+    pub repository_id: Option<String>,
+    pub repository_url: String,
+    pub full_name: String,
+    pub package_mode: String,
+    pub tracking_ref: String,
+    pub connection_id: Option<String>,
+    pub access_scope: String,
+    pub import_new_skills: bool,
+    pub refresh_user_id: Option<String>,
+    pub refresh_agent_id: Option<String>,
+    pub refresh_local_trusted: bool,
+    pub refresh_grant_id: Option<String>,
+}
+
+pub struct PublishSourceStamp {
+    pub repository_id: String,
+    pub repository_url: String,
+    pub full_name: String,
+    pub package_mode: String,
+    pub repository_package_json: Option<String>,
+    pub tracking_ref: String,
+    pub excluded_folders_json: String,
+    pub commit_sha: String,
+    pub tree_sha: Option<String>,
+    pub repository_package_invalid: Option<String>,
+}
+
+pub struct PublishCandidateInput {
+    pub path: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub error: Option<String>,
+    pub selection: String,
+    pub inspection_json: Option<String>,
+    pub hash: Option<String>,
+    pub new_skill_key: Option<String>,
+    pub slug: Option<String>,
+    pub markdown: Option<String>,
+    pub file_inventory: Option<Value>,
+    pub metadata_overlay: Option<Value>,
+    pub trust_level: Option<String>,
+    pub access_from_source: bool,
+}
+
+pub enum PublishActor {
+    Agent(Uuid),
+    User(String),
+    System,
+}
+
+pub struct PublishSkillSourceScanInput {
+    pub target: PublishSourceTarget,
+    pub stamp: PublishSourceStamp,
+    pub candidates: Vec<PublishCandidateInput>,
+    pub selected_paths: Vec<String>,
+    pub actor: PublishActor,
+    pub audit_actor_type: String,
+    pub audit_actor_id: String,
+    pub warning_count_pre_dedup: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishCandidateKind {
+    Imported,
+    Updated,
+    Unchanged,
+    NotSyncing,
+    UpdateFailed,
+    NoSkill,
+}
+
+#[derive(Debug)]
+pub struct PublishCandidateOutcome {
+    pub path: String,
+    pub skill_id: Option<Uuid>,
+    pub outcome: PublishCandidateKind,
+}
+
+#[derive(Debug)]
+pub struct PublishSkillSourceScanOutcome {
+    pub imported: Vec<Uuid>,
+    pub updated: Vec<Uuid>,
+    pub unchanged: usize,
+    pub per_candidate: Vec<PublishCandidateOutcome>,
+}
+
+/// In-tx current-skill read for `publish_skill_source_scan`.
+struct PublishCurrentSkill {
+    id: Uuid,
+    current_version_id: Option<String>,
+    access_source_id: Option<String>,
+    metadata_json: Option<String>,
+}
+
+/// One previous entries row for `publish_skill_source_scan`.
+struct PublishPrevEntry {
+    id: String,
+    skill_id: Option<Uuid>,
+}
+
 /// CamelCase projection of one entries row (contract
 /// section 4): `inspection` is the parsed JSON (null
 /// when unset; invalid stored JSON fails loud via
@@ -24488,6 +24608,720 @@ impl Store {
         }
         self.get_skill_version(company_id, skill_id, version_id)
             .await
+    }
+
+    /// Stored skill metadata as an object map (E38-13):
+    /// NULL stores read as empty; unparseable or
+    /// non-object stored JSON fails loud `InvalidData`
+    /// (rolls the publish tx back).
+    fn publish_stored_metadata(
+        raw: &Option<String>,
+    ) -> StoreResult<serde_json::Map<String, Value>> {
+        let Some(raw) = raw else {
+            return Ok(serde_json::Map::new());
+        };
+        let parsed: Value = serde_json::from_str(raw)
+            .map_err(|e| StoreError::InvalidData("metadata".to_owned(), e.to_string()))?;
+        match parsed {
+            Value::Object(map) => Ok(map),
+            _ => Err(StoreError::InvalidData(
+                "metadata".to_owned(),
+                "stored metadata must be a JSON object".to_owned(),
+            )),
+        }
+    }
+
+    /// Serialize a merged metadata map for storage.
+    fn publish_metadata_json(map: &serde_json::Map<String, Value>) -> StoreResult<String> {
+        serde_json::to_string(&Value::Object(map.clone()))
+            .map_err(|e| StoreError::InvalidData("metadata".to_owned(), e.to_string()))
+    }
+
+    /// In-tx company-scoped skill read by id (E38-7);
+    /// dangling or cross-company ids read as no current.
+    async fn publish_current_skill(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        company_id: Uuid,
+        skill_id: Uuid,
+    ) -> StoreResult<Option<PublishCurrentSkill>> {
+        let row = sqlx::query(
+            "SELECT id, current_version_id, access_source_id, source_metadata_json \
+             FROM company_skills WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(PublishCurrentSkill {
+                id: parse_uuid("id", &text(&row, "id")?)?,
+                current_version_id: opt_text(&row, "current_version_id")?,
+                access_source_id: opt_text(&row, "access_source_id")?,
+                metadata_json: opt_text(&row, "source_metadata_json")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Atomic publish of one completed scan (Phase 38
+    /// DL-B, contract sections 2/3/5): ONE tx owns the
+    /// source guard/insert, validations, skill writes and
+    /// version mints (storage-disabled inline inventory;
+    /// 0055 snapshot columns stay NULL), entries
+    /// overwrite, removed reconcile, source stamp, and
+    /// the in-tx audit row. Step 0 (`SET CONSTRAINTS ...
+    /// DEFERRED`) is PG-only; SQLite skips it (E38-2).
+    /// Any error rolls back every write above.
+    pub async fn publish_skill_source_scan(
+        &self,
+        company_id: Uuid,
+        input: PublishSkillSourceScanInput,
+    ) -> StoreResult<PublishSkillSourceScanOutcome> {
+        let PublishSkillSourceScanInput {
+            target,
+            stamp,
+            candidates,
+            selected_paths,
+            actor,
+            audit_actor_type,
+            audit_actor_id,
+            warning_count_pre_dedup,
+        } = input;
+        // Pre-write size caps (gap-fix): mirror the sibling
+        // `publish_skill_file_version` caps (10000 files /
+        // 100 MiB per skill inventory; upstream
+        // `skill-snapshot.ts:4-5` MAX_SKILL_SNAPSHOT_FILES/
+        // BYTES) so a direct DB caller cannot persist
+        // unbounded markdown or inventory via `p10_encode`,
+        // and bound the candidate vector itself. Checked
+        // before the tx begins: oversize input writes
+        // nothing.
+        const MAX_PUBLISH_CANDIDATES: usize = 10_000;
+        const MAX_PUBLISH_FILES: usize = 10_000;
+        const MAX_PUBLISH_BYTES: u64 = 100 * 1024 * 1024;
+        if candidates.len() > MAX_PUBLISH_CANDIDATES {
+            return Err(StoreError::InvalidData(
+                "candidates".to_owned(),
+                format!("candidate count exceeds {MAX_PUBLISH_CANDIDATES}"),
+            ));
+        }
+        for cand in &candidates {
+            if let Some(markdown) = &cand.markdown
+                && markdown.len() as u64 > MAX_PUBLISH_BYTES
+            {
+                return Err(StoreError::InvalidData(
+                    "markdown".to_owned(),
+                    format!(
+                        "candidate {} markdown exceeds {MAX_PUBLISH_BYTES} bytes",
+                        cand.path
+                    ),
+                ));
+            }
+            if let Some(inventory) = &cand.file_inventory {
+                let Some(files) = inventory.as_array() else {
+                    return Err(StoreError::InvalidData(
+                        "fileInventory".to_owned(),
+                        format!("candidate {} file_inventory must be an array", cand.path),
+                    ));
+                };
+                if files.len() > MAX_PUBLISH_FILES {
+                    return Err(StoreError::InvalidData(
+                        "fileInventory".to_owned(),
+                        format!(
+                            "candidate {} file count exceeds {MAX_PUBLISH_FILES}",
+                            cand.path
+                        ),
+                    ));
+                }
+                let total_bytes: u64 = files.iter().fold(0_u64, |acc, file| {
+                    acc.saturating_add(
+                        file.get("content")
+                            .and_then(Value::as_str)
+                            .map_or(0, |s| s.len() as u64),
+                    )
+                });
+                if total_bytes > MAX_PUBLISH_BYTES {
+                    return Err(StoreError::InvalidData(
+                        "fileInventory".to_owned(),
+                        format!(
+                            "candidate {} inventory exceeds {MAX_PUBLISH_BYTES} bytes",
+                            cand.path
+                        ),
+                    ));
+                }
+            }
+        }
+        let source_id = match &target {
+            PublishSourceTarget::Insert(new) => new.id,
+            PublishSourceTarget::Existing { source_id, .. } => *source_id,
+        };
+        let mut tx = if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!(
+                    "publish_skill_source_scan:{company_id}:{source_id}"
+                ))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET CONSTRAINTS paperclip_skill_runtime_changed DEFERRED")
+                .execute(&mut *tx)
+                .await?;
+            tx
+        };
+        let now_dt = now();
+        let stamp_ts = fmt_time(now_dt);
+        // E38-3 source guard / insert.
+        let (stored_revision, stored_tracking_ref): (i64, String) = match &target {
+            PublishSourceTarget::Existing {
+                expected_revision,
+                expected_lease_token,
+                ..
+            } => {
+                let row = sqlx::query(
+                    "SELECT revision, tracking_ref, lease_token, lease_expires_at \
+                     FROM company_skill_sources WHERE company_id = ? AND id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(source_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| StoreError::NotFound("Skill source not found.".to_owned()))?;
+                let revision = int(&row, "revision")?;
+                let tracking_ref = opt_text(&row, "tracking_ref")?.unwrap_or_default();
+                let lease_ok = match expected_lease_token {
+                    Some(token) => {
+                        let stored_token = opt_text(&row, "lease_token")?;
+                        let expires = opt_text(&row, "lease_expires_at")?
+                            .and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
+                        stored_token.as_deref() == Some(token.as_str())
+                            && matches!(expires, Some(exp) if exp > now_dt)
+                    }
+                    None => opt_text(&row, "lease_token")?.is_none(),
+                };
+                if revision != *expected_revision || !lease_ok {
+                    return Err(StoreError::Conflict(
+                        "Source refresh expired or changed. Try again.".to_owned(),
+                    ));
+                }
+                (revision, tracking_ref)
+            }
+            PublishSourceTarget::Insert(new) => {
+                let inserted = sqlx::query(
+                    "INSERT INTO company_skill_sources \
+                     (id, company_id, repository_id, repository_url, full_name, \
+                      package_mode, tracking_ref, connection_id, access_scope, \
+                      import_new_skills, refresh_user_id, refresh_agent_id, \
+                      refresh_local_trusted, refresh_grant_id, created_at, \
+                      last_attempt_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(new.id.to_string())
+                .bind(company_id.to_string())
+                .bind(&new.repository_id)
+                .bind(&new.repository_url)
+                .bind(&new.full_name)
+                .bind(&new.package_mode)
+                .bind(&new.tracking_ref)
+                .bind(&new.connection_id)
+                .bind(&new.access_scope)
+                .bind(i64::from(new.import_new_skills))
+                .bind(&new.refresh_user_id)
+                .bind(&new.refresh_agent_id)
+                .bind(i64::from(new.refresh_local_trusted))
+                .bind(&new.refresh_grant_id)
+                .bind(&stamp_ts)
+                .bind(&stamp_ts)
+                .execute(&mut *tx)
+                .await;
+                if let Err(e) = inserted {
+                    if matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation()) {
+                        return Err(StoreError::Conflict(
+                            "This repository and branch are already in Sources. \
+                             Manage its skills there."
+                                .to_owned(),
+                        ));
+                    }
+                    return Err(StoreError::Database(e));
+                }
+                (0, new.tracking_ref.clone())
+            }
+        };
+        // Step 1 (E38-5): repository-mode empty-package reject.
+        if let Some(msg) = &stamp.repository_package_invalid {
+            return Err(StoreError::InvalidData(
+                "repositoryPackage".to_owned(),
+                msg.clone(),
+            ));
+        }
+        // Step 3: previous entries for company + source.
+        let prev_rows = sqlx::query(
+            "SELECT id, path, skill_id FROM company_skill_source_entries \
+             WHERE company_id = ? AND source_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut prev: std::collections::HashMap<String, PublishPrevEntry> =
+            std::collections::HashMap::new();
+        for row in &prev_rows {
+            prev.insert(
+                text(row, "path")?,
+                PublishPrevEntry {
+                    id: text(row, "id")?,
+                    skill_id: opt_uuid(row, "skill_id")?,
+                },
+            );
+        }
+        // Step 5: selected-not-found validation (E38-25).
+        let scanned_paths: std::collections::HashSet<&str> =
+            candidates.iter().map(|c| c.path.as_str()).collect();
+        let selected_set: std::collections::HashSet<&str> =
+            selected_paths.iter().map(String::as_str).collect();
+        for chosen in &selected_paths {
+            if !scanned_paths.contains(chosen.as_str()) && !prev.contains_key(chosen) {
+                return Err(StoreError::InvalidData(
+                    "selectedPaths".to_owned(),
+                    "A selected skill was not found in this repository scan.".to_owned(),
+                ));
+            }
+        }
+        let mut imported: Vec<Uuid> = Vec::new();
+        let mut updated: Vec<Uuid> = Vec::new();
+        let mut unchanged: usize = 0;
+        let mut per_candidate: Vec<PublishCandidateOutcome> = Vec::new();
+        for cand in &candidates {
+            let prev_skill_id = prev.get(&cand.path).and_then(|entry| entry.skill_id);
+            let current = match prev_skill_id {
+                Some(skill_id) => {
+                    Self::publish_current_skill(&mut tx, company_id, skill_id).await?
+                }
+                None => None,
+            };
+            // Upstream `skill-sources.ts:158` seeds the
+            // entry skillId from the prev entry and only
+            // replaces it with a newly created skill
+            // (`:180`): a dangling prev id (no current
+            // resolved) is RETAINED verbatim on the error /
+            // not-selected arms (`:206-208`), not cleared.
+            let mut entry_skill_id: Option<Uuid> = prev_skill_id;
+            let kind: PublishCandidateKind;
+            if cand.selection == "selected" && cand.error.is_none() {
+                // E38-9..E38-15 selected branch: fail loud on
+                // missing server-computed fields (section 3).
+                if cand.hash.is_none()
+                    || cand.markdown.is_none()
+                    || cand.file_inventory.is_none()
+                    || cand.metadata_overlay.is_none()
+                {
+                    return Err(StoreError::InvalidData(
+                        "candidate".to_owned(),
+                        format!(
+                            "selected candidate {} missing hash, markdown, \
+                             file_inventory, or metadata_overlay",
+                            cand.path
+                        ),
+                    ));
+                }
+                let hash: &str = cand.hash.as_deref().expect("checked above");
+                let markdown: &str = cand.markdown.as_deref().expect("checked above");
+                let inventory: &Value = cand.file_inventory.as_ref().expect("checked above");
+                let stored_meta = Self::publish_stored_metadata(
+                    &current
+                        .as_ref()
+                        .map(|cur| cur.metadata_json.clone())
+                        .unwrap_or(None),
+                )?;
+                let stored_hash: Option<String> = stored_meta
+                    .get("snapshotHash")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let overlay = match cand.metadata_overlay.as_ref().expect("checked above") {
+                    Value::Object(map) => map.clone(),
+                    _ => {
+                        return Err(StoreError::InvalidData(
+                            "candidate".to_owned(),
+                            format!(
+                                "selected candidate {} metadata_overlay must be an object",
+                                cand.path
+                            ),
+                        ));
+                    }
+                };
+                let mut merged = stored_meta.clone();
+                for (key, value) in overlay {
+                    merged.insert(key, value);
+                }
+                // E38-13 ref resolution: retained iff the
+                // stored hash matches and a version is live.
+                let retained_ref = if stored_hash.as_deref() == Some(hash)
+                    && current
+                        .as_ref()
+                        .and_then(|cur| cur.current_version_id.as_deref())
+                        .is_some()
+                {
+                    stored_meta
+                        .get("sourceRef")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| stamp.commit_sha.clone())
+                } else {
+                    stamp.commit_sha.clone()
+                };
+                merged.insert("ref".to_owned(), Value::String(retained_ref.clone()));
+                merged.insert("sourceRef".to_owned(), Value::String(retained_ref));
+                let merged_json = Self::publish_metadata_json(&merged)?;
+                let changed = current.is_none()
+                    || current
+                        .as_ref()
+                        .and_then(|cur| cur.current_version_id.as_deref())
+                        .is_none()
+                    || stored_hash.as_deref() != Some(hash);
+                let access_source_id: Option<String> = if cand.access_from_source {
+                    Some(source_id.to_string())
+                } else {
+                    current
+                        .as_ref()
+                        .and_then(|cur| cur.access_source_id.clone())
+                };
+                if let Some(cur) = &current {
+                    entry_skill_id = Some(cur.id);
+                    if changed {
+                        sqlx::query(
+                            "UPDATE company_skills SET name = ?, description = ?, \
+                             markdown = ?, access_source_id = ?, \
+                             source_type = 'github', source_locator = ?, \
+                             source_metadata_json = ?, updated_at = ? \
+                             WHERE company_id = ? AND id = ?",
+                        )
+                        .bind(&cand.name)
+                        .bind(&cand.description)
+                        .bind(markdown)
+                        .bind(&access_source_id)
+                        .bind(&stamp.repository_url)
+                        .bind(&merged_json)
+                        .bind(&stamp_ts)
+                        .bind(company_id.to_string())
+                        .bind(cur.id.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                        updated.push(cur.id);
+                        kind = PublishCandidateKind::Updated;
+                    } else {
+                        let stored_state =
+                            stored_meta.get("skillSourceState").and_then(Value::as_str);
+                        let stored_trust = stored_meta.get("trustLevel").and_then(Value::as_str);
+                        if stored_state != Some("synced")
+                            || stored_trust != cand.trust_level.as_deref()
+                        {
+                            sqlx::query(
+                                "UPDATE company_skills SET source_metadata_json = ? \
+                                 WHERE company_id = ? AND id = ?",
+                            )
+                            .bind(&merged_json)
+                            .bind(company_id.to_string())
+                            .bind(cur.id.to_string())
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        unchanged += 1;
+                        kind = PublishCandidateKind::Unchanged;
+                    }
+                } else {
+                    let key = cand.new_skill_key.as_deref().ok_or_else(|| {
+                        StoreError::InvalidData(
+                            "candidate".to_owned(),
+                            format!("selected candidate {} missing new_skill_key", cand.path),
+                        )
+                    })?;
+                    let slug = cand.slug.as_deref().ok_or_else(|| {
+                        StoreError::InvalidData(
+                            "candidate".to_owned(),
+                            format!("selected candidate {} missing slug", cand.path),
+                        )
+                    })?;
+                    let new_skill_id = new_id();
+                    let inserted = sqlx::query(
+                        "INSERT INTO company_skills \
+                         (id, company_id, key, slug, name, description, markdown, \
+                          categories_json, sharing_scope, source_type, \
+                          source_locator, source_metadata_json, \
+                          access_source_id, created_at, updated_at) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'company', \
+                          'github', ?, ?, ?, ?, ?)",
+                    )
+                    .bind(new_skill_id.to_string())
+                    .bind(company_id.to_string())
+                    .bind(key)
+                    .bind(slug)
+                    .bind(&cand.name)
+                    .bind(&cand.description)
+                    .bind(markdown)
+                    .bind(&stamp.repository_url)
+                    .bind(&merged_json)
+                    .bind(&access_source_id)
+                    .bind(&stamp_ts)
+                    .bind(&stamp_ts)
+                    .execute(&mut *tx)
+                    .await;
+                    if let Err(e) = inserted {
+                        if matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation()) {
+                            return Err(StoreError::Conflict(format!(
+                                "skill key already exists: {key}"
+                            )));
+                        }
+                        return Err(StoreError::Database(e));
+                    }
+                    imported.push(new_skill_id);
+                    entry_skill_id = Some(new_skill_id);
+                    kind = PublishCandidateKind::Imported;
+                }
+                if changed {
+                    let skill_id = entry_skill_id.expect("selected branch resolves a skill");
+                    let max_row = sqlx::query(
+                        "SELECT COALESCE(MAX(revision_number), 0) AS n \
+                         FROM company_skill_versions \
+                         WHERE company_id = ? AND company_skill_id = ?",
+                    )
+                    .bind(company_id.to_string())
+                    .bind(skill_id.to_string())
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let revision = int(&max_row, "n")? + 1;
+                    let label = format!(
+                        "GitHub {}",
+                        stamp.commit_sha.chars().take(8).collect::<String>()
+                    );
+                    let (author_agent_id, author_user_id) = match &actor {
+                        PublishActor::Agent(agent_id) => (Some(agent_id.to_string()), None),
+                        PublishActor::User(user_id) => (None, Some(user_id.clone())),
+                        PublishActor::System => (None, None),
+                    };
+                    let version_id = new_id();
+                    sqlx::query(
+                        "INSERT INTO company_skill_versions \
+                         (id, company_id, company_skill_id, revision_number, \
+                          label, release_id, release_name, released_at, \
+                          file_inventory_json, author_agent_id, \
+                          author_user_id, created_at, migration_at) \
+                         VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(version_id.to_string())
+                    .bind(company_id.to_string())
+                    .bind(skill_id.to_string())
+                    .bind(revision)
+                    .bind(&label)
+                    .bind(p10_encode(inventory)?)
+                    .bind(&author_agent_id)
+                    .bind(&author_user_id)
+                    .bind(&stamp_ts)
+                    .bind(&stamp_ts)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE company_skills SET current_version_id = ?, \
+                         updated_at = ? WHERE company_id = ? AND id = ?",
+                    )
+                    .bind(version_id.to_string())
+                    .bind(&stamp_ts)
+                    .bind(company_id.to_string())
+                    .bind(skill_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            } else if let Some(cur) = &current {
+                // E38-18 metadata-state patch; no other field
+                // touched, no updated_at bump.
+                let mut meta = Self::publish_stored_metadata(&cur.metadata_json)?;
+                meta.insert(
+                    "skillSourceId".to_owned(),
+                    Value::String(source_id.to_string()),
+                );
+                meta.insert(
+                    "skillSourcePath".to_owned(),
+                    Value::String(cand.path.clone()),
+                );
+                let state = if cand.selection != "selected" {
+                    "not_syncing"
+                } else {
+                    "update_failed"
+                };
+                meta.insert(
+                    "skillSourceState".to_owned(),
+                    Value::String(state.to_owned()),
+                );
+                let meta_json = Self::publish_metadata_json(&meta)?;
+                sqlx::query(
+                    "UPDATE company_skills SET source_metadata_json = ? \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(&meta_json)
+                .bind(company_id.to_string())
+                .bind(cur.id.to_string())
+                .execute(&mut *tx)
+                .await?;
+                entry_skill_id = Some(cur.id);
+                kind = if cand.selection != "selected" {
+                    PublishCandidateKind::NotSyncing
+                } else {
+                    PublishCandidateKind::UpdateFailed
+                };
+            } else {
+                kind = PublishCandidateKind::NoSkill;
+            }
+            // E38-16 entries overwrite, verbatim (skill_id
+            // is the upstream `skillId` variable: resolved
+            // current, newly created, retained dangling
+            // prev id, or NULL when no prev and no skill;
+            // never COALESCE-preserved from the stored row
+            // beyond that variable).
+            sqlx::query(
+                "INSERT INTO company_skill_source_entries \
+                 (id, company_id, source_id, path, name, description, \
+                  inspection_json, skill_id, selection, present, error) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (source_id, path) DO UPDATE SET \
+                   name = excluded.name, \
+                   description = excluded.description, \
+                   inspection_json = excluded.inspection_json, \
+                   skill_id = excluded.skill_id, \
+                   selection = excluded.selection, \
+                   present = excluded.present, \
+                   error = excluded.error",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(source_id.to_string())
+            .bind(&cand.path)
+            .bind(&cand.name)
+            .bind(&cand.description)
+            .bind(&cand.inspection_json)
+            .bind(entry_skill_id.map(|id| id.to_string()))
+            .bind(&cand.selection)
+            .bind(1_i64)
+            .bind(&cand.error)
+            .execute(&mut *tx)
+            .await?;
+            per_candidate.push(PublishCandidateOutcome {
+                path: cand.path.clone(),
+                skill_id: entry_skill_id,
+                outcome: kind,
+            });
+        }
+        // E38-17 removed reconcile: prev-not-scanned
+        // entries are marked absent, never deleted.
+        for (path, prev_entry) in &prev {
+            if scanned_paths.contains(path.as_str()) {
+                continue;
+            }
+            let selection = if selected_set.contains(path.as_str()) {
+                "selected"
+            } else {
+                "excluded"
+            };
+            sqlx::query(
+                "UPDATE company_skill_source_entries SET present = 0, \
+                 selection = ?, error = NULL WHERE id = ?",
+            )
+            .bind(selection)
+            .bind(&prev_entry.id)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(prev_skill_id) = prev_entry.skill_id
+                && let Some(cur) =
+                    Self::publish_current_skill(&mut tx, company_id, prev_skill_id).await?
+            {
+                let mut meta = Self::publish_stored_metadata(&cur.metadata_json)?;
+                meta.insert(
+                    "skillSourceId".to_owned(),
+                    Value::String(source_id.to_string()),
+                );
+                meta.insert("skillSourcePath".to_owned(), Value::String(path.clone()));
+                meta.insert(
+                    "skillSourceState".to_owned(),
+                    Value::String("removed".to_owned()),
+                );
+                let meta_json = Self::publish_metadata_json(&meta)?;
+                sqlx::query(
+                    "UPDATE company_skills SET source_metadata_json = ? \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(&meta_json)
+                .bind(company_id.to_string())
+                .bind(cur.id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        // E38-20 source stamp (overwrite all; stored
+        // 'HEAD' tracking ref is preserved).
+        let tracking_ref = if stored_tracking_ref == "HEAD" {
+            "HEAD".to_owned()
+        } else {
+            stamp.tracking_ref.clone()
+        };
+        let next_sync_at = fmt_time(now_dt + time::Duration::minutes(5));
+        sqlx::query(
+            "UPDATE company_skill_sources SET repository_id = ?, \
+             repository_url = ?, full_name = ?, package_mode = ?, \
+             repository_package = ?, tracking_ref = ?, \
+             excluded_folders = ?, last_success_at = ?, \
+             last_scan_commit = ?, last_scan_tree_sha = ?, \
+             last_error = NULL, revision = ?, lease_token = NULL, \
+             lease_expires_at = NULL, failure_count = 0, \
+             next_sync_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(&stamp.repository_id)
+        .bind(&stamp.repository_url)
+        .bind(&stamp.full_name)
+        .bind(&stamp.package_mode)
+        .bind(&stamp.repository_package_json)
+        .bind(&tracking_ref)
+        .bind(&stamp.excluded_folders_json)
+        .bind(&stamp_ts)
+        .bind(&stamp.commit_sha)
+        .bind(&stamp.tree_sha)
+        .bind(stored_revision + 1)
+        .bind(&next_sync_at)
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        // E38-21 in-tx audit insert.
+        let details = serde_json::json!({
+            "commit": stamp.commit_sha,
+            "importedCount": imported.len(),
+            "updatedCount": updated.len(),
+            "unchanged": unchanged,
+            "warningCount": warning_count_pre_dedup,
+        });
+        sqlx::query(
+            "INSERT INTO activity_log (id, company_id, actor_type, \
+             actor_id, action, entity_type, entity_id, agent_id, \
+             run_id, details, created_at) \
+             VALUES (?, ?, ?, ?, \
+             'company.skill_source_refreshed', \
+             'company_skill_source', ?, NULL, NULL, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(&audit_actor_type)
+        .bind(&audit_actor_id)
+        .bind(source_id.to_string())
+        .bind(paperclip_domain::redaction::redact_value(&details).to_string())
+        .bind(&stamp_ts)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(PublishSkillSourceScanOutcome {
+            imported,
+            updated,
+            unchanged,
+            per_candidate,
+        })
     }
 
     fn skill_version_author(

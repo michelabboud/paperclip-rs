@@ -13,8 +13,9 @@
 //! `localeCompare` for root sorting (E37-10 note); frontmatter
 //! is the scalar subset only (E37-8); scan does NOT compare
 //! snapshot sha vs resolved sha (upstream parity `:91-97`);
-//! real HTTP/git/audit delegates are DL-D; snapshotHash is
-//! DL-B. Publish/create wiring is NOT here (DL-B/DL-C).
+//! real HTTP/git/audit delegates are DL-D; the snapshot hash
+//! is pinned in Phase 38 (byte order, contract section 4).
+//! Publish/create wiring is NOT here (DL-B `skill_publish`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -521,6 +523,31 @@ pub fn skill_file_bytes(file: &InventoryFile) -> Vec<u8> {
     } else {
         file.content.as_bytes().to_vec()
     }
+}
+
+/// `skillSnapshotHash` (`skill-snapshot.ts:16-23`), byte-order
+/// pin (Phase 38 contract section 4, E38-9): files sorted by
+/// path in Rust `str` (UTF-8 byte) order via a stable sort,
+/// so the result is input-order-insensitive incl. duplicate
+/// paths. Per file: the compact JSON
+/// `[path, Boolean(executable), byteLen]` (serde_json matches
+/// JS `JSON.stringify` incl. quote/unicode escaping, V5/V6)
+/// as UTF-8, then the raw `skill_file_bytes`. No separator;
+/// `kind` is excluded. The localeCompare divergence from
+/// upstream is recorded in the contract section 4 decision.
+pub fn skill_snapshot_hash(files: &[InventoryFile]) -> String {
+    let mut sorted: Vec<&InventoryFile> = files.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut hasher = Sha256::new();
+    for file in sorted {
+        let bytes = skill_file_bytes(file);
+        let header = serde_json::to_string(&(&file.path, file.executable, bytes.len()))
+            .expect("string/bool/usize tuple serializes");
+        hasher.update(header.as_bytes());
+        hasher.update(&bytes);
+    }
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `snapshotFile`: NUL or non-UTF8-roundtrip => base64.
@@ -4059,5 +4086,122 @@ Prose `[prose](references/prose.md)` end. Inline `scripts/run.sh` and `scripts/g
             Err(other) => panic!("expected TooManyRequests, got {other:?}"),
             Ok(_) => panic!("expected denied"),
         }
+    }
+
+    // Phase 38 golden vectors (contract section 4, byte
+    // column PINNED; locale column is upstream divergence
+    // evidence only and is never asserted here).
+    fn inv(path: &str, content: &str) -> InventoryFile {
+        InventoryFile {
+            path: path.to_string(),
+            kind: "other".to_string(),
+            content: content.to_string(),
+            encoding: None,
+            executable: false,
+        }
+    }
+
+    #[test]
+    fn snapshot_hash_golden_vectors_v0_to_v10() {
+        // V0: empty file list is the sha256 of empty input.
+        assert_eq!(
+            skill_snapshot_hash(&[]),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // V1
+        assert_eq!(
+            skill_snapshot_hash(&[inv("SKILL.md", "hello\n")]),
+            "383df325b6e43c83be69a4e3baf45b4f09a6590226d961a617334242a037e643"
+        );
+        // V2a / V2b: the executable flag is hashed.
+        assert_eq!(
+            skill_snapshot_hash(&[inv("a.txt", "x")]),
+            "17b1fcbb35e80a7050e160b931b0500cc7a0651c370ad9727f3c808ddb4927e4"
+        );
+        let exec = InventoryFile {
+            executable: true,
+            ..inv("a.txt", "x")
+        };
+        assert_eq!(
+            skill_snapshot_hash(&[exec]),
+            "98417a91d83bec5f1f7153d19fcd94c1cf97a8a8a16b9da34b808fe5cfefd7a3"
+        );
+        // V3: utf8 content, base64 content, and kind=script
+        // all hash identically (`kind` excluded).
+        let base64_hello = InventoryFile {
+            content: "aGVsbG8=".to_string(),
+            encoding: Some("base64".to_string()),
+            ..inv("a.txt", "hello")
+        };
+        let script_kind = InventoryFile {
+            kind: "script".to_string(),
+            ..inv("a.txt", "hello")
+        };
+        for files in [
+            vec![inv("a.txt", "hello")],
+            vec![base64_hello],
+            vec![script_kind],
+        ] {
+            assert_eq!(
+                skill_snapshot_hash(&files),
+                "0d73467c3395db1f3767a4c43f80bb801ab065c60d9df6b8aaf3ee33aafc37c9"
+            );
+        }
+        // V4
+        assert_eq!(
+            skill_snapshot_hash(&[inv("a.txt", "")]),
+            "5410dc2b79d0b2aae1e9c16dc9fc1fdb8e009a2809914527dd3c49cd14ecc039"
+        );
+        // V5: quote escaping in the JSON header.
+        assert_eq!(
+            skill_snapshot_hash(&[inv("we\"ird.md", "q")]),
+            "0f68d56f730d47aa425847ffff53233a55906b0813cb739261fd1aa4bb676000"
+        );
+        // V6: non-ASCII path/content stay raw UTF-8.
+        assert_eq!(
+            skill_snapshot_hash(&[inv("ünïcode.md", "héllo")]),
+            "8cdc1324c9290baafe2b6a759c4d43328b34eeec4f1e00be113e116770cd38eb"
+        );
+        // V7 (byte order differs from locale order).
+        let run = InventoryFile {
+            executable: true,
+            ..inv("scripts/run.sh", "echo hi\n")
+        };
+        assert_eq!(
+            skill_snapshot_hash(&[inv("SKILL.md", "# A\n"), run.clone()]),
+            "d45b70e960ab13b6b2d63d1c46988fb271e04c9ed21939bbe0be1266b3d02b78"
+        );
+        assert_eq!(
+            skill_snapshot_hash(&[run, inv("SKILL.md", "# A\n")]),
+            "d45b70e960ab13b6b2d63d1c46988fb271e04c9ed21939bbe0be1266b3d02b78"
+        );
+        // V9 (byte order differs from locale order).
+        assert_eq!(
+            skill_snapshot_hash(&[inv("SKILL.md", "s"), inv("a.txt", "t")]),
+            "4ceee58a45ee4808d866437f79e3b14a9d83bbda092270ecb43a515004f66568"
+        );
+        // V10: base64 bytes 00 01 02.
+        let bin = InventoryFile {
+            content: "AAEC".to_string(),
+            encoding: Some("base64".to_string()),
+            ..inv("bin.dat", "")
+        };
+        assert_eq!(
+            skill_snapshot_hash(&[bin]),
+            "8809efa890c515b016fc2d8e10fed48617334f530bfa63d035b733799912cbc4"
+        );
+    }
+
+    #[test]
+    fn snapshot_hash_v8_any_input_order() {
+        let files = [inv("A.md", "A"), inv("Z.md", "Z"), inv("a.md", "a")];
+        let expected = "cc5d4fcd4a25aba6d7c7181314227fa23de79cef1fbaa21939ebebc1bf3e6f99";
+        assert_eq!(skill_snapshot_hash(&files), expected);
+        let mut rotated = files.to_vec();
+        rotated.rotate_left(1);
+        assert_eq!(skill_snapshot_hash(&rotated), expected);
+        let mut reversed = files.to_vec();
+        reversed.reverse();
+        assert_eq!(skill_snapshot_hash(&reversed), expected);
     }
 }

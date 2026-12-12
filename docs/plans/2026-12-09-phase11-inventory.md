@@ -2412,3 +2412,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | skills-import-install — scan core (DL-A/SCAN) | 0 new | PRESENT DIVERGENT-BOUNDED (GitHubRead/GitSkillSnapshot traits + pure scan core + inspect + classify + limiter pure port in services/skill_scan.rs, fake-tested zero-network; byte-order roots vs localeCompare recorded, frontmatter scalar-subset recorded, no provider/limiter wiring — DL-D) |
 | skills-import-install — entries schema (DL-A/SCHEMA) | 0 new | PRESENT DIVERGENT-BOUNDED (0055 entries table + 5 versions cols plain-TEXT no-FK + source partial uniques; entries ops + package stamp; publish tx ABSENT-FEASIBLE DL-B) |
+
+### 35. Phase 38 addendum (2026-12-09-phase38-contract)
+
+| Slice id | Routes | Phase-38 classification |
+|---|---|---|
+| skills-import-install — publish tx (DL-B/PUB) | 0 new | PRESENT DIVERGENT-BOUNDED (one-tx publish_skill_source_scan exact upstream step order; storage-disabled inline versions; pre-write caps; server selection/hash/key service; no package store/snapshots/wiring — DL-C/DL-D) |
+| skills-import-install — snapshotHash (HASH) | 0 new | PRESENT DIVERGENT-BOUNDED (byte-order sha256 pinned E38-9, ICU rejected, V0-V11 golden vectors; divergence recorded, never share DB with TS) |

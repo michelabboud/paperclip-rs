@@ -578,3 +578,14 @@
   fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
   10/10 at 0.1.39.
   See docs/reviews/2026-12-09-phase37-review.md.
+- 2026-12-11 — Phase 38 built (12-agent workflow, DB-first):
+  PUB publish tx PASS as bounded (one-tx publish op exact
+  upstream step order, storage-disabled inline; server
+  selection/hash/key service) + HASH pinned byte-order
+  (E37-10 CLOSED, V0-V11 golden vectors). Reviews 0
+  BLOCKER; all 3 MEDIUMs gap-fixed with mutation proofs
+  (pre-write caps, dangling skill_id retain, trust-arm
+  test). 1502 tests enumerated, 0 failed at coordinator
+  gates; fmt/clippy clean, audit 1 allowed; smokes PASS;
+  scenarios 10/10 at 0.1.40.
+  See docs/reviews/2026-12-09-phase38-review.md.

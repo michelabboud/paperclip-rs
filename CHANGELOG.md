@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.40 — 2026-12-11
+
+- DL-B publish transaction: one database operation owns
+  the full publish (guard, mint/skip by hash, entries
+  overwrite, removed reconcile, source stamp, activity)
+  with pre-write size caps and zero-partial-write
+  rollback. The server service derives selection,
+  keys, hashes, and warnings.
+- snapshotHash pinned: byte-order SHA-256 with golden
+  vectors V0–V11 (ICU replication rejected; divergence
+  recorded — never share this hash with a TS database).
+- 1502 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase38-review.md.
+
 ## 0.1.39 — 2026-12-11
 
 - DL-A scan core: GitHubRead and snapshot traits plus
