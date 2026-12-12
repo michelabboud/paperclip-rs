@@ -271,6 +271,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   wired into 8 surfaces) + fork retain producer + loader
   existence gates. 1418 workspace tests; scenarios
   still 10/10.
+- **Phase 36 (done):** connection writes (0054 widening,
+  create/update/archive; catalog 285/373) + scan/publish
+  discovery sized. 1431 workspace tests; scenarios
+  still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

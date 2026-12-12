@@ -218,14 +218,14 @@ fn migration_0051_defaults_on_0050_upgraded_db_and_constraints() {
             .fetch_one(store.pool())
             .await
             .expect("ledger count");
-        assert_eq!(count, 53);
+        assert_eq!(count, 54);
         let latest: String = sqlx::query_scalar(
             "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
         )
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0053_project_access_members");
+        assert_eq!(latest, "0054_tool_connections_widening");
 
         // 0051 defaults materialize on the 0050 rows.
         let detail = store

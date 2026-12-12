@@ -21,6 +21,10 @@ pub enum ApiError {
     Forbidden(String),
     #[error("validation failed: {0}")]
     Validation(String),
+    /// Client shape/semantic bad request (400); body is the
+    /// upstream message verbatim where pinned (Phase 36 E36-7).
+    #[error("bad request: {0}")]
+    BadRequest(String),
     /// Server-side detail is kept for logs only; the body is generic.
     #[error("internal error: {0}")]
     Internal(String),
@@ -50,6 +54,10 @@ impl ApiError {
         Self::Validation(message.into())
     }
 
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::BadRequest(message.into())
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
     }
@@ -65,6 +73,7 @@ impl ApiError {
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
         }
@@ -96,7 +105,8 @@ impl IntoResponse for ApiError {
             | Self::Unauthorized(msg)
             | Self::Forbidden(msg)
             | Self::TooManyRequests(msg)
-            | Self::Validation(msg) => msg.clone(),
+            | Self::Validation(msg)
+            | Self::BadRequest(msg) => msg.clone(),
         };
         (status, Json(json!({ "error": message }))).into_response()
     }

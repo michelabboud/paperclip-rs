@@ -2398,3 +2398,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 | skills-import-install — decideReads visibility consumers (V) | 0 new | PRESENT DIVERGENT-BOUNDED (decide_reads batch wrapper + skill_access service wired into skills list/resolve/detail/categories/provenance, sources list/settings, project-repositories, activity skill/source arms; company-scope unconditional, projects-scope iff any bound project passes project:read; enforce-only, no shadow/off, no projectDiscoveryCandidateIds) |
 | skills-import-install — fork retain producer (P) | 0 new | PRESENT DIVERGENT-BOUNDED (fork of live projects-scope skill mints removed/disabled clone + inactive ready snapshot bindings, binds clone id; manual create + importFromUrl ABSENT-BLOCKED on scan/publish/entries substrate) |
 | access Tier C — loader existence (L) | 0 new | PRESENT DIVERGENT-BOUNDED (principal_user_exists gate after LocalImplicit — stricter-than-upstream pinned divergence; responsible zeroing mirrors upstream snapshot) |
+
+### 33. Phase 36 addendum (2026-12-09-phase36-contract)
+
+| Slice id | Routes | Phase-36 classification |
+|---|---|---|
+| access Tier C — connection writes (CW) | 3 new ops (POST list, PATCH one, DELETE one) | PRESENT DIVERGENT-BOUNDED (0054 minimal tool_applications parent + widened connections; board-only gates; grants/bindings/runtime side-effects, removal teardown, Sheets/remote/stdio guards ABSENT-DEFERRED loud; 22-key projection vs upstream 31) |
+| skills-import-install — scan/publish substrate (DL) | 0 new | DISCOVERY ONLY (inventory + sizing §10; Phase-37 chunking DL-A..DL-D recommended; no code) |

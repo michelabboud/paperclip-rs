@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.38 — 2026-12-11
+
+- Connection writes (migration 0054, +3 ops, catalog
+  285/373): minimal `tool_applications` parent plus
+  widened `tool_connections`; create (one transaction,
+  duplicate-name conflict), update (tri-state merge),
+  and soft-archive delete behind board-only gates with
+  the upstream 400/422/409/404 validation split. Grant,
+  binding, and runtime side-effects deferred loud.
+- Scan/publish substrate discovery: sized and chunked
+  (DL-A trait seam + fake snapshot → publish → wiring →
+  real adapters). No code landed for discovery.
+- 1431 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase36-review.md.
+
 ## 0.1.37 — 2026-12-11
 
 - decideReads visibility consumers: batch authorization

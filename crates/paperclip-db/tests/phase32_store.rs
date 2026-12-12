@@ -105,6 +105,28 @@ async fn make_definition(store: &Store, company_id: Uuid, key: &str) -> Uuid {
         .id
 }
 
+/// Seed the 0054 parent application row for one
+/// seeded connection (application_id = connection id,
+/// mirroring the 0054 backfill shape).
+async fn seed_application(store: &Store, company_id: Uuid, id: Uuid) {
+    let prefix = &id.to_string()[..8];
+    sqlx::query(
+        "INSERT INTO tool_applications \
+         (id, company_id, application_key, name, type, status, metadata, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 'rest_api', 'active', '{}', ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(format!("legacy-{prefix}"))
+    .bind(format!("Tool connection {prefix}"))
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("seed application");
+}
+
 async fn seed_connection(
     store: &Store,
     company_id: Uuid,
@@ -112,13 +134,19 @@ async fn seed_connection(
     credential_secret_refs: &Value,
 ) -> Uuid {
     let id = Uuid::new_v4();
+    seed_application(store, company_id, id).await;
+    let prefix = &id.to_string()[..8];
     sqlx::query(
-        "INSERT INTO tool_connections (id, company_id, credential_refs, \
+        "INSERT INTO tool_connections (id, company_id, application_id, name, \
+         uid, transport, credential_refs, \
          credential_secret_refs, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, 'rest_api', ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(company_id.to_string())
+    .bind(id.to_string())
+    .bind(format!("Tool connection {prefix}"))
+    .bind(format!("legacy/tool-connection-{prefix}"))
     .bind(credential_refs.to_string())
     .bind(credential_secret_refs.to_string())
     .bind(STAMP)
@@ -193,18 +221,24 @@ fn migration_0052_roundtrip_defaults_and_ledger() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        // Phase 34: 0053 is now the latest ledger row
+        // Phase 36: 0054 is now the latest ledger row
         // (0052 round-trip below unchanged).
-        assert_eq!(latest, "0053_project_access_members");
+        assert_eq!(latest, "0054_tool_connections_widening");
 
         let company_id = make_company(&store, "P32M").await;
         let id = Uuid::new_v4();
+        seed_application(&store, company_id, id).await;
+        let prefix = &id.to_string()[..8];
         sqlx::query(
-            "INSERT INTO tool_connections (id, company_id, created_at, \
-             updated_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO tool_connections (id, company_id, application_id, \
+             name, uid, transport, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'rest_api', ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
+        .bind(id.to_string())
+        .bind(format!("Tool connection {prefix}"))
+        .bind(format!("legacy/tool-connection-{prefix}"))
         .bind(STAMP)
         .bind(STAMP)
         .execute(store.pool())
@@ -1987,13 +2021,19 @@ async fn seed_connection_raw(
     updated_at: &str,
 ) -> Uuid {
     let id = Uuid::new_v4();
+    seed_application(store, company_id, id).await;
+    let prefix = &id.to_string()[..8];
     sqlx::query(
-        "INSERT INTO tool_connections (id, company_id, credential_refs, \
-         credential_secret_refs, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tool_connections (id, company_id, application_id, name, \
+         uid, transport, credential_refs, credential_secret_refs, \
+         created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'rest_api', ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(company_id.to_string())
+    .bind(id.to_string())
+    .bind(format!("Tool connection {prefix}"))
+    .bind(format!("legacy/tool-connection-{prefix}"))
     .bind(credential_refs)
     .bind(credential_secret_refs)
     .bind(created_at)

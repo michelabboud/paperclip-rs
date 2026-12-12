@@ -551,3 +551,17 @@
   at coordinator gates; fmt/clippy clean, audit 1 allowed;
   smokes PASS; scenarios 10/10 at 0.1.37.
   See docs/reviews/2026-12-09-phase35-review.md.
+- 2026-12-11 — Phase 36 built (12-agent workflow, DB-first):
+  CW connection writes PASS as bounded (0054 minimal
+  tool_applications parent + widened connections; create/
+  update/archive ops; POST/PATCH/DELETE board-only with
+  400/422/409/404 split; catalog 285/373) + DL scan/publish
+  DISCOVERY discharged (§10 sizing M/L, DL-A..DL-D chunking).
+  Correctness COMPLIANT; security MEDIUM body oracle +
+  correctness MEDIUM test gap both FIXED inline by
+  coordinator (gap-fix skipped third time via script notes
+  blind spot). 1431 tests enumerated, 0 failed at
+  coordinator gates; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.38 (after building
+  the CLI binary the selective rebuild missed).
+  See docs/reviews/2026-12-09-phase36-review.md.

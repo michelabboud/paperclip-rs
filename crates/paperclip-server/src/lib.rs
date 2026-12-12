@@ -1652,13 +1652,13 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{companyId}/tools/connections",
-        &["get"],
-        "List tool connections in a company (read subset)",
+        &["get", "post"],
+        "List or create tool connections in a company",
     ),
     (
         "/api/tool-connections/{connectionId}",
-        &["get"],
-        "Get one tool connection (read subset)",
+        &["get", "patch", "delete"],
+        "Get, update, or archive one tool connection",
     ),
     (
         "/api/companies/{cid}/skill-policy",

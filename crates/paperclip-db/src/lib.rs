@@ -232,6 +232,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0053_project_access_members",
         include_str!("../migrations/0053_project_access_members.sql"),
     ),
+    (
+        "0054_tool_connections_widening",
+        include_str!("../migrations/0054_tool_connections_widening.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -7092,33 +7096,189 @@ fn company_skill_source_detail_from(
     })
 }
 
-/// One `tool_connections` row over the 0052 substrate
-/// (Phase 33 C store reads, contract
-/// `docs/plans/2026-12-09-phase33-contract.md` E33-10):
-/// exactly the 0052 columns. The credential ref columns
-/// stay JSON text verbatim (the store never parses
-/// them; the route layer owns the `[]` fallback,
-/// E33-12) and the timestamps stay TEXT verbatim
-/// (0052 house style).
+/// One `tool_applications` row over the 0054 parent
+/// (Phase 36 CW, contract E36-1/E36-2): the minimal
+/// parent of `tool_connections.application_id`.
+/// `metadata` stays JSON text verbatim (the store
+/// never parses it).
+#[derive(Debug)]
+pub struct ToolApplicationRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub application_key: Option<String>,
+    pub name: String,
+    pub type_: String,
+    pub status: String,
+    pub metadata: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn tool_application_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolApplicationRow> {
+    Ok(ToolApplicationRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        application_key: opt_text(row, "application_key")?,
+        name: text(row, "name")?,
+        type_: text(row, "type")?,
+        status: text(row, "status")?,
+        metadata: text(row, "metadata")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// One `tool_connections` row over the 0054 widened
+/// substrate (Phase 36 CW, contract E36-2; widens the
+/// Phase 33 6-field 0052 row in place). The JSON-text
+/// columns (`agent_instructions`, `config`,
+/// `transport_config`, refs) stay verbatim TEXT (the
+/// store never parses them; the route layer owns the
+/// lenient fallbacks, E36-11) and the timestamps stay
+/// TEXT verbatim (house style). `enabled` decodes the
+/// stored INTEGER 0/1 to bool.
 #[derive(Debug)]
 pub struct ToolConnectionRow {
     pub id: Uuid,
     pub company_id: Uuid,
+    pub application_id: Uuid,
+    pub name: String,
+    pub uid: String,
+    pub connection_kind: String,
+    pub connection_purpose: String,
+    pub ownership: String,
+    pub transport: String,
+    pub auth_kind: String,
+    pub credential_policy: String,
+    pub status: String,
+    pub enabled: bool,
+    pub agent_instructions: Option<String>,
+    pub config: String,
+    pub transport_config: String,
     pub credential_refs: String,
     pub credential_secret_refs: String,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
+
+/// Explicit-column list for `tool_connections` reads
+/// (house style; E36-2).
+const TOOL_CONNECTION_COLUMNS: &str = "id, company_id, application_id, name, uid, \
+    connection_kind, connection_purpose, ownership, transport, auth_kind, \
+    credential_policy, status, enabled, agent_instructions, config, \
+    transport_config, credential_refs, credential_secret_refs, \
+    created_by_agent_id, created_by_user_id, created_at, updated_at";
 
 fn tool_connection_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConnectionRow> {
     Ok(ToolConnectionRow {
         id: parse_uuid("id", &text(row, "id")?)?,
         company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        application_id: parse_uuid("application_id", &text(row, "application_id")?)?,
+        name: text(row, "name")?,
+        uid: text(row, "uid")?,
+        connection_kind: text(row, "connection_kind")?,
+        connection_purpose: text(row, "connection_purpose")?,
+        ownership: text(row, "ownership")?,
+        transport: text(row, "transport")?,
+        auth_kind: text(row, "auth_kind")?,
+        credential_policy: text(row, "credential_policy")?,
+        status: text(row, "status")?,
+        enabled: int(row, "enabled")? != 0,
+        agent_instructions: opt_text(row, "agent_instructions")?,
+        config: text(row, "config")?,
+        transport_config: text(row, "transport_config")?,
         credential_refs: text(row, "credential_refs")?,
         credential_secret_refs: text(row, "credential_secret_refs")?,
+        created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })
+}
+
+/// Application params for the auto-create arm of
+/// `create_tool_connection` (Phase 36 CW, contract
+/// E36-3). The route layer derives `application_key`
+/// (normalizeKey) and the mapped `type_`; `status` and
+/// `metadata` are fixed by the op (`active` / `'{}'`).
+#[derive(Debug)]
+pub struct NewToolApplication {
+    pub id: Uuid,
+    pub application_key: Option<String>,
+    pub name: String,
+    pub type_: String,
+}
+
+/// Connection params for `create_tool_connection`
+/// (Phase 36 CW, contract E36-3). The route layer owns
+/// all body validation, uid derivation, and the
+/// applicationId existence/type checks before calling;
+/// the op trusts its typed params (house split). The
+/// route supplies `id` (`new_id()`); timestamps are
+/// stamped inside the op. JSON-text fields are stored
+/// verbatim.
+#[derive(Debug)]
+pub struct NewToolConnection {
+    pub id: Uuid,
+    pub application_id: Uuid,
+    pub application_to_create: Option<NewToolApplication>,
+    pub name: String,
+    pub uid: String,
+    pub connection_kind: String,
+    pub connection_purpose: String,
+    pub ownership: String,
+    pub transport: String,
+    pub auth_kind: String,
+    pub credential_policy: String,
+    pub status: String,
+    pub enabled: bool,
+    pub agent_instructions: Option<String>,
+    pub config: String,
+    pub transport_config: String,
+    pub credential_refs: String,
+    pub credential_secret_refs: String,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+}
+
+/// Present-field patch for `update_tool_connection`
+/// (Phase 36 CW, contract E36-4): `None` = unchanged.
+/// `agent_instructions` is tri-state: outer `None` =
+/// unchanged, `Some(None)` = clear to NULL,
+/// `Some(Some(json))` = set (agentInstructions parity).
+/// The route computes merged `config`/`transport_config`
+/// and merged refs before the call (E36-9); the op
+/// applies present fields only.
+#[derive(Debug, Default)]
+pub struct ToolConnectionPatch {
+    pub name: Option<String>,
+    pub status: Option<String>,
+    pub enabled: Option<bool>,
+    pub agent_instructions: Option<Option<String>>,
+    pub config: Option<String>,
+    pub transport_config: Option<String>,
+    pub credential_refs: Option<String>,
+    pub credential_secret_refs: Option<String>,
+    pub credential_policy: Option<String>,
+}
+
+/// The pinned duplicate-name Conflict verbatim
+/// (upstream route-catch wording, E36-3/E36-7).
+const TOOL_ACCESS_NAME_CONFLICT: &str = "A tool access record with that name already exists";
+
+/// Map a unique violation on a tool-access insert to
+/// the pinned Conflict; anything else stays a
+/// Database error for operator logs (`create_environment`
+/// backstop precedent).
+fn tool_access_unique_conflict(e: sqlx::Error) -> StoreError {
+    match e {
+        sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+            StoreError::Conflict(TOOL_ACCESS_NAME_CONFLICT.to_owned())
+        }
+        other => StoreError::Database(other),
+    }
 }
 
 /// One `project_skill_sources` binding row (Phase 31 S2,
@@ -11178,23 +11338,23 @@ impl Store {
     }
 
     /// Every `tool_connections` row of one company over
-    /// the 0052 substrate (Phase 33 C store reads,
-    /// contract E33-10), oldest first (`created_at, id`
-    /// — the Rust-defined pin, `list_companies`
-    /// precedent; upstream list order not traced,
-    /// recorded assumption). Credential ref columns
-    /// read back as stored JSON text verbatim (the
-    /// store never parses them; malformed JSON is the
-    /// route layer's `[]` fallback, E33-12).
+    /// the 0054 widened substrate (Phase 33 C store
+    /// reads, contract E33-10; columns widened Phase 36
+    /// E36-2), oldest first (`created_at, id` — the
+    /// Rust-defined pin, `list_companies` precedent;
+    /// upstream list order not traced, recorded
+    /// assumption). JSON-text columns read back as
+    /// stored verbatim (the store never parses them;
+    /// malformed JSON is the route layer's fallback,
+    /// E36-11).
     pub async fn list_tool_connections(
         &self,
         company_id: Uuid,
     ) -> StoreResult<Vec<ToolConnectionRow>> {
-        let rows = sqlx::query(
-            "SELECT id, company_id, credential_refs, credential_secret_refs, \
-             created_at, updated_at FROM tool_connections \
-             WHERE company_id = ? ORDER BY created_at ASC, id ASC",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? ORDER BY created_at ASC, id ASC"
+        )))
         .bind(company_id.to_string())
         .fetch_all(&self.pool)
         .await?;
@@ -11202,17 +11362,17 @@ impl Store {
     }
 
     /// One `tool_connections` row by id (Phase 33 C
-    /// store reads, contract E33-10); absent ⇒ `None`.
-    /// Company resolution is the caller's gate (E33-11
-    /// route layer resolves `row.company_id`).
+    /// store reads, contract E33-10; columns widened
+    /// Phase 36 E36-2); absent ⇒ `None`. Company
+    /// resolution is the caller's gate (E33-11 route
+    /// layer resolves `row.company_id`).
     pub async fn get_tool_connection_by_id(
         &self,
         id: Uuid,
     ) -> StoreResult<Option<ToolConnectionRow>> {
-        let row = sqlx::query(
-            "SELECT id, company_id, credential_refs, credential_secret_refs, \
-             created_at, updated_at FROM tool_connections WHERE id = ?",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections WHERE id = ?"
+        )))
         .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await?;
@@ -11220,6 +11380,282 @@ impl Store {
             Some(row) => Ok(Some(tool_connection_from(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// One `tool_applications` row, company-scoped
+    /// (Phase 36 CW, contract E36-2); absent or
+    /// cross-company ⇒ `None`.
+    pub async fn get_tool_application(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<ToolApplicationRow>> {
+        let row = sqlx::query(
+            "SELECT id, company_id, application_key, name, type, status, \
+             metadata, created_at, updated_at FROM tool_applications \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_application_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Create one connection, optionally auto-creating
+    /// its application parent in the same tx (Phase 36
+    /// CW, contract E36-3). The route layer owns ALL
+    /// body validation, uid derivation, and the
+    /// applicationId existence/type checks (E36-7)
+    /// BEFORE calling; the op trusts its typed params.
+    /// Duplicate `(company, name)` or
+    /// `(company, application_key)` on the auto-created
+    /// application (pre-checked, plus unique-violation
+    /// backstop on either insert) ⇒ `Conflict` with the
+    /// upstream-verbatim message, whole tx rolled back.
+    /// Returns the inserted row re-read in-tx.
+    pub async fn create_tool_connection(
+        &self,
+        company_id: Uuid,
+        new: &NewToolConnection,
+    ) -> StoreResult<ToolConnectionRow> {
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        if let Some(app) = &new.application_to_create {
+            let name_taken = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM tool_applications \
+                 WHERE company_id = ? AND name = ? LIMIT 1",
+            )
+            .bind(company_id.to_string())
+            .bind(&app.name)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if name_taken.is_some() {
+                return Err(StoreError::Conflict(TOOL_ACCESS_NAME_CONFLICT.to_owned()));
+            }
+            if let Some(key) = &app.application_key {
+                let key_taken = sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM tool_applications \
+                     WHERE company_id = ? AND application_key = ? LIMIT 1",
+                )
+                .bind(company_id.to_string())
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if key_taken.is_some() {
+                    return Err(StoreError::Conflict(TOOL_ACCESS_NAME_CONFLICT.to_owned()));
+                }
+            }
+            let inserted_app = sqlx::query(
+                "INSERT INTO tool_applications \
+                 (id, company_id, application_key, name, type, status, \
+                  metadata, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, 'active', '{}', ?, ?)",
+            )
+            .bind(app.id.to_string())
+            .bind(company_id.to_string())
+            .bind(app.application_key.as_deref())
+            .bind(&app.name)
+            .bind(&app.type_)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await;
+            if let Err(err) = inserted_app {
+                return Err(tool_access_unique_conflict(err));
+            }
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO tool_connections \
+             (id, company_id, application_id, name, uid, connection_kind, \
+              connection_purpose, ownership, transport, auth_kind, \
+              credential_policy, status, enabled, agent_instructions, config, \
+              transport_config, credential_refs, credential_secret_refs, \
+              created_by_agent_id, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new.id.to_string())
+        .bind(company_id.to_string())
+        .bind(new.application_id.to_string())
+        .bind(&new.name)
+        .bind(&new.uid)
+        .bind(&new.connection_kind)
+        .bind(&new.connection_purpose)
+        .bind(&new.ownership)
+        .bind(&new.transport)
+        .bind(&new.auth_kind)
+        .bind(&new.credential_policy)
+        .bind(&new.status)
+        .bind(i64::from(new.enabled))
+        .bind(new.agent_instructions.as_deref())
+        .bind(&new.config)
+        .bind(&new.transport_config)
+        .bind(&new.credential_refs)
+        .bind(&new.credential_secret_refs)
+        .bind(new.created_by_agent_id.map(|id| id.to_string()))
+        .bind(new.created_by_user_id.as_deref())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await;
+        if let Err(err) = inserted {
+            return Err(tool_access_unique_conflict(err));
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(new.id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("tool connection {}", new.id)))?;
+        let created = tool_connection_from(&row)?;
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    /// Apply a present-field patch to one connection,
+    /// company-scoped (Phase 36 CW, contract E36-4).
+    /// Single UPDATE (`COALESCE` keep-unchanged per
+    /// field; `agent_instructions` tri-state via a
+    /// presence flag); `updated_at` bumps
+    /// unconditionally. Zero rows (missing or
+    /// cross-company — indistinguishable) ⇒ `Ok(None)`;
+    /// the route maps both to its 404. Re-reads and
+    /// returns the row in the same tx.
+    pub async fn update_tool_connection(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        patch: &ToolConnectionPatch,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        let stamp = fmt_time(now());
+        let enabled = patch.enabled.map(i64::from);
+        let agent_set: i64 = i64::from(patch.agent_instructions.is_some());
+        let agent_value: Option<String> = patch
+            .agent_instructions
+            .as_ref()
+            .and_then(|value| value.clone());
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE tool_connections SET \
+             name = COALESCE(?, name), \
+             status = COALESCE(?, status), \
+             enabled = COALESCE(?, enabled), \
+             agent_instructions = CASE WHEN ? <> 0 THEN ? \
+               ELSE agent_instructions END, \
+             config = COALESCE(?, config), \
+             transport_config = COALESCE(?, transport_config), \
+             credential_refs = COALESCE(?, credential_refs), \
+             credential_secret_refs = \
+               COALESCE(?, credential_secret_refs), \
+             credential_policy = COALESCE(?, credential_policy), \
+             updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(patch.name.as_deref())
+        .bind(patch.status.as_deref())
+        .bind(enabled)
+        .bind(agent_set)
+        .bind(agent_value.as_deref())
+        .bind(patch.config.as_deref())
+        .bind(patch.transport_config.as_deref())
+        .bind(patch.credential_refs.as_deref())
+        .bind(patch.credential_secret_refs.as_deref())
+        .bind(patch.credential_policy.as_deref())
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let updated = row.map(|row| tool_connection_from(&row)).transpose()?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// Archive one connection (Phase 36 CW, contract
+    /// E36-5): soft archive, NOT a hard delete — sets
+    /// `status='archived'`, `enabled=0`, both ref
+    /// columns `'[]'`, bumps `updated_at`, company-
+    /// scoped. Any prior status matches (re-archive is
+    /// idempotent); zero rows (missing or cross-
+    /// company) ⇒ `Ok(None)`. When no OTHER non-
+    /// archived connection references the same
+    /// application, the application auto-archives too
+    /// (upstream `removal.ts` parity). Grant/binding/
+    /// runtime teardown and `removal` counts are NOT
+    /// done (substrates absent, E36-10).
+    pub async fn archive_tool_connection(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE tool_connections SET status = 'archived', enabled = 0, \
+             credential_refs = '[]', credential_secret_refs = '[]', \
+             updated_at = ? WHERE company_id = ? AND id = ?",
+        )
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let application_id: String = sqlx::query_scalar(
+            "SELECT application_id FROM tool_connections \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let sibling_alive = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM tool_connections \
+             WHERE application_id = ? AND status <> 'archived' LIMIT 1",
+        )
+        .bind(&application_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if sibling_alive.is_none() {
+            sqlx::query(
+                "UPDATE tool_applications SET status = 'archived', \
+                 updated_at = ? WHERE id = ?",
+            )
+            .bind(&stamp)
+            .bind(&application_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let archived = row.map(|row| tool_connection_from(&row)).transpose()?;
+        tx.commit().await?;
+        Ok(archived)
     }
 
     /// Row count of one company's `tool_connections`
