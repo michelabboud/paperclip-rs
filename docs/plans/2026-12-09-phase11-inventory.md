@@ -2435,3 +2435,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 | skills-import-install — GitHub HTTP reader (DL-D/HC) | 0 new | PRESENT DIVERGENT-BOUNDED (reqwest reader: decode-then-encode per segment + charset/dot guards zero-request, upstream status/retry mapping, deployment token-or-anonymous; connection_id/grant_id None — per-connection grant resolution deferred) |
 | skills-import-install — git snapshot (DL-D/GS) | 0 new | PRESENT DIVERGENT-BOUNDED (bare init + shallow fetch + rev-parse + ls-tree + cat-file, hardened argv/env, RAII 0700 temp, caps/kill discipline; uncached v1 — upstream 10min/4 cache deferred whole) |
 | skills-import-install — limiter + audit (DL-D) | 0 new | PRESENT DIVERGENT-BOUNDED (limiter wired reader-internal, sentinel keys interim — per-(company,caller) keys BLOCKED on trait channel E40-13; in-memory audit port, no upstream HTTP delegate exists; hexe subscription lanes added probe/commit-integrity/diagnostic/probe-bound fixes + entrypoint re-inspection) |
+
+### 38. Phase 41 addendum (2026-12-09-phase41-contract)
+
+| Slice id | Routes | Phase-41 classification |
+|---|---|---|
+| skills-import-install — grant resolution (DL-D follow-up) | 0 new | PRESENT DIVERGENT-BOUNDED (construction-bound company/caller channel, lazy per-candidate credential resolution + upstream probe fallthrough via gap-fix superseding interim pins; wire connectionId company-fenced 422 pre-scan; true limiter keys; B1 grants substrate + B2 per-user/per-agent policies + B3 agent run credentials BLOCKED fail-closed; E41-8 faithful status fallthrough BLOCKED on ScanError carrier) |
+| skills-import-install — hexe DL-D audit harvest | 0 new | PRESENT DIVERGENT-BOUNDED (validated base URL HTTPS-except-loopback + Debug redaction, task-local permit scoping, git runner pipe/group ownership, one-pass audit scanners w/ JS parity, retry overflow hardening; lane HTTP suites sandbox-blocked, green in main tree) |

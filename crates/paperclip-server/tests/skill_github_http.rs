@@ -12,7 +12,8 @@ use paperclip_server::services::skill_github_http::{
     GITHUB_API_BODY_CAP, HttpGitHubRead, production_skill_scan_readers,
 };
 use paperclip_server::services::skill_scan::{
-    GitHubRead, ScanError, ScannedSkillSource, encode_uri_component,
+    GitHubRead, OpenSnapshotInput, ScanError, ScannedSkillSource, SnapshotOptions,
+    encode_uri_component,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -207,7 +208,7 @@ async fn authorization_present_iff_token_set_and_trimmed() {
 async fn path_segments_percent_encoded_per_segment() {
     let (base, recorded) = spawn_stub(fixed(200, vec![], r#"{}"#)).await;
     // One trailing slash on the base is stripped (E40-1).
-    let reader = HttpGitHubRead::new(format!("{base}/"), None);
+    let reader = HttpGitHubRead::new(format!("{base}/api/v3/"), None);
     // Scan-core shape: ref pre-encoded by encode_uri_component.
     let pre_encoded = format!("/repos/o/r/commits/{}", encode_uri_component("feat/x y?"));
     reader.api_path(&pre_encoded, &cancel()).await.unwrap();
@@ -218,8 +219,44 @@ async fn path_segments_percent_encoded_per_segment() {
         .unwrap();
     let recorded = recorded.lock().unwrap();
     assert_eq!(recorded.len(), 2);
-    assert_eq!(recorded[0].path, "/repos/o/r/commits/feat%2Fx%20y%3F");
-    assert_eq!(recorded[1].path, "/repos/o/r/commits/a%20b%3Fc");
+    assert_eq!(
+        recorded[0].path,
+        "/api/v3/repos/o/r/commits/feat%2Fx%20y%3F"
+    );
+    assert_eq!(recorded[1].path, "/api/v3/repos/o/r/commits/a%20b%3Fc");
+}
+
+#[tokio::test]
+async fn invalid_bases_fail_without_sending_credentials_or_revealing_the_base() {
+    let (base, requests) = spawn_stub(fixed(200, vec![], "{}")).await;
+    for invalid in [
+        format!("{base}/api?key=fake-private"),
+        format!("{base}/api#fake-private"),
+        base.replacen("http://", "http://example:fake-private@", 1),
+        "file:///fake-private".to_string(),
+    ] {
+        let reader = HttpGitHubRead::new(invalid, Some("fake-token".to_string()));
+        assert!(!format!("{reader:?}").contains("fake-private"));
+        assert!(matches!(
+            reader.api_path("/repos/o/r", &cancel()).await,
+            Err(ScanError::Provider(message)) if message == "GitHub request failed. Try again."
+        ));
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn redirect_does_not_send_a_request_to_the_target() {
+    let (target, target_requests) = spawn_stub(fixed(200, vec![], "{}")).await;
+    let (base, initial_requests) =
+        spawn_stub(fixed(302, vec![("Location".into(), target)], "")).await;
+    let reader = HttpGitHubRead::new(base, Some("fake-token".to_string()));
+    assert!(matches!(
+        reader.api_path("/repos/o/r", &cancel()).await,
+        Err(ScanError::Unprocessable(_))
+    ));
+    assert_eq!(initial_requests.lock().unwrap().len(), 1);
+    assert!(target_requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -370,6 +407,20 @@ async fn rate_limited_retry_parsing() {
 }
 
 #[tokio::test]
+async fn malformed_rate_limit_headers_keep_the_fixed_response() {
+    let (msg, retry) = limited_for(vec![
+        (
+            "retry-after".into(),
+            "Sun, 06 Nov 9223372036854775807 08:49:37 GMT".into(),
+        ),
+        ("x-ratelimit-reset".into(), "-1e100".into()),
+    ])
+    .await;
+    assert!(msg.starts_with("GitHub request limit reached."));
+    assert_eq!(retry, 60);
+}
+
+#[tokio::test]
 async fn transport_and_shape_failures_are_sanitized_provider() {
     // Non-JSON 200 -> Provider.
     let (base, _recorded) = spawn_stub(fixed(200, vec![], "not json")).await;
@@ -513,5 +564,44 @@ async fn with_scan_op_panic_releases_sentinel_permit() {
         handle.await.is_err(),
         "panicking task must join as an error"
     );
+    assert_second_scan_acquires(&reader).await;
+}
+
+#[tokio::test]
+async fn independent_open_cannot_borrow_an_active_scan_permit() {
+    let reader = HttpGitHubRead::new("http://127.0.0.1:1".to_string(), None);
+    let invalid_input = || OpenSnapshotInput {
+        repository_url: "invalid-repository".into(),
+        ref_: "main".into(),
+        commit_sha: None,
+    };
+    let opts = || SnapshotOptions {
+        cancel: cancel(),
+        on_download: None,
+    };
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel();
+    let scan = reader.with_scan(Box::pin(async {
+        assert!(matches!(
+            reader.open_snapshot(invalid_input(), opts()).await,
+            Err(ScanError::Unprocessable(_))
+        ));
+        started.send(()).unwrap();
+        finished.await.unwrap();
+        Err(ScanError::Cancelled)
+    }));
+    let independent = async {
+        running.await.unwrap();
+        assert!(matches!(
+            reader.open_snapshot(invalid_input(), opts()).await,
+            Err(ScanError::TooManyRequests {
+                retry_after_seconds: 5,
+                ..
+            })
+        ));
+        finish.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(scan, independent);
+    assert!(matches!(result, Err(ScanError::Cancelled)));
     assert_second_scan_acquires(&reader).await;
 }

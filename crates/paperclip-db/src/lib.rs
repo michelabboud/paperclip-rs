@@ -11396,6 +11396,31 @@ impl Store {
         }
     }
 
+    /// One `tool_connections` row by id in one company
+    /// (Phase 41 DB lane, contract E41-5 op 1); absent or
+    /// cross-company ⇒ `None`. The company fence is in SQL,
+    /// so a cross-company id never resolves; callers MUST
+    /// use this (never `get_tool_connection_by_id`) when
+    /// resolving a wire-supplied `connectionId`.
+    pub async fn get_tool_connection_in_company(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_connection_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// One `tool_applications` row, company-scoped
     /// (Phase 36 CW, contract E36-2); absent or
     /// cross-company ⇒ `None`.
@@ -22791,6 +22816,30 @@ impl Store {
         )
         .bind(company_id.to_string())
         .bind(secret_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(secret_binding_from).collect()
+    }
+
+    /// All bindings for one tool connection in one company
+    /// (Phase 41 DB lane, contract E41-5 op 2), newest first.
+    /// `secret_binding_from` projections selected by target:
+    /// `WHERE company_id = ? AND target_type = 'tool_connection'
+    /// AND target_id = ? ORDER BY created_at DESC, id DESC`.
+    /// The company + target filters are in SQL so another
+    /// company's (or another target's) bindings never surface.
+    pub async fn list_tool_connection_secret_bindings(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,secret_id,target_type,target_id,config_path,version_selector,required,label,projection_class,projection_allowlist_key,created_at,updated_at FROM company_secret_bindings \
+             WHERE company_id = ? AND target_type = 'tool_connection' AND target_id = ? \
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(secret_binding_from).collect()

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.43 — 2026-12-11
+
+- Per-connection grant resolution: company/caller are
+  bound into per-operation GitHub readers over shared
+  client+limiter deps (sentinel limiter keys removed),
+  credentials resolve lazily per candidate with company
+  fences and one audit row per attempt, probes try every
+  candidate, and a wire `connectionId` is company-fenced
+  before any scan. Grants substrate, per-user/agent
+  policies, agent run credentials, and faithful
+  status-keyed fallthrough stay blocked fail-closed.
+- Parallel subscription hexe DL-D audit fixes: validated
+  API base URL, task-local permit scoping, git runner
+  pipe ownership, one-pass audit scanners.
+- 1616 tests enumerated, full suite 1616 passed;
+  scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase41-review.md.
+
 ## 0.1.42 — 2026-12-11
 
 - DL-D real adapters: production GitHub HTTP reader

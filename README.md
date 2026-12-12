@@ -289,6 +289,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   reader + hardened git snapshot + limiter/audit wired;
   production readers installed from config). 1578
   workspace tests; scenarios still 10/10.
+- **Phase 41 (done):** grant resolution (true limiter
+  keys, lazy per-candidate credentials, connection
+  fence; grants substrate still blocked fail-closed).
+  1616 workspace tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

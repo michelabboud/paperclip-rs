@@ -10,6 +10,7 @@ pub mod secrets;
 pub mod skill_access;
 pub mod skill_audit;
 pub mod skill_git_snapshot;
+pub mod skill_github_auth;
 pub mod skill_github_http;
 pub mod skill_policy;
 pub mod skill_publish;

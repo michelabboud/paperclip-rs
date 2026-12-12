@@ -1222,6 +1222,15 @@ pub fn inspect_skill_package(
     }
 }
 
+fn audit_path_label(path: &str) -> String {
+    let escaped = path.escape_debug().to_string();
+    if escaped != path || path.contains([':', '—']) {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    }
+}
+
 // ---- Repository package (`skill-repository-package.ts:12-34`) ----
 
 fn inspect_repository_manifest(
@@ -2272,7 +2281,10 @@ async fn scan_with_snapshot(
             let joined = findings
                 .iter()
                 .filter(|f| f.severity == AuditSeverity::Error)
-                .map(|f| format!("{}: {}", f.path.as_deref().unwrap_or(&root.path), f.message))
+                .map(|f| {
+                    let path = audit_path_label(f.path.as_deref().unwrap_or(&root.path));
+                    format!("{path}: {}", f.message)
+                })
                 .collect::<Vec<_>>()
                 .join(" ");
             if !joined.is_empty() {
@@ -2402,7 +2414,11 @@ async fn scan_with_snapshot(
             }
             omitted.insert(
                 path.clone(),
-                format!("{} — {} File not included.", path, f.message),
+                format!(
+                    "{} — {} File not included.",
+                    audit_path_label(&path),
+                    f.message
+                ),
             );
         }
         repo_files.retain(|f| !omitted.contains_key(&f.path));
@@ -2418,11 +2434,7 @@ async fn scan_with_snapshot(
         {
             let p = f.path.as_deref().unwrap_or("null");
             if !omitted.contains_key(p) {
-                all_package_warnings.push(format!(
-                    "{}: {}",
-                    f.path.as_deref().unwrap_or("null"),
-                    f.message
-                ));
+                all_package_warnings.push(format!("{}: {}", audit_path_label(p), f.message));
             }
         }
         let all_package_warnings = dedup_preserve(all_package_warnings);
@@ -2487,7 +2499,10 @@ async fn scan_with_snapshot(
                     let joined = remaining
                         .iter()
                         .filter(|f| f.severity == AuditSeverity::Error)
-                        .map(|f| format!("{}: {}", f.path.as_deref().unwrap_or("null"), f.message))
+                        .map(|f| {
+                            let path = audit_path_label(f.path.as_deref().unwrap_or("null"));
+                            format!("{path}: {}", f.message)
+                        })
                         .collect::<Vec<_>>()
                         .join(" ");
                     (!joined.is_empty()).then_some(joined)
@@ -3666,6 +3681,37 @@ mod tests {
         assert_eq!(
             result.skills[0].error.as_deref(),
             Some("x.txt: bad thing a/SKILL.md: worse thing")
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_error_quotes_untrusted_filename_without_changing_the_path() {
+        let path = "a/note\nsecond: finding.sh";
+        let mut blobs = HashMap::new();
+        let entries = vec![
+            skill_md("a/SKILL.md", "Body", &mut blobs),
+            blob_entry(path, b"eval echo", &mut blobs),
+        ];
+        let rig = make_rig(entries, blobs);
+        let result = scan_github_skills(
+            &default_input(),
+            &rig.read,
+            &super::super::skill_audit::LocalSkillAudit,
+            &ScanOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.skills[0].error.as_deref(),
+            Some(
+                r#""note\nsecond: finding.sh": Remote-fetch or dynamic execution pattern is not allowed."#
+            )
+        );
+        assert!(
+            result.skills[0]
+                .files
+                .iter()
+                .any(|file| file.path == path[2..])
         );
     }
 

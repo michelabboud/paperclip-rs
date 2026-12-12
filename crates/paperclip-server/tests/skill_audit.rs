@@ -83,6 +83,38 @@ async fn remote_fetch_exec_patterns() {
 }
 
 #[tokio::test]
+async fn multiline_patterns_follow_javascript_whitespace_and_window_boundaries() {
+    let at_limit = format!("CuRL{}|\n\tBASH", "📎".repeat(80));
+    let over_limit = format!("CuRL{}|\n\tBASH", "📎".repeat(81));
+    let findings = audit(&[
+        file("at-limit.md", "markdown", &at_limit),
+        file("over-limit.md", "markdown", &over_limit),
+        file("bom.md", "markdown", "eVaL\u{feff}(1)"),
+        file("nel.md", "markdown", "eVaL\u{0085}(1)"),
+        file("source-sink.md", "markdown", "PrInTeNv\nTOKEN\nSCp"),
+    ])
+    .await;
+    assert!(has_for(&findings, "remote_fetch_exec", "at-limit.md"));
+    assert!(!has_for(&findings, "remote_fetch_exec", "over-limit.md"));
+    assert!(has_for(&findings, "remote_fetch_exec", "bom.md"));
+    assert!(!has_for(&findings, "remote_fetch_exec", "nel.md"));
+    assert!(has_for(&findings, "secret_exfiltration", "source-sink.md"));
+}
+
+#[tokio::test]
+async fn long_wrapper_chains_and_unclosed_links_finish_scanning() {
+    let mut wrappers = "command builtin ".repeat(16_384);
+    wrappers.push_str("\"EVAL\";");
+    let findings = audit(&[
+        file("wrappers.sh", "script", &wrappers),
+        file("brackets.md", "markdown", &"[".repeat(256 * 1024)),
+    ])
+    .await;
+    assert!(has_for(&findings, "remote_fetch_exec", "wrappers.sh"));
+    assert!(!has_for(&findings, "broken_internal_link", "brackets.md"));
+}
+
+#[tokio::test]
 async fn script_kind_shell_eval_statement() {
     // Script-kind only: eval at command position.
     let f = audit(&[file("run.sh", "script", "eval \"$cmd\"\n")]).await;

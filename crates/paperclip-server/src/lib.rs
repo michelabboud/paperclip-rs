@@ -72,6 +72,17 @@ pub struct AppState {
     /// (`production_skill_scan_readers`, reader + audit
     /// together); tests assign fakes after `AppState::new`.
     pub skill_scan: std::sync::Arc<services::skill_scan::SkillScanReaders>,
+    /// Phase 41 E41-2: the ONCE-built shared GitHub deps
+    /// (client + limiter) cloned into every per-operation
+    /// resolved reader; the production slot reader is built
+    /// from the same deps so limiter counts share across
+    /// requests (installed here per the SVC handoff note 7).
+    pub skill_scan_shared: services::skill_github_http::SharedGitHubDeps,
+    /// Identity of the production-installed slot bundle:
+    /// routes resolve per-connection readers (E41-11) only
+    /// while `skill_scan` is still this Arc; tests assigning
+    /// fakes by field mutation keep the slot path exactly.
+    pub production_skill_scan: std::sync::Arc<services::skill_scan::SkillScanReaders>,
     ready: watch::Sender<bool>,
 }
 
@@ -90,11 +101,27 @@ impl AppState {
         // config; `SkillScanReaders::deferred()` remains for
         // unit assertions. Client-build failure panics statically
         // inside the factory; no boot probe for git or network.
-        let skill_scan =
-            std::sync::Arc::new(services::skill_github_http::production_skill_scan_readers(
-                &config.github_api_base_url,
-                config.github_token.as_deref(),
-            ));
+        // Phase 41 E41-2 install: build the shared deps
+        // ONCE and build the slot reader from them (same
+        // body as `production_skill_scan_readers`, which
+        // keeps its own fresh deps for direct callers), so
+        // slot and resolved readers share limiter counts.
+        let skill_scan_shared = services::skill_github_http::production_shared_github_deps();
+        let production_skill_scan = std::sync::Arc::new(services::skill_scan::SkillScanReaders {
+            github: std::sync::Arc::new(
+                services::skill_github_http::HttpGitHubRead::new_with_shared(
+                    config.github_api_base_url.clone(),
+                    config.github_token.clone(),
+                    None,
+                    None,
+                    String::new(),
+                    "board:deployment".to_string(),
+                    skill_scan_shared.clone(),
+                ),
+            ),
+            audit: std::sync::Arc::new(services::skill_audit::LocalSkillAudit),
+        });
+        let skill_scan = std::sync::Arc::clone(&production_skill_scan);
         Self {
             store,
             config,
@@ -102,6 +129,8 @@ impl AppState {
             runner: std::sync::Arc::new(routes_runner::RunnerRegistry::new()),
             decision_signing_secret,
             skill_scan,
+            skill_scan_shared,
+            production_skill_scan,
             ready: tx,
         }
     }

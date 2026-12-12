@@ -39,13 +39,16 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::services::authorization::assert_skill_import_authorized;
+use crate::services::skill_github_auth::{
+    RECONNECT_MESSAGE, SkillScanFallback, rotate_candidate_first, scan_caller, scan_with_fallback,
+};
 use crate::services::skill_publish::{
     PublishServiceInput, new_skill_key, normalize_agent_url_key, publish_actor,
     publish_skill_source_scan, scan_api_error,
 };
 use crate::services::skill_scan::{
-    PackageMode, ScanError, ScanInput, ScanOptions, ScannedSkillSource, decode_uri_component,
-    encode_uri_component, scan_github_skills_with_package_fallback,
+    GitHubRead, PackageMode, ScanError, ScanInput, ScanOptions, ScannedSkillSource,
+    decode_uri_component, encode_uri_component, scan_github_skills_with_package_fallback,
 };
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -2989,15 +2992,99 @@ fn managed_selection(
         .collect()
 }
 
+/// Phase 41 E41-13 scan driver for the managed arm:
+/// resolved candidates present → the E41-8 fallback loop
+/// over a fresh copy of the SAME lazy descriptors;
+/// absent (fake-assigned slot) → today's slot scan
+/// exactly. GAP-FIX F5: `chosen_first` (the connection id
+/// that actually succeeded in the probe or the previous
+/// scan; `Some(None)` = the anonymous candidate) rotates to
+/// the front so a rescan does not re-pay denied +
+/// force-refresh attempts on earlier candidates (upstream
+/// `candidates()` chosen-first sort). Returns the scan plus
+/// the CHOSEN reader ids (E41-14 set-on-success-only).
+#[allow(clippy::too_many_arguments)]
+async fn managed_scan(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    resolved: &Option<crate::routes_skill_sources::ResolvedCandidates>,
+    input: ScanInput,
+    options: &ScanOptions,
+    chosen_first: Option<Option<String>>,
+) -> Result<(ScannedSkillSource, Option<String>, Option<String>), ApiError> {
+    match resolved {
+        Some((provider, stored)) => {
+            let caller = scan_caller(actor, company_id);
+            let ctx = SkillScanFallback {
+                store: &state.store,
+                provider,
+                shared: &state.skill_scan_shared,
+                base_url: &state.config.github_api_base_url,
+                caller: &caller,
+                actor,
+            };
+            let mut candidates = stored.clone();
+            if let Some(chosen) = &chosen_first {
+                rotate_candidate_first(&mut candidates, chosen.as_deref());
+            }
+            let audit = std::sync::Arc::clone(&state.skill_scan.audit);
+            scan_with_fallback(
+                &ctx,
+                candidates,
+                |reader: std::sync::Arc<dyn GitHubRead>| {
+                    let scan_input = ScanInput {
+                        package_mode: input.package_mode,
+                        repository_url: input.repository_url.clone(),
+                        tracking_ref: input.tracking_ref.clone(),
+                        commit_sha: input.commit_sha.clone(),
+                        only_skill_path: input.only_skill_path.clone(),
+                    };
+                    let audit = std::sync::Arc::clone(&audit);
+                    let options = options.clone();
+                    async move {
+                        scan_github_skills_with_package_fallback(
+                            &scan_input,
+                            &*reader,
+                            &*audit,
+                            &options,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await
+            .map_err(scan_api_error)
+        }
+        None => {
+            let scan = scan_github_skills_with_package_fallback(
+                &input,
+                &*state.skill_scan.github,
+                &*state.skill_scan.audit,
+                options,
+            )
+            .await
+            .map_err(scan_api_error)?;
+            let connection_id = scan.connection_id.clone();
+            let grant_id = state.skill_scan.github.grant_id().map(str::to_owned);
+            Ok((scan, connection_id, grant_id))
+        }
+    }
+}
+
 /// Managed GitHub import arm (E39-16..E39-20; upstream
 /// `importFromUrl`, `skill-sources.ts:463-505`): route
 /// authorize → URL parse + longest-ref probe → service
 /// authorize → fallback scan → visible dedup → selection
 /// (+ pinned rescan) → union → per-skill authorize →
 /// one-tx publish → 201 `{imported, warnings}` rebuilt
-/// post-publish. The slot reader serves every read (DL-D
-/// resolves per-connection grants); `connectionId` is a
-/// stamp preference only (E39-17/E39-19).
+/// post-publish. Phase 41 (E41-13): the production path
+/// resolves lazy candidate descriptors ONCE before the
+/// probe loop, probes through the candidate fallthrough
+/// loop (GAP-FIX F1), and scans via the E41-8 loop;
+/// `pref_connection_id` stays the
+/// post-scan stamp preference (E39-17/E39-19) behind the
+/// chosen reader's id (E41-14).
 async fn import_managed_github(
     state: &AppState,
     actor: &Actor,
@@ -3043,6 +3130,33 @@ async fn import_managed_github(
         .ok_or_else(|| ApiError::validation("Invalid remote skill source URL."))?;
     let repository_url = repository.repository_url;
     let options = ScanOptions::default();
+    // Phase 41 E41-13: resolve ONCE before the ref-probe
+    // loop (the managed request carries no pinned
+    // connection — body is `source` only — so board
+    // enumeration + anonymous-last, E41-6). Fake-assigned
+    // slots resolve nothing and keep the slot path.
+    let resolved_candidates: Option<crate::routes_skill_sources::ResolvedCandidates> =
+        if crate::routes_skill_sources::skill_scan_resolved(state) {
+            Some(
+                crate::routes_skill_sources::resolve_candidates(state, actor, company_id, None)
+                    .await?,
+            )
+        } else {
+            None
+        };
+    // GAP-FIX F1 probe fallthrough (upstream `read()` via
+    // `authorized()`, `skill-source-github-access.ts:56-91`):
+    // probes ride the SAME candidate loop as the scan — for
+    // each ref length (longest first) candidates are tried
+    // in order; a resolution failure or denied outcome
+    // advances to the next candidate, a 404 left as the
+    // loop's last error advances to the next ref length,
+    // and any other error aborts. Resolved readers cache per
+    // descriptor for the probe loop (one decrypt per
+    // candidate per import); the successful candidate's id
+    // rotates first for the scan (F5). The fake-assigned
+    // slot path keeps the single-reader probe exactly.
+    let mut probe_chosen: Option<Option<String>> = None;
     let mut tracking_ref: Option<String> = None;
     let mut prefix = String::new();
     if parts.len() > 2 {
@@ -3063,28 +3177,121 @@ async fn import_managed_github(
                 chars - 1 <= MAX_GITHUB_SKILL_REF_CHARS
             })
             .count();
-        for count in (1..=ref_candidates).rev() {
-            let candidate = suffix[..count].join("/");
-            if !is_valid_github_skill_tracking_ref(&candidate) {
-                continue;
-            }
-            let probe_path = format!(
-                "/repos/{}/commits/{}",
-                repository.full_name,
-                encode_uri_component(&candidate)
-            );
-            match state
-                .skill_scan
-                .github
-                .api_path(&probe_path, &options.cancel)
-                .await
-            {
-                Ok(_) => {
-                    resolved_ref = Some((candidate, suffix[count..].join("/")));
-                    break;
+        match &resolved_candidates {
+            Some((provider, descriptors)) => {
+                if descriptors.is_empty() {
+                    return Err(scan_api_error(ScanError::Unprocessable(
+                        RECONNECT_MESSAGE.to_string(),
+                    )));
                 }
-                Err(ScanError::NotFound(_)) => continue,
-                Err(err) => return Err(scan_api_error(err)),
+                let caller = scan_caller(actor, company_id);
+                let ctx = SkillScanFallback {
+                    store: &state.store,
+                    provider,
+                    shared: &state.skill_scan_shared,
+                    base_url: &state.config.github_api_base_url,
+                    caller: &caller,
+                    actor,
+                };
+                enum ProbeCache {
+                    Ready(std::sync::Arc<dyn GitHubRead>),
+                    // Resolution skipped/failed for this
+                    // import; the failure (if any) was taken
+                    // as that ref length's last error once.
+                    Skip,
+                }
+                let mut cache: Vec<Option<ProbeCache>> = descriptors.iter().map(|_| None).collect();
+                'refs: for count in (1..=ref_candidates).rev() {
+                    let candidate = suffix[..count].join("/");
+                    if !is_valid_github_skill_tracking_ref(&candidate) {
+                        continue;
+                    }
+                    let probe_path = format!(
+                        "/repos/{}/commits/{}",
+                        repository.full_name,
+                        encode_uri_component(&candidate)
+                    );
+                    let mut last_error: Option<ScanError> = None;
+                    for (index, descriptor) in descriptors.iter().enumerate() {
+                        let reader = match cache[index].take() {
+                            Some(ProbeCache::Ready(reader)) => {
+                                cache[index] =
+                                    Some(ProbeCache::Ready(std::sync::Arc::clone(&reader)));
+                                reader
+                            }
+                            Some(ProbeCache::Skip) => {
+                                cache[index] = Some(ProbeCache::Skip);
+                                continue;
+                            }
+                            None => match crate::services::skill_github_auth::resolve_descriptor(
+                                &ctx, descriptor,
+                            )
+                            .await
+                            {
+                                Ok(Some(resolved)) => {
+                                    cache[index] = Some(ProbeCache::Ready(std::sync::Arc::clone(
+                                        &resolved.reader,
+                                    )));
+                                    resolved.reader
+                                }
+                                Ok(None) => {
+                                    cache[index] = Some(ProbeCache::Skip);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    cache[index] = Some(ProbeCache::Skip);
+                                    last_error = Some(err);
+                                    continue;
+                                }
+                            },
+                        };
+                        match reader.api_path(&probe_path, &options.cancel).await {
+                            Ok(_) => {
+                                resolved_ref = Some((candidate.clone(), suffix[count..].join("/")));
+                                probe_chosen =
+                                    Some(descriptor.connection_id().map(|id| id.to_string()));
+                                break 'refs;
+                            }
+                            Err(err) if matches!(err, ScanError::NotFound(_)) => {
+                                last_error = Some(err);
+                                continue;
+                            }
+                            Err(err) if matches!(&err, ScanError::Unprocessable(msg) if msg == crate::services::skill_github_http::MSG_DENIED) =>
+                            {
+                                last_error = Some(err);
+                                continue;
+                            }
+                            Err(err) => return Err(scan_api_error(err)),
+                        }
+                    }
+                    match last_error {
+                        Some(ScanError::NotFound(_)) | None => continue,
+                        Some(err) => return Err(scan_api_error(err)),
+                    }
+                }
+            }
+            None => {
+                let probe_reader: std::sync::Arc<dyn GitHubRead> =
+                    std::sync::Arc::clone(&state.skill_scan.github);
+                for count in (1..=ref_candidates).rev() {
+                    let candidate = suffix[..count].join("/");
+                    if !is_valid_github_skill_tracking_ref(&candidate) {
+                        continue;
+                    }
+                    let probe_path = format!(
+                        "/repos/{}/commits/{}",
+                        repository.full_name,
+                        encode_uri_component(&candidate)
+                    );
+                    match probe_reader.api_path(&probe_path, &options.cancel).await {
+                        Ok(_) => {
+                            resolved_ref = Some((candidate, suffix[count..].join("/")));
+                            break;
+                        }
+                        Err(ScanError::NotFound(_)) => continue,
+                        Err(err) => return Err(scan_api_error(err)),
+                    }
+                }
             }
         }
         let Some((candidate, found_prefix)) = resolved_ref else {
@@ -3104,20 +3311,22 @@ async fn import_managed_github(
         &json!({"sourceType": "git", "sourceLocator": repository_url}),
     )
     .await?;
-    let mut scan = scan_github_skills_with_package_fallback(
-        &ScanInput {
+    let (mut scan, mut chosen_connection_id, mut chosen_grant_id) = managed_scan(
+        state,
+        actor,
+        company_id,
+        &resolved_candidates,
+        ScanInput {
             package_mode: None,
             repository_url: repository_input.clone(),
             tracking_ref,
             commit_sha: None,
             only_skill_path: None,
         },
-        &*state.skill_scan.github,
-        &*state.skill_scan.audit,
         &options,
+        probe_chosen.clone(),
     )
-    .await
-    .map_err(scan_api_error)?;
+    .await?;
     // E39-17 dedup pre-read over the VISIBLE sources only.
     let visible =
         crate::services::skill_access::visible_source_ids(&state.store, Some(actor), company_id)
@@ -3160,20 +3369,28 @@ async fn import_managed_github(
     if existing
         .is_some_and(|row| row.package_mode == "repository" || row.access_scope == "projects")
     {
-        scan = scan_github_skills_with_package_fallback(
-            &ScanInput {
+        // Rescan over the SAME resolved candidates with the
+        // first scan's chosen reader rotated first (F5); the
+        // stamp follows the rescan's chosen reader.
+        let (rescanned, conn, grant) = managed_scan(
+            state,
+            actor,
+            company_id,
+            &resolved_candidates,
+            ScanInput {
                 package_mode: Some(PackageMode::Repository),
                 repository_url: repository_input,
                 tracking_ref: Some(scan.tracking_ref.clone()),
                 commit_sha: Some(scan.commit_sha.clone()),
                 only_skill_path: None,
             },
-            &*state.skill_scan.github,
-            &*state.skill_scan.audit,
             &options,
+            Some(chosen_connection_id.clone()),
         )
-        .await
-        .map_err(scan_api_error)?;
+        .await?;
+        scan = rescanned;
+        chosen_connection_id = conn;
+        chosen_grant_id = grant;
     }
     let new_selected = managed_selection(&scan, &prefix, &requested_slug);
     if new_selected.is_empty() {
@@ -3245,7 +3462,12 @@ async fn import_managed_github(
                     full_name: scan.full_name.clone(),
                     package_mode: package_mode.to_string(),
                     tracking_ref: scan.tracking_ref.clone(),
-                    connection_id: scan.connection_id.clone().or(pref_connection_id),
+                    // E41-14: chosen reader wins, then the
+                    // scan-stamped id, then the E39-17
+                    // existing-source preference.
+                    connection_id: chosen_connection_id
+                        .or_else(|| scan.connection_id.clone())
+                        .or(pref_connection_id),
                     access_scope: "company".to_string(),
                     import_new_skills: true,
                     refresh_user_id: Some(audit_actor_id.clone()),
@@ -3257,7 +3479,7 @@ async fn import_managed_github(
                             ..
                         }
                     ),
-                    refresh_grant_id: state.skill_scan.github.grant_id().map(str::to_owned),
+                    refresh_grant_id: chosen_grant_id,
                 }),
                 source_id,
                 0,

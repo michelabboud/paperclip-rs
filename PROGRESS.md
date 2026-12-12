@@ -622,3 +622,19 @@
   scenarios 10/10 at 0.1.42 (2 pressure 8/10 runs first).
   Hygiene #4 mid-phase (cargo clean 32.1GiB, bridge replies).
   See docs/reviews/2026-12-09-phase40-review.md.
+- 2026-12-11 — Phase 41 built (workflow DB->SVC->GLUE +
+  parallel hexe ari-sol DL-D audit): per-connection grant
+  resolution PASS as bounded (construction-bound true
+  limiter keys, lazy per-candidate credential resolution,
+  probe fallthrough + chosen-first rescan via gap-fix
+  superseding interim pins, wire connectionId company
+  fence 422; B1/B2/B3 + faithful status fallthrough
+  BLOCKED fail-closed, worker deferred Phase 42). Reviews
+  sec 0B/1M + correctness F1/F2 MEDIUM, gap-fix x10
+  mutations. Hexe DL-D audit (exit20 sandbox-bind ESCALATE)
+  harvested: validated base URL, task-local permit scoping,
+  git runner ownership, one-pass audit scanners; blocked
+  HTTP suites green here. 1616 tests enumerated, full
+  suite 1616/0; fmt/clippy clean, audit 1 allowed; smokes
+  PASS; scenarios 10/10 at 0.1.43.
+  See docs/reviews/2026-12-09-phase41-review.md.

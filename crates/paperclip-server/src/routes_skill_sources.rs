@@ -45,10 +45,17 @@ use crate::error::ApiError;
 use crate::services::authorization::{
     DecideAction, DecideResource, assert_skill_import_authorized, decide, http_actor,
 };
+use crate::services::secrets::{SecretProvider, global_provider};
+use crate::services::skill_github_auth::{
+    CandidateDescriptor, SkillScanFallback, resolve_candidate_descriptors, scan_caller,
+    scan_with_fallback,
+};
 use crate::services::skill_publish::{
     new_skill_key, publish_actor, publish_skill_source_scan, scan_api_error,
 };
-use crate::services::skill_scan::{PackageMode, ScanInput, ScanOptions, scan_github_skills};
+use crate::services::skill_scan::{
+    GitHubRead, PackageMode, ScanInput, ScanOptions, ScannedSkillSource, scan_github_skills,
+};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -100,6 +107,93 @@ fn board_user_id(actor: &Actor) -> String {
     match actor {
         Actor::Board { user_id, .. } if !user_id.is_nil() => user_id.to_string(),
         _ => "local-board".to_owned(),
+    }
+}
+
+/// Phase 41 E41-11 slot decision: resolver-first while
+/// the production-installed slot bundle is untouched.
+/// Tests assigning fakes/deferred readers by field
+/// mutation (the DL-C pattern) keep today's slot path
+/// exactly, unmodified.
+pub(crate) fn skill_scan_resolved(state: &AppState) -> bool {
+    std::sync::Arc::ptr_eq(&state.skill_scan, &state.production_skill_scan)
+}
+
+/// Phase 41 resolved candidates plus the decrypt provider
+/// the E41-8 fallback loop needs for force-refresh
+/// re-resolution. GAP-FIX lazy: candidates are descriptors
+/// carrying no secret material; decryption happens per
+/// attempted candidate inside the scan/probe loop.
+pub(crate) type ResolvedCandidates = (std::sync::Arc<dyn SecretProvider>, Vec<CandidateDescriptor>);
+
+/// Phase 41 E41-11 candidate resolution for board routes:
+/// provider via `global_provider` (init failure maps to
+/// 500, `routes_secrets` precedent); resolver `ScanError`s
+/// ride the shared scan mapping.
+pub(crate) async fn resolve_candidates(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    pinned_connection_id: Option<Uuid>,
+) -> Result<ResolvedCandidates, ApiError> {
+    // GAP-FIX error disclosure: the OS detail behind a
+    // provider-init failure stays in the server log; the
+    // client gets a static 500 message (the `ApiError`
+    // envelope already masks `Internal` bodies, this keeps
+    // the detail out of the error value itself too).
+    let provider = global_provider(&state.config).map_err(|err| {
+        tracing::error!(error = %err, "secret provider unavailable");
+        ApiError::internal("secret provider unavailable")
+    })?;
+    let caller = scan_caller(actor, company_id);
+    let candidates =
+        resolve_candidate_descriptors(&state.store, &caller, actor, pinned_connection_id, None)
+            .await
+            .map_err(scan_api_error)?;
+    Ok((provider, candidates))
+}
+
+/// E41-6 GitHub gate, mirrored for the E41-12 pre-scan
+/// route fence (the SVC resolver keeps its private copy):
+/// enabled + active + config `sourceTemplateKey` is
+/// `github` (lenient; malformed fails, never panics).
+fn passes_github_gate(row: &paperclip_db::ToolConnectionRow) -> bool {
+    if !row.enabled || row.status != "active" {
+        return false;
+    }
+    serde_json::from_str::<Value>(&row.config)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("sourceTemplateKey")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        == Some("github".to_string())
+}
+
+/// Phase 41 E41-12 step 2 fence: a wire `connectionId`
+/// must resolve inside the route company AND pass the
+/// GitHub gate before any scan — absent/cross-company/
+/// gated-out answers 422 naming `connectionId` with zero
+/// requests and zero rows (the Phase 39 LOW fix). The
+/// resolver alone would only yield empty candidates
+/// (reconnect exhaustion), so this 422 mapping is the
+/// route's own pin.
+pub(crate) async fn fence_pinned_connection(
+    state: &AppState,
+    company_id: Uuid,
+    pinned: Uuid,
+) -> Result<(), ApiError> {
+    let row = state
+        .store
+        .get_tool_connection_in_company(company_id, pinned)
+        .await?;
+    match row {
+        Some(row) if passes_github_gate(&row) => Ok(()),
+        _ => Err(ApiError::validation(
+            "connectionId does not reference an active GitHub connection in this company",
+        )),
     }
 }
 
@@ -709,13 +803,15 @@ fn parse_repo_path_array(
 /// POST /companies/:companyId/skill-sources (E39-10..E39-14;
 /// upstream `create` → `sourceOperation(create)`): board
 /// gate → actor derivation → strict body → pre-scan
-/// authorize → plain scan (slot readers, E39-1) → per-skill
-/// authorize over service-minted keys → one-tx publish →
+/// authorize → plain scan → per-skill authorize over
+/// service-minted keys → one-tx publish →
 /// 201 `{source, imported, updated, unchanged, warnings}`.
 /// Scan/authorize failures write zero rows (the publish tx
 /// never begins); a duplicate answers the db unique-conflict
-/// 409 via E39-3. Production scans answer the deferred
-/// reader's loud 500 until DL-D (E39-1).
+/// 409 via E39-3. Phase 41 (E41-12): the production path
+/// fences a wire `connectionId` in-company pre-scan and
+/// scans via per-connection resolved readers; assigned
+/// fake slots keep the E39-1 slot scan exactly.
 async fn create_skill_source(
     State(state): State<AppState>,
     actor: Actor,
@@ -818,22 +914,71 @@ async fn create_skill_source(
         &json!({"sourceType": "git", "sourceLocator": repository_url}),
     )
     .await?;
-    // Plain scan (no package fallback on create), slot
-    // readers only.
-    let scan = scan_github_skills(
-        &ScanInput {
-            package_mode,
-            repository_url: repository_url.clone(),
-            tracking_ref,
-            commit_sha: Some(commit_sha),
-            only_skill_path: None,
-        },
-        &*state.skill_scan.github,
-        &*state.skill_scan.audit,
-        &ScanOptions::default(),
-    )
-    .await
-    .map_err(scan_api_error)?;
+    // Plain scan (no package fallback on create). Phase
+    // 41 E41-12/E41-11: production slot untouched →
+    // fence the wire pin, resolve candidates, scan via
+    // the E41-8 loop; fake-assigned slot → today's slot
+    // path exactly. Stamp ids are the CHOSEN reader's
+    // (E41-14), never the slot's.
+    let resolved_path = skill_scan_resolved(&state);
+    let (scan, chosen_connection_id, chosen_grant_id): (
+        ScannedSkillSource,
+        Option<String>,
+        Option<String>,
+    ) = if resolved_path {
+        if let Some(pinned) = body_connection_id {
+            fence_pinned_connection(&state, company_id, pinned).await?;
+        }
+        let (provider, candidates) =
+            resolve_candidates(&state, &actor, company_id, body_connection_id).await?;
+        let caller = scan_caller(&actor, company_id);
+        let ctx = SkillScanFallback {
+            store: &state.store,
+            provider: &provider,
+            shared: &state.skill_scan_shared,
+            base_url: &state.config.github_api_base_url,
+            caller: &caller,
+            actor: &actor,
+        };
+        let audit = std::sync::Arc::clone(&state.skill_scan.audit);
+        let options = ScanOptions::default();
+        scan_with_fallback(
+            &ctx,
+            candidates,
+            |reader: std::sync::Arc<dyn GitHubRead>| {
+                let input = ScanInput {
+                    package_mode,
+                    repository_url: repository_url.clone(),
+                    tracking_ref: tracking_ref.clone(),
+                    commit_sha: Some(commit_sha.clone()),
+                    only_skill_path: None,
+                };
+                let audit = std::sync::Arc::clone(&audit);
+                let options = options.clone();
+                async move { scan_github_skills(&input, &*reader, &*audit, &options).await }
+            },
+        )
+        .await
+        .map_err(scan_api_error)?
+    } else {
+        let scan = scan_github_skills(
+            &ScanInput {
+                package_mode,
+                repository_url: repository_url.clone(),
+                tracking_ref,
+                commit_sha: Some(commit_sha),
+                only_skill_path: None,
+            },
+            &*state.skill_scan.github,
+            &*state.skill_scan.audit,
+            &ScanOptions::default(),
+        )
+        .await
+        .map_err(scan_api_error)?;
+        let connection_id = scan.connection_id.clone();
+        let grant_id = state.skill_scan.github.grant_id().map(str::to_owned);
+        (scan, connection_id, grant_id)
+    };
     // Mint the source id up front so per-skill keys are
     // computable pre-publish (E39-11 step 3).
     let source_id = Uuid::new_v4();
@@ -871,16 +1016,23 @@ async fn create_skill_source(
         full_name: scan.full_name.clone(),
         package_mode: package_mode_str.to_string(),
         tracking_ref: scan.tracking_ref.clone(),
-        connection_id: scan
-            .connection_id
-            .clone()
-            .or_else(|| body_connection_id.map(|id| id.to_string())),
+        // E41-14: chosen reader's connection wins; the
+        // validated wire pin is only the defensive fallback
+        // on the RESOLVED path (where the fence ran). GAP-FIX:
+        // the slot (fake-assigned) path never stamps the
+        // unverified wire id — stamp is exactly the slot
+        // scan's chosen id there (the Phase 39 LOW shape).
+        connection_id: if resolved_path {
+            chosen_connection_id.or_else(|| body_connection_id.map(|id| id.to_string()))
+        } else {
+            chosen_connection_id
+        },
         access_scope: "company".to_string(),
         import_new_skills: true,
         refresh_user_id: Some(audit_actor_id.clone()),
         refresh_agent_id: None,
         refresh_local_trusted,
-        refresh_grant_id: state.skill_scan.github.grant_id().map(str::to_owned),
+        refresh_grant_id: chosen_grant_id,
     });
     let outcome = publish_skill_source_scan(
         &state.store,

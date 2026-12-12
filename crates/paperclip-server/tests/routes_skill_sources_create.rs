@@ -493,3 +493,68 @@ async fn create_snapshot_must_match_the_reviewed_commit() {
     assert_eq!(releases.load(Ordering::SeqCst), 1);
     assert_eq!(source_count(&store, company_id).await, 0);
 }
+
+/// Delegates to the rig reader but reports NO connection
+/// id (the trait default), so the slot scan's chosen id is
+/// `None` and only the unverified wire fallback could stamp.
+struct NoStampRead {
+    inner: paperclip_server::services::skill_scan::test_fakes::FakeGitHubRead,
+}
+
+#[async_trait::async_trait]
+impl paperclip_server::services::skill_scan::GitHubRead for NoStampRead {
+    async fn api_path(
+        &self,
+        api_path: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Value, paperclip_server::services::skill_scan::ScanError> {
+        self.inner.api_path(api_path, cancel).await
+    }
+
+    async fn open_snapshot(
+        &self,
+        input: paperclip_server::services::skill_scan::OpenSnapshotInput,
+        opts: paperclip_server::services::skill_scan::SnapshotOptions,
+    ) -> Result<
+        Arc<dyn paperclip_server::services::skill_scan::GitSkillSnapshot>,
+        paperclip_server::services::skill_scan::ScanError,
+    > {
+        self.inner.open_snapshot(input, opts).await
+    }
+}
+
+#[tokio::test]
+async fn create_slot_path_never_stamps_unverified_wire_connection_id() {
+    // GAP-FIX slot stamp: on the fake-assigned slot path the
+    // wire `connectionId` is never fenced, so it must never
+    // be stamped either — the source stamps exactly the slot
+    // scan's chosen id (None here), not a random unverified
+    // wire id.
+    let rig = two_skill_rig();
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let config = Config::from_getter(|_| None).expect("local_trusted config");
+    let mut state = AppState::new(store.clone(), config);
+    state.skill_scan = Arc::new(SkillScanReaders {
+        github: Arc::new(NoStampRead { inner: rig.read }),
+        audit: Arc::new(FakeAudit::empty()),
+    });
+    let router = skill_source_routes().with_state(state);
+    let company_id = make_company(&store, "MC39SLOT").await;
+    let wire_id = Uuid::new_v4();
+    let mut body = create_body(vec!["alpha/SKILL.md"]);
+    body["connectionId"] = json!(wire_id.to_string());
+    let (status, body) = send(
+        router,
+        request(Method::POST, &sources_uri(company_id), None, body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    assert_eq!(
+        body["source"]["connectionId"],
+        Value::Null,
+        "unverified wire connectionId must not be stamped: {body}"
+    );
+    assert_eq!(source_count(&store, company_id).await, 1);
+}

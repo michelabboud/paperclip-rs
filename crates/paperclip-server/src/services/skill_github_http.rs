@@ -1,22 +1,27 @@
 //! Phase 40 DL-D production GitHub HTTP reader (E40-1..6,
-//! E40-13/14 HC side, E40-16 factory): `HttpGitHubRead`
+//! E40-13/14 HC side, E40-16 factory) plus the Phase 41
+//! per-operation channel (E41-1/E41-2): `HttpGitHubRead`
 //! implements `GitHubRead` over a hardened `reqwest::Client`
-//! against an operator-configured API base URL (one
-//! deployment token or anonymous; no per-connection grant
-//! resolution — `connection_id`/`grant_id` keep the trait
-//! defaults `None`). Upstream bodies:
+//! against an operator-configured API base URL. Identity
+//! (limiter company/caller keys, resolved connection/grant
+//! ids) is bound at construction via `new_with_shared` by
+//! the resolver (`skill_github_auth`); the legacy `new()`
+//! keeps the slot/test shape under the honest
+//! `("", "board:deployment")` bucket with its own fresh
+//! client+limiter. Upstream bodies:
 //! `skill-source-github-access.ts:78-142`,
 //! `skill-source-scan-limit.ts`, `github-skill-source.ts`.
 //! Recorded divergences are pinned in
-//! `docs/plans/2026-12-09-phase40-contract.md` section 1.
+//! `docs/plans/2026-12-09-phase40-contract.md` section 1 and
+//! `docs/plans/2026-12-09-phase41-contract.md` section 1.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use reqwest::StatusCode;
-use reqwest::header::HeaderMap;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{StatusCode, Url};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -34,18 +39,13 @@ pub const GITHUB_API_BODY_CAP: usize = 8 * 1024 * 1024;
 
 const MSG_INVALID_PATH: &str = "Invalid GitHub repository request.";
 const MSG_LIMITED: &str = "GitHub request limit reached. Try again after the limit resets or use another GitHub connection.";
-const MSG_REF_UNAVAILABLE: &str = "The tracked GitHub branch or revision is unavailable. Use the repository’s default branch or update its configured ref.";
+pub(crate) const MSG_REF_UNAVAILABLE: &str = "The tracked GitHub branch or revision is unavailable. Use the repository’s default branch or update its configured ref.";
 const MSG_NOT_FOUND: &str =
     "Repository, branch, or file is unavailable. Check the URL and GitHub repository access.";
-const MSG_DENIED: &str =
+pub(crate) const MSG_DENIED: &str =
     "GitHub denied repository access. Reconnect GitHub or choose an authorized connection.";
 const MSG_GENERIC: &str = "GitHub could not complete the read. Try again.";
-const MSG_PROVIDER_FAILED: &str = "GitHub request failed. Try again.";
-
-/// Interim limiter keys (E40-13 BLOCKED): process-wide
-/// sentinel until per-(company, caller) derivation is pinned.
-const SENTINEL_COMPANY_ID: &str = "dl-d-sentinel";
-const SENTINEL_CALLER_ID: &str = "dl-d-sentinel";
+pub(crate) const MSG_PROVIDER_FAILED: &str = "GitHub request failed. Try again.";
 
 fn unix_time_millis() -> u64 {
     SystemTime::now()
@@ -58,65 +58,169 @@ fn provider_error() -> ScanError {
     ScanError::Provider(MSG_PROVIDER_FAILED.to_string())
 }
 
-type LimiterClock = fn() -> u64;
+pub type LimiterClock = fn() -> u64;
+
+/// Process-wide HTTP client + scan limiter shared by every
+/// per-operation reader (E41-2, upstream singleton shape).
+/// Built once by the production factory sibling and cloned
+/// per operation so limiter counts never fragment per
+/// request; the shared limiter is the cross-instance
+/// concurrency bound (E41-1 caveat).
+#[derive(Clone)]
+pub struct SharedGitHubDeps {
+    pub client: reqwest::Client,
+    pub limiter: Arc<SkillSourceScanLimiter<LimiterClock>>,
+}
+
+impl SharedGitHubDeps {
+    /// Builds the hardened client (E40-1: no redirects, no
+    /// proxy, 30s whole-exchange timeout) plus a fresh
+    /// limiter. Client-build failure (TLS misconfig only)
+    /// panics with a static message (E40-16).
+    pub fn new() -> Self {
+        SharedGitHubDeps {
+            client: build_http_client(),
+            limiter: Arc::new(create_skill_source_scan_limiter(unix_time_millis)),
+        }
+    }
+}
+
+impl Default for SharedGitHubDeps {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("failed to build GitHub HTTP client")
+}
+
+/// Validates the operator-configured base (hexe DL-D audit
+/// harvest): parseable, host present, no userinfo/query/
+/// fragment; HTTPS required when a token is present except
+/// on literal loopback addresses (test stubs). Invalid =>
+/// `None`, and every request then fails closed as a
+/// provider error (never a boot panic, never a request).
+fn validated_base_url(raw: &str, authenticated: bool) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let loopback = url
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback());
+    match url.scheme() {
+        "https" => Some(url),
+        "http" if !authenticated || loopback => Some(url),
+        _ => None,
+    }
+}
+
+fn normalize_token(token: Option<String>) -> Option<String> {
+    token.and_then(|t| {
+        let t = t.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    })
+}
 
 /// Production `GitHubRead` (E40-1): injection-only
 /// construction — no env reads in this module. The base URL
 /// is operator configuration, never request input; the token
 /// is never logged, formatted, or surfaced in errors.
+/// Phase 41 (E41-1): limiter keys and the resolved
+/// connection/grant ids are bound at construction (per-
+/// operation instances via `new_with_shared`), so
+/// `with_scan` and standalone `open_snapshot` acquire under
+/// the stored true keys and the trait getters stamp the
+/// RESOLVED connection — no trait signature change.
 pub struct HttpGitHubRead {
-    base_url: String,
+    base_url: Option<Url>,
     token: Option<String>,
     client: reqwest::Client,
     limiter: Arc<SkillSourceScanLimiter<LimiterClock>>,
-    active_permit: Mutex<Option<SharedScanPermit<LimiterClock>>>,
+    limiter_company_id: String,
+    limiter_caller_id: String,
+    connection_id: Option<String>,
+    grant_id: Option<String>,
 }
 
 impl std::fmt::Debug for HttpGitHubRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpGitHubRead")
-            .field("base_url", &self.base_url)
+            .field("base_url_valid", &self.base_url.is_some())
             .field("token_present", &self.token.is_some())
             .field("client", &"<reqwest::Client>")
+            .field("limiter_company_id", &self.limiter_company_id)
+            .field("limiter_caller_id", &self.limiter_caller_id)
+            .field("connection_id", &self.connection_id)
+            .field("grant_id_present", &self.grant_id.is_some())
             .finish()
     }
 }
 
 impl HttpGitHubRead {
-    /// Strips ONE trailing `/` from `base_url`. Builds the
-    /// hardened client once (E40-1): no redirects, no proxy,
-    /// 30s whole-exchange timeout. Client-build failure
-    /// (TLS misconfig only) panics with a static message
-    /// (E40-16); no boot probe for git or network.
+    /// Legacy slot/test constructor (E41-2): delegates to
+    /// `new_with_shared` with the honest deployment bucket
+    /// keys `("", "board:deployment")`, no resolved ids, and
+    /// OWN fresh shared deps. Resolved per-operation readers
+    /// never use the empty-company bucket.
     pub fn new(base_url: String, token: Option<String>) -> Self {
-        let base_url = base_url
-            .strip_suffix('/')
-            .map(str::to_string)
-            .unwrap_or(base_url);
-        let token = token.and_then(|t| {
-            let t = t.trim().to_string();
-            if t.is_empty() { None } else { Some(t) }
-        });
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("failed to build GitHub HTTP client");
-        HttpGitHubRead {
+        Self::new_with_shared(
             base_url,
             token,
-            client,
-            limiter: Arc::new(create_skill_source_scan_limiter(unix_time_millis)),
-            active_permit: Mutex::new(None),
+            None,
+            None,
+            String::new(),
+            "board:deployment".to_string(),
+            SharedGitHubDeps::new(),
+        )
+    }
+
+    /// Per-operation constructor (E41-1/E41-2): binds the
+    /// resolved connection/grant ids and the true limiter
+    /// keys at construction over caller-built shared deps.
+    /// `token` is the RAW credential value (the HTTP arm
+    /// adds the `Bearer` prefix on the wire; the git arm
+    /// receives it raw).
+    pub fn new_with_shared(
+        base_url: String,
+        token: Option<String>,
+        connection_id: Option<String>,
+        grant_id: Option<String>,
+        limiter_company_id: String,
+        limiter_caller_id: String,
+        shared: SharedGitHubDeps,
+    ) -> Self {
+        let token = normalize_token(token);
+        HttpGitHubRead {
+            base_url: validated_base_url(&base_url, token.is_some()),
+            token,
+            client: shared.client,
+            limiter: shared.limiter,
+            limiter_company_id,
+            limiter_caller_id,
+            connection_id,
+            grant_id,
         }
     }
 
-    fn acquire_sentinel(&self) -> Result<SharedScanPermit<LimiterClock>, ScanError> {
-        Ok(Arc::new(Mutex::new(
-            self.limiter
-                .acquire(SENTINEL_COMPANY_ID, SENTINEL_CALLER_ID)?,
-        )))
+    fn acquire_stored(&self) -> Result<SharedScanPermit<LimiterClock>, ScanError> {
+        Ok(Arc::new(Mutex::new(self.limiter.acquire(
+            &self.limiter_company_id,
+            &self.limiter_caller_id,
+        )?)))
     }
 }
 
@@ -205,67 +309,29 @@ fn retry_after_seconds(headers: &HeaderMap, now_ms: u64) -> u64 {
         Some(ms) => Some(ms),
         None => header_str(headers, "x-ratelimit-reset")
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|s| s.is_finite())
-            .map(|s| (s * 1000.0) as i128 - now_ms as i128),
+            .map(|s| s * 1000.0)
+            .filter(|ms| ms.is_finite())
+            .map(|ms| (ms as i128).saturating_sub(now_ms as i128)),
     };
     match retry_ms {
-        Some(ms) if ms > 0 => u64::try_from((ms + 999) / 1000).unwrap_or(u64::MAX),
+        Some(ms) if ms > 0 => u64::try_from(1 + (ms - 1) / 1000).unwrap_or(u64::MAX),
         _ => DEFAULT_SECONDS,
     }
 }
 
-/// IMF-fixdate parse (`Sun, 06 Nov 1994 08:49:37 GMT`) to
-/// epoch millis; anything else rejects.
+/// Parse IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) to
+/// epoch millis without doing arithmetic on
+/// provider-controlled fields (hexe DL-D audit harvest:
+/// the `time` crate validates ranges and the previously
+/// hand-rolled civil-date math could overflow on absurd
+/// years); anything else rejects.
 fn parse_http_date_ms(value: &str) -> Option<i128> {
-    let parts: Vec<&str> = value.split_whitespace().collect();
-    let (day_s, mon_s, year_s, time_s) = match parts.as_slice() {
-        [_, d, m, y, t, _zone] => (*d, *m, *y, *t),
-        [d, m, y, t] => (*d, *m, *y, *t),
-        _ => return None,
-    };
-    let day: i64 = day_s.parse().ok()?;
-    let month: i64 = match mon_s {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = year_s.parse().ok()?;
-    let mut tparts = time_s.split(':');
-    let hh: i64 = tparts.next()?.parse().ok()?;
-    let mm: i64 = tparts.next()?.parse().ok()?;
-    let ss: i64 = tparts.next()?.parse().ok()?;
-    if tparts.next().is_some()
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hh)
-        || !(0..=59).contains(&mm)
-        || !(0..=60).contains(&ss)
-    {
+    if value.len() != 29 || !value.ends_with(" GMT") {
         return None;
     }
-    let days = days_from_civil(year, month, day);
-    Some(((days * 86_400 + hh * 3_600 + mm * 60 + ss) as i128) * 1_000)
-}
-
-/// Days-from-civil (Howard Hinnant's algorithm), epoch =
-/// 1970-01-01.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+        .ok()
+        .map(|date| i128::from(date.unix_timestamp()) * 1000)
 }
 
 /// E40-4 status mapping (upstream `:100-114` verbatim
@@ -293,15 +359,12 @@ fn status_error(status: StatusCode, encoded_path: &str, headers: &HeaderMap) -> 
     ScanError::Unprocessable(MSG_GENERIC.to_string())
 }
 
-/// Snapshot wrapper owning the standalone-lease release
-/// (E40-13, upstream `ownsLease` `:127-142`): `release()`
-/// releases the inner snapshot first; the lease release
-/// runs in finally position (an inner release error still
-/// releases the lease and still propagates).
+/// A standalone open holds its own scan permit until the
+/// snapshot is released or dropped (E40-13 ownsLease shape,
+/// executor in `release()` finally position).
 struct OwnedPermitSnapshot {
     inner: Arc<dyn GitSkillSnapshot>,
     permit: Mutex<Option<SharedScanPermit<LimiterClock>>>,
-    owns_lease: bool,
 }
 
 #[async_trait]
@@ -344,42 +407,37 @@ impl GitSkillSnapshot for OwnedPermitSnapshot {
 
     async fn release(&self) -> Result<(), ScanError> {
         let result = self.inner.release().await;
-        let taken = self.permit.lock().unwrap().take();
-        if self.owns_lease
-            && let Some(permit) = taken
-        {
-            permit.lock().unwrap().release();
-        }
+        let permit = self.permit.lock().unwrap().take();
+        drop(permit);
         result
     }
 }
 
-/// RAII release for the `with_scan` slot (F1): the guard
-/// lives in the `with_scan` future frame, so `Drop` runs on
-/// normal completion, panic unwind, and future drop (client
-/// disconnect) alike. Without it a dropped future left the
-/// slot holding the permit `Arc` forever: the caller-active
-/// cap stayed consumed and every later scan failed until
-/// restart. `Drop` never panics (poison-tolerant locks).
-struct ActiveScanGuard<'a> {
-    reader: &'a HttpGitHubRead,
+// RAII release for the `with_scan` permit (F1): the guard
+// lives in the `with_scan` future frame, so `Drop` runs on
+// normal completion, panic unwind, and future drop (client
+// disconnect) alike. Without it a dropped future left the
+// permit held forever: the caller-active cap stayed
+// consumed and every later scan failed until restart.
+// `Drop` never panics (poison-tolerant locks).
+//
+// Scoping (hexe DL-D audit harvest): the permit is carried
+// in task-local storage instead of a per-instance slot, so
+// only the scoped scan future can reuse its lease — a
+// separately polled `open_snapshot`/`api_path` on the same
+// thread must acquire its own permit (matched by limiter
+// identity so foreign readers never borrow it).
+tokio::task_local! {
+    static ACTIVE_SCAN: ActiveScanGuard;
+}
+
+struct ActiveScanGuard {
+    limiter: Arc<SkillSourceScanLimiter<LimiterClock>>,
     permit: SharedScanPermit<LimiterClock>,
 }
 
-impl Drop for ActiveScanGuard<'_> {
+impl Drop for ActiveScanGuard {
     fn drop(&mut self) {
-        let clear_ours = |slot: &mut Option<SharedScanPermit<LimiterClock>>| {
-            if slot
-                .as_ref()
-                .is_some_and(|held| Arc::ptr_eq(held, &self.permit))
-            {
-                *slot = None;
-            }
-        };
-        match self.reader.active_permit.lock() {
-            Ok(mut slot) => clear_ours(&mut slot),
-            Err(poisoned) => clear_ours(&mut poisoned.into_inner()),
-        }
         match self.permit.lock() {
             Ok(mut permit) => permit.release(),
             Err(poisoned) => poisoned.into_inner().release(),
@@ -396,15 +454,34 @@ impl GitHubRead for HttpGitHubRead {
     ) -> Result<Value, ScanError> {
         let encoded_path = encode_api_path(api_path)?;
         throw_if_cancelled(cancel)?;
-        let url_string = format!("{}{encoded_path}", self.base_url);
-        let url = reqwest::Url::parse(&url_string).map_err(|_| provider_error())?;
+        // GAP-FIX limiter: a standalone probe (no scoped
+        // `with_scan` lease for this limiter) acquires under
+        // the stored true keys for the duration of this call,
+        // so managed-import ref probes are throttled like
+        // scans. Inside a scan the scoped permit already
+        // covers the call — acquiring a second would trip
+        // the caller-active cap (1).
+        let in_scan = ACTIVE_SCAN
+            .try_with(|scan| Arc::ptr_eq(&scan.limiter, &self.limiter))
+            .unwrap_or(false);
+        let _probe_permit = if in_scan {
+            None
+        } else {
+            Some(self.acquire_stored()?)
+        };
+        let mut url = self.base_url.clone().ok_or_else(provider_error)?;
+        let base_path = url.path().strip_suffix('/').unwrap_or(url.path());
+        url.set_path(&format!("{base_path}{encoded_path}"));
         let mut request = self
             .client
             .get(url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(token) = &self.token {
-            request = request.header("Authorization", format!("Bearer {token}"));
+            let mut authorization =
+                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| provider_error())?;
+            authorization.set_sensitive(true);
+            request = request.header(AUTHORIZATION, authorization);
         }
         // The send races cancellation (E40-3); the 30s client
         // timeout bounds the whole exchange. Transport error
@@ -430,10 +507,10 @@ impl GitHubRead for HttpGitHubRead {
             };
             match chunk {
                 Ok(Some(bytes)) => {
-                    body.extend_from_slice(&bytes);
-                    if body.len() > GITHUB_API_BODY_CAP {
+                    if bytes.len() > GITHUB_API_BODY_CAP - body.len() {
                         return Err(provider_error());
                     }
+                    body.extend_from_slice(&bytes);
                 }
                 Ok(None) => break,
                 Err(_) => return Err(provider_error()),
@@ -447,9 +524,15 @@ impl GitHubRead for HttpGitHubRead {
         input: OpenSnapshotInput,
         opts: SnapshotOptions,
     ) -> Result<Arc<dyn GitSkillSnapshot>, ScanError> {
-        let (permit, owns_lease) = match self.active_permit.lock().unwrap().clone() {
+        let scoped_permit = ACTIVE_SCAN
+            .try_with(|scan| {
+                Arc::ptr_eq(&scan.limiter, &self.limiter).then(|| Arc::clone(&scan.permit))
+            })
+            .ok()
+            .flatten();
+        let (permit, owns_lease) = match scoped_permit {
             Some(p) => (p, false),
-            None => (self.acquire_sentinel()?, true),
+            None => (self.acquire_stored()?, true),
         };
         let charge_permit = permit.clone();
         let before_download: Arc<dyn Fn() -> Result<(), ScanError> + Send + Sync> =
@@ -460,46 +543,81 @@ impl GitHubRead for HttpGitHubRead {
             before_download: Some(before_download),
             allow_file_protocol: false,
         };
-        match open_git_skill_snapshot(input, self.token.as_deref(), gs_opts).await {
-            Ok(inner) => Ok(Arc::new(OwnedPermitSnapshot {
+        let inner = open_git_skill_snapshot(input, self.token.as_deref(), gs_opts).await?;
+        if owns_lease {
+            Ok(Arc::new(OwnedPermitSnapshot {
                 inner,
                 permit: Mutex::new(Some(permit)),
-                owns_lease,
-            })),
-            Err(err) => {
-                if owns_lease {
-                    permit.lock().unwrap().release();
-                }
-                Err(err)
-            }
+            }))
+        } else {
+            Ok(inner)
         }
+    }
+
+    fn connection_id(&self) -> Option<&str> {
+        self.connection_id.as_deref()
+    }
+
+    fn grant_id(&self) -> Option<&str> {
+        self.grant_id.as_deref()
     }
 
     async fn with_scan(
         &self,
         op: futures::future::BoxFuture<'_, Result<ScannedSkillSource, ScanError>>,
     ) -> Result<ScannedSkillSource, ScanError> {
-        let permit = self.acquire_sentinel()?;
-        *self.active_permit.lock().unwrap() = Some(permit.clone());
-        // The guard owns slot-clear + release (F1): it runs
-        // when this frame drops — normal exit, panic unwind,
-        // or future drop — not only when `op` returns.
-        let _scan_guard = ActiveScanGuard {
-            reader: self,
-            permit,
-        };
-        op.await
+        let permit = self.acquire_stored()?;
+        // The guard releases on frame drop — normal exit,
+        // panic unwind, or future drop — not only when `op`
+        // returns (F1 shape, task-local scoping per harvest).
+        ACTIVE_SCAN
+            .scope(
+                ActiveScanGuard {
+                    limiter: Arc::clone(&self.limiter),
+                    permit,
+                },
+                op,
+            )
+            .await
     }
 }
 
+/// E41-2 factory sibling: build the shared client+limiter
+/// ONCE so per-operation readers (resolver) and any slot
+/// reader built from the same deps share limiter counts.
+pub fn production_shared_github_deps() -> SharedGitHubDeps {
+    SharedGitHubDeps::new()
+}
+
 /// E40-16 factory: reader + audit TOGETHER (E39-1 must).
-/// `token` unset/empty = anonymous.
+/// `token` unset/empty = anonymous. The slot reader runs
+/// under the `("", "board:deployment")` bucket (E41-2);
+/// per-operation resolved readers carry true keys instead.
 pub fn production_skill_scan_readers(base_url: &str, token: Option<&str>) -> SkillScanReaders {
     SkillScanReaders {
-        github: Arc::new(HttpGitHubRead::new(
+        github: Arc::new(HttpGitHubRead::new_with_shared(
             base_url.to_string(),
             token.map(str::to_string),
+            None,
+            None,
+            String::new(),
+            "board:deployment".to_string(),
+            SharedGitHubDeps::new(),
         )),
         audit: Arc::new(super::skill_audit::LocalSkillAudit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validated_base_url;
+
+    #[test]
+    fn authenticated_api_base_requires_https_except_literal_loopback() {
+        assert!(validated_base_url("https://example.invalid/api/v3", true).is_some());
+        assert!(validated_base_url("http://example.invalid/api/v3", false).is_some());
+        assert!(validated_base_url("http://example.invalid/api/v3", true).is_none());
+        assert!(validated_base_url("http://127.0.0.1:32123", true).is_some());
+        assert!(validated_base_url("http://[::1]:32123", true).is_some());
     }
 }

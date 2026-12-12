@@ -145,7 +145,6 @@ impl std::fmt::Debug for Config {
             .field("secrets_master_key", &self.secrets_master_key.is_some())
             .field("secrets_strict_mode", &self.secrets_strict_mode)
             .field("cloud_managed", &self.cloud_managed)
-            .field("github_api_base_url", &self.github_api_base_url)
             .field("github_token", &self.github_token.is_some())
             .finish()
     }
@@ -795,6 +794,10 @@ mod tests {
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             ),
             ("PAPERCLIP_GITHUB_TOKEN", "github-token-value-xyz"),
+            (
+                "PAPERCLIP_GITHUB_API_BASE_URL",
+                "https://example.invalid/?key=fake-private-base-value",
+            ),
         ])
         .expect("config with secrets");
         let rendered = format!("{config:?}");
@@ -810,6 +813,7 @@ mod tests {
             !rendered.contains("github-token-value-xyz"),
             "github token leaked into Debug: {rendered}"
         );
+        assert!(!rendered.contains("fake-private-base-value"));
         assert!(
             rendered.contains("signing_secret: true"),
             "Debug must show secret presence: {rendered}"
