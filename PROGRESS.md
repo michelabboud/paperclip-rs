@@ -565,3 +565,16 @@
   smokes PASS; scenarios 10/10 at 0.1.38 (after building
   the CLI binary the selective rebuild missed).
   See docs/reviews/2026-12-09-phase36-review.md.
+- 2026-12-11 — Phase 37 built (13-agent workflow, DB-first):
+  SCAN PASS after gap-fix (GitHubRead/Snapshot traits + pure
+  scan core + inspect + classify + limiter pure port,
+  fake-tested zero-network) + SCHEMA PASS after gap-fix
+  (0055 entries + versions widening option-A no-FK + partial
+  uniques; entries ops; parser full_name). Security 2
+  MEDIUMs fixed by gap-fix; correctness 2 MEDIUMs reached
+  only the coordinator (script fed gap-fix security-only)
+  and were fixed inline + 9 clippy errors coordinator-fixed.
+  1476 tests enumerated, 0 failed at coordinator gates;
+  fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
+  10/10 at 0.1.39.
+  See docs/reviews/2026-12-09-phase37-review.md.

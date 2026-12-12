@@ -46,15 +46,22 @@ async fn seed_source(
     removed_at: Option<&str>,
 ) -> Uuid {
     let id = Uuid::new_v4();
+    // Phase 37: repository identity derives from
+    // `full_name` so distinct seeded sources do not
+    // collide under the 0055 partial uniques
+    // (company,url,ref) / (company,repo_id,ref).
+    let repository_id = full_name.map(|name| format!("repo-{name}"));
+    let repository_url = full_name.map(|name| format!("https://github.com/{name}"));
     sqlx::query(
         "INSERT INTO company_skill_sources (id, company_id, access_scope, \
          repository_id, repository_url, full_name, tracking_ref, removed_at, \
-         created_at) VALUES (?, ?, ?, 'repo-1', \
-         'https://github.com/owner/repo', ?, 'main', ?, ?)",
+         created_at) VALUES (?, ?, ?, ?, ?, ?, 'main', ?, ?)",
     )
     .bind(id.to_string())
     .bind(company_id.to_string())
     .bind(access_scope)
+    .bind(&repository_id)
+    .bind(&repository_url)
     .bind(full_name)
     .bind(removed_at)
     .bind(STAMP)

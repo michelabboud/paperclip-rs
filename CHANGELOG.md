@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.39 — 2026-12-11
+
+- DL-A scan core: GitHubRead and snapshot traits plus
+  the pure scan port (ref pinning, package roots,
+  ownership, limits, repository fallback), package
+  inspection, file classification, and the rate-limiter
+  pure port — all fake-tested with zero network use.
+- Entries schema (migration 0055): skill-source entries
+  table, five version snapshot columns (plain TEXT, no
+  FK until the snapshots table lands), and source
+  partial uniques; entries store ops and a case-preserved
+  repository full-name parser field.
+- 1476 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase37-review.md.
+
 ## 0.1.38 — 2026-12-11
 
 - Connection writes (migration 0054, +3 ops, catalog

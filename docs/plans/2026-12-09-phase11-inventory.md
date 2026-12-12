@@ -2405,3 +2405,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | access Tier C — connection writes (CW) | 3 new ops (POST list, PATCH one, DELETE one) | PRESENT DIVERGENT-BOUNDED (0054 minimal tool_applications parent + widened connections; board-only gates; grants/bindings/runtime side-effects, removal teardown, Sheets/remote/stdio guards ABSENT-DEFERRED loud; 22-key projection vs upstream 31) |
 | skills-import-install — scan/publish substrate (DL) | 0 new | DISCOVERY ONLY (inventory + sizing §10; Phase-37 chunking DL-A..DL-D recommended; no code) |
+
+### 34. Phase 37 addendum (2026-12-09-phase37-contract)
+
+| Slice id | Routes | Phase-37 classification |
+|---|---|---|
+| skills-import-install — scan core (DL-A/SCAN) | 0 new | PRESENT DIVERGENT-BOUNDED (GitHubRead/GitSkillSnapshot traits + pure scan core + inspect + classify + limiter pure port in services/skill_scan.rs, fake-tested zero-network; byte-order roots vs localeCompare recorded, frontmatter scalar-subset recorded, no provider/limiter wiring — DL-D) |
+| skills-import-install — entries schema (DL-A/SCHEMA) | 0 new | PRESENT DIVERGENT-BOUNDED (0055 entries table + 5 versions cols plain-TEXT no-FK + source partial uniques; entries ops + package stamp; publish tx ABSENT-FEASIBLE DL-B) |

@@ -236,6 +236,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0054_tool_connections_widening",
         include_str!("../migrations/0054_tool_connections_widening.sql"),
     ),
+    (
+        "0055_skill_source_entries",
+        include_str!("../migrations/0055_skill_source_entries.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -7501,10 +7505,15 @@ pub struct AdoptProjectAuth {
 /// contract section 12 E31-5): `repository_url` is already
 /// lowercased, mirroring upstream
 /// `parseGitHubSkillRepositoryUrl` (shared
-/// `github-skill-repository.ts:2-26`).
+/// `github-skill-repository.ts:2-26`). `full_name`
+/// (Phase 37 E37-12) is the case-preserved owner/repo
+/// post-`.git`-strip the scan core needs for its
+/// `/repos/{fullName}` apiPath; only the parser below
+/// constructs this struct.
 pub struct ParsedGithubSkillRepository {
     pub repository_url: String,
     pub tracking_ref: Option<String>,
+    pub full_name: String,
 }
 
 fn percent_decode(input: &str) -> Option<String> {
@@ -7627,6 +7636,7 @@ pub fn parse_github_skill_repository_url(value: &str) -> Option<ParsedGithubSkil
     Some(ParsedGithubSkillRepository {
         repository_url: format!("https://github.com/{full_name}").to_lowercase(),
         tracking_ref,
+        full_name,
     })
 }
 
@@ -17837,6 +17847,11 @@ fn skill_version_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "id": text(row, "id")?,
         "companyId": text(row, "company_id")?,
         "companySkillId": text(row, "company_skill_id")?,
+        "repositorySnapshotId": opt_text(row, "repository_snapshot_id")?,
+        "repositorySkillPath": opt_text(row, "repository_skill_path")?,
+        "packageSnapshotId": opt_text(row, "package_snapshot_id")?,
+        "packageFileMap": opt_json_or_null(row, "package_file_map")?,
+        "migrationAt": opt_text(row, "migration_at")?,
         "revisionNumber": int(row, "revision_number")?,
         "label": opt_text(row, "label")?,
         "releaseId": opt_text(row, "release_id")?,
@@ -17846,6 +17861,44 @@ fn skill_version_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "authorAgentId": opt_text(row, "author_agent_id")?,
         "authorUserId": opt_text(row, "author_user_id")?,
         "createdAt": text(row, "created_at")?,
+    }))
+}
+
+/// One `company_skill_source_entries` write (Phase 37
+/// DL-A, contract section 4 E37-15): the scan-shaped
+/// inventory row for one `(source_id, path)`.
+/// `inspection_json` is raw JSON text stored verbatim
+/// (the store parses it only on read, into the
+/// projected `inspection` key); `skill_id`/`selection`
+/// are patch-on-write (see `upsert_skill_source_entry`).
+pub struct NewSkillSourceEntry {
+    pub path: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub inspection_json: Option<String>,
+    pub skill_id: Option<Uuid>,
+    pub selection: Option<String>,
+    pub present: bool,
+    pub error: Option<String>,
+}
+
+/// CamelCase projection of one entries row (contract
+/// section 4): `inspection` is the parsed JSON (null
+/// when unset; invalid stored JSON fails loud via
+/// `opt_json_or_null`), `present` decodes 0/1 to bool.
+fn skill_source_entry_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "sourceId": text(row, "source_id")?,
+        "path": text(row, "path")?,
+        "name": text(row, "name")?,
+        "description": opt_text(row, "description")?,
+        "inspection": opt_json_or_null(row, "inspection_json")?,
+        "skillId": opt_text(row, "skill_id")?,
+        "selection": text(row, "selection")?,
+        "present": int(row, "present")? != 0,
+        "error": opt_text(row, "error")?,
     }))
 }
 
@@ -24248,7 +24301,7 @@ impl Store {
     ) -> StoreResult<Vec<Value>> {
         self.get_company_skill(company_id, skill_id).await?;
         let rows = sqlx::query(
-            "SELECT id,company_id,company_skill_id,revision_number,label,release_id,release_name,released_at,file_inventory_json,author_agent_id,author_user_id,created_at FROM company_skill_versions \
+            "SELECT id,company_id,company_skill_id,revision_number,label,release_id,release_name,released_at,file_inventory_json,author_agent_id,author_user_id,created_at,repository_snapshot_id,repository_skill_path,package_snapshot_id,package_file_map,migration_at FROM company_skill_versions \
              WHERE company_id = ? AND company_skill_id = ? \
              ORDER BY revision_number DESC, created_at DESC, id DESC",
         )
@@ -24266,7 +24319,7 @@ impl Store {
         version_id: Uuid,
     ) -> StoreResult<Value> {
         let row = sqlx::query(
-            "SELECT id,company_id,company_skill_id,revision_number,label,release_id,release_name,released_at,file_inventory_json,author_agent_id,author_user_id,created_at FROM company_skill_versions \
+            "SELECT id,company_id,company_skill_id,revision_number,label,release_id,release_name,released_at,file_inventory_json,author_agent_id,author_user_id,created_at,repository_snapshot_id,repository_skill_path,package_snapshot_id,package_file_map,migration_at FROM company_skill_versions \
              WHERE id = ? AND company_id = ? AND company_skill_id = ?",
         )
         .bind(version_id.to_string())
@@ -24276,6 +24329,165 @@ impl Store {
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("skill version {version_id}")))?;
         skill_version_from(&row)
+    }
+
+    /// Entries rows for one source, `path` order
+    /// (Phase 37 DL-A, contract section 4 E37-15):
+    /// company + source scoped, so cross-company /
+    /// cross-source rows never surface (absent source
+    /// reads as an empty list). Read-only.
+    pub async fn list_skill_source_entries(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,source_id,path,name,description,inspection_json,skill_id,selection,present,error \
+             FROM company_skill_source_entries \
+             WHERE company_id = ? AND source_id = ? \
+             ORDER BY path ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(skill_source_entry_from).collect()
+    }
+
+    /// Insert-or-update one entries row keyed by
+    /// `(source_id, path)` (Phase 37 DL-A, contract
+    /// section 4 E37-15). The source must exist in the
+    /// company (`NotFound("Skill source not found.")`,
+    /// house-visible wording) so a bogus/cross-company
+    /// source can never write through the
+    /// `(source_id, path)` conflict target. A `Some`
+    /// `skill_id` must likewise belong to the company
+    /// (`NotFound("Skill not found.")`): the FK alone only
+    /// proves the skill exists somewhere, so a cross-company
+    /// link would otherwise be writable/projectable.
+    /// `name`/`description`/`inspection_json`/`present`/
+    /// `error` always overwrite (None writes NULL);
+    /// `skill_id`/`selection` overwrite only when
+    /// `Some` (None preserves the stored value, so this
+    /// op cannot clear them - pinned minimal for DL-B).
+    /// Insert defaults: `skill_id` NULL, `selection`
+    /// `'new'` (DDL CHECK enforces the domain).
+    /// Returns the projected row.
+    pub async fn upsert_skill_source_entry(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+        entry: &NewSkillSourceEntry,
+    ) -> StoreResult<Value> {
+        let source =
+            sqlx::query("SELECT id FROM company_skill_sources WHERE company_id = ? AND id = ?")
+                .bind(company_id.to_string())
+                .bind(source_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        if source.is_none() {
+            return Err(StoreError::NotFound("Skill source not found.".to_owned()));
+        }
+        if let Some(skill_id) = entry.skill_id {
+            let skill =
+                sqlx::query("SELECT id FROM company_skills WHERE company_id = ? AND id = ?")
+                    .bind(company_id.to_string())
+                    .bind(skill_id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?;
+            if skill.is_none() {
+                return Err(StoreError::NotFound("Skill not found.".to_owned()));
+            }
+        }
+        // Bind order: the INSERT values in column
+        // order (`selection` binds the insert default
+        // `'new'` when None), then the trailing
+        // `selection` rebind for the conflict-update
+        // COALESCE (None keeps the stored selection).
+        // `skill_id` needs no rebind: NULL excluded
+        // keeps the stored value via COALESCE.
+        sqlx::query(
+            "INSERT INTO company_skill_source_entries \
+             (id, company_id, source_id, path, name, description, \
+              inspection_json, skill_id, selection, present, error) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (source_id, path) DO UPDATE SET \
+               name = excluded.name, \
+               description = excluded.description, \
+               inspection_json = excluded.inspection_json, \
+               skill_id = COALESCE(excluded.skill_id, company_skill_source_entries.skill_id), \
+               selection = COALESCE(?, company_skill_source_entries.selection), \
+               present = excluded.present, \
+               error = excluded.error",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .bind(&entry.path)
+        .bind(&entry.name)
+        .bind(&entry.description)
+        .bind(&entry.inspection_json)
+        .bind(entry.skill_id.map(|id| id.to_string()))
+        .bind(entry.selection.clone().unwrap_or_else(|| "new".to_owned()))
+        .bind(i64::from(entry.present))
+        .bind(&entry.error)
+        .bind(&entry.selection)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id,company_id,source_id,path,name,description,inspection_json,skill_id,selection,present,error \
+             FROM company_skill_source_entries \
+             WHERE company_id = ? AND source_id = ? AND path = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .bind(&entry.path)
+        .fetch_one(&self.pool)
+        .await?;
+        skill_source_entry_from(&row)
+    }
+
+    /// Stamp the 0055 package columns on one version
+    /// (Phase 37 DL-A, contract section 4 E37-15; DL-B
+    /// publish stamps via this). Company + skill +
+    /// version scoped UPDATE, values written verbatim
+    /// (`None` writes NULL - the caller passes the full
+    /// desired state; `migration_at` is RFC3339 TEXT
+    /// supplied by the caller, house style). Zero rows
+    /// (absent / cross-company / wrong skill) =>
+    /// `NotFound`. Returns the widened projection.
+    pub async fn set_skill_version_package(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        version_id: Uuid,
+        repository_snapshot_id: Option<Uuid>,
+        repository_skill_path: Option<String>,
+        package_snapshot_id: Option<Uuid>,
+        package_file_map_json: Option<String>,
+        migration_at: Option<String>,
+    ) -> StoreResult<Value> {
+        let result = sqlx::query(
+            "UPDATE company_skill_versions \
+             SET repository_snapshot_id = ?, repository_skill_path = ?, \
+                 package_snapshot_id = ?, package_file_map = ?, migration_at = ? \
+             WHERE id = ? AND company_id = ? AND company_skill_id = ?",
+        )
+        .bind(repository_snapshot_id.map(|id| id.to_string()))
+        .bind(&repository_skill_path)
+        .bind(package_snapshot_id.map(|id| id.to_string()))
+        .bind(&package_file_map_json)
+        .bind(&migration_at)
+        .bind(version_id.to_string())
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("skill version {version_id}")));
+        }
+        self.get_skill_version(company_id, skill_id, version_id)
+            .await
     }
 
     fn skill_version_author(

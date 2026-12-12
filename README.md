@@ -275,6 +275,9 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   create/update/archive; catalog 285/373) + scan/publish
   discovery sized. 1431 workspace tests; scenarios
   still 10/10.
+- **Phase 37 (done):** DL-A scan core (traits + pure scan
+  over fakes) + entries schema (0055). 1476 workspace
+  tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

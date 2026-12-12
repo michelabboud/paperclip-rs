@@ -1,14 +1,14 @@
 # Handoff
 
-Current seam: migration Phases 8-36 done + live scenarios 10/10.
+Current seam: migration Phases 8-37 done + live scenarios 10/10.
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.38 (see VERSION). 1431 workspace tests
+HEAD: checkpoint/0.1.39 (see VERSION). 1476 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
-phase36-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
+phase37-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
 (script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
 
 Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;
@@ -30,16 +30,17 @@ labeled gap-fix self-review. If the session model is
 switched to a catalogued muse-wonder id, routing resumes.
 Phase 22 reviews ran as independent session-model lanes.
 
-Next: Phase 37+ in SMALLER chunks from BACKLOG.md
-(DL-A scan substrate first per Phase-36 §10 sizing:
-trait seam + fake snapshot + storage-disabled versions;
-then publish tx → create/import wiring. Disk:
-coordinator cargo clean BEFORE gates whenever free
-disk < 30G, and build BOTH paperclip-server AND
-paperclip-cli before scenarios (S6 spawns paperclipai).
-Workflow gap-fix skipped 3x via notes blind spot —
-coordinator MUST read review notes/index and fix
-inline.)
+Next: Phase 38+ in SMALLER chunks from BACKLOG.md
+(DL-B publish tx first over the DL-A scan result;
+snapshotHash ICU decision E37-10 needs golden vectors
+pinned BEFORE any hash stamping; then DL-C create/
+import wiring, DL-D real adapters. Disk: coordinator
+cargo clean BEFORE gates whenever free disk < 30G,
+and build BOTH paperclip-server AND paperclip-cli
+before scenarios. Workflow findings can still strand
+in notes or reach gap-fix partially — coordinator MUST
+read the full result index and disposition everything
+inline. Lanes MUST run clippy -D warnings locally.)
 (2-3 slices each; cleanup after every phase: cargo clean +
 /tmp sweep + df check). Method per phase:
 6 research lanes -> contract docs/plans/<date>-phaseN-contract.md
