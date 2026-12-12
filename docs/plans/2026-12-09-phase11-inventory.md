@@ -2375,3 +2375,10 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | access Tier C — connections substrate core (K1) | 0 new | PRESENT DIVERGENT-BOUNDED (0052 minimal tool_connections (no application_id) + apply_connection_credential_bindings: in-tx company-scoped row read, credential-ref normalization + dedup last-wins, user-scope declarations (missing-definition dropped, deleted ⇒ rollback), manual company delete+insert, one tx both PG keys fixed order; store-only — connections CRUD/routes/runtime + grants arm ABSENT-FEASIBLE deferred loud, no Rust caller) |
 | skills-import-install — sync worker core (S3) | 0 new | PRESENT DIVERGENT-BOUNDED (process_pending_project_skill_source_bindings: admit caps 100/20 → pinned selection (limit 10, lease-free) → verbatim reuse-or-create projects-scope source → guarded link → exact-match access_source_id stamp (E32-4c Rust divergence, no upstream sweep exists), one tx idempotent; non-GitHub rows skipped stays-pending loud; worker loop/trigger + actor authorization + decideReads ABSENT-FEASIBLE deferred loud) |
+
+### 30. Phase 33 addendum (2026-12-09-phase33-contract)
+
+| Slice id | Routes | Phase-33 classification |
+|---|---|---|
+| skills-import-install — worker trigger (W) | 0 new | PRESENT DIVERGENT-BOUNDED (process_pending hardened: projects-only stamp guard + per-binding tx isolation + skills.import actor callback over stored setup; 5s ticker, global-10 company-order budget; platform project:read/skill_config re-decide ABSENT-BLOCKED on authorization substrate; scan/publish/lease/backoff ABSENT-FEASIBLE deferred loud) |
+| access Tier C — connection reads (C) | 2 new (GET list, GET one) | PRESENT DIVERGENT-BOUNDED (bounded 6-key projection over 0052, board-only gates; CRUD/grants/writes/platform-capability ABSENT-FEASIBLE deferred loud — parent substrates absent) |

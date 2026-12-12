@@ -131,6 +131,14 @@ async fn main() -> Result<()> {
         std::time::Duration::from_secs(30),
     );
 
+    // Skill-source worker ticker (Phase 33 E33-2): fixed
+    // 5 s poll mirroring upstream retryMs; Store clone
+    // bypasses AppState like the routines ticker.
+    let skill_source_ticker = paperclip_server::services::skill_source_worker::spawn_ticker(
+        store.clone(),
+        std::time::Duration::from_secs(5),
+    );
+
     let mut state = AppState::new(store, config);
     state.decision_signing_secret = decision_signing_secret;
 
@@ -155,6 +163,7 @@ async fn main() -> Result<()> {
     .context("serve http")?;
     dispatcher.abort();
     ticker.abort();
+    skill_source_ticker.abort();
     Ok(())
 }
 

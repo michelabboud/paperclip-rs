@@ -259,6 +259,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   apply op, store-only) + skill-sources sync-worker op
   (store-only, exact-match stamp). 1344 workspace tests;
   scenarios still 10/10.
+- **Phase 33 (done):** worker trigger (5s ticker, global
+  budget, authorize callback, stamp guard, per-binding
+  isolation) + tool-connection reads (2 routes, catalog
+  285/370). 1363 workspace tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

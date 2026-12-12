@@ -38,6 +38,7 @@ pub mod routes_secrets;
 pub mod routes_skill_policy;
 pub mod routes_skill_sources;
 pub mod routes_skills;
+pub mod routes_tool_connections;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
 pub mod services;
@@ -170,6 +171,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_skills::routes())
         .merge(routes_skill_policy::routes())
         .merge(routes_skill_sources::routes())
+        .merge(routes_tool_connections::routes())
         .merge(routes_cimd::routes())
         .merge(routes_chat::routes())
         .merge(routes_access::routes());
@@ -1647,6 +1649,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/skill-sources/{sourceId}/settings",
         &["patch"],
         "Patch skill source settings (automatic updates)",
+    ),
+    (
+        "/api/companies/{companyId}/tools/connections",
+        &["get"],
+        "List tool connections in a company (read subset)",
+    ),
+    (
+        "/api/tool-connections/{connectionId}",
+        &["get"],
+        "Get one tool connection (read subset)",
     ),
     (
         "/api/companies/{cid}/skill-policy",

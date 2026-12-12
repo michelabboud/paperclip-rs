@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.35 — 2026-12-11
+
+- Skill-source worker trigger: 5s ticker with global
+  10-per-sweep budget and per-binding authorization
+  callback (skills.import policy over stored setup);
+  stamp guard projects-only, per-binding transaction
+  isolation, admit GitHub filter. Platform re-decide
+  arm blocked on the authorization substrate (loud).
+- Tool-connection reads (+2 routes, catalog 285/370):
+  board-only list/get over 0052 with a bounded 6-key
+  projection and computed hiddenCount.
+- 1363 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase33-review.md.
+
 ## 0.1.34 — 2026-12-11
 
 - Connections substrate, store-only (migration 0052):

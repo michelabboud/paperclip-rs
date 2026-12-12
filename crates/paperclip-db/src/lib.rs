@@ -7088,6 +7088,35 @@ fn company_skill_source_detail_from(
     })
 }
 
+/// One `tool_connections` row over the 0052 substrate
+/// (Phase 33 C store reads, contract
+/// `docs/plans/2026-12-09-phase33-contract.md` E33-10):
+/// exactly the 0052 columns. The credential ref columns
+/// stay JSON text verbatim (the store never parses
+/// them; the route layer owns the `[]` fallback,
+/// E33-12) and the timestamps stay TEXT verbatim
+/// (0052 house style).
+#[derive(Debug)]
+pub struct ToolConnectionRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub credential_refs: String,
+    pub credential_secret_refs: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn tool_connection_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConnectionRow> {
+    Ok(ToolConnectionRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        credential_refs: text(row, "credential_refs")?,
+        credential_secret_refs: text(row, "credential_secret_refs")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
 /// One `project_skill_sources` binding row (Phase 31 S2,
 /// contract section 12 E31-8) with `source_removed` folded
 /// in via LEFT JOIN on the source row.
@@ -7163,6 +7192,30 @@ pub struct ProjectSkillSourceSetup {
     pub refresh_local_trusted: bool,
     pub connection_id: Option<String>,
     pub refresh_grant_id: Option<String>,
+}
+
+/// Per-binding actor context handed to the worker
+/// authorize callback (Phase 33 W, contract
+/// `docs/plans/2026-12-09-phase33-contract.md` E33-4):
+/// built from the extended selection projection inside
+/// each binding's tx, after the still-pending re-check
+/// and GitHub parse. `repository_url` is the post-parse
+/// (GitHub-validated, canonical) URL. No
+/// `refresh_grant_id` (reader-only upstream; no scan
+/// here). Callback `Err(String)` = denial message
+/// written verbatim to the binding row (E33-6/E33-7).
+#[derive(Debug)]
+pub struct WorkerBindingAuth {
+    pub binding_id: Uuid,
+    pub company_id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Option<Uuid>,
+    pub repository_url: String,
+    pub tracking_ref: Option<String>,
+    pub connection_id: Option<String>,
+    pub refresh_user_id: Option<String>,
+    pub refresh_agent_id: Option<String>,
+    pub refresh_local_trusted: bool,
 }
 
 /// Parsed GitHub skill-repository URL (Phase 31 S2,
@@ -11005,6 +11058,64 @@ impl Store {
         ))
     }
 
+    /// Every `tool_connections` row of one company over
+    /// the 0052 substrate (Phase 33 C store reads,
+    /// contract E33-10), oldest first (`created_at, id`
+    /// — the Rust-defined pin, `list_companies`
+    /// precedent; upstream list order not traced,
+    /// recorded assumption). Credential ref columns
+    /// read back as stored JSON text verbatim (the
+    /// store never parses them; malformed JSON is the
+    /// route layer's `[]` fallback, E33-12).
+    pub async fn list_tool_connections(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ToolConnectionRow>> {
+        let rows = sqlx::query(
+            "SELECT id, company_id, credential_refs, credential_secret_refs, \
+             created_at, updated_at FROM tool_connections \
+             WHERE company_id = ? ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tool_connection_from).collect()
+    }
+
+    /// One `tool_connections` row by id (Phase 33 C
+    /// store reads, contract E33-10); absent ⇒ `None`.
+    /// Company resolution is the caller's gate (E33-11
+    /// route layer resolves `row.company_id`).
+    pub async fn get_tool_connection_by_id(
+        &self,
+        id: Uuid,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        let row = sqlx::query(
+            "SELECT id, company_id, credential_refs, credential_secret_refs, \
+             created_at, updated_at FROM tool_connections WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_connection_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Row count of one company's `tool_connections`
+    /// (Phase 33 C store reads, contract E33-10); the
+    /// route layer computes `hiddenCount` from it
+    /// against the list length (E33-12).
+    pub async fn count_tool_connections(&self, company_id: Uuid) -> StoreResult<i64> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tool_connections WHERE company_id = ?")
+                .bind(company_id.to_string())
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
+    }
+
     /// One declaration by `(company, definition, target,
     /// config_path)` — the mediation read (contract pin
     /// 2(b)); explicit-column SELECT, company-scoped;
@@ -14187,28 +14298,97 @@ impl Store {
         Ok(binding_id)
     }
 
-    /// Process up to 10 pending project skill-source
-    /// bindings for one company in ONE serialized
-    /// transaction (Phase 32 S3, contract
-    /// `docs/plans/2026-12-09-phase32-contract.md` section
-    /// 12 E32-4a..E32-4d). Signature:
+    /// Begin one worker tx with the E33-7 lock
+    /// discipline: SQLite `BEGIN IMMEDIATE`; Postgres
+    /// `pg_advisory_xact_lock(
+    /// 'process_pending_project_skill_sources:{cid}')`
+    /// (key unchanged from E32-4d).
+    async fn begin_skill_source_worker_tx(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<sqlx::Transaction<'_, sqlx::Any>> {
+        if self.sqlite {
+            Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!(
+                    "process_pending_project_skill_sources:{company_id}"
+                ))
+                .execute(&mut *tx)
+                .await?;
+            Ok(tx)
+        }
+    }
+
+    /// Best-effort per-binding error row in a FRESH tx
+    /// (Phase 33 E33-7/E33-8): the E33-8 shape guarded
+    /// by `id+company+active=1+source_id IS NULL`.
+    /// Used only after a binding tx failed and rolled
+    /// back; the denial path writes the same shape in
+    /// its own tx. A failure here is the caller's
+    /// best-effort signal and is dropped there.
+    async fn write_skill_source_binding_error(
+        &self,
+        company_id: Uuid,
+        binding_id: Uuid,
+        next_sync_at: &str,
+        message: &str,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+        sqlx::query(
+            "UPDATE project_skill_sources \
+             SET status = 'error', last_error = ?, \
+             failure_count = failure_count + 1, next_sync_at = ?, \
+             lease_token = NULL, lease_expires_at = NULL \
+             WHERE id = ? AND company_id = ? AND active = 1 \
+             AND source_id IS NULL",
+        )
+        .bind(message)
+        .bind(next_sync_at)
+        .bind(binding_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Process up to `budget` pending project
+    /// skill-source bindings for one company (Phase 32
+    /// S3 hardened by Phase 33 W, contract
+    /// `docs/plans/2026-12-09-phase33-contract.md`
+    /// E33-4..E33-9, superseding E32-4d isolation).
+    /// Signature:
     /// `process_pending_project_skill_source_bindings(
-    /// &self, company_id: Uuid) -> StoreResult<usize>`
-    /// returning the number of bindings linked. NO
-    /// network scan occurs (E32-3: every adoptable
-    /// binding is a github.com URL); the worker
-    /// loop/trigger, per-binding retry/backoff,
-    /// 403-deactivation and lease-claim sequence are
-    /// DEFERRED LOUD with the future worker slice.
+    /// &self, company_id: Uuid, budget: usize,
+    /// authorize: &mut (dyn FnMut(&WorkerBindingAuth)
+    /// -> Result<(), String> + Send))
+    /// -> StoreResult<usize>` returning the number of
+    /// bindings LINKED this call (stamp-skipped links
+    /// count, E33-5; denied/failed bindings do not,
+    /// E33-8). NO network scan occurs (E32-3: every
+    /// adoptable binding is a github.com URL); the
+    /// ticker trigger lives server-side (E33-1), and
+    /// lease-claim, exponential backoff and
+    /// 403-deactivation stay DEFERRED LOUD (E33-7).
     ///
-    /// Tx/locks (E32-4d): SQLite `BEGIN IMMEDIATE`;
-    /// Postgres `pg_advisory_xact_lock(
-    /// 'process_pending_project_skill_sources:{cid}')`.
-    /// Any conflict (link zero rows) rolls the WHOLE
-    /// tx back; no per-binding error rows. Re-run ⇒
-    /// no GitHub pending rows ⇒ no-op (idempotent).
+    /// Tx shape (E33-7, three phases): (1) admit in
+    /// its own tx (runs even when `budget == 0`, E33-4);
+    /// (2) selection read on the pool, `LIMIT budget`
+    /// (failure propagates, sweep aborts); (3) one tx
+    /// per binding — a poison binding stalls nothing.
+    /// Only admit-tx or selection failures propagate;
+    /// any other `StoreError` inside a binding tx
+    /// rolls that tx back and best-effort writes the
+    /// fallback error row (`Skill import failed. Retry
+    /// from Skills.`, upstream verbatim) in a fresh tx,
+    /// then the sweep continues. A guarded-link zero
+    /// rows rolls the binding tx back and continues
+    /// SILENTLY (concurrent link already landed; the
+    /// E32-4d whole-tx `Conflict` is deleted).
     ///
-    /// PRE-STEP admit (E32-4a, upstream
+    /// PRE-STEP admit (E32-4a + E33-9, upstream
     /// `admitDeferredSkillImports`,
     /// `skill-source-import-queue.ts:22-49`, opened):
     /// activate capacity-waiting rows (`active=0`,
@@ -14219,7 +14399,12 @@ impl Store {
     /// cap (100 active source-less rows) and
     /// per-project cap (20; full projects skipped)
     /// ⇒ `active=1, last_error=NULL,
-    /// next_sync_at=now`.
+    /// next_sync_at=now`. E33-9 (LOW-2): the waiting
+    /// SELECT also reads `repository_url` and the loop
+    /// skips rows failing
+    /// `parse_github_skill_repository_url` (NULL
+    /// included) WITHOUT activating or counting them
+    /// (row byte-identical, cap slots unconsumed).
     ///
     /// Selection (E32-4a, upstream `sweep`
     /// `skill-source-sync.ts:256-266`, opened):
@@ -14227,53 +14412,66 @@ impl Store {
     /// `source_id IS NULL`, `next_sync_at` NULL-or-due
     /// (NULL admitted, 0051 nullable divergence),
     /// lease free, `ORDER BY (next_sync_at IS NULL)
-    /// first, next_sync_at, created_at LIMIT 10`;
-    /// per row an in-tx re-check (`active=1`,
+    /// first, next_sync_at, created_at LIMIT budget`
+    /// (E33-4; `budget == 0` links 0 after admit);
+    /// the projection is extended with `project_id` /
+    /// `workspace_id` for `WorkerBindingAuth` (E33-7).
+    /// Per binding an in-tx re-check (`active=1`,
     /// `source_id IS NULL`, lease free) no-ops
-    /// concurrently-claimed rows. Non-GitHub
-    /// `repository_url` rows (raw-SQL seeds only;
-    /// `parse_github_skill_repository_url` fails,
-    /// including NULL) are SKIPPED individually, row
-    /// byte-identical — the ONLY stays-pending
-    /// behavior; no marker column exists or is
-    /// invented (E32-4a).
+    /// concurrently-claimed rows — authoritative now
+    /// that selection is a snapshot. Non-GitHub rows
+    /// are SKIPPED individually, row byte-identical
+    /// (E32-4a stands).
     ///
-    /// Per GitHub binding (E32-4b): SELECT-then-INSERT
-    /// by `(company_id, repository_url verbatim,
-    /// tracking_ref verbatim, removed_at IS NULL)`
-    /// (no company partial uniques in Rust, 0051(b));
-    /// reuse ⇒ stamp still runs. Else INSERT with
+    /// Per GitHub binding, in order (E33-6/E33-7):
+    /// GitHub parse (fail ⇒ rollback, continue,
+    /// byte-identical); `authorize` callback INSIDE
+    /// the binding tx (deny ⇒ E33-8 error row with the
+    /// message verbatim, commit, continue; the
+    /// server closure owns the setup-shape + policy
+    /// rules and the BLOCKED platform arm, E33-6);
+    /// reuse-or-create (E32-4b verbatim:
+    /// SELECT-then-INSERT by `(company_id,
+    /// repository_url verbatim, tracking_ref
+    /// verbatim, removed_at IS NULL)`, no company
+    /// partial uniques in Rust, 0051(b); INSERT with
     /// `package_mode='repository'`,
     /// `access_scope='projects'`, `import_new_skills=1`,
     /// `full_name=owner/repo` from the URL path,
     /// `repository_id`/`last_scan_*`/
     /// `repository_package` NULL, `excluded_folders=
     /// '[]'`, `enabled=1`, `automatic_updates=1`,
-    /// `revision=0` (explicit; no scan/publish
-    /// occurs), `failure_count=0`, `last_error=NULL`,
-    /// `last_attempt_at=now`, `last_success_at=NULL`,
-    /// `next_sync_at=now+5min`,
+    /// `revision=0`, `failure_count=0`,
+    /// `last_error=NULL`, `last_attempt_at=now`,
+    /// `last_success_at=NULL`, `next_sync_at=now+5min`,
     /// `automatic_budget_at=now`, refresh/connection
-    /// fields verbatim from the binding. Budget
-    /// reserve/settle DEFERRED LOUD (no budget tables
-    /// in Rust, 0051(c)). Then the guarded link
-    /// UPDATE (`source_id`, `status='ready'`,
+    /// fields verbatim from the binding; budget
+    /// reserve/settle DEFERRED LOUD, 0051(c)); the reuse
+    /// SELECT is widened to `(id, access_scope)`
+    /// (E33-5). Then the guarded link UPDATE
+    /// (`source_id`, `status='ready'`,
     /// `last_error=NULL`, `failure_count=0`, lease
-    /// cleared; `active=1 AND source_id IS NULL`
-    /// guard; zero rows ⇒ rollback).
+    /// cleared; `active=1 AND source_id IS NULL` guard).
     ///
-    /// Stamp (E32-4c, bounded divergence, NO upstream
-    /// parity claimed — upstream has no stamp sweep;
-    /// its stamp is publish()-only,
-    /// `skill-sources.ts:171`, opened): `UPDATE
-    /// company_skills SET access_source_id=?,
-    /// updated_at=now WHERE company_id=? AND
-    /// source_type='github' AND source_locator=?`
-    /// with the binding `repository_url` verbatim
-    /// (exact match). Nothing else is touched.
+    /// Stamp (E32-4c query verbatim, E33-5 guard
+    /// LOW-1): `UPDATE company_skills SET
+    /// access_source_id=?, updated_at=now WHERE
+    /// company_id=? AND source_type='github' AND
+    /// source_locator=?` with the binding
+    /// `repository_url` verbatim (exact match), run
+    /// ONLY when the linked source's `access_scope`
+    /// is `'projects'` (created sources by
+    /// construction; reused projects sources). A
+    /// reused `company`-scope source links WITHOUT
+    /// stamping (skills keep their prior
+    /// `access_source_id`), matching upstream
+    /// `publish()` (`skill-sources.ts:171`: stamp iff
+    /// scope is projects). Nothing else is touched.
     pub async fn process_pending_project_skill_source_bindings(
         &self,
         company_id: Uuid,
+        budget: usize,
+        authorize: &mut (dyn FnMut(&WorkerBindingAuth) -> Result<(), String> + Send),
     ) -> StoreResult<usize> {
         const CAPACITY_WAIT: &str = "Waiting for earlier repository imports to finish.";
         const COMPANY_CAP: i64 = 100;
@@ -14281,18 +14479,10 @@ impl Store {
         let now_dt = now();
         let stamp = fmt_time(now_dt);
         let source_next_sync = fmt_time(now_dt + time::Duration::minutes(5));
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
-                .bind(format!(
-                    "process_pending_project_skill_sources:{company_id}"
-                ))
-                .execute(&mut *tx)
-                .await?;
-            tx
-        };
+
+        // Phase 1 (E33-7): admit in its own tx; runs
+        // even when `budget == 0` (E33-4).
+        let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
 
         // PRE-STEP admit (E32-4a): counts snapshot
         // in-tx, then waiting rows in created_at
@@ -14319,7 +14509,7 @@ impl Store {
                 per_project.insert(text(row, "project_id")?, int(row, "cnt")?);
             }
             let waiting = sqlx::query(
-                "SELECT id, project_id FROM project_skill_sources \
+                "SELECT id, project_id, repository_url FROM project_skill_sources \
                  WHERE company_id = ? AND active = 0 AND source_id IS NULL \
                  AND status = 'pending' AND last_error = ? \
                  AND workspace_id IS NOT NULL \
@@ -14333,6 +14523,19 @@ impl Store {
             for row in &waiting {
                 if count >= COMPANY_CAP {
                     break;
+                }
+                // E33-9 admit GitHub filter (LOW-2): a
+                // waiting row whose URL does not parse
+                // as a GitHub skill repository (NULL
+                // included) is skipped WITHOUT
+                // activating or counting it — row
+                // byte-identical, cap slot unconsumed.
+                let waiting_url = opt_text(row, "repository_url")?;
+                let is_github = waiting_url
+                    .as_deref()
+                    .is_some_and(|url| parse_github_skill_repository_url(url).is_some());
+                if !is_github {
+                    continue;
                 }
                 let project_id = text(row, "project_id")?;
                 if per_project.get(&project_id).copied().unwrap_or(0) >= PROJECT_CAP {
@@ -14357,11 +14560,19 @@ impl Store {
             }
         }
 
-        // Selection (E32-4a): own projection carrying
-        // the binding fields the create step needs
+        tx.commit().await?;
+
+        // Phase 2 (E33-7): selection read on the pool
+        // (no tx), `LIMIT budget` (E33-4); a failure
+        // here propagates and aborts the sweep. Own
+        // projection carrying the binding fields the
+        // create step needs plus `project_id` /
+        // `workspace_id` for `WorkerBindingAuth`
         // (beyond `ProjectSkillSourceRow`).
         struct PendingBinding {
             id: Uuid,
+            project_id: Uuid,
+            workspace_id: Option<Uuid>,
             repository_url: Option<String>,
             tracking_ref: Option<String>,
             connection_id: Option<String>,
@@ -14370,8 +14581,10 @@ impl Store {
             refresh_local_trusted: bool,
             refresh_grant_id: Option<String>,
         }
+        let budget_limit = i64::try_from(budget).unwrap_or(i64::MAX);
         let rows = sqlx::query(
-            "SELECT id, repository_url, tracking_ref, connection_id, \
+            "SELECT id, project_id, workspace_id, repository_url, \
+             tracking_ref, connection_id, \
              refresh_user_id, refresh_agent_id, refresh_local_trusted, \
              refresh_grant_id FROM project_skill_sources \
              WHERE company_id = ? AND active = 1 AND source_id IS NULL \
@@ -14379,17 +14592,20 @@ impl Store {
              AND (lease_token IS NULL OR lease_expires_at IS NULL \
              OR lease_expires_at <= ?) \
              ORDER BY CASE WHEN next_sync_at IS NULL THEN 0 ELSE 1 END, \
-             next_sync_at ASC, created_at ASC LIMIT 10",
+             next_sync_at ASC, created_at ASC LIMIT ?",
         )
         .bind(company_id.to_string())
         .bind(&stamp)
         .bind(&stamp)
-        .fetch_all(&mut *tx)
+        .bind(budget_limit)
+        .fetch_all(&self.pool)
         .await?;
         let mut pending: Vec<PendingBinding> = Vec::with_capacity(rows.len());
         for row in &rows {
             pending.push(PendingBinding {
                 id: parse_uuid("id", &text(row, "id")?)?,
+                project_id: parse_uuid("project_id", &text(row, "project_id")?)?,
+                workspace_id: opt_uuid(row, "workspace_id")?,
                 repository_url: opt_text(row, "repository_url")?,
                 tracking_ref: opt_text(row, "tracking_ref")?,
                 connection_id: opt_text(row, "connection_id")?,
@@ -14400,65 +14616,147 @@ impl Store {
             });
         }
 
+        // Phase 3 (E33-7): one tx per binding. The
+        // per-binding body runs in an async block that
+        // owns the tx: silent skips roll back and
+        // return `Done`; a denial commits its E33-8
+        // error row in the SAME tx and returns `Done`;
+        // a linked binding commits and returns
+        // `Linked`. Any other `StoreError` propagates
+        // out of the block (the dropped tx rolls
+        // back) and the loop best-effort writes the
+        // fallback error row in a fresh tx (E33-7).
+        enum BindingOutcome {
+            Linked,
+            Done,
+        }
+        const FALLBACK_ERROR: &str = "Skill import failed. Retry from Skills.";
         let mut processed: usize = 0;
         for binding in &pending {
-            // In-tx re-check (E32-4a): a concurrent
-            // run that claimed/linked this row no-ops
-            // it here.
-            let still_pending: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM project_skill_sources \
+            let mut tx = match self.begin_skill_source_worker_tx(company_id).await {
+                Ok(tx) => tx,
+                Err(_) => {
+                    let _ = self
+                        .write_skill_source_binding_error(
+                            company_id,
+                            binding.id,
+                            &source_next_sync,
+                            FALLBACK_ERROR,
+                        )
+                        .await;
+                    continue;
+                }
+            };
+            let stamp = &stamp;
+            let source_next_sync = &source_next_sync;
+            let authorize = &mut *authorize;
+            let outcome: StoreResult<BindingOutcome> = async move {
+                // In-tx re-check (E32-4a): a concurrent
+                // run that claimed/linked this row no-ops
+                // it here. Authoritative now that the
+                // selection above is a snapshot (E33-7).
+                let still_pending: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM project_skill_sources \
                  WHERE id = ? AND company_id = ? AND active = 1 \
                  AND source_id IS NULL \
                  AND (lease_token IS NULL OR lease_expires_at IS NULL \
                  OR lease_expires_at <= ?)",
-            )
-            .bind(binding.id.to_string())
-            .bind(company_id.to_string())
-            .bind(&stamp)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if still_pending.is_none() {
-                continue;
-            }
-            // Non-GitHub rows stay pending,
-            // byte-identical (E32-4a).
-            let Some(repository_url) = binding.repository_url.clone() else {
-                continue;
-            };
-            let Some(parsed) = parse_github_skill_repository_url(&repository_url) else {
-                continue;
-            };
-            let Some(full_name) = parsed
-                .repository_url
-                .strip_prefix("https://github.com/")
-                .map(ToOwned::to_owned)
-            else {
-                continue;
-            };
+                )
+                .bind(binding.id.to_string())
+                .bind(company_id.to_string())
+                .bind(stamp)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if still_pending.is_none() {
+                    tx.rollback().await?;
+                    return Ok(BindingOutcome::Done);
+                }
+                // Non-GitHub rows stay pending,
+                // byte-identical (E32-4a stands): rollback,
+                // no error row.
+                let Some(repository_url) = binding.repository_url.clone() else {
+                    tx.rollback().await?;
+                    return Ok(BindingOutcome::Done);
+                };
+                let Some(parsed) = parse_github_skill_repository_url(&repository_url) else {
+                    tx.rollback().await?;
+                    return Ok(BindingOutcome::Done);
+                };
+                let Some(full_name) = parsed
+                    .repository_url
+                    .strip_prefix("https://github.com/")
+                    .map(ToOwned::to_owned)
+                else {
+                    tx.rollback().await?;
+                    return Ok(BindingOutcome::Done);
+                };
 
-            // Create-or-reuse (E32-4b): verbatim
-            // (company_id, repository_url,
-            // tracking_ref, removed_at IS NULL).
-            let existing_raw: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM company_skill_sources \
+                // Actor authorization (E33-6): the callback
+                // runs INSIDE this binding's tx, after the
+                // re-check and GitHub parse, before
+                // reuse/create/link/stamp. Denial writes
+                // the E33-8 error row in THIS tx with the
+                // callback message verbatim.
+                let worker_auth = WorkerBindingAuth {
+                    binding_id: binding.id,
+                    company_id,
+                    project_id: binding.project_id,
+                    workspace_id: binding.workspace_id,
+                    repository_url: parsed.repository_url.clone(),
+                    tracking_ref: binding.tracking_ref.clone(),
+                    connection_id: binding.connection_id.clone(),
+                    refresh_user_id: binding.refresh_user_id.clone(),
+                    refresh_agent_id: binding.refresh_agent_id.clone(),
+                    refresh_local_trusted: binding.refresh_local_trusted,
+                };
+                if let Err(message) = authorize(&worker_auth) {
+                    sqlx::query(
+                        "UPDATE project_skill_sources \
+                     SET status = 'error', last_error = ?, \
+                     failure_count = failure_count + 1, next_sync_at = ?, \
+                     lease_token = NULL, lease_expires_at = NULL \
+                     WHERE id = ? AND company_id = ? AND active = 1 \
+                     AND source_id IS NULL",
+                    )
+                    .bind(&message)
+                    .bind(source_next_sync)
+                    .bind(binding.id.to_string())
+                    .bind(company_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(BindingOutcome::Done);
+                }
+
+                // Create-or-reuse (E32-4b verbatim, reuse
+                // SELECT widened by E33-5 to carry
+                // `access_scope` for the stamp guard):
+                // `(company_id, repository_url verbatim,
+                // tracking_ref verbatim, removed_at IS
+                // NULL)`.
+                let existing = sqlx::query(
+                    "SELECT id, access_scope FROM company_skill_sources \
                  WHERE company_id = ? AND repository_url = ? \
                  AND (tracking_ref = ? \
                  OR (tracking_ref IS NULL AND ? IS NULL)) \
                  AND removed_at IS NULL \
                  ORDER BY created_at ASC, id ASC LIMIT 1",
-            )
-            .bind(company_id.to_string())
-            .bind(&repository_url)
-            .bind(binding.tracking_ref.as_deref())
-            .bind(binding.tracking_ref.as_deref())
-            .fetch_optional(&mut *tx)
-            .await?;
-            let source_id = match existing_raw {
-                Some(raw) => parse_uuid("source_id", &raw)?,
-                None => {
-                    let source_id = new_id();
-                    sqlx::query(
-                        "INSERT INTO company_skill_sources (id, company_id, \
+                )
+                .bind(company_id.to_string())
+                .bind(&repository_url)
+                .bind(binding.tracking_ref.as_deref())
+                .bind(binding.tracking_ref.as_deref())
+                .fetch_optional(&mut *tx)
+                .await?;
+                let (source_id, access_scope) = match existing {
+                    Some(row) => (
+                        parse_uuid("id", &text(&row, "id")?)?,
+                        text(&row, "access_scope")?,
+                    ),
+                    None => {
+                        let source_id = new_id();
+                        sqlx::query(
+                            "INSERT INTO company_skill_sources (id, company_id, \
                          access_scope, created_at, repository_url, \
                          full_name, tracking_ref, connection_id, \
                          package_mode, excluded_folders, enabled, \
@@ -14470,65 +14768,93 @@ impl Store {
                          VALUES (?, ?, 'projects', ?, ?, ?, ?, ?, \
                          'repository', '[]', 1, 1, 1, ?, ?, ?, ?, ?, \
                          0, 0, ?, ?)",
-                    )
-                    .bind(source_id.to_string())
-                    .bind(company_id.to_string())
-                    .bind(&stamp)
-                    .bind(&repository_url)
-                    .bind(&full_name)
-                    .bind(binding.tracking_ref.as_deref())
-                    .bind(binding.connection_id.as_deref())
-                    .bind(binding.refresh_user_id.as_deref())
-                    .bind(binding.refresh_agent_id.as_deref())
-                    .bind(i64::from(binding.refresh_local_trusted))
-                    .bind(binding.refresh_grant_id.as_deref())
-                    .bind(&source_next_sync)
-                    .bind(&stamp)
-                    .bind(&stamp)
-                    .execute(&mut *tx)
-                    .await?;
-                    source_id
-                }
-            };
+                        )
+                        .bind(source_id.to_string())
+                        .bind(company_id.to_string())
+                        .bind(stamp)
+                        .bind(&repository_url)
+                        .bind(&full_name)
+                        .bind(binding.tracking_ref.as_deref())
+                        .bind(binding.connection_id.as_deref())
+                        .bind(binding.refresh_user_id.as_deref())
+                        .bind(binding.refresh_agent_id.as_deref())
+                        .bind(i64::from(binding.refresh_local_trusted))
+                        .bind(binding.refresh_grant_id.as_deref())
+                        .bind(source_next_sync)
+                        .bind(stamp)
+                        .bind(stamp)
+                        .execute(&mut *tx)
+                        .await?;
+                        (source_id, "projects".to_owned())
+                    }
+                };
 
-            // Guarded link (E32-4b): zero rows ⇒
-            // whole-tx rollback (E32-4d).
-            let linked = sqlx::query(
-                "UPDATE project_skill_sources \
+                // Guarded link (E32-4b WHERE verbatim):
+                // zero rows ⇒ rollback this binding tx and
+                // continue SILENTLY (E33-7; concurrent link
+                // already landed, no error row).
+                let linked = sqlx::query(
+                    "UPDATE project_skill_sources \
                  SET source_id = ?, status = 'ready', last_error = NULL, \
                  failure_count = 0, lease_token = NULL, \
                  lease_expires_at = NULL \
                  WHERE id = ? AND company_id = ? AND active = 1 \
                  AND source_id IS NULL",
-            )
-            .bind(source_id.to_string())
-            .bind(binding.id.to_string())
-            .bind(company_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-            if linked.rows_affected() == 0 {
-                return Err(StoreError::Conflict(
-                    "project skill source binding changed during processing".to_owned(),
-                ));
-            }
+                )
+                .bind(source_id.to_string())
+                .bind(binding.id.to_string())
+                .bind(company_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+                if linked.rows_affected() == 0 {
+                    tx.rollback().await?;
+                    return Ok(BindingOutcome::Done);
+                }
 
-            // Stamp (E32-4c): exact verbatim-locator
-            // match; touches nothing else.
-            sqlx::query(
-                "UPDATE company_skills \
-                 SET access_source_id = ?, updated_at = ? \
-                 WHERE company_id = ? AND source_type = 'github' \
-                 AND source_locator = ?",
-            )
-            .bind(source_id.to_string())
-            .bind(&stamp)
-            .bind(company_id.to_string())
-            .bind(&repository_url)
-            .execute(&mut *tx)
-            .await?;
-            processed += 1;
+                // Stamp (E32-4c query verbatim, E33-5 scope
+                // guard LOW-1): runs only for a
+                // `projects`-scope source (created sources
+                // by construction, reused projects
+                // sources). A reused `company`-scope source
+                // links WITHOUT stamping — skills keep
+                // their prior `access_source_id`.
+                if access_scope == "projects" {
+                    sqlx::query(
+                        "UPDATE company_skills \
+                     SET access_source_id = ?, updated_at = ? \
+                     WHERE company_id = ? AND source_type = 'github' \
+                     AND source_locator = ?",
+                    )
+                    .bind(source_id.to_string())
+                    .bind(stamp)
+                    .bind(company_id.to_string())
+                    .bind(&repository_url)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+                Ok(BindingOutcome::Linked)
+            }
+            .await;
+            match outcome {
+                Ok(BindingOutcome::Linked) => processed += 1,
+                Ok(BindingOutcome::Done) => {}
+                Err(_) => {
+                    // E33-7: the binding tx rolled back
+                    // (dropped); best-effort fallback
+                    // error row in a fresh tx, then the
+                    // sweep continues.
+                    let _ = self
+                        .write_skill_source_binding_error(
+                            company_id,
+                            binding.id,
+                            source_next_sync,
+                            FALLBACK_ERROR,
+                        )
+                        .await;
+                }
+            }
         }
-        tx.commit().await?;
         Ok(processed)
     }
 

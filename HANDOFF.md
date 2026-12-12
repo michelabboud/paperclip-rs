@@ -1,14 +1,14 @@
 # Handoff
 
-Current seam: migration Phases 8-32 done + live scenarios 10/10.
+Current seam: migration Phases 8-33 done + live scenarios 10/10.
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.34 (see VERSION). 1344 workspace tests
+HEAD: checkpoint/0.1.35 (see VERSION). 1363 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
-phase32-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
+phase33-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
 (script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
 
 Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;
@@ -30,9 +30,10 @@ labeled gap-fix self-review. If the session model is
 switched to a catalogued muse-wonder id, routing resumes.
 Phase 22 reviews ran as independent session-model lanes.
 
-Next: Phase 33+ in SMALLER chunks from BACKLOG.md (worker-
-trigger slice first: stamp scope-guard + actor auth +
-per-binding isolation; then connection CRUD/routes)
+Next: Phase 34+ in SMALLER chunks from BACKLOG.md
+(authorization-substrate lane first: platform decide() +
+decideReads; unblocks the E33-6 worker arm; then
+connection CRUD/routes/grants)
 (2-3 slices each; cleanup after every phase: cargo clean +
 /tmp sweep + df check). Method per phase:
 6 research lanes -> contract docs/plans/<date>-phaseN-contract.md

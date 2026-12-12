@@ -509,3 +509,16 @@
   runs traced to disk pressure — 12G free — not a regression;
   three clean reruns).
   See docs/reviews/2026-12-09-phase32-review.md.
+- 2026-12-11 — Phase 33 built (13-agent workflow, DB-first):
+  W worker trigger PASS as bounded (5s ticker, global-10
+  budget, authorize callback, projects-only stamp guard,
+  per-binding tx isolation; LOW-1/2/3 discharged) + C
+  connection reads PASS as bounded (board-only list/get,
+  6-key projection, catalog 285/370). Reviews: security
+  MEDIUM = BLOCKED platform re-decide arm (no decide()
+  substrate; carried loud), correctness COMPLIANT; gap-fix
+  skipped by script data-read miss, coordinator
+  dispositioned inline. 1363 tests enumerated, 0 failed at
+  coordinator gates; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.35.
+  See docs/reviews/2026-12-09-phase33-review.md.

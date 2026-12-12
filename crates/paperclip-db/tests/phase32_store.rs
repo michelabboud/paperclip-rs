@@ -9,7 +9,12 @@
 //! no-op; company isolation; non-GitHub binding stays
 //! pending byte-identical (E32-4a inverted fixture);
 //! capacity-wait admit + company-cap block; lease /
-//! future / NULL-next selection edges.
+//! future / NULL-next selection edges. Phase 33 W
+//! hardening (contract E33-4..E33-9): projects-only
+//! stamp guard, per-binding tx isolation with error
+//! rows, budget + authorize callback, admit GitHub
+//! filter; Phase 33 C store reads (E33-10):
+//! list/get_by_id/count over 0052.
 //!
 //! In-memory SQLite only (`Store::connect_memory`),
 //! created by each test itself. Fake fixtures only.
@@ -18,6 +23,7 @@ use std::future::Future;
 
 use paperclip_db::{
     NewSecret, NewUserSecretDefinition, ProjectSkillSourceSetup, SecretRef, Store, StoreError,
+    WorkerBindingAuth,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -709,6 +715,13 @@ fn apply_malformed_and_blank_refs_rollback() {
 
 // -- S3 helpers ---------------------------------------------------------
 
+/// Allow-all worker authorize closure (Phase 33
+/// E33-4 mechanical signature update): every binding
+/// authorized.
+fn allow_all() -> impl FnMut(&WorkerBindingAuth) -> Result<(), String> {
+    |_| Ok(())
+}
+
 fn board_setup() -> ProjectSkillSourceSetup {
     ProjectSkillSourceSetup {
         refresh_user_id: Some("board-user-1".to_owned()),
@@ -905,7 +918,7 @@ fn process_happy_creates_source_links_and_stamps() {
         .await;
 
         let processed = store
-            .process_pending_project_skill_source_bindings(company_id)
+            .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
             .await
             .expect("process");
         assert_eq!(processed, 1);
@@ -994,7 +1007,7 @@ fn process_rerun_is_noop() {
         .await;
         assert_eq!(
             store
-                .process_pending_project_skill_source_bindings(company_id)
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
                 .await
                 .expect("first process"),
             1
@@ -1002,7 +1015,7 @@ fn process_rerun_is_noop() {
         let before = skill_stamp(&store, skill_id).await;
         assert_eq!(
             store
-                .process_pending_project_skill_source_bindings(company_id)
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
                 .await
                 .expect("second process"),
             0
@@ -1013,7 +1026,7 @@ fn process_rerun_is_noop() {
 }
 
 #[test]
-fn process_reuses_existing_source_and_still_stamps() {
+fn process_reuses_company_source_without_stamp() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P32J").await;
@@ -1053,10 +1066,29 @@ fn process_reuses_existing_source_and_still_stamps() {
             "https://github.com/owner/repo",
         )
         .await;
+        // A skill carrying a pre-existing stamp (to
+        // some other projects source): the E33-5 guard
+        // must preserve it untouched on company reuse.
+        let preserved_id = seed_skill(
+            &store,
+            company_id,
+            "preserved-skill",
+            "github",
+            "https://github.com/owner/repo",
+        )
+        .await;
+        let preset_stamp = Uuid::new_v4();
+        sqlx::query("UPDATE company_skills SET access_source_id = ? WHERE id = ?")
+            .bind(preset_stamp.to_string())
+            .bind(preserved_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("preset stamp");
+        let preserved_before = skill_stamp(&store, preserved_id).await;
 
         assert_eq!(
             store
-                .process_pending_project_skill_source_bindings(company_id)
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
                 .await
                 .expect("process"),
             1
@@ -1074,9 +1106,15 @@ fn process_reuses_existing_source_and_still_stamps() {
                 .await
                 .expect("mode");
         assert_eq!(mode, "skills");
+        // E33-5 (LOW-1): a reused company-scope source
+        // links WITHOUT stamping — the unstamped skill
+        // stays NULL and the pre-stamped skill keeps
+        // its prior stamp byte-identical.
+        assert_eq!(skill_stamp(&store, skill_id).await.0, None);
+        assert_eq!(skill_stamp(&store, preserved_id).await, preserved_before);
         assert_eq!(
-            skill_stamp(&store, skill_id).await.0.as_deref(),
-            Some(existing_id.to_string().as_str())
+            preserved_before.0.as_deref(),
+            Some(preset_stamp.to_string().as_str())
         );
     });
 }
@@ -1095,7 +1133,7 @@ fn process_company_isolation() {
         let company_b = make_company(&store, "P32L").await;
         assert_eq!(
             store
-                .process_pending_project_skill_source_bindings(company_b)
+                .process_pending_project_skill_source_bindings(company_b, 10, &mut allow_all())
                 .await
                 .expect("process B"),
             0
@@ -1106,7 +1144,7 @@ fn process_company_isolation() {
         assert_eq!(source_count(&store, company_a).await, 0);
         assert_eq!(
             store
-                .process_pending_project_skill_source_bindings(company_a)
+                .process_pending_project_skill_source_bindings(company_a, 10, &mut allow_all())
                 .await
                 .expect("process A"),
             1
@@ -1176,7 +1214,7 @@ fn process_non_github_stays_pending_byte_identical() {
             .expect("adopt github");
         assert_eq!(
             store
-                .process_pending_project_skill_source_bindings(company_id)
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
                 .await
                 .expect("process"),
             1
@@ -1220,7 +1258,7 @@ fn process_admits_capacity_waiting_binding() {
         .await;
         assert_eq!(
             store
-                .process_pending_project_skill_source_bindings(company_id)
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
                 .await
                 .expect("process"),
             1
@@ -1291,7 +1329,7 @@ fn process_company_cap_blocks_admit() {
         let before = binding_snapshot(&store, waiting_id).await;
         assert_eq!(
             store
-                .process_pending_project_skill_source_bindings(company_id)
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
                 .await
                 .expect("process"),
             0
@@ -1367,7 +1405,7 @@ fn process_skips_leased_and_future_processes_null_and_expired_lease() {
 
         assert_eq!(
             store
-                .process_pending_project_skill_source_bindings(company_id)
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
                 .await
                 .expect("process"),
             2
@@ -1382,5 +1420,694 @@ fn process_skips_leased_and_future_processes_null_and_expired_lease() {
         assert!(expired_snap.0.is_some(), "expired lease processed");
         assert_eq!(expired_snap.6, None, "lease cleared on link");
         assert_eq!(source_count(&store, company_id).await, 2);
+    });
+}
+
+// -- Phase 33 W hardening -------------------------------------------------
+
+#[test]
+fn process_reuses_projects_source_and_stamps() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P33A").await;
+        let existing_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO company_skill_sources (id, company_id, access_scope, \
+             repository_url, tracking_ref, created_at) \
+             VALUES (?, ?, 'projects', 'https://github.com/owner/repo', 'HEAD', ?)",
+        )
+        .bind(existing_id.to_string())
+        .bind(company_id.to_string())
+        .bind(STAMP)
+        .execute(store.pool())
+        .await
+        .expect("seed existing source");
+        let project = store
+            .create_project(company_id, None, "Proj", None)
+            .await
+            .expect("project");
+        let workspace_id = seed_workspace(
+            &store,
+            company_id,
+            project.id,
+            "WS",
+            Some("https://github.com/owner/repo"),
+        )
+        .await;
+        let binding_id = store
+            .adopt_project_skill_source(company_id, workspace_id, &board_setup())
+            .await
+            .expect("adopt");
+        let skill_id = seed_skill(
+            &store,
+            company_id,
+            "repo-skill",
+            "github",
+            "https://github.com/owner/repo",
+        )
+        .await;
+
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
+                .await
+                .expect("process"),
+            1
+        );
+        let snap = binding_snapshot(&store, binding_id).await;
+        assert_eq!(snap.0.as_deref(), Some(existing_id.to_string().as_str()));
+        assert_eq!(snap.1, "ready");
+        assert_eq!(source_count(&store, company_id).await, 1);
+        // E33-5: a reused projects-scope source DOES
+        // stamp (exact-match locator).
+        assert_eq!(
+            skill_stamp(&store, skill_id).await.0.as_deref(),
+            Some(existing_id.to_string().as_str())
+        );
+    });
+}
+
+#[test]
+fn process_poison_binding_isolated_from_good_binding() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P33B").await;
+        let project = store
+            .create_project(company_id, None, "Proj", None)
+            .await
+            .expect("project");
+        let denied_id = seed_binding_raw(
+            &store,
+            company_id,
+            project.id,
+            None,
+            Some("https://github.com/owner/denied"),
+            Some("HEAD"),
+            1,
+            None,
+            Some(PAST),
+            None,
+        )
+        .await;
+        let good_id = seed_binding_raw(
+            &store,
+            company_id,
+            project.id,
+            None,
+            Some("https://github.com/owner/good"),
+            Some("HEAD"),
+            1,
+            None,
+            Some(PAST),
+            None,
+        )
+        .await;
+        let good_skill = seed_skill(
+            &store,
+            company_id,
+            "good-skill",
+            "github",
+            "https://github.com/owner/good",
+        )
+        .await;
+        let mut deny_one = |auth: &WorkerBindingAuth| -> Result<(), String> {
+            if auth.binding_id == denied_id {
+                Err("fake denial".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+
+        // E33-7 isolation: the denied binding parks on
+        // its own error row; the good binding in the
+        // SAME sweep still links and stamps.
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut deny_one)
+                .await
+                .expect("process"),
+            1
+        );
+        let denied = binding_snapshot(&store, denied_id).await;
+        assert_eq!(denied.0, None);
+        assert_eq!(denied.1, "error");
+        assert_eq!(denied.3.as_deref(), Some("fake denial"));
+        assert_eq!(denied.5, 1);
+        assert!(
+            denied.4.as_deref().is_some_and(|next| next > PAST),
+            "denied row parked in the future, got {:?}",
+            denied.4
+        );
+        let good = binding_snapshot(&store, good_id).await;
+        assert_eq!(good.1, "ready");
+        assert_eq!(good.3, None);
+        assert_eq!(good.5, 0);
+        let good_source = good.0.clone().expect("good source linked");
+        assert_eq!(
+            skill_stamp(&store, good_skill).await.0.as_deref(),
+            Some(good_source.as_str())
+        );
+        assert_eq!(source_count(&store, company_id).await, 1);
+
+        // Second sweep (allow-all): the good binding is
+        // done, the denied row is parked (not due) —
+        // later bindings are not stalled by the poison.
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
+                .await
+                .expect("second process"),
+            0
+        );
+        assert_eq!(binding_snapshot(&store, denied_id).await, denied);
+        assert_eq!(source_count(&store, company_id).await, 1);
+    });
+}
+
+#[test]
+fn process_authorize_all_deny_errors_all_rows() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P33C").await;
+        let project = store
+            .create_project(company_id, None, "Proj", None)
+            .await
+            .expect("project");
+        let first_id = seed_binding_raw(
+            &store,
+            company_id,
+            project.id,
+            None,
+            Some("https://github.com/owner/first"),
+            Some("HEAD"),
+            1,
+            None,
+            Some(PAST),
+            None,
+        )
+        .await;
+        let second_id = seed_binding_raw(
+            &store,
+            company_id,
+            project.id,
+            None,
+            Some("https://github.com/owner/second"),
+            Some("HEAD"),
+            1,
+            None,
+            Some(PAST),
+            None,
+        )
+        .await;
+        let mut deny_all =
+            |_auth: &WorkerBindingAuth| -> Result<(), String> { Err("fake denial".to_owned()) };
+
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut deny_all)
+                .await
+                .expect("process"),
+            0
+        );
+        assert_eq!(source_count(&store, company_id).await, 0);
+        for binding_id in [first_id, second_id] {
+            let snap = binding_snapshot(&store, binding_id).await;
+            assert_eq!(snap.0, None);
+            assert_eq!(snap.1, "error");
+            assert_eq!(snap.3.as_deref(), Some("fake denial"));
+            assert_eq!(snap.5, 1);
+            assert!(snap.4.as_deref().is_some_and(|next| next > PAST));
+        }
+    });
+}
+
+#[test]
+fn process_budget_one_links_exactly_one() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P33D").await;
+        let project = store
+            .create_project(company_id, None, "Proj", None)
+            .await
+            .expect("project");
+        // Distinct due times pin the selection order:
+        // earliest next_sync_at first.
+        let first_id = seed_binding_raw(
+            &store,
+            company_id,
+            project.id,
+            None,
+            Some("https://github.com/owner/first"),
+            Some("HEAD"),
+            1,
+            None,
+            Some("2000-01-01T00:00:00.000Z"),
+            None,
+        )
+        .await;
+        let second_id = seed_binding_raw(
+            &store,
+            company_id,
+            project.id,
+            None,
+            Some("https://github.com/owner/second"),
+            Some("HEAD"),
+            1,
+            None,
+            Some("2000-01-02T00:00:00.000Z"),
+            None,
+        )
+        .await;
+        let third_id = seed_binding_raw(
+            &store,
+            company_id,
+            project.id,
+            None,
+            Some("https://github.com/owner/third"),
+            Some("HEAD"),
+            1,
+            None,
+            Some("2000-01-03T00:00:00.000Z"),
+            None,
+        )
+        .await;
+        let second_before = binding_snapshot(&store, second_id).await;
+        let third_before = binding_snapshot(&store, third_id).await;
+
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 1, &mut allow_all())
+                .await
+                .expect("process"),
+            1
+        );
+        let first = binding_snapshot(&store, first_id).await;
+        assert_eq!(first.1, "ready");
+        assert!(first.0.is_some(), "first binding linked");
+        // E33-4 budget: the other two are byte-identical.
+        assert_eq!(binding_snapshot(&store, second_id).await, second_before);
+        assert_eq!(binding_snapshot(&store, third_id).await, third_before);
+        assert_eq!(second_before.1, "pending");
+        assert_eq!(source_count(&store, company_id).await, 1);
+    });
+}
+
+#[test]
+fn process_budget_zero_admits_without_linking() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P33E").await;
+        let project = store
+            .create_project(company_id, None, "Proj", None)
+            .await
+            .expect("project");
+        let ws = seed_workspace(
+            &store,
+            company_id,
+            project.id,
+            "WS",
+            Some("https://github.com/owner/waitrepo"),
+        )
+        .await;
+        let waiting_id = seed_binding_raw(
+            &store,
+            company_id,
+            project.id,
+            Some(ws),
+            Some("https://github.com/owner/waitrepo"),
+            Some("HEAD"),
+            0,
+            Some(WAIT),
+            None,
+            None,
+        )
+        .await;
+
+        // E33-4: budget == 0 runs the admit pre-step
+        // only and links 0.
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 0, &mut allow_all())
+                .await
+                .expect("process"),
+            0
+        );
+        let snap = binding_snapshot(&store, waiting_id).await;
+        assert_eq!(snap.0, None);
+        assert_eq!(snap.1, "pending");
+        assert_eq!(snap.2, 1, "admitted by the budget-0 sweep");
+        assert_eq!(snap.3, None, "capacity-wait marker cleared by admit");
+        assert_eq!(source_count(&store, company_id).await, 0);
+
+        // A funded sweep then links the admitted row.
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
+                .await
+                .expect("funded process"),
+            1
+        );
+        assert_eq!(binding_snapshot(&store, waiting_id).await.1, "ready");
+    });
+}
+
+#[test]
+fn process_admit_skips_nongithub_waiting_row() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P33F").await;
+        let project = store
+            .create_project(company_id, None, "Proj", None)
+            .await
+            .expect("project");
+        // 99 active source-less rows (not due) leave
+        // exactly one company-cap slot (E33-9).
+        for _ in 0..99 {
+            seed_binding_raw(
+                &store,
+                company_id,
+                project.id,
+                None,
+                None,
+                None,
+                1,
+                None,
+                Some(FUTURE),
+                None,
+            )
+            .await;
+        }
+        // The waiting rows live under a SECOND project:
+        // the 99 fillers saturate the first project's
+        // per-project cap (20), which must not mask the
+        // company-cap accounting under test.
+        let waiting_project = store
+            .create_project(company_id, None, "Proj2", None)
+            .await
+            .expect("waiting project");
+        let poison_ws = seed_workspace(
+            &store,
+            company_id,
+            waiting_project.id,
+            "GL",
+            Some("https://gitlab.com/owner/repo"),
+        )
+        .await;
+        let poison_id = seed_binding_raw(
+            &store,
+            company_id,
+            waiting_project.id,
+            Some(poison_ws),
+            Some("https://gitlab.com/owner/repo"),
+            Some("main"),
+            0,
+            Some(WAIT),
+            None,
+            None,
+        )
+        .await;
+        let gh_ws = seed_workspace(
+            &store,
+            company_id,
+            waiting_project.id,
+            "GH",
+            Some("https://github.com/owner/waitrepo"),
+        )
+        .await;
+        let gh_waiting_id = seed_binding_raw(
+            &store,
+            company_id,
+            waiting_project.id,
+            Some(gh_ws),
+            Some("https://github.com/owner/waitrepo"),
+            Some("HEAD"),
+            0,
+            Some(WAIT),
+            None,
+            None,
+        )
+        .await;
+        let poison_before = binding_snapshot(&store, poison_id).await;
+
+        // E33-9 (LOW-2): the non-GitHub waiting row is
+        // skipped WITHOUT consuming the cap slot, so the
+        // waiting GitHub row admits (slot 100) and
+        // processes; the poison row is byte-identical.
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
+                .await
+                .expect("process"),
+            1
+        );
+        assert_eq!(binding_snapshot(&store, poison_id).await, poison_before);
+        assert_eq!(poison_before.2, 0);
+        assert_eq!(poison_before.3.as_deref(), Some(WAIT));
+        let gh_snap = binding_snapshot(&store, gh_waiting_id).await;
+        assert_eq!(gh_snap.1, "ready");
+        assert!(gh_snap.0.is_some(), "admitted GitHub binding linked");
+        assert_eq!(source_count(&store, company_id).await, 1);
+    });
+}
+
+#[test]
+fn process_errored_binding_reselects_when_due() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P33G").await;
+        let project = store
+            .create_project(company_id, None, "Proj", None)
+            .await
+            .expect("project");
+        let binding_id = seed_binding_raw(
+            &store,
+            company_id,
+            project.id,
+            None,
+            Some("https://github.com/owner/retry"),
+            Some("HEAD"),
+            1,
+            None,
+            Some(PAST),
+            None,
+        )
+        .await;
+        let mut deny_all =
+            |_auth: &WorkerBindingAuth| -> Result<(), String> { Err("fake denial".to_owned()) };
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut deny_all)
+                .await
+                .expect("denied process"),
+            0
+        );
+        let errored = binding_snapshot(&store, binding_id).await;
+        assert_eq!(errored.1, "error");
+        assert_eq!(errored.5, 1);
+
+        // Immediate re-sweep: the denial parked
+        // next_sync_at in the future, so the row is
+        // not re-selected.
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
+                .await
+                .expect("immediate re-sweep"),
+            0
+        );
+        assert_eq!(binding_snapshot(&store, binding_id).await, errored);
+
+        // Due again: the retry links and the link
+        // resets failure_count/last_error (E32-4b).
+        sqlx::query("UPDATE project_skill_sources SET next_sync_at = ? WHERE id = ?")
+            .bind(PAST)
+            .bind(binding_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("mark due");
+        assert_eq!(
+            store
+                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
+                .await
+                .expect("due re-sweep"),
+            1
+        );
+        let retried = binding_snapshot(&store, binding_id).await;
+        assert_eq!(retried.1, "ready");
+        assert_eq!(retried.3, None);
+        assert_eq!(retried.5, 0);
+        assert!(retried.0.is_some(), "retried binding linked");
+    });
+}
+
+// -- Phase 33 C store reads ------------------------------------------------
+
+/// Raw connection seed with verbatim ref TEXT and
+/// explicit timestamps (E33-10 read tests; the store
+/// never parses the refs, so malformed TEXT is a
+/// legitimate seed here).
+async fn seed_connection_raw(
+    store: &Store,
+    company_id: Uuid,
+    credential_refs: &str,
+    credential_secret_refs: &str,
+    created_at: &str,
+    updated_at: &str,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tool_connections (id, company_id, credential_refs, \
+         credential_secret_refs, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(credential_refs)
+    .bind(credential_secret_refs)
+    .bind(created_at)
+    .bind(updated_at)
+    .execute(store.pool())
+    .await
+    .expect("seed connection raw");
+    id
+}
+
+#[test]
+fn tool_connections_list_get_by_id_and_count() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_a = make_company(&store, "P33H").await;
+        let company_b = make_company(&store, "P33I").await;
+
+        // Empty company reads: [] / 0 / None (E33-10).
+        assert!(
+            store
+                .list_tool_connections(company_a)
+                .await
+                .expect("empty list")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .count_tool_connections(company_a)
+                .await
+                .expect("empty count"),
+            0
+        );
+        assert!(
+            store
+                .get_tool_connection_by_id(Uuid::new_v4())
+                .await
+                .expect("miss")
+                .is_none()
+        );
+
+        // Seeded out of chronological order: list order
+        // is created_at ASC, id ASC regardless.
+        let later_id = seed_connection_raw(
+            &store,
+            company_a,
+            r#"[{"name":"apiKey","secretId":"fake-secret-2"}]"#,
+            "[]",
+            "2026-12-09T00:00:02.000Z",
+            "2026-12-09T00:00:03.000Z",
+        )
+        .await;
+        let earlier_id = seed_connection_raw(
+            &store,
+            company_a,
+            r#"[{"name":"token","secretId":"fake-secret-1"}]"#,
+            r#"[{"configPath":"credentials.token","secretId":"fake-secret-9"}]"#,
+            "2026-12-09T00:00:01.000Z",
+            "2026-12-09T00:00:01.000Z",
+        )
+        .await;
+        let other_company_id = seed_connection_raw(
+            &store,
+            company_b,
+            "[]",
+            "[]",
+            "2026-12-09T00:00:01.000Z",
+            "2026-12-09T00:00:01.000Z",
+        )
+        .await;
+
+        let list_a = store
+            .list_tool_connections(company_a)
+            .await
+            .expect("list A");
+        assert_eq!(list_a.len(), 2);
+        assert_eq!(list_a[0].id, earlier_id);
+        assert_eq!(list_a[1].id, later_id);
+        assert_eq!(list_a[0].company_id, company_a);
+        assert_eq!(
+            list_a[0].credential_refs,
+            r#"[{"name":"token","secretId":"fake-secret-1"}]"#
+        );
+        assert_eq!(
+            list_a[0].credential_secret_refs,
+            r#"[{"configPath":"credentials.token","secretId":"fake-secret-9"}]"#
+        );
+        assert_eq!(list_a[0].created_at, "2026-12-09T00:00:01.000Z");
+        assert_eq!(list_a[0].updated_at, "2026-12-09T00:00:01.000Z");
+        assert_eq!(list_a[1].created_at, "2026-12-09T00:00:02.000Z");
+
+        // Company isolation + count matches list length.
+        let list_b = store
+            .list_tool_connections(company_b)
+            .await
+            .expect("list B");
+        assert_eq!(list_b.len(), 1);
+        assert_eq!(list_b[0].id, other_company_id);
+        assert_eq!(
+            store
+                .count_tool_connections(company_a)
+                .await
+                .expect("count A"),
+            list_a.len() as i64
+        );
+        assert_eq!(
+            store
+                .count_tool_connections(company_b)
+                .await
+                .expect("count B"),
+            list_b.len() as i64
+        );
+
+        // get_by_id hit carries the row company (the
+        // route gate resolves from it, E33-11).
+        let hit = store
+            .get_tool_connection_by_id(earlier_id)
+            .await
+            .expect("get hit")
+            .expect("row present");
+        assert_eq!(hit.company_id, company_a);
+        assert_eq!(hit.id, earlier_id);
+    });
+}
+
+#[test]
+fn tool_connections_malformed_json_reads_back_raw() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P33J").await;
+        let id = seed_connection_raw(&store, company_id, "not-json", "{broken", STAMP, STAMP).await;
+
+        // E33-10: the store never parses; malformed
+        // stored JSON reads back verbatim (the route
+        // layer owns the [] fallback, E33-12).
+        let row = store
+            .get_tool_connection_by_id(id)
+            .await
+            .expect("get malformed")
+            .expect("row present");
+        assert_eq!(row.credential_refs, "not-json");
+        assert_eq!(row.credential_secret_refs, "{broken");
+        let list = store
+            .list_tool_connections(company_id)
+            .await
+            .expect("list malformed");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].credential_refs, "not-json");
     });
 }
