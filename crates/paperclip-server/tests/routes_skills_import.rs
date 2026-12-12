@@ -1550,6 +1550,100 @@ async fn managed_bare_key_form_proceeds() {
 }
 
 #[tokio::test]
+async fn managed_anonymous_insert_does_not_inherit_connection_from_another_ref() {
+    let mut rig = two_skill_rig();
+    rig.read.connection_id = None;
+    let (router, store) = setup_with_rig(rig).await;
+    let company = store
+        .create_company("Acme", "MISTAMP")
+        .await
+        .expect("company");
+    let foreign_connection = Uuid::new_v4();
+    // An older row can hold an unvalidated connection ID. This import scans
+    // main anonymously, so the unrelated release row supplies no credential.
+    sqlx::query("INSERT INTO company_skill_sources (id, company_id, repository_url, tracking_ref, connection_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(company.id.to_string())
+        .bind("https://github.com/owner/repo")
+        .bind("release")
+        .bind(foreign_connection.to_string())
+        .bind("2026-12-01T00:00:00.000Z")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let (status, body) = import(router, company.id, None, json!("Owner/Repo")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let provenance: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT connection_id, refresh_grant_id FROM company_skill_sources WHERE company_id = ? AND tracking_ref = 'main'",
+    )
+    .bind(company.id.to_string())
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(provenance, (None, None));
+}
+
+#[tokio::test]
+async fn managed_reimport_stamps_chosen_credentials_and_preserves_existing_grant_pin() {
+    let mut rig = two_skill_rig();
+    let chosen_connection = Uuid::new_v4().to_string();
+    let chosen_grant = Uuid::new_v4().to_string();
+    rig.read.connection_id = Some(chosen_connection.clone());
+    rig.read.grant_id = Some(chosen_grant.clone());
+    let (router, store) = setup_with_rig(rig).await;
+    let company = store
+        .create_company("Acme", "MIREFRESH")
+        .await
+        .expect("company");
+    let previous_connection = Uuid::new_v4().to_string();
+    let previous_grant = Uuid::new_v4().to_string();
+    let source_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO company_skill_sources (id, company_id, repository_url, tracking_ref, created_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&source_id)
+    .bind(company.id.to_string())
+    .bind("https://github.com/owner/repo")
+    .bind("main")
+    .bind("2026-12-01T00:00:00.000Z")
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    // The first reimport should update both fields together. If a grant
+    // was already pinned, the stored connection and grant remain paired.
+    for (stored_grant, expected) in [
+        (None, (Some(chosen_connection.clone()), Some(chosen_grant))),
+        (
+            Some(previous_grant.clone()),
+            (Some(previous_connection.clone()), Some(previous_grant)),
+        ),
+    ] {
+        sqlx::query(
+            "UPDATE company_skill_sources SET connection_id = ?, refresh_grant_id = ? WHERE id = ?",
+        )
+        .bind(&previous_connection)
+        .bind(stored_grant)
+        .bind(&source_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let (status, body) = import(router.clone(), company.id, None, json!("Owner/Repo")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let provenance: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT connection_id, refresh_grant_id FROM company_skill_sources WHERE company_id = ?",
+        )
+        .bind(company.id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(provenance, expected);
+    }
+}
+
+#[tokio::test]
 async fn managed_tree_url_longest_ref_probe_and_prefix_subset() {
     let (router, store) = setup_with_rig(two_skill_rig()).await;
     let company = store.create_company("Acme", "MIU3").await.expect("company");

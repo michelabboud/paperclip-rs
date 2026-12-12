@@ -240,6 +240,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0055_skill_source_entries",
         include_str!("../migrations/0055_skill_source_entries.sql"),
     ),
+    (
+        "0056_skill_import_budgets",
+        include_str!("../migrations/0056_skill_import_budgets.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -6515,7 +6519,7 @@ pub struct User {
 /// A company secret row. Contains `ciphertext` — deliberately no
 /// `Serialize` derive, so API layers must pick safe fields explicitly
 /// and can never leak the ciphertext by serializing this struct.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SecretRow {
     pub id: Uuid,
     pub company_id: Uuid,
@@ -6543,6 +6547,18 @@ pub struct SecretRow {
     pub deleted_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for SecretRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRow")
+            .field("id", &self.id)
+            .field("company_id", &self.company_id)
+            .field("scope", &self.scope)
+            .field("version", &self.version)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parameters for `create_secret_wide` (Phase 12 S3). `key: None`
@@ -7383,13 +7399,12 @@ pub struct ProjectSkillSourceSetup {
 /// Per-binding actor context handed to the worker
 /// authorize callback (Phase 33 W, contract
 /// `docs/plans/2026-12-09-phase33-contract.md` E33-4):
-/// built from the extended selection projection inside
-/// each binding's tx, after the still-pending re-check
-/// and GitHub parse. `repository_url` is the post-parse
-/// (GitHub-validated, canonical) URL. No
-/// `refresh_grant_id` (reader-only upstream; no scan
-/// here). Callback `Err(String)` = denial message
-/// written verbatim to the binding row (E33-6/E33-7).
+/// built from the extended selection projection.
+/// `repository_url` is the post-parse
+/// (GitHub-validated, canonical) URL. Phase 42 E42-6
+/// adds `refresh_grant_id` (carried for the resolver;
+/// B1 arm fail-closed, E42-5) and the pre-increment
+/// `failure_count` snapshot.
 #[derive(Debug)]
 pub struct WorkerBindingAuth {
     pub binding_id: Uuid,
@@ -7402,11 +7417,65 @@ pub struct WorkerBindingAuth {
     pub refresh_user_id: Option<String>,
     pub refresh_agent_id: Option<String>,
     pub refresh_local_trusted: bool,
+    /// Pinned grant id (Phase 42 E42-6): snapshots carry
+    /// it; the resolver arm stays fail-closed until the
+    /// B1 substrate lands (Phase 43, E42-5).
+    pub refresh_grant_id: Option<String>,
+    /// Pre-increment failure count at claim (Phase 42
+    /// E42-6): the retry scheduler's `failureCount`
+    /// input (upstream sync `:250`).
+    pub failure_count: i64,
     /// Preloaded authorization inputs for this binding
     /// (Phase 34 E34-14): snapshot loaded on the pool
     /// during the selection phase, consumed by the
     /// pure `decide()` in the server closure.
     pub inputs: AuthorizationInputs,
+}
+
+/// One claimed pending binding (Phase 42 E42-6): the
+/// auth snapshot plus the freshly minted lease token
+/// the worker threads through reserve/link/error ops.
+#[derive(Debug)]
+pub struct ClaimedSkillSourceBinding {
+    pub auth: WorkerBindingAuth,
+    pub lease_token: String,
+}
+
+/// One claimed due company source (Phase 42 E42-6):
+/// the refresh snapshot the worker authorizes, probes,
+/// reserves against and publishes, plus the minted
+/// lease token. `excluded_folders` is parsed (malformed
+/// stored JSON → `[]`); `automatic_budget_at` is the
+/// raw RFC3339 stamp (`None` = never stamped, 0051
+/// nullability divergence).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedCompanySkillSource {
+    pub source_id: Uuid,
+    pub company_id: Uuid,
+    pub repository_url: String,
+    pub tracking_ref: Option<String>,
+    pub connection_id: Option<String>,
+    pub refresh_grant_id: Option<String>,
+    pub refresh_user_id: Option<String>,
+    pub refresh_agent_id: Option<String>,
+    pub refresh_local_trusted: bool,
+    pub revision: i64,
+    pub failure_count: i64,
+    pub repository_id: Option<String>,
+    pub full_name: Option<String>,
+    pub last_scan_commit: Option<String>,
+    pub last_scan_tree_sha: Option<String>,
+    pub excluded_folders: Vec<String>,
+    pub access_scope: String,
+    pub package_mode: String,
+    pub import_new_skills: bool,
+    pub automatic_budget_bytes: i64,
+    pub automatic_budget_at: Option<String>,
+    /// Stored `repository_package` JSON (GAP-FIX C-F2):
+    /// the due-arm oversized guard reads its installed
+    /// file inventory (`files[].path`) verbatim.
+    pub repository_package_json: Option<String>,
+    pub lease_token: String,
 }
 
 /// One company-membership snapshot for `decide()`
@@ -8063,6 +8132,76 @@ fn board_key_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "expiresAt": opt_text(row, "expires_at")?,
         "createdAt": text(row, "created_at")?,
     }))
+}
+
+/// Automatic skill-work budget constants (Phase 42
+/// E42-1, verbatim `skill-source-refresh-budget.ts:5-7`:
+/// 512 MiB capacity, 128 MiB reservation, one-hour
+/// linear refill window).
+pub const SKILL_WORK_CAPACITY_BYTES: i64 = 512 * 1024 * 1024;
+pub const SKILL_WORK_RESERVATION_BYTES: i64 = 128 * 1024 * 1024;
+pub const SKILL_WORK_REFILL_WINDOW_MS: i64 = 60 * 60_000;
+
+/// Available bytes after refill (Phase 42 E42-1,
+/// `skill-source-refresh-budget.ts:9-13`): `elapsed =
+/// max(0, now - updated_at)`; `min(CAP, bytes +
+/// floor(min(elapsed, WINDOW) * CAP / WINDOW))`.
+/// Timestamps are RFC3339 TEXT stamps (house style);
+/// `effectiveNow = max(now, updated_at)` is applied by
+/// callers before passing `now` (monotonic stamp).
+pub fn skill_work_available(bytes: i64, updated_at: &str, now: &str) -> StoreResult<i64> {
+    let updated = parse_time("updated_at", updated_at)?;
+    let moment = parse_time("now", now)?;
+    let elapsed_ms = (moment - updated).whole_milliseconds().max(0) as i64;
+    let refill = (elapsed_ms.min(SKILL_WORK_REFILL_WINDOW_MS) as i128
+        * SKILL_WORK_CAPACITY_BYTES as i128
+        / SKILL_WORK_REFILL_WINDOW_MS as i128) as i64;
+    Ok(bytes.saturating_add(refill).min(SKILL_WORK_CAPACITY_BYTES))
+}
+
+/// Refund for a settled reservation (Phase 42 E42-1,
+/// `skill-source-refresh-budget.ts:14-17`): `RES -
+/// ceil(min(RES, max(download ?? RES, scan ?? RES, 0)))`,
+/// range `[0, RES]`; a missing field refunds 0.
+pub fn skill_work_refund(download: Option<u64>, scan: Option<u64>) -> i64 {
+    let reservation = SKILL_WORK_RESERVATION_BYTES as u64;
+    let measured = download
+        .unwrap_or(reservation)
+        .max(scan.unwrap_or(reservation))
+        .min(reservation);
+    SKILL_WORK_RESERVATION_BYTES - measured as i64
+}
+
+/// Reserve outcome for the skill-work buckets (Phase 42
+/// E42-3): the DB crate carries no HTTP errors, so the
+/// limited retries ride typed variants and the service
+/// maps them to the upstream message strings. `Conflict`
+/// carries the upstream message verbatim.
+#[derive(Debug, thiserror::Error)]
+pub enum SkillWorkReserveError {
+    #[error("initial skill work limited; retry after {retry_after_ms}ms")]
+    LimitedInitial { retry_after_ms: i64 },
+    #[error("automatic skill work limited; retry after {retry_after_seconds}s")]
+    LimitedAutomatic { retry_after_seconds: i64 },
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<sqlx::Error> for SkillWorkReserveError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Store(StoreError::Database(error))
+    }
+}
+
+/// `ceil((RES - available) * WINDOW / CAP)` in ms
+/// (Phase 42 E42-2, `skill-source-import-budget.ts:20`).
+fn skill_work_retry_after_ms(available: i64) -> i64 {
+    let deficit = (SKILL_WORK_RESERVATION_BYTES - available).max(0) as i128;
+    let window = SKILL_WORK_REFILL_WINDOW_MS as i128;
+    let capacity = SKILL_WORK_CAPACITY_BYTES as i128;
+    ((deficit * window + capacity - 1) / capacity) as i64
 }
 
 impl Store {
@@ -15287,7 +15426,12 @@ impl Store {
         // Re-pend a source-less binding (upstream
         // `sync.ts:91-93`): pending, due now, failures
         // reset, wait message kept iff it is the wait
-        // message, setup fields overwritten.
+        // message, setup fields overwritten. GAP-FIX
+        // (REV-security F1): also clear any worker lease
+        // so an in-flight claim holding the pre-repend
+        // snapshot loses its token/revision guards on
+        // reserve/link/stamp instead of publishing the
+        // rotated-away setup.
         if binding_source_id.is_none() {
             let repend_last_error: Option<String> =
                 if binding_last_error.as_deref() == Some(CAPACITY_WAIT) {
@@ -15301,7 +15445,8 @@ impl Store {
                  failure_count = 0, last_error = ?, \
                  refresh_user_id = ?, refresh_agent_id = ?, \
                  refresh_local_trusted = ?, connection_id = ?, \
-                 refresh_grant_id = ? \
+                 refresh_grant_id = ?, lease_token = NULL, \
+                 lease_expires_at = NULL \
                  WHERE id = ?",
             )
             .bind(&stamp)
@@ -15371,32 +15516,77 @@ impl Store {
         }
     }
 
-    /// Best-effort per-binding error row in a FRESH tx
-    /// (Phase 33 E33-7/E33-8): the E33-8 shape guarded
-    /// by `id+company+active=1+source_id IS NULL`.
-    /// Used only after a binding tx failed and rolled
-    /// back; the denial path writes the same shape in
-    /// its own tx. A failure here is the caller's
-    /// best-effort signal and is dropped there.
-    async fn write_skill_source_binding_error(
+    /// Reserve 128 MiB of initial-import work for one
+    /// claimed binding (Phase 42 E42-2, upstream
+    /// `skill-source-import-budget.ts:8-25`, opened):
+    /// own worker tx; binding guard
+    /// `company+id+lease_token+active=1+source_id IS
+    /// NULL` else `Conflict`; budget row inserted
+    /// on-conflict-do-nothing at the 512 MiB default;
+    /// `effectiveNow = max(now, updated_at)` (monotonic
+    /// stamp); `available < RES` ⇒
+    /// `LimitedInitial` with no charge; else charge
+    /// `available - RES` at `effectiveNow`. A limited
+    /// or conflict return drops the tx (rollback), so
+    /// the insert-if-absent rolls back too, matching
+    /// upstream's throwing transaction.
+    pub async fn reserve_initial_skill_work(
         &self,
         company_id: Uuid,
         binding_id: Uuid,
-        next_sync_at: &str,
-        message: &str,
-    ) -> StoreResult<()> {
+        lease_token: &str,
+        now: &str,
+    ) -> Result<(), SkillWorkReserveError> {
+        let now_dt = parse_time("now", now)?;
         let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
-        sqlx::query(
-            "UPDATE project_skill_sources \
-             SET status = 'error', last_error = ?, \
-             failure_count = failure_count + 1, next_sync_at = ?, \
-             lease_token = NULL, lease_expires_at = NULL \
-             WHERE id = ? AND company_id = ? AND active = 1 \
-             AND source_id IS NULL",
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM project_skill_sources \
+             WHERE company_id = ? AND id = ? AND lease_token = ? \
+             AND active = 1 AND source_id IS NULL",
         )
-        .bind(message)
-        .bind(next_sync_at)
+        .bind(company_id.to_string())
         .bind(binding_id.to_string())
+        .bind(lease_token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.is_none() {
+            return Err(SkillWorkReserveError::Conflict(
+                "Repository import changed. Retry from Skills.".to_owned(),
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO company_skill_import_budgets \
+             (company_id, available_bytes, updated_at) \
+             VALUES (?, ?, ?) ON CONFLICT (company_id) DO NOTHING",
+        )
+        .bind(company_id.to_string())
+        .bind(SKILL_WORK_CAPACITY_BYTES)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let budget = sqlx::query(
+            "SELECT available_bytes, updated_at \
+             FROM company_skill_import_budgets WHERE company_id = ?",
+        )
+        .bind(company_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let stored_bytes = int(&budget, "available_bytes")?;
+        let stored_stamp = text(&budget, "updated_at")?;
+        let stored_at = parse_time("updated_at", &stored_stamp)?;
+        let effective_stamp = fmt_time(now_dt.max(stored_at));
+        let available = skill_work_available(stored_bytes, &stored_stamp, &effective_stamp)?;
+        if available < SKILL_WORK_RESERVATION_BYTES {
+            return Err(SkillWorkReserveError::LimitedInitial {
+                retry_after_ms: skill_work_retry_after_ms(available),
+            });
+        }
+        sqlx::query(
+            "UPDATE company_skill_import_budgets \
+             SET available_bytes = ?, updated_at = ? WHERE company_id = ?",
+        )
+        .bind(available - SKILL_WORK_RESERVATION_BYTES)
+        .bind(&effective_stamp)
         .bind(company_id.to_string())
         .execute(&mut *tx)
         .await?;
@@ -15404,42 +15594,149 @@ impl Store {
         Ok(())
     }
 
-    /// Process up to `budget` pending project
-    /// skill-source bindings for one company (Phase 32
-    /// S3 hardened by Phase 33 W, contract
-    /// `docs/plans/2026-12-09-phase33-contract.md`
-    /// E33-4..E33-9, superseding E32-4d isolation).
-    /// Signature:
-    /// `process_pending_project_skill_source_bindings(
-    /// &self, company_id: Uuid, budget: usize,
-    /// authorize: &mut (dyn FnMut(&WorkerBindingAuth)
-    /// -> Result<(), String> + Send))
-    /// -> StoreResult<usize>` returning the number of
-    /// bindings LINKED this call (stamp-skipped links
-    /// count, E33-5; denied/failed bindings do not,
-    /// E33-8). NO network scan occurs (E32-3: every
-    /// adoptable binding is a github.com URL); the
-    /// ticker trigger lives server-side (E33-1), and
-    /// lease-claim, exponential backoff and
-    /// 403-deactivation stay DEFERRED LOUD (E33-7).
-    ///
-    /// Tx shape (E33-7, three phases): (1) admit in
-    /// its own tx (runs even when `budget == 0`, E33-4);
-    /// (2) selection read on the pool, `LIMIT budget`
-    /// (failure propagates, sweep aborts); (3) one tx
-    /// per binding — a poison binding stalls nothing.
-    /// Only admit-tx or selection failures propagate;
-    /// any other `StoreError` inside a binding tx
-    /// rolls that tx back and best-effort writes the
-    /// fallback error row (`Skill import failed. Retry
-    /// from Skills.`, upstream verbatim) in a fresh tx,
-    /// then the sweep continues. A guarded-link zero
-    /// rows rolls the binding tx back and continues
-    /// SILENTLY (concurrent link already landed; the
-    /// E32-4d whole-tx `Conflict` is deleted).
-    ///
-    /// PRE-STEP admit (E32-4a + E33-9, upstream
-    /// `admitDeferredSkillImports`,
+    /// Settle initial-import work (Phase 42 E42-2,
+    /// upstream `skill-source-import-budget.ts:28-32`):
+    /// refund unused capacity capped at CAP; NO
+    /// `updated_at` change, NO token guard. Refund 0
+    /// is a no-op. The service calls this only after
+    /// a successful link (failures never settle).
+    pub async fn settle_initial_skill_work(
+        &self,
+        company_id: Uuid,
+        download: Option<u64>,
+        scan: Option<u64>,
+    ) -> StoreResult<()> {
+        let refund = skill_work_refund(download, scan);
+        if refund == 0 {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE company_skill_import_budgets \
+             SET available_bytes = CASE \
+             WHEN available_bytes + ? > ? THEN ? \
+             ELSE available_bytes + ? END \
+             WHERE company_id = ?",
+        )
+        .bind(refund)
+        .bind(SKILL_WORK_CAPACITY_BYTES)
+        .bind(SKILL_WORK_CAPACITY_BYTES)
+        .bind(refund)
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Reserve 128 MiB of automatic-refresh work for
+    /// one claimed source (Phase 42 E42-3, upstream
+    /// `skill-source-refresh-budget.ts:20-34`): NO
+    /// separate tx/lock (the source lease serializes).
+    /// Reads the current bytes/stamp inside the op
+    /// (snapshot copies may be stale); NULL stamp is
+    /// treated as `now` (zero elapsed, 0051
+    /// nullability divergence); `effectiveNow =
+    /// max(now, stamp)`; `available < RES` ⇒
+    /// `LimitedAutomatic` (seconds ceil); else the
+    /// token-guarded UPDATE charges and stamps
+    /// `effectiveNow`, zero rows ⇒ `Conflict`.
+    pub async fn reserve_automatic_skill_work(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+        lease_token: &str,
+        now: &str,
+    ) -> Result<(), SkillWorkReserveError> {
+        let now_dt = parse_time("now", now)?;
+        let row = sqlx::query(
+            "SELECT automatic_budget_bytes, automatic_budget_at \
+             FROM company_skill_sources \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Err(SkillWorkReserveError::Conflict(
+                "Source refresh changed. Try again.".to_owned(),
+            ));
+        };
+        let bytes = int(&row, "automatic_budget_bytes")?;
+        let (stored_stamp, effective_stamp) = match opt_text(&row, "automatic_budget_at")? {
+            Some(stamp) => {
+                let parsed = parse_time("automatic_budget_at", &stamp)?;
+                (stamp.clone(), fmt_time(now_dt.max(parsed)))
+            }
+            None => (fmt_time(now_dt), fmt_time(now_dt)),
+        };
+        let available = skill_work_available(bytes, &stored_stamp, &effective_stamp)?;
+        if available < SKILL_WORK_RESERVATION_BYTES {
+            return Err(SkillWorkReserveError::LimitedAutomatic {
+                retry_after_seconds: (skill_work_retry_after_ms(available) + 999) / 1000,
+            });
+        }
+        let changed = sqlx::query(
+            "UPDATE company_skill_sources \
+             SET automatic_budget_at = ?, \
+             automatic_budget_bytes = ? \
+             WHERE company_id = ? AND id = ? AND lease_token = ?",
+        )
+        .bind(&effective_stamp)
+        .bind(available - SKILL_WORK_RESERVATION_BYTES)
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .bind(lease_token)
+        .execute(&self.pool)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Err(SkillWorkReserveError::Conflict(
+                "Source refresh changed. Try again.".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Settle automatic-refresh work (Phase 42 E42-3,
+    /// upstream `skill-source-refresh-budget.ts:37-43`):
+    /// refund capped at CAP, token-guarded, no stamp
+    /// change; refund 0 is a no-op. The service calls
+    /// this after a successful scan, BEFORE publish.
+    pub async fn settle_automatic_skill_work(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+        lease_token: &str,
+        download: Option<u64>,
+        scan: Option<u64>,
+    ) -> StoreResult<()> {
+        let refund = skill_work_refund(download, scan);
+        if refund == 0 {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE company_skill_sources \
+             SET automatic_budget_bytes = CASE \
+             WHEN automatic_budget_bytes + ? > ? THEN ? \
+             ELSE automatic_budget_bytes + ? END \
+             WHERE company_id = ? AND id = ? AND lease_token = ?",
+        )
+        .bind(refund)
+        .bind(SKILL_WORK_CAPACITY_BYTES)
+        .bind(SKILL_WORK_CAPACITY_BYTES)
+        .bind(refund)
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .bind(lease_token)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// PRE-STEP admit in its own worker tx (Phase 42
+    /// E42-6(a): extracted verbatim from the deleted
+    /// `process_pending_project_skill_source_bindings`,
+    /// Phase 33 E33-9 GitHub filter retained — recorded
+    /// divergence from upstream `admitDeferredSkillImports`
     /// `skill-source-import-queue.ts:22-49`, opened):
     /// activate capacity-waiting rows (`active=0`,
     /// `source_id IS NULL`, `status='pending'`,
@@ -15448,95 +15745,15 @@ impl Store {
     /// NULL`) in `created_at` order under the company
     /// cap (100 active source-less rows) and
     /// per-project cap (20; full projects skipped)
-    /// ⇒ `active=1, last_error=NULL,
-    /// next_sync_at=now`. E33-9 (LOW-2): the waiting
-    /// SELECT also reads `repository_url` and the loop
-    /// skips rows failing
-    /// `parse_github_skill_repository_url` (NULL
-    /// included) WITHOUT activating or counting them
-    /// (row byte-identical, cap slots unconsumed).
-    ///
-    /// Selection (E32-4a, upstream `sweep`
-    /// `skill-source-sync.ts:256-266`, opened):
-    /// `company_id` scope, `active=1`,
-    /// `source_id IS NULL`, `next_sync_at` NULL-or-due
-    /// (NULL admitted, 0051 nullable divergence),
-    /// lease free, `ORDER BY (next_sync_at IS NULL)
-    /// first, next_sync_at, created_at LIMIT budget`
-    /// (E33-4; `budget == 0` links 0 after admit);
-    /// the projection is extended with `project_id` /
-    /// `workspace_id` for `WorkerBindingAuth` (E33-7).
-    /// Per binding an in-tx re-check (`active=1`,
-    /// `source_id IS NULL`, lease free) no-ops
-    /// concurrently-claimed rows — authoritative now
-    /// that selection is a snapshot. Non-GitHub rows
-    /// are SKIPPED individually, row byte-identical
-    /// (E32-4a stands).
-    ///
-    /// Per GitHub binding, in order (E33-6/E33-7):
-    /// GitHub parse (fail ⇒ rollback, continue,
-    /// byte-identical); `authorize` callback INSIDE
-    /// the binding tx (deny ⇒ E33-8 error row with the
-    /// message verbatim, commit, continue; the
-    /// server closure owns the setup-shape + policy
-    /// rules and the BLOCKED platform arm, E33-6);
-    /// reuse-or-create (E32-4b verbatim:
-    /// SELECT-then-INSERT by `(company_id,
-    /// repository_url verbatim, tracking_ref
-    /// verbatim, removed_at IS NULL)`, no company
-    /// partial uniques in Rust, 0051(b); INSERT with
-    /// `package_mode='repository'`,
-    /// `access_scope='projects'`, `import_new_skills=1`,
-    /// `full_name=owner/repo` from the URL path,
-    /// `repository_id`/`last_scan_*`/
-    /// `repository_package` NULL, `excluded_folders=
-    /// '[]'`, `enabled=1`, `automatic_updates=1`,
-    /// `revision=0`, `failure_count=0`,
-    /// `last_error=NULL`, `last_attempt_at=now`,
-    /// `last_success_at=NULL`, `next_sync_at=now+5min`,
-    /// `automatic_budget_at=now`, refresh/connection
-    /// fields verbatim from the binding; budget
-    /// reserve/settle DEFERRED LOUD, 0051(c)); the reuse
-    /// SELECT is widened to `(id, access_scope)`
-    /// (E33-5). Then the guarded link UPDATE
-    /// (`source_id`, `status='ready'`,
-    /// `last_error=NULL`, `failure_count=0`, lease
-    /// cleared; `active=1 AND source_id IS NULL` guard).
-    ///
-    /// Stamp (E32-4c query verbatim, E33-5 guard
-    /// LOW-1): `UPDATE company_skills SET
-    /// access_source_id=?, updated_at=now WHERE
-    /// company_id=? AND source_type='github' AND
-    /// source_locator=?` with the binding
-    /// `repository_url` verbatim (exact match), run
-    /// ONLY when the linked source's `access_scope`
-    /// is `'projects'` (created sources by
-    /// construction; reused projects sources). A
-    /// reused `company`-scope source links WITHOUT
-    /// stamping (skills keep their prior
-    /// `access_source_id`), matching upstream
-    /// `publish()` (`skill-sources.ts:171`: stamp iff
-    /// scope is projects). Nothing else is touched.
-    pub async fn process_pending_project_skill_source_bindings(
-        &self,
-        company_id: Uuid,
-        budget: usize,
-        authorize: &mut (dyn FnMut(&WorkerBindingAuth) -> Result<(), String> + Send),
-    ) -> StoreResult<usize> {
+    /// ⇒ `active=1, last_error=NULL, next_sync_at=now`.
+    /// A waiting row whose URL does not parse as a
+    /// GitHub skill repository (NULL included) is
+    /// skipped WITHOUT activating or counting it.
+    async fn admit_deferred_skill_imports(&self, company_id: Uuid, stamp: &str) -> StoreResult<()> {
         const CAPACITY_WAIT: &str = "Waiting for earlier repository imports to finish.";
         const COMPANY_CAP: i64 = 100;
         const PROJECT_CAP: i64 = 20;
-        let now_dt = now();
-        let stamp = fmt_time(now_dt);
-        let source_next_sync = fmt_time(now_dt + time::Duration::minutes(5));
-
-        // Phase 1 (E33-7): admit in its own tx; runs
-        // even when `budget == 0` (E33-4).
         let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
-
-        // PRE-STEP admit (E32-4a): counts snapshot
-        // in-tx, then waiting rows in created_at
-        // order under both caps.
         let company_active: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM project_skill_sources \
              WHERE company_id = ? AND active = 1 AND source_id IS NULL",
@@ -15574,12 +15791,6 @@ impl Store {
                 if count >= COMPANY_CAP {
                     break;
                 }
-                // E33-9 admit GitHub filter (LOW-2): a
-                // waiting row whose URL does not parse
-                // as a GitHub skill repository (NULL
-                // included) is skipped WITHOUT
-                // activating or counting it — row
-                // byte-identical, cap slot unconsumed.
                 let waiting_url = opt_text(row, "repository_url")?;
                 let is_github = waiting_url
                     .as_deref()
@@ -15599,7 +15810,7 @@ impl Store {
                      AND source_id IS NULL AND status = 'pending' \
                      AND last_error = ?",
                 )
-                .bind(&stamp)
+                .bind(stamp)
                 .bind(company_id.to_string())
                 .bind(text(row, "id")?)
                 .bind(CAPACITY_WAIT)
@@ -15609,35 +15820,61 @@ impl Store {
                 *per_project.entry(project_id).or_insert(0) += 1;
             }
         }
-
         tx.commit().await?;
+        Ok(())
+    }
 
-        // Phase 2 (E33-7): selection read on the pool
-        // (no tx), `LIMIT budget` (E33-4); a failure
-        // here propagates and aborts the sweep. Own
-        // projection carrying the binding fields the
-        // create step needs plus `project_id` /
-        // `workspace_id` for `WorkerBindingAuth`
-        // (beyond `ProjectSkillSourceRow`).
-        struct PendingBinding {
+    /// Admit, select and lease-claim up to `budget`
+    /// pending bindings for one company (Phase 42
+    /// E42-6 op 1, upstream `skill-source-sync.ts:195-200,256-266`,
+    /// opened): (a) admit (own tx, runs even at
+    /// `budget == 0`); (b) pool selection — `company +
+    /// active=1 + source_id IS NULL + (next_sync_at IS
+    /// NULL OR <= now) + (lease_token IS NULL OR
+    /// lease_expires_at IS NULL OR <= now)`, ORDER
+    /// NULL-first/`next_sync_at`/`created_at` LIMIT
+    /// `budget`, projection extended with
+    /// `refresh_grant_id` + `failure_count`. Rows whose
+    /// `repository_url` is NULL or not a GitHub skill
+    /// repository are skipped BEFORE minting (row
+    /// byte-identical, E32-4a stands). (c) per selected
+    /// row, short worker tx with the guarded lease
+    /// UPDATE (upstream `:197-199`); only
+    /// `rows_affected == 1` rows return, snapshot
+    /// carrying the minted token. (d)
+    /// `AuthorizationInputs` preloaded on the pool per
+    /// CLAIMED row only (landed E34-14 shape); a
+    /// loader error propagates (claimed leases then
+    /// expire naturally — no release op, E42-7).
+    /// `now`/`lease_expires_at` are RFC3339 TEXT stamps
+    /// from the service (TTL pinned 10 minutes there).
+    pub async fn claim_pending_skill_source_bindings(
+        &self,
+        company_id: Uuid,
+        budget: usize,
+        now: &str,
+        lease_expires_at: &str,
+    ) -> StoreResult<Vec<ClaimedSkillSourceBinding>> {
+        self.admit_deferred_skill_imports(company_id, now).await?;
+        struct Candidate {
             id: Uuid,
             project_id: Uuid,
             workspace_id: Option<Uuid>,
-            repository_url: Option<String>,
+            repository_url: String,
             tracking_ref: Option<String>,
             connection_id: Option<String>,
             refresh_user_id: Option<String>,
             refresh_agent_id: Option<String>,
             refresh_local_trusted: bool,
             refresh_grant_id: Option<String>,
-            inputs: AuthorizationInputs,
+            failure_count: i64,
         }
         let budget_limit = i64::try_from(budget).unwrap_or(i64::MAX);
         let rows = sqlx::query(
             "SELECT id, project_id, workspace_id, repository_url, \
              tracking_ref, connection_id, \
              refresh_user_id, refresh_agent_id, refresh_local_trusted, \
-             refresh_grant_id FROM project_skill_sources \
+             refresh_grant_id, failure_count FROM project_skill_sources \
              WHERE company_id = ? AND active = 1 AND source_id IS NULL \
              AND (next_sync_at IS NULL OR next_sync_at <= ?) \
              AND (lease_token IS NULL OR lease_expires_at IS NULL \
@@ -15646,42 +15883,62 @@ impl Store {
              next_sync_at ASC, created_at ASC LIMIT ?",
         )
         .bind(company_id.to_string())
-        .bind(&stamp)
-        .bind(&stamp)
+        .bind(now)
+        .bind(now)
         .bind(budget_limit)
         .fetch_all(&self.pool)
         .await?;
-        let mut pending: Vec<PendingBinding> = Vec::with_capacity(rows.len());
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(rows.len());
         for row in &rows {
-            pending.push(PendingBinding {
+            let Some(raw_url) = opt_text(row, "repository_url")? else {
+                continue;
+            };
+            let Some(parsed) = parse_github_skill_repository_url(&raw_url) else {
+                continue;
+            };
+            candidates.push(Candidate {
                 id: parse_uuid("id", &text(row, "id")?)?,
                 project_id: parse_uuid("project_id", &text(row, "project_id")?)?,
                 workspace_id: opt_uuid(row, "workspace_id")?,
-                repository_url: opt_text(row, "repository_url")?,
+                repository_url: parsed.repository_url,
                 tracking_ref: opt_text(row, "tracking_ref")?,
                 connection_id: opt_text(row, "connection_id")?,
                 refresh_user_id: opt_text(row, "refresh_user_id")?,
                 refresh_agent_id: opt_text(row, "refresh_agent_id")?,
                 refresh_local_trusted: int(row, "refresh_local_trusted")? != 0,
                 refresh_grant_id: opt_text(row, "refresh_grant_id")?,
-                inputs: AuthorizationInputs::default(),
+                failure_count: int(row, "failure_count")?,
             });
         }
-
-        // Phase 2 preload (Phase 34 E34-14): load
-        // authorization inputs PER SELECTED BINDING on
-        // the pool (budget-bounded, no cache) and
-        // attach them for `WorkerBindingAuth.inputs`.
-        // Agent setup ⇒ agent principal with the
-        // refresh user as responsible (unless
-        // "local-board"); board setup ⇒ user principal,
-        // no responsible. A loader error propagates
-        // and aborts this company's call (mirrors the
-        // selection-failure propagation, E33-7).
-        for binding in &mut pending {
-            binding.inputs = match &binding.refresh_agent_id {
+        let mut minted: Vec<(Candidate, String)> = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let lease_token = new_id().to_string();
+            let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+            let claimed = sqlx::query(
+                "UPDATE project_skill_sources \
+                 SET lease_token = ?, lease_expires_at = ? \
+                 WHERE id = ? AND company_id = ? AND active = 1 \
+                 AND source_id IS NULL \
+                 AND (lease_token IS NULL OR lease_expires_at IS NULL \
+                 OR lease_expires_at <= ?)",
+            )
+            .bind(&lease_token)
+            .bind(lease_expires_at)
+            .bind(candidate.id.to_string())
+            .bind(company_id.to_string())
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            if claimed.rows_affected() == 1 {
+                minted.push((candidate, lease_token));
+            }
+        }
+        let mut claimed_bindings = Vec::with_capacity(minted.len());
+        for (candidate, lease_token) in minted {
+            let inputs = match &candidate.refresh_agent_id {
                 Some(agent_id) => {
-                    let responsible = binding
+                    let responsible = candidate
                         .refresh_user_id
                         .as_deref()
                         .filter(|user_id| *user_id != "local-board");
@@ -15690,7 +15947,7 @@ impl Store {
                         "agent",
                         agent_id,
                         responsible,
-                        Some(binding.project_id),
+                        Some(candidate.project_id),
                     )
                     .await?
                 }
@@ -15698,256 +15955,438 @@ impl Store {
                     self.load_authorization_inputs(
                         company_id,
                         "user",
-                        binding.refresh_user_id.as_deref().unwrap_or_default(),
+                        candidate.refresh_user_id.as_deref().unwrap_or_default(),
                         None,
-                        Some(binding.project_id),
+                        Some(candidate.project_id),
                     )
                     .await?
                 }
             };
-        }
-
-        // Phase 3 (E33-7): one tx per binding. The
-        // per-binding body runs in an async block that
-        // owns the tx: silent skips roll back and
-        // return `Done`; a denial commits its E33-8
-        // error row in the SAME tx and returns `Done`;
-        // a linked binding commits and returns
-        // `Linked`. Any other `StoreError` propagates
-        // out of the block (the dropped tx rolls
-        // back) and the loop best-effort writes the
-        // fallback error row in a fresh tx (E33-7).
-        enum BindingOutcome {
-            Linked,
-            Done,
-        }
-        const FALLBACK_ERROR: &str = "Skill import failed. Retry from Skills.";
-        let mut processed: usize = 0;
-        for binding in &pending {
-            let mut tx = match self.begin_skill_source_worker_tx(company_id).await {
-                Ok(tx) => tx,
-                Err(_) => {
-                    let _ = self
-                        .write_skill_source_binding_error(
-                            company_id,
-                            binding.id,
-                            &source_next_sync,
-                            FALLBACK_ERROR,
-                        )
-                        .await;
-                    continue;
-                }
-            };
-            let stamp = &stamp;
-            let source_next_sync = &source_next_sync;
-            let authorize = &mut *authorize;
-            let outcome: StoreResult<BindingOutcome> = async move {
-                // In-tx re-check (E32-4a): a concurrent
-                // run that claimed/linked this row no-ops
-                // it here. Authoritative now that the
-                // selection above is a snapshot (E33-7).
-                let still_pending: Option<String> = sqlx::query_scalar(
-                    "SELECT id FROM project_skill_sources \
-                 WHERE id = ? AND company_id = ? AND active = 1 \
-                 AND source_id IS NULL \
-                 AND (lease_token IS NULL OR lease_expires_at IS NULL \
-                 OR lease_expires_at <= ?)",
-                )
-                .bind(binding.id.to_string())
-                .bind(company_id.to_string())
-                .bind(stamp)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if still_pending.is_none() {
-                    tx.rollback().await?;
-                    return Ok(BindingOutcome::Done);
-                }
-                // Non-GitHub rows stay pending,
-                // byte-identical (E32-4a stands): rollback,
-                // no error row.
-                let Some(repository_url) = binding.repository_url.clone() else {
-                    tx.rollback().await?;
-                    return Ok(BindingOutcome::Done);
-                };
-                let Some(parsed) = parse_github_skill_repository_url(&repository_url) else {
-                    tx.rollback().await?;
-                    return Ok(BindingOutcome::Done);
-                };
-                let Some(full_name) = parsed
-                    .repository_url
-                    .strip_prefix("https://github.com/")
-                    .map(ToOwned::to_owned)
-                else {
-                    tx.rollback().await?;
-                    return Ok(BindingOutcome::Done);
-                };
-
-                // Actor authorization (E33-6): the callback
-                // runs INSIDE this binding's tx, after the
-                // re-check and GitHub parse, before
-                // reuse/create/link/stamp. Denial writes
-                // the E33-8 error row in THIS tx with the
-                // callback message verbatim.
-                let worker_auth = WorkerBindingAuth {
-                    binding_id: binding.id,
+            claimed_bindings.push(ClaimedSkillSourceBinding {
+                auth: WorkerBindingAuth {
+                    binding_id: candidate.id,
                     company_id,
-                    project_id: binding.project_id,
-                    workspace_id: binding.workspace_id,
-                    repository_url: parsed.repository_url.clone(),
-                    tracking_ref: binding.tracking_ref.clone(),
-                    connection_id: binding.connection_id.clone(),
-                    refresh_user_id: binding.refresh_user_id.clone(),
-                    refresh_agent_id: binding.refresh_agent_id.clone(),
-                    refresh_local_trusted: binding.refresh_local_trusted,
-                    inputs: binding.inputs.clone(),
-                };
-                if let Err(message) = authorize(&worker_auth) {
-                    sqlx::query(
-                        "UPDATE project_skill_sources \
-                     SET status = 'error', last_error = ?, \
-                     failure_count = failure_count + 1, next_sync_at = ?, \
-                     lease_token = NULL, lease_expires_at = NULL \
-                     WHERE id = ? AND company_id = ? AND active = 1 \
-                     AND source_id IS NULL",
-                    )
-                    .bind(&message)
-                    .bind(source_next_sync)
-                    .bind(binding.id.to_string())
-                    .bind(company_id.to_string())
-                    .execute(&mut *tx)
-                    .await?;
-                    tx.commit().await?;
-                    return Ok(BindingOutcome::Done);
-                }
+                    project_id: candidate.project_id,
+                    workspace_id: candidate.workspace_id,
+                    repository_url: candidate.repository_url,
+                    tracking_ref: candidate.tracking_ref,
+                    connection_id: candidate.connection_id,
+                    refresh_user_id: candidate.refresh_user_id,
+                    refresh_agent_id: candidate.refresh_agent_id,
+                    refresh_local_trusted: candidate.refresh_local_trusted,
+                    refresh_grant_id: candidate.refresh_grant_id,
+                    failure_count: candidate.failure_count,
+                    inputs,
+                },
+                lease_token,
+            });
+        }
+        Ok(claimed_bindings)
+    }
 
-                // Create-or-reuse (E32-4b verbatim, reuse
-                // SELECT widened by E33-5 to carry
-                // `access_scope` for the stamp guard):
-                // `(company_id, repository_url verbatim,
-                // tracking_ref verbatim, removed_at IS
-                // NULL)`.
-                let existing = sqlx::query(
-                    "SELECT id, access_scope FROM company_skill_sources \
-                 WHERE company_id = ? AND repository_url = ? \
-                 AND (tracking_ref = ? \
-                 OR (tracking_ref IS NULL AND ? IS NULL)) \
-                 AND removed_at IS NULL \
-                 ORDER BY created_at ASC, id ASC LIMIT 1",
-                )
-                .bind(company_id.to_string())
-                .bind(&repository_url)
-                .bind(binding.tracking_ref.as_deref())
-                .bind(binding.tracking_ref.as_deref())
-                .fetch_optional(&mut *tx)
-                .await?;
-                let (source_id, access_scope) = match existing {
-                    Some(row) => (
-                        parse_uuid("id", &text(&row, "id")?)?,
-                        text(&row, "access_scope")?,
-                    ),
-                    None => {
-                        let source_id = new_id();
-                        sqlx::query(
-                            "INSERT INTO company_skill_sources (id, company_id, \
-                         access_scope, created_at, repository_url, \
-                         full_name, tracking_ref, connection_id, \
-                         package_mode, excluded_folders, enabled, \
-                         automatic_updates, import_new_skills, \
-                         refresh_user_id, refresh_agent_id, \
-                         refresh_local_trusted, refresh_grant_id, \
-                         next_sync_at, failure_count, revision, \
-                         last_attempt_at, automatic_budget_at) \
-                         VALUES (?, ?, 'projects', ?, ?, ?, ?, ?, \
-                         'repository', '[]', 1, 1, 1, ?, ?, ?, ?, ?, \
-                         0, 0, ?, ?)",
-                        )
-                        .bind(source_id.to_string())
-                        .bind(company_id.to_string())
-                        .bind(stamp)
-                        .bind(&repository_url)
-                        .bind(&full_name)
-                        .bind(binding.tracking_ref.as_deref())
-                        .bind(binding.connection_id.as_deref())
-                        .bind(binding.refresh_user_id.as_deref())
-                        .bind(binding.refresh_agent_id.as_deref())
-                        .bind(i64::from(binding.refresh_local_trusted))
-                        .bind(binding.refresh_grant_id.as_deref())
-                        .bind(source_next_sync)
-                        .bind(stamp)
-                        .bind(stamp)
-                        .execute(&mut *tx)
-                        .await?;
-                        (source_id, "projects".to_owned())
-                    }
-                };
-
-                // Guarded link (E32-4b WHERE verbatim):
-                // zero rows ⇒ rollback this binding tx and
-                // continue SILENTLY (E33-7; concurrent link
-                // already landed, no error row).
-                let linked = sqlx::query(
-                    "UPDATE project_skill_sources \
-                 SET source_id = ?, status = 'ready', last_error = NULL, \
-                 failure_count = 0, lease_token = NULL, \
-                 lease_expires_at = NULL \
-                 WHERE id = ? AND company_id = ? AND active = 1 \
-                 AND source_id IS NULL",
-                )
-                .bind(source_id.to_string())
-                .bind(binding.id.to_string())
-                .bind(company_id.to_string())
-                .execute(&mut *tx)
-                .await?;
-                if linked.rows_affected() == 0 {
-                    tx.rollback().await?;
-                    return Ok(BindingOutcome::Done);
-                }
-
-                // Stamp (E32-4c query verbatim, E33-5 scope
-                // guard LOW-1): runs only for a
-                // `projects`-scope source (created sources
-                // by construction, reused projects
-                // sources). A reused `company`-scope source
-                // links WITHOUT stamping — skills keep
-                // their prior `access_source_id`.
-                if access_scope == "projects" {
-                    sqlx::query(
-                        "UPDATE company_skills \
-                     SET access_source_id = ?, updated_at = ? \
-                     WHERE company_id = ? AND source_type = 'github' \
-                     AND source_locator = ?",
-                    )
-                    .bind(source_id.to_string())
-                    .bind(stamp)
-                    .bind(company_id.to_string())
-                    .bind(&repository_url)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                tx.commit().await?;
-                Ok(BindingOutcome::Linked)
-            }
-            .await;
-            match outcome {
-                Ok(BindingOutcome::Linked) => processed += 1,
-                Ok(BindingOutcome::Done) => {}
-                Err(_) => {
-                    // E33-7: the binding tx rolled back
-                    // (dropped); best-effort fallback
-                    // error row in a fresh tx, then the
-                    // sweep continues.
-                    let _ = self
-                        .write_skill_source_binding_error(
-                            company_id,
-                            binding.id,
-                            source_next_sync,
-                            FALLBACK_ERROR,
-                        )
-                        .await;
-                }
+    /// Select and lease-claim up to `budget` due
+    /// company sources (Phase 42 E42-6 op 2, upstream
+    /// `skill-source-sync.ts:267-271` selection +
+    /// `skill-sources.ts:272-273` claim, opened):
+    /// `company + removed_at IS NULL + enabled=1 +
+    /// automatic_updates=1 + (next_sync_at IS NULL OR
+    /// <= now) + (lease_token IS NULL OR
+    /// lease_expires_at <= now)` (note `<=` here and
+    /// in selection, strict `<` in the claim UPDATE —
+    /// upstream asymmetry pinned verbatim) `AND
+    /// (access_scope='company' OR EXISTS active binding
+    /// with source_id = id)`, ORDER NULL-first/
+    /// `next_sync_at`/`created_at` (upstream has no
+    /// NULL `next_sync_at`; recorded divergence)
+    /// LIMIT `budget`. Per-row guarded claim UPDATE
+    /// SET `lease_token, lease_expires_at,
+    /// last_attempt_at=now` WHERE `company+id+
+    /// revision={read} AND (lease_token IS NULL OR
+    /// lease_expires_at < now)`; claimed only
+    /// returned. No inputs preload (the service loads
+    /// per source after claim). `excluded_folders`
+    /// parsed, malformed → `[]`. A NULL
+    /// `repository_url` (0051 nullable divergence)
+    /// surfaces as `""` for the service to stamp.
+    pub async fn claim_due_company_skill_sources(
+        &self,
+        company_id: Uuid,
+        budget: usize,
+        now: &str,
+        lease_expires_at: &str,
+    ) -> StoreResult<Vec<ClaimedCompanySkillSource>> {
+        let budget_limit = i64::try_from(budget).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            "SELECT s.id, s.company_id, s.repository_url, s.tracking_ref, \
+             s.connection_id, s.refresh_grant_id, s.refresh_user_id, \
+             s.refresh_agent_id, s.refresh_local_trusted, s.revision, \
+             s.failure_count, s.repository_id, s.full_name, \
+             s.last_scan_commit, s.last_scan_tree_sha, s.excluded_folders, \
+             s.access_scope, s.package_mode, s.import_new_skills, \
+             s.automatic_budget_bytes, s.automatic_budget_at, \
+             s.repository_package \
+             FROM company_skill_sources s \
+             WHERE s.company_id = ? AND s.removed_at IS NULL \
+             AND s.enabled = 1 AND s.automatic_updates = 1 \
+             AND (s.next_sync_at IS NULL OR s.next_sync_at <= ?) \
+             AND (s.lease_token IS NULL OR s.lease_expires_at <= ?) \
+             AND (s.access_scope = 'company' OR EXISTS \
+             (SELECT 1 FROM project_skill_sources b \
+             WHERE b.source_id = s.id AND b.company_id = s.company_id \
+             AND b.active = 1)) \
+             ORDER BY CASE WHEN s.next_sync_at IS NULL THEN 0 ELSE 1 END, \
+             s.next_sync_at ASC, s.created_at ASC LIMIT ?",
+        )
+        .bind(company_id.to_string())
+        .bind(now)
+        .bind(now)
+        .bind(budget_limit)
+        .fetch_all(&self.pool)
+        .await?;
+        struct DueCandidate {
+            source_id: Uuid,
+            repository_url: String,
+            tracking_ref: Option<String>,
+            connection_id: Option<String>,
+            refresh_grant_id: Option<String>,
+            refresh_user_id: Option<String>,
+            refresh_agent_id: Option<String>,
+            refresh_local_trusted: bool,
+            revision: i64,
+            failure_count: i64,
+            repository_id: Option<String>,
+            full_name: Option<String>,
+            last_scan_commit: Option<String>,
+            last_scan_tree_sha: Option<String>,
+            excluded_folders: Vec<String>,
+            access_scope: String,
+            package_mode: String,
+            import_new_skills: bool,
+            automatic_budget_bytes: i64,
+            automatic_budget_at: Option<String>,
+            repository_package_json: Option<String>,
+        }
+        let mut candidates: Vec<DueCandidate> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let excluded_raw = text(row, "excluded_folders")?;
+            candidates.push(DueCandidate {
+                source_id: parse_uuid("id", &text(row, "id")?)?,
+                repository_url: opt_text(row, "repository_url")?.unwrap_or_default(),
+                tracking_ref: opt_text(row, "tracking_ref")?,
+                connection_id: opt_text(row, "connection_id")?,
+                refresh_grant_id: opt_text(row, "refresh_grant_id")?,
+                refresh_user_id: opt_text(row, "refresh_user_id")?,
+                refresh_agent_id: opt_text(row, "refresh_agent_id")?,
+                refresh_local_trusted: int(row, "refresh_local_trusted")? != 0,
+                revision: int(row, "revision")?,
+                failure_count: int(row, "failure_count")?,
+                repository_id: opt_text(row, "repository_id")?,
+                full_name: opt_text(row, "full_name")?,
+                last_scan_commit: opt_text(row, "last_scan_commit")?,
+                last_scan_tree_sha: opt_text(row, "last_scan_tree_sha")?,
+                excluded_folders: serde_json::from_str::<Vec<String>>(&excluded_raw)
+                    .unwrap_or_default(),
+                access_scope: text(row, "access_scope")?,
+                package_mode: text(row, "package_mode")?,
+                import_new_skills: int(row, "import_new_skills")? != 0,
+                automatic_budget_bytes: int(row, "automatic_budget_bytes")?,
+                automatic_budget_at: opt_text(row, "automatic_budget_at")?,
+                repository_package_json: opt_text(row, "repository_package")?,
+            });
+        }
+        let mut claimed_sources = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let lease_token = new_id().to_string();
+            let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+            let claimed = sqlx::query(
+                "UPDATE company_skill_sources \
+                 SET lease_token = ?, lease_expires_at = ?, \
+                 last_attempt_at = ? \
+                 WHERE company_id = ? AND id = ? AND revision = ? \
+                 AND (lease_token IS NULL OR lease_expires_at < ?)",
+            )
+            .bind(&lease_token)
+            .bind(lease_expires_at)
+            .bind(now)
+            .bind(company_id.to_string())
+            .bind(candidate.source_id.to_string())
+            .bind(candidate.revision)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            if claimed.rows_affected() == 1 {
+                claimed_sources.push(ClaimedCompanySkillSource {
+                    source_id: candidate.source_id,
+                    company_id,
+                    repository_url: candidate.repository_url,
+                    tracking_ref: candidate.tracking_ref,
+                    connection_id: candidate.connection_id,
+                    refresh_grant_id: candidate.refresh_grant_id,
+                    refresh_user_id: candidate.refresh_user_id,
+                    refresh_agent_id: candidate.refresh_agent_id,
+                    refresh_local_trusted: candidate.refresh_local_trusted,
+                    revision: candidate.revision,
+                    failure_count: candidate.failure_count,
+                    repository_id: candidate.repository_id,
+                    full_name: candidate.full_name,
+                    last_scan_commit: candidate.last_scan_commit,
+                    last_scan_tree_sha: candidate.last_scan_tree_sha,
+                    excluded_folders: candidate.excluded_folders,
+                    access_scope: candidate.access_scope,
+                    package_mode: candidate.package_mode,
+                    import_new_skills: candidate.import_new_skills,
+                    automatic_budget_bytes: candidate.automatic_budget_bytes,
+                    automatic_budget_at: candidate.automatic_budget_at,
+                    repository_package_json: candidate.repository_package_json,
+                    lease_token,
+                });
             }
         }
-        Ok(processed)
+        Ok(claimed_sources)
+    }
+
+    /// Link a claimed binding to its published source
+    /// (Phase 42 E42-7 op 1, upstream
+    /// `skill-source-sync.ts:240-244` verbatim): worker
+    /// tx; UPDATE SET `source_id, status='ready',
+    /// last_error=NULL, failure_count=0, lease NULL`
+    /// WHERE `id+company+active=1+source_id IS NULL+
+    /// lease_token=?` (PINNED: NO expiry conjunct —
+    /// token ownership is the guard; publish already
+    /// landed). Zero rows ⇒ rollback, `false`, SILENT
+    /// (concurrent owner won). Else iff the source's
+    /// `access_scope='projects'`, stamp `company_skills`
+    /// (landed E32-4c query verbatim, locator = the
+    /// binding `repository_url` verbatim; company-scope
+    /// sources link WITHOUT stamping, landed E33-5).
+    /// The stamp `updated_at` is the house `now()`.
+    pub async fn link_claimed_skill_source_binding(
+        &self,
+        company_id: Uuid,
+        binding_id: Uuid,
+        lease_token: &str,
+        source_id: Uuid,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+        let binding_url: Option<String> = sqlx::query_scalar(
+            "SELECT repository_url FROM project_skill_sources \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(binding_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let linked = sqlx::query(
+            "UPDATE project_skill_sources \
+             SET source_id = ?, status = 'ready', last_error = NULL, \
+             failure_count = 0, lease_token = NULL, \
+             lease_expires_at = NULL \
+             WHERE id = ? AND company_id = ? AND active = 1 \
+             AND source_id IS NULL AND lease_token = ?",
+        )
+        .bind(source_id.to_string())
+        .bind(binding_id.to_string())
+        .bind(company_id.to_string())
+        .bind(lease_token)
+        .execute(&mut *tx)
+        .await?;
+        if linked.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let access_scope: Option<String> = sqlx::query_scalar(
+            "SELECT access_scope FROM company_skill_sources \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if access_scope.as_deref() == Some("projects")
+            && let Some(repository_url) = binding_url
+        {
+            sqlx::query(
+                "UPDATE company_skills \
+                 SET access_source_id = ?, updated_at = ? \
+                 WHERE company_id = ? AND source_type = 'github' \
+                 AND source_locator = ?",
+            )
+            .bind(source_id.to_string())
+            .bind(fmt_time(now()))
+            .bind(company_id.to_string())
+            .bind(repository_url)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Token-guarded binding error stamp (Phase 42
+    /// E42-7 op 2, upstream `skill-source-sync.ts:248-251`):
+    /// SET `status='error', last_error, failure_count+1,
+    /// next_sync_at, lease NULL` WHERE `id+company+
+    /// lease_token=?` ONLY. `next_sync_at` is computed
+    /// by the service (E42-4). Returns `rows == 1`.
+    /// Supersedes the deleted fixed-+5min/no-token
+    /// Phase 33 shape on the worker path.
+    pub async fn write_claimed_skill_source_binding_error(
+        &self,
+        company_id: Uuid,
+        binding_id: Uuid,
+        lease_token: &str,
+        message: &str,
+        next_sync_at: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+        let stamped = sqlx::query(
+            "UPDATE project_skill_sources \
+             SET status = 'error', last_error = ?, \
+             failure_count = failure_count + 1, next_sync_at = ?, \
+             lease_token = NULL, lease_expires_at = NULL \
+             WHERE id = ? AND company_id = ? AND lease_token = ?",
+        )
+        .bind(message)
+        .bind(next_sync_at)
+        .bind(binding_id.to_string())
+        .bind(company_id.to_string())
+        .bind(lease_token)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(stamped.rows_affected() == 1)
+    }
+
+    /// Source worker error stamp (Phase 42 E42-7 op 3,
+    /// source analogue of upstream refresh catch
+    /// `skill-sources.ts:351`): SET `last_error,
+    /// failure_count+1, next_sync_at, lease NULL`
+    /// WHERE `company+id+revision=?+lease_token=?`
+    /// (NO `source_id IS NULL` guard — binding-only).
+    /// Covers authorize/reserve/scan/publish failures
+    /// on the due arm. Returns `rows == 1`.
+    pub async fn write_skill_source_worker_error(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+        lease_token: &str,
+        expected_revision: i64,
+        message: &str,
+        next_sync_at: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+        let stamped = sqlx::query(
+            "UPDATE company_skill_sources \
+             SET last_error = ?, \
+             failure_count = failure_count + 1, next_sync_at = ?, \
+             lease_token = NULL, lease_expires_at = NULL \
+             WHERE company_id = ? AND id = ? AND revision = ? \
+             AND lease_token = ?",
+        )
+        .bind(message)
+        .bind(next_sync_at)
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .bind(expected_revision)
+        .bind(lease_token)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(stamped.rows_affected() == 1)
+    }
+
+    /// Check-commit unchanged stamp (Phase 42 E42-7
+    /// op 4, upstream `skill-sources.ts:294-299`):
+    /// SET `last_scan_commit=head_sha,
+    /// last_scan_tree_sha, last_success_at=now,
+    /// last_error=NULL, failure_count=0, next_sync_at,
+    /// lease NULL, connection_id, refresh_grant_id`
+    /// WHERE `company+id+revision=?+lease_token=?`
+    /// (lock recheck token+revision, NO expiry).
+    /// `tree_sha`/`connection_id`/`grant_id` are the
+    /// service's EFFECTIVE values (`reader ?? snapshot`
+    /// upstream); `None` keeps the stored value
+    /// (COALESCE), so passing the snapshot value is
+    /// equivalent. Revision is UNCHANGED (no publish).
+    /// Returns `rows == 1`.
+    pub async fn stamp_skill_source_scan_unchanged(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+        lease_token: &str,
+        expected_revision: i64,
+        head_sha: &str,
+        tree_sha: Option<&str>,
+        connection_id: Option<&str>,
+        grant_id: Option<&str>,
+        now: &str,
+        next_sync_at: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+        let stamped = sqlx::query(
+            "UPDATE company_skill_sources \
+             SET last_scan_commit = ?, \
+             last_scan_tree_sha = COALESCE(?, last_scan_tree_sha), \
+             last_success_at = ?, last_error = NULL, failure_count = 0, \
+             next_sync_at = ?, lease_token = NULL, lease_expires_at = NULL, \
+             connection_id = COALESCE(?, connection_id), \
+             refresh_grant_id = COALESCE(?, refresh_grant_id) \
+             WHERE company_id = ? AND id = ? AND revision = ? \
+             AND lease_token = ?",
+        )
+        .bind(head_sha)
+        .bind(tree_sha)
+        .bind(now)
+        .bind(next_sync_at)
+        .bind(connection_id)
+        .bind(grant_id)
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .bind(expected_revision)
+        .bind(lease_token)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(stamped.rows_affected() == 1)
+    }
+
+    /// Existing-source lookup by repository ref
+    /// (Phase 42 E42-7 op 5, upstream
+    /// `skill-source-sync.ts:211-212`): `company +
+    /// repository_url = ?` exact `+ tracking match
+    /// NULL-safe + removed_at IS NULL`, oldest first.
+    /// Used by the worker's lookup/link-only arm and
+    /// its Insert-conflict fallback.
+    pub async fn get_company_skill_source_by_repository_ref(
+        &self,
+        company_id: Uuid,
+        repository_url: &str,
+        tracking_ref: Option<&str>,
+    ) -> StoreResult<Option<CompanySkillSourceDetailRow>> {
+        let row = sqlx::query(
+            "SELECT id,company_id,repository_id,repository_url,full_name,\
+             tracking_ref,connection_id,package_mode,repository_package,\
+             excluded_folders,enabled,automatic_updates,import_new_skills,\
+             access_scope,revision,last_attempt_at,last_success_at,\
+             last_scan_commit,last_error,lease_token,lease_expires_at \
+             FROM company_skill_sources \
+             WHERE company_id = ? AND repository_url = ? \
+             AND (tracking_ref = ? \
+             OR (tracking_ref IS NULL AND ? IS NULL)) \
+             AND removed_at IS NULL \
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(repository_url)
+        .bind(tracking_ref)
+        .bind(tracking_ref)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(company_skill_source_detail_from(&row)?)),
+            None => Ok(None),
+        }
     }
 
     // -- execution workspaces (Phase 8 contract section 3.6,
@@ -17956,6 +18395,14 @@ pub struct PublishSourceStamp {
     pub commit_sha: String,
     pub tree_sha: Option<String>,
     pub repository_package_invalid: Option<String>,
+    /// GAP-FIX C-F6 (upstream `skill-sources.ts:339`):
+    /// the chosen scan connection, stamped on the
+    /// Existing arm when present.
+    pub connection_id: Option<String>,
+    /// GAP-FIX C-F6 (upstream `:340`): the chosen grant,
+    /// stamped on the Existing arm only when the stored
+    /// grant is still NULL.
+    pub refresh_grant_id: Option<String>,
 }
 
 pub struct PublishCandidateInput {
@@ -25320,6 +25767,9 @@ impl Store {
             "UPDATE company_skill_sources SET repository_id = ?, \
              repository_url = ?, full_name = ?, package_mode = ?, \
              repository_package = ?, tracking_ref = ?, \
+             connection_id = CASE WHEN refresh_grant_id IS NULL \
+                                  THEN COALESCE(?, connection_id) ELSE connection_id END, \
+             refresh_grant_id = COALESCE(refresh_grant_id, ?), \
              excluded_folders = ?, last_success_at = ?, \
              last_scan_commit = ?, last_scan_tree_sha = ?, \
              last_error = NULL, revision = ?, lease_token = NULL, \
@@ -25333,6 +25783,8 @@ impl Store {
         .bind(&stamp.package_mode)
         .bind(&stamp.repository_package_json)
         .bind(&tracking_ref)
+        .bind(&stamp.connection_id)
+        .bind(&stamp.refresh_grant_id)
         .bind(&stamp.excluded_folders_json)
         .bind(&stamp_ts)
         .bind(&stamp.commit_sha)

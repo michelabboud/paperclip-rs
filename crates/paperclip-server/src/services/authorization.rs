@@ -747,20 +747,39 @@ fn apply_project_privacy(
 /// upstream `setupActor` (`skill-source-sync.ts:102-106`):
 /// agent setups carry the refresh user as `on_behalf_of`
 /// unless it is `"local-board"`; board setups are session
-/// (or local-implicit when trusted).
+/// (or local-implicit when trusted). Phase 42 E42-10: the
+/// generalized form over bare snapshot fields (the due-source
+/// arm has no `WorkerBindingAuth`); this wrapper keeps every
+/// landed caller byte-identical.
 pub fn stored_setup_actor(auth: &WorkerBindingAuth) -> DecideActor {
-    match &auth.refresh_agent_id {
+    stored_setup_decide_actor(
+        auth.company_id,
+        auth.refresh_user_id.as_deref(),
+        auth.refresh_agent_id.as_deref(),
+        auth.refresh_local_trusted,
+    )
+}
+
+/// Generalized stored-setup `DecideActor` (Phase 42 E42-10):
+/// same upstream `setupActor` mapping (`skill-source-sync.ts:
+/// 102-106`) over bare snapshot fields.
+pub fn stored_setup_decide_actor(
+    company_id: Uuid,
+    refresh_user_id: Option<&str>,
+    refresh_agent_id: Option<&str>,
+    refresh_local_trusted: bool,
+) -> DecideActor {
+    match refresh_agent_id {
         Some(agent_id) => DecideActor::Agent {
-            agent_id: agent_id.clone(),
-            company_id: auth.company_id,
-            on_behalf_of_user_id: auth
-                .refresh_user_id
-                .clone()
-                .filter(|user_id| user_id != "local-board"),
+            agent_id: agent_id.to_owned(),
+            company_id,
+            on_behalf_of_user_id: refresh_user_id
+                .filter(|user_id| *user_id != "local-board")
+                .map(str::to_owned),
         },
         None => DecideActor::Board {
-            user_id: auth.refresh_user_id.clone(),
-            source: if auth.refresh_local_trusted {
+            user_id: refresh_user_id.map(str::to_owned),
+            source: if refresh_local_trusted {
                 BoardSource::LocalImplicit
             } else {
                 BoardSource::Session
@@ -768,6 +787,31 @@ pub fn stored_setup_actor(auth: &WorkerBindingAuth) -> DecideActor {
             is_instance_admin: false,
             ignore_instance_admin: false,
         },
+    }
+}
+
+/// Stored-setup HTTP actor (Phase 42 E42-10): ALWAYS the
+/// board reader projection (upstream `readerActor`,
+/// `skill-source-sync.ts:121-122` — board even for agent
+/// setups). A stored user id that does not parse as a UUID
+/// (the fixture `"board-user-1"` shape) collapses to the nil
+/// board, so the scan limiter keys `board:local_implicit` /
+/// `board:session` while `DecideActor` keeps the string id —
+/// recorded limiter-only divergence, pinned by test.
+pub fn stored_http_actor(refresh_user_id: Option<&str>, refresh_local_trusted: bool) -> Actor {
+    Actor::Board {
+        user_id: refresh_user_id
+            .and_then(|text| Uuid::parse_str(text).ok())
+            .unwrap_or_else(Uuid::nil),
+        source: if refresh_local_trusted {
+            BoardSource::LocalImplicit
+        } else {
+            BoardSource::Session
+        },
+        company_scope: None,
+        instance_admin: false,
+        memberships: vec![],
+        read_only: false,
     }
 }
 
@@ -1506,6 +1550,8 @@ mod tests {
             refresh_user_id: Some("local-board".to_owned()),
             refresh_agent_id: Some(AGENT.to_owned()),
             refresh_local_trusted: false,
+            refresh_grant_id: None,
+            failure_count: 0,
             inputs: AuthorizationInputs::default(),
         };
         assert_eq!(
@@ -1527,6 +1573,72 @@ mod tests {
             DecideActor::Board {
                 user_id: Some(USER.to_owned()),
                 source: BoardSource::LocalImplicit,
+                is_instance_admin: false,
+                ignore_instance_admin: false,
+            }
+        );
+    }
+
+    #[test]
+    fn stored_http_actor_board_projection_table() {
+        // Phase 42 E42-10: UUID board user, session source.
+        assert_eq!(
+            stored_http_actor(Some(USER), false),
+            Actor::Board {
+                user_id: Uuid::parse_str(USER).unwrap(),
+                source: BoardSource::Session,
+                company_scope: None,
+                instance_admin: false,
+                memberships: vec![],
+                read_only: false,
+            }
+        );
+        // Trusted nil board.
+        assert_eq!(
+            stored_http_actor(None, true),
+            Actor::Board {
+                user_id: Uuid::nil(),
+                source: BoardSource::LocalImplicit,
+                company_scope: None,
+                instance_admin: false,
+                memberships: vec![],
+                read_only: false,
+            }
+        );
+        // Non-UUID stored id collapses to nil (limiter-only
+        // divergence) while the decide actor keeps the string.
+        let http = stored_http_actor(Some("board-user-1"), true);
+        assert!(matches!(
+            &http,
+            Actor::Board {
+                user_id,
+                source: BoardSource::LocalImplicit,
+                ..
+            } if user_id.is_nil()
+        ));
+        assert_eq!(
+            stored_setup_decide_actor(company(), Some("board-user-1"), None, true),
+            DecideActor::Board {
+                user_id: Some("board-user-1".to_owned()),
+                source: BoardSource::LocalImplicit,
+                is_instance_admin: false,
+                ignore_instance_admin: false,
+            }
+        );
+        // Generalized decide actor equals the wrapper shape.
+        assert_eq!(
+            stored_setup_decide_actor(company(), Some("local-board"), Some(AGENT), false),
+            DecideActor::Agent {
+                agent_id: AGENT.to_owned(),
+                company_id: company(),
+                on_behalf_of_user_id: None,
+            }
+        );
+        assert_eq!(
+            stored_setup_decide_actor(company(), Some(USER), None, false),
+            DecideActor::Board {
+                user_id: Some(USER.to_owned()),
+                source: BoardSource::Session,
                 is_instance_admin: false,
                 ignore_instance_admin: false,
             }

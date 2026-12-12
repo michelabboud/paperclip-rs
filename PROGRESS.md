@@ -638,3 +638,18 @@
   suite 1616/0; fmt/clippy clean, audit 1 allowed; smokes
   PASS; scenarios 10/10 at 0.1.43.
   See docs/reviews/2026-12-09-phase41-review.md.
+- 2026-12-12 — Phase 42 built (workflow DB->SVC->WIRE +
+  reviews + gap-fix, parallel hexe ari-sol auth audit):
+  worker publish swap-in PASS as bounded (budgets 0056,
+  lease claims/link/stamps, checkCommit + oversized
+  guard + per-skill authorize; B1 grants deferred
+  fail-closed to Phase 43). Reviews sec F1 MEDIUM + F2-F4
+  LOW, correctness F1 MEDIUM + F2/F3 MEDIUM-LOW + F4-F8
+  LOW — all 12 gap-fixed mutation-proven. Hexe auth
+  harvest coordinator-merged (limiter-before-decrypt,
+  permit company+caller scoping, chosen-only stamps,
+  Debug redaction; pairing-preserving stamp divergence
+  recorded). 1671 tests enumerated, full suite 1670 + 1
+  flake isolated-green; fmt/targeted clippy clean, audit
+  1 allowed; smokes PASS; scenarios 10/10 at 0.1.44.
+  See docs/reviews/2026-12-09-phase42-review.md.

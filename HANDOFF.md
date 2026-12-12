@@ -1,14 +1,14 @@
 # Handoff
 
-Current seam: migration Phases 8-41 done + live scenarios 10/10.
+Current seam: migration Phases 8-42 done + live scenarios 10/10.
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.43 (see VERSION). 1616 workspace tests
+HEAD: checkpoint/0.1.44 (see VERSION). 1671 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
-phase41-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
+phase42-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
 (script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
 
 Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;
@@ -30,11 +30,11 @@ labeled gap-fix self-review. If the session model is
 switched to a catalogued muse-wonder id, routing resumes.
 Phase 22 reviews ran as independent session-model lanes.
 
-Next: Phase 42+ in SMALLER chunks from BACKLOG.md
-(worker publish swap-in first: open upstream budget
-reserve/settle bodies, then lease-claim/fail-stamp/
-due-selection ops + tick threading E41-15; B1
-connection_grants substrate decision; subscription hexe
+Next: Phase 43+ in SMALLER chunks from BACKLOG.md
+(B1 connection_grants substrate first — ready DDL in
+Phase 42 contract §8; then open ownership validation +
+per-grant headers + github.code OAuth refresh bodies
+before pinning the resolver arm; subscription hexe
 lanes (ari-sol) may run in parallel per owner direction
 — never API-billed profiles. Disk: coordinator cargo
 clean BEFORE gates whenever free disk < 30G, build

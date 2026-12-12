@@ -40,7 +40,8 @@ use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::services::authorization::assert_skill_import_authorized;
 use crate::services::skill_github_auth::{
-    RECONNECT_MESSAGE, SkillScanFallback, rotate_candidate_first, scan_caller, scan_with_fallback,
+    RECONNECT_MESSAGE, SkillScanFallback, resolve_descriptor, rotate_candidate_first, scan_caller,
+    scan_with_fallback,
 };
 use crate::services::skill_publish::{
     PublishServiceInput, new_skill_key, normalize_agent_url_key, publish_actor,
@@ -3081,10 +3082,8 @@ async fn managed_scan(
 /// post-publish. Phase 41 (E41-13): the production path
 /// resolves lazy candidate descriptors ONCE before the
 /// probe loop, probes through the candidate fallthrough
-/// loop (GAP-FIX F1), and scans via the E41-8 loop;
-/// `pref_connection_id` stays the
-/// post-scan stamp preference (E39-17/E39-19) behind the
-/// chosen reader's id (E41-14).
+/// loop (GAP-FIX F1), and scans via the E41-8 loop.
+/// The successful scan supplies the credential stamp (E41-14).
 async fn import_managed_github(
     state: &AppState,
     actor: &Actor,
@@ -3151,11 +3150,9 @@ async fn import_managed_github(
     // in order; a resolution failure or denied outcome
     // advances to the next candidate, a 404 left as the
     // loop's last error advances to the next ref length,
-    // and any other error aborts. Resolved readers cache per
-    // descriptor for the probe loop (one decrypt per
-    // candidate per import); the successful candidate's id
-    // rotates first for the scan (F5). The fake-assigned
-    // slot path keeps the single-reader probe exactly.
+    // and any other error aborts. Each probe attempt reserves
+    // quota before resolving credentials and rechecks live
+    // fences. The successful candidate rotates first for the scan.
     let mut probe_chosen: Option<Option<String>> = None;
     let mut tracking_ref: Option<String> = None;
     let mut prefix = String::new();
@@ -3193,14 +3190,7 @@ async fn import_managed_github(
                     caller: &caller,
                     actor,
                 };
-                enum ProbeCache {
-                    Ready(std::sync::Arc<dyn GitHubRead>),
-                    // Resolution skipped/failed for this
-                    // import; the failure (if any) was taken
-                    // as that ref length's last error once.
-                    Skip,
-                }
-                let mut cache: Vec<Option<ProbeCache>> = descriptors.iter().map(|_| None).collect();
+                let mut skipped = vec![false; descriptors.len()];
                 'refs: for count in (1..=ref_candidates).rev() {
                     let candidate = suffix[..count].join("/");
                     if !is_valid_github_skill_tracking_ref(&candidate) {
@@ -3212,44 +3202,30 @@ async fn import_managed_github(
                         encode_uri_component(&candidate)
                     );
                     let mut last_error: Option<ScanError> = None;
-                    for (index, descriptor) in descriptors.iter().enumerate() {
-                        let reader = match cache[index].take() {
-                            Some(ProbeCache::Ready(reader)) => {
-                                cache[index] =
-                                    Some(ProbeCache::Ready(std::sync::Arc::clone(&reader)));
-                                reader
-                            }
-                            Some(ProbeCache::Skip) => {
-                                cache[index] = Some(ProbeCache::Skip);
+                    for (descriptor, skip) in descriptors.iter().zip(&mut skipped) {
+                        if *skip {
+                            continue;
+                        }
+                        let attempt = ctx.acquire_attempt().map_err(scan_api_error)?;
+                        let resolved = match resolve_descriptor(&ctx, descriptor).await {
+                            Ok(Some(reader)) => reader,
+                            Ok(None) => {
+                                *skip = true;
                                 continue;
                             }
-                            None => match crate::services::skill_github_auth::resolve_descriptor(
-                                &ctx, descriptor,
-                            )
-                            .await
-                            {
-                                Ok(Some(resolved)) => {
-                                    cache[index] = Some(ProbeCache::Ready(std::sync::Arc::clone(
-                                        &resolved.reader,
-                                    )));
-                                    resolved.reader
-                                }
-                                Ok(None) => {
-                                    cache[index] = Some(ProbeCache::Skip);
-                                    continue;
-                                }
-                                Err(err) => {
-                                    cache[index] = Some(ProbeCache::Skip);
-                                    last_error = Some(err);
-                                    continue;
-                                }
-                            },
+                            Err(err) => {
+                                *skip = true;
+                                last_error = Some(err);
+                                continue;
+                            }
                         };
-                        match reader.api_path(&probe_path, &options.cancel).await {
+                        match attempt
+                            .run(resolved.reader.api_path(&probe_path, &options.cancel))
+                            .await
+                        {
                             Ok(_) => {
                                 resolved_ref = Some((candidate.clone(), suffix[count..].join("/")));
-                                probe_chosen =
-                                    Some(descriptor.connection_id().map(|id| id.to_string()));
+                                probe_chosen = Some(resolved.connection_id);
                                 break 'refs;
                             }
                             Err(err) if matches!(err, ScanError::NotFound(_)) => {
@@ -3353,16 +3329,6 @@ async fn import_managed_github(
                         && row.tracking_ref.as_deref() == Some("HEAD")))
         })
         .copied();
-    let pref_connection_id = visible_sources
-        .iter()
-        .find(|row| {
-            row.enabled
-                && row
-                    .repository_url
-                    .as_deref()
-                    .is_some_and(|url| url.to_lowercase() == lower_url)
-        })
-        .and_then(|row| row.connection_id.clone());
     // E39-18 rescan rule: repository-mode or projects-scope
     // matches rescan pinned; selection recomputes from the
     // SECOND scan's candidates.
@@ -3462,12 +3428,7 @@ async fn import_managed_github(
                     full_name: scan.full_name.clone(),
                     package_mode: package_mode.to_string(),
                     tracking_ref: scan.tracking_ref.clone(),
-                    // E41-14: chosen reader wins, then the
-                    // scan-stamped id, then the E39-17
-                    // existing-source preference.
-                    connection_id: chosen_connection_id
-                        .or_else(|| scan.connection_id.clone())
-                        .or(pref_connection_id),
+                    connection_id: chosen_connection_id,
                     access_scope: "company".to_string(),
                     import_new_skills: true,
                     refresh_user_id: Some(audit_actor_id.clone()),
@@ -3479,7 +3440,7 @@ async fn import_managed_github(
                             ..
                         }
                     ),
-                    refresh_grant_id: chosen_grant_id,
+                    refresh_grant_id: chosen_grant_id.clone(),
                 }),
                 source_id,
                 0,
@@ -3521,6 +3482,7 @@ async fn import_managed_github(
             actor: publish_actor_value,
             audit_actor_type,
             audit_actor_id,
+            chosen_grant_id,
         },
     )
     .await

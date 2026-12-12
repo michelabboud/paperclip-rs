@@ -21,7 +21,8 @@ use paperclip_server::auth::{Actor, BoardSource, sha256_hex};
 use paperclip_server::services::secrets::{LocalEncryptedProvider, SecretProvider};
 use paperclip_server::services::skill_github_auth::{
     CandidateDescriptor, SkillScanCaller, SkillScanFallback, resolve_candidate_descriptors,
-    resolve_github_readers, rotate_candidate_first, scan_caller, scan_with_fallback,
+    resolve_descriptor, resolve_github_readers, rotate_candidate_first, scan_caller,
+    scan_with_fallback,
 };
 use paperclip_server::services::skill_github_http::{
     HttpGitHubRead, SharedGitHubDeps, production_shared_github_deps,
@@ -617,7 +618,7 @@ async fn unpinned_newest_first_anonymous_last() {
 
 #[tokio::test]
 async fn gate_and_policy_skip_never_downgrade() {
-    let (base, _recorded) = spawn_stub(fixed(200)).await;
+    let base = "invalid-api-base";
     let store = Store::connect_memory().await.expect("memory store");
     let provider = test_provider();
     let shared = production_shared_github_deps();
@@ -705,7 +706,7 @@ async fn gate_and_policy_skip_never_downgrade() {
     .await;
 
     let readers = resolve_github_readers(
-        &store, &provider, &shared, &base, &caller, &actor, None, None,
+        &store, &provider, &shared, base, &caller, &actor, None, None,
     )
     .await
     .expect("unpinned resolve");
@@ -717,7 +718,7 @@ async fn gate_and_policy_skip_never_downgrade() {
             &store,
             &provider,
             &shared,
-            &base,
+            base,
             &caller,
             &actor,
             Some(conn),
@@ -972,7 +973,6 @@ async fn non_latest_selector_skips_with_version_missing_event() {
 
 #[tokio::test]
 async fn fence_cross_company_and_soft_deleted_skip_with_event_no_decrypt() {
-    let (base, recorded) = spawn_stub(fixed(200)).await;
     let store = Store::connect_memory().await.expect("memory store");
     let provider = test_provider();
     let shared = production_shared_github_deps();
@@ -1065,7 +1065,7 @@ async fn fence_cross_company_and_soft_deleted_skip_with_event_no_decrypt() {
             &store,
             &provider,
             &shared,
-            &base,
+            "invalid-api-base",
             &caller,
             &actor,
             Some(conn),
@@ -1075,10 +1075,6 @@ async fn fence_cross_company_and_soft_deleted_skip_with_event_no_decrypt() {
         .expect("fence failure skips, never aborts");
         assert!(readers.is_empty(), "fenced candidate yields no reader");
     }
-    assert!(
-        recorded.lock().unwrap().is_empty(),
-        "resolution sends no requests"
-    );
     let events = access_event_lines(&store, company).await;
     assert_eq!(events.len(), 2, "one failure event per fenced candidate");
     assert_eq!(
@@ -1092,13 +1088,12 @@ async fn fence_cross_company_and_soft_deleted_skip_with_event_no_decrypt() {
     for line in &events {
         assert!(!line.contains("token_foreign") && !line.contains("token_deleted"));
     }
-    // GAP-FIX audit fence: the cross-company fence event
-    // carries caller-company defaults + the secret id
-    // fallback — zero foreign scope/provider/version/owner.
+    // The event belongs to this connection, independently of the
+    // rejected secret's identity and lifecycle.
     let fence_meta: String = sqlx::query_scalar(
         "SELECT secret_scope || '|' || provider || '|' || \
          COALESCE(CAST(version AS TEXT), '<null>') || '|' || \
-         COALESCE(credential_owner_user_id, '<null>') || '|' || secret_id \
+         COALESCE(credential_owner_user_id, '<null>') || '|' || COALESCE(secret_id, '<null>') \
          FROM secret_access_events WHERE company_id = ? AND consumer_id = ?",
     )
     .bind(company.to_string())
@@ -1106,15 +1101,12 @@ async fn fence_cross_company_and_soft_deleted_skip_with_event_no_decrypt() {
     .fetch_one(store.pool())
     .await
     .expect("fence event row");
-    assert_eq!(
-        fence_meta,
-        format!("company|local_encrypted|<null>|<null>|{foreign_secret}")
-    );
+    assert_eq!(fence_meta, "company|local_encrypted|<null>|<null>|<null>");
 }
 
 #[tokio::test]
 async fn audit_success_one_row_and_corrupt_decrypt_skips() {
-    let (base, _recorded) = spawn_stub(fixed(200)).await;
+    let base = "invalid-api-base";
     let store = Store::connect_memory().await.expect("memory store");
     let provider = test_provider();
     let shared = production_shared_github_deps();
@@ -1155,7 +1147,7 @@ async fn audit_success_one_row_and_corrupt_decrypt_skips() {
         &store,
         &provider,
         &shared,
-        &base,
+        base,
         &caller,
         &actor,
         Some(conn),
@@ -1212,7 +1204,7 @@ async fn audit_success_one_row_and_corrupt_decrypt_skips() {
         &store,
         &provider,
         &shared,
-        &base,
+        base,
         &caller,
         &actor,
         Some(conn_bad),
@@ -1230,6 +1222,11 @@ async fn audit_success_one_row_and_corrupt_decrypt_skips() {
     assert!(
         !events[1].contains("corrupt-not-base64"),
         "ciphertext never in events"
+    );
+    let row = store.get_secret(bad_secret).await.unwrap().unwrap();
+    assert!(
+        !format!("{row:?}").contains(&row.ciphertext),
+        "secret rows redact ciphertext in Debug"
     );
 }
 
@@ -2044,47 +2041,385 @@ async fn lazy_corrupt_newest_skips_to_valid_older() {
 
 #[tokio::test]
 async fn empty_plaintext_records_failure_not_success() {
-    // GAP-FIX F4 audit integrity: a secret that decrypts to
-    // whitespace strips to empty and fails the candidate;
-    // the audit row must say failure/provider_error, never
-    // success.
-    let (base, recorded) = spawn_stub(fixed(200)).await;
     let store = Store::connect_memory().await.expect("memory store");
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41EMP").await;
     let actor = board_user(Uuid::new_v4());
     let caller = scan_caller(&actor, company);
+    for (name, plaintext) in [
+        ("empty", "   "),
+        ("bearer", " bEaReR  "),
+        ("token", "TOKEN  "),
+    ] {
+        let conn = wired_conn(
+            &store,
+            &provider,
+            company,
+            name,
+            plaintext,
+            "2026-12-01T00:00:00.000Z",
+        )
+        .await;
+        let readers = resolve_github_readers(
+            &store,
+            &provider,
+            &shared,
+            "invalid-api-base",
+            &caller,
+            &actor,
+            Some(conn),
+            None,
+        )
+        .await
+        .expect("resolve");
+        assert!(readers.is_empty(), "{name} lacks a usable credential");
+    }
+    let events = access_event_lines(&store, company).await;
+    assert_eq!(events.len(), 3);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.ends_with("|failure|provider_error")),
+        "empty plaintext must not record success: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn shared_connection_rejects_misbound_user_secrets_and_deleted_status() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P41SCOPES").await;
+    let actor = board_user(Uuid::new_v4());
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "invalid-api-base",
+        &caller,
+        &actor,
+    );
+    for (name, scope, status) in [
+        ("user", "user", "active"),
+        ("disabled", "company", "disabled"),
+        ("archived", "company", "archived"),
+        ("deleted", "company", "deleted"),
+    ] {
+        let conn = wired_conn(
+            &store,
+            &provider,
+            company,
+            name,
+            "fixture-credential",
+            "2026-12-01T00:00:00.000Z",
+        )
+        .await;
+        // A stored reference may survive a status change or be present in
+        // older data. The shared resolver enforces scope at use time.
+        sqlx::query(
+            "UPDATE company_secrets SET scope = ?, status = ?, owner_user_id = ? \
+             WHERE id = (SELECT secret_id FROM company_secret_bindings WHERE target_id = ?)",
+        )
+        .bind(scope)
+        .bind(status)
+        .bind((scope == "user").then(|| Uuid::new_v4().to_string()))
+        .bind(conn.to_string())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            resolve_descriptor(&ctx, &CandidateDescriptor::Connection(conn))
+                .await
+                .unwrap()
+                .is_none(),
+            "{name} secret must not be resolved"
+        );
+    }
+    let events = access_event_lines(&store, company).await;
+    assert_eq!(events.len(), 4);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.ends_with("|failure|provider_error"))
+    );
+}
+
+#[tokio::test]
+async fn limited_scan_rejects_before_decrypting_candidate() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P41LIMIT").await;
+    let actor = board_user(Uuid::new_v4());
+    let caller = scan_caller(&actor, company);
     let conn = wired_conn(
         &store,
         &provider,
         company,
-        "empty",
+        "limited",
+        "fixture-credential",
+        "2026-12-01T00:00:00.000Z",
+    )
+    .await;
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "invalid-api-base",
+        &caller,
+        &actor,
+    );
+    let _running = shared
+        .limiter
+        .acquire(&company.to_string(), &caller.caller_id)
+        .unwrap();
+
+    let result = scan_with_fallback(
+        &ctx,
+        vec![CandidateDescriptor::Connection(conn)],
+        |reader| async move {
+            reader
+                .with_scan(Box::pin(async { Ok(minimal_scan(&reader)) }))
+                .await
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(ScanError::TooManyRequests { .. })));
+    assert!(access_event_lines(&store, company).await.is_empty());
+}
+
+#[tokio::test]
+async fn credential_resolution_failures_consume_candidate_budget() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P41BAD").await;
+    let actor = board_user(Uuid::new_v4());
+    let caller = scan_caller(&actor, company);
+    let conn = wired_conn(
+        &store,
+        &provider,
+        company,
+        "empty-credential",
         "   ",
         "2026-12-01T00:00:00.000Z",
     )
     .await;
-
-    let readers = resolve_github_readers(
+    let ctx = fallback_ctx(
         &store,
         &provider,
         &shared,
-        &base,
+        "invalid-api-base",
         &caller,
         &actor,
-        Some(conn),
-        None,
-    )
-    .await
-    .expect("resolve");
-    assert!(readers.is_empty(), "empty value fails the candidate");
-    assert!(recorded.lock().unwrap().is_empty());
-    let events = access_event_lines(&store, company).await;
-    assert_eq!(events.len(), 1);
-    assert!(
-        events[0].ends_with("|failure|provider_error"),
-        "empty plaintext must not record success: {events:?}"
     );
+    // The same caller has budget for one more attempt this minute.
+    for _ in 0..29 {
+        shared
+            .limiter
+            .acquire(&company.to_string(), &caller.caller_id)
+            .unwrap();
+    }
+
+    let result = scan_with_fallback(
+        &ctx,
+        vec![
+            CandidateDescriptor::Connection(conn),
+            CandidateDescriptor::Anonymous,
+        ],
+        |reader| async move {
+            reader
+                .with_scan(Box::pin(async { Ok(minimal_scan(&reader)) }))
+                .await
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(ScanError::TooManyRequests { .. })));
+    assert_eq!(access_event_lines(&store, company).await.len(), 1);
+}
+
+#[tokio::test]
+async fn refresh_rechecks_viewer_role_before_decrypting_again() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P41ROLE").await;
+    let user = store
+        .create_user("Member", "role41@example.com", None)
+        .await
+        .unwrap();
+    store
+        .ensure_membership(company, "user", &user.id.to_string(), Some("member"))
+        .await
+        .unwrap();
+    let actor = board_user(user.id);
+    let caller = scan_caller(&actor, company);
+    let conn = wired_conn(
+        &store,
+        &provider,
+        company,
+        "role-change",
+        "fixture-credential",
+        "2026-12-01T00:00:00.000Z",
+    )
+    .await;
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "invalid-api-base",
+        &caller,
+        &actor,
+    );
+    let descriptors = resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), None)
+        .await
+        .unwrap();
+    let attempts = AtomicUsize::new(0);
+
+    let result = scan_with_fallback(&ctx, descriptors, |_| async {
+        assert_eq!(
+            attempts.fetch_add(1, Ordering::Relaxed),
+            0,
+            "viewer cannot retry with a credential"
+        );
+        store
+            .ensure_membership(company, "user", &user.id.to_string(), Some("viewer"))
+            .await
+            .unwrap();
+        Err(ScanError::Unprocessable(
+            "GitHub denied repository access. Reconnect GitHub or choose an authorized connection."
+                .to_string(),
+        ))
+    })
+    .await;
+
+    assert!(matches!(result, Err(ScanError::Unprocessable(_))));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(access_event_lines(&store, company).await.len(), 1);
+}
+
+#[tokio::test]
+async fn successful_refresh_reuses_its_permit_and_charges_both_attempts() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P41RETRY").await;
+    let actor = board_user(Uuid::new_v4());
+    let caller = scan_caller(&actor, company);
+    let conn = wired_conn(
+        &store,
+        &provider,
+        company,
+        "retry",
+        "fixture-credential",
+        "2026-12-01T00:00:00.000Z",
+    )
+    .await;
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "invalid-api-base",
+        &caller,
+        &actor,
+    );
+    let company_key = company.to_string();
+    for _ in 0..28 {
+        shared
+            .limiter
+            .acquire(&company_key, &caller.caller_id)
+            .unwrap();
+    }
+    let attempts = AtomicUsize::new(0);
+    let (scan, connection, grant) = scan_with_fallback(
+        &ctx,
+        vec![CandidateDescriptor::Connection(conn), CandidateDescriptor::Anonymous],
+        |reader| {
+            let attempts = &attempts;
+            async move {
+                reader.with_scan(Box::pin(async {
+                    let result = reader.api_path("/repos/o/r", &CancellationToken::new()).await;
+                    assert!(matches!(result, Err(ScanError::Provider(_))), "{result:?}");
+                    if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return Err(ScanError::Unprocessable("GitHub denied repository access. Reconnect GitHub or choose an authorized connection.".to_string()));
+                    }
+                    Ok(minimal_scan(&reader))
+                })).await
+            }
+        },
+    ).await.unwrap();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(access_event_lines(&store, company).await.len(), 2);
+    assert_eq!((connection, grant), (Some(conn.to_string()), None));
+    assert_eq!(scan.connection_id, Some(conn.to_string()));
+    assert!(matches!(
+        shared.limiter.acquire(&company_key, &caller.caller_id),
+        Err(ScanError::TooManyRequests {
+            retry_after_seconds: 60,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn credential_resolution_rejects_non_board_actors() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P41ACTORS").await;
+    let conn = wired_conn(
+        &store,
+        &provider,
+        company,
+        "board-only",
+        "fixture-credential",
+        "2026-12-01T00:00:00.000Z",
+    )
+    .await;
+
+    for run_id in [None, Some(Uuid::new_v4())] {
+        let agent = agent_actor(company, run_id);
+        let caller = scan_caller(&agent, company);
+        let ctx = fallback_ctx(
+            &store,
+            &provider,
+            &shared,
+            "invalid-api-base",
+            &caller,
+            &agent,
+        );
+        let pinned = resolve_candidate_descriptors(&store, &caller, &agent, Some(conn), None).await;
+        assert!(matches!(pinned, Err(ScanError::Unprocessable(_))));
+        let unpinned = resolve_candidate_descriptors(&store, &caller, &agent, None, None)
+            .await
+            .unwrap();
+        assert_eq!(unpinned, vec![CandidateDescriptor::Anonymous]);
+        let wrong_descriptor = CandidateDescriptor::Connection(conn);
+        assert!(
+            resolve_descriptor(&ctx, &wrong_descriptor)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let none = Actor::None;
+    let caller = scan_caller(&none, company);
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "invalid-api-base",
+        &caller,
+        &none,
+    );
+    assert!(
+        resolve_descriptor(&ctx, &CandidateDescriptor::Anonymous)
+            .await
+            .is_err()
+    );
+    assert!(access_event_lines(&store, company).await.is_empty());
 }
 
 #[tokio::test]
@@ -2093,10 +2428,8 @@ async fn viewer_role_board_never_resolves_saved_credentials() {
     // active viewer-role member gets anonymous-only
     // (unpinned) and the viewer refusal (pinned) — saved
     // connection secrets are never decrypted for them.
-    let (_base, _recorded) = spawn_stub(fixed(200)).await;
     let store = Store::connect_memory().await.expect("memory store");
     let provider = test_provider();
-    let shared = production_shared_github_deps();
     let company = make_company(&store, "P41VW").await;
     let viewer = store
         .create_user("Viewer", "viewer41@example.com", None)
@@ -2133,7 +2466,6 @@ async fn viewer_role_board_never_resolves_saved_credentials() {
         access_event_lines(&store, company).await.is_empty(),
         "viewer never decrypts a saved secret"
     );
-    let _ = shared;
 }
 
 #[test]

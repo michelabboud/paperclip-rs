@@ -885,8 +885,8 @@ async fn create_skill_source(
         }
         Some(_) => return Err(ApiError::validation("trackingRef must be a string")),
     };
-    // connectionId: uuid-or-null; validated and threaded as
-    // a stamp fallback only (the slot reader never changes).
+    // The production resolver treats a wire connectionId as a pinned
+    // candidate. Only that path can stamp a company-validated wire ID.
     let body_connection_id = match body.get("connectionId").filter(|v| !v.is_null()) {
         None => None,
         Some(Value::String(text)) => Some(
@@ -1032,7 +1032,7 @@ async fn create_skill_source(
         refresh_user_id: Some(audit_actor_id.clone()),
         refresh_agent_id: None,
         refresh_local_trusted,
-        refresh_grant_id: chosen_grant_id,
+        refresh_grant_id: chosen_grant_id.clone(),
     });
     let outcome = publish_skill_source_scan(
         &state.store,
@@ -1046,6 +1046,7 @@ async fn create_skill_source(
             actor: publish_actor_value,
             audit_actor_type,
             audit_actor_id,
+            chosen_grant_id,
         },
     )
     .await

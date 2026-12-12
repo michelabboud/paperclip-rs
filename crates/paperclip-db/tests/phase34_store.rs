@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 
 use paperclip_db::{
     AdoptProjectAuth, AuthorizationInputs, ProjectSkillSourceSetup, Store, StoreError,
-    WorkerBindingAuth,
 };
 use paperclip_domain::{AdapterType, AgentRole};
 use serde_json::json;
@@ -493,29 +492,34 @@ fn worker_preload_captures_member_inputs() {
             )
             .await
             .expect("adopt binding");
+        // Adopt stamps wall-clock next_sync_at; make the
+        // row due in the past for the fixed-stamp claim.
+        sqlx::query(
+            "UPDATE project_skill_sources SET next_sync_at = '2000-01-01T00:00:00.000Z' \
+             WHERE company_id = ? AND source_id IS NULL",
+        )
+        .bind(company_id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("mark adopted binding due");
 
-        let seen: Arc<Mutex<Vec<AuthorizationInputs>>> = Arc::new(Mutex::new(Vec::new()));
-        let capture = Arc::clone(&seen);
-        let mut authorize = |auth: &WorkerBindingAuth| -> Result<(), String> {
-            capture
-                .lock()
-                .expect("capture lock")
-                .push(auth.inputs.clone());
-            Ok(())
-        };
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut authorize)
-                .await
-                .expect("process bindings"),
-            1
-        );
-        let seen = seen.lock().expect("capture lock").clone();
-        assert_eq!(seen.len(), 1);
-        let membership = seen[0].membership.clone().expect("preloaded membership");
+        // Phase 42 E42-6(d): the inputs preload rides
+        // the claimed snapshot (per claimed row only).
+        let claimed = store
+            .claim_pending_skill_source_bindings(
+                company_id,
+                10,
+                "2026-12-09T00:00:00.000Z",
+                "2026-12-09T00:10:00.000Z",
+            )
+            .await
+            .expect("claim bindings");
+        assert_eq!(claimed.len(), 1);
+        let inputs = &claimed[0].auth.inputs;
+        let membership = inputs.membership.clone().expect("preloaded membership");
         assert_eq!(membership.status, "active");
         assert_eq!(membership.role.as_deref(), Some("owner"));
-        assert_eq!(seen[0].project_visibility.as_deref(), Some("open"));
+        assert_eq!(inputs.project_visibility.as_deref(), Some("open"));
     });
 }
 

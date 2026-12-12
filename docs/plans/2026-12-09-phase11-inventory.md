@@ -2442,3 +2442,11 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | skills-import-install — grant resolution (DL-D follow-up) | 0 new | PRESENT DIVERGENT-BOUNDED (construction-bound company/caller channel, lazy per-candidate credential resolution + upstream probe fallthrough via gap-fix superseding interim pins; wire connectionId company-fenced 422 pre-scan; true limiter keys; B1 grants substrate + B2 per-user/per-agent policies + B3 agent run credentials BLOCKED fail-closed; E41-8 faithful status fallthrough BLOCKED on ScanError carrier) |
 | skills-import-install — hexe DL-D audit harvest | 0 new | PRESENT DIVERGENT-BOUNDED (validated base URL HTTPS-except-loopback + Debug redaction, task-local permit scoping, git runner pipe/group ownership, one-pass audit scanners w/ JS parity, retry overflow hardening; lane HTTP suites sandbox-blocked, green in main tree) |
+
+### 39. Phase 42 addendum (2026-12-09-phase42-contract)
+
+| Slice id | Routes | Phase-42 classification |
+|---|---|---|
+| skills-import-install — import budgets (DL-E/B) | 0 new | PRESENT DIVERGENT-BOUNDED (0056 company_import_budgets + per-source automatic columns; charge-before-provider incl. failures, settle-on-success capped at capacity; retryAt 5m·2^min(fc,4) capped 1h + provider clamp; automatic retryAfterSeconds ignored per upstream quirk) |
+| skills-import-install — source-sync worker (DL-E/W) | 0 new | PRESENT DIVERGENT-BOUNDED (lease claim -> authorize -> reserve -> scan -> publish -> guarded link/stamp for bindings and due sources; checkCommit fast path with identity/sha arms, oversized degrade guard, per-skill authorize loops, HEAD tracking preserved; global 10/sweep budget; B1 grant-pinned rows fail closed with zero provider hits; checkCommit activity logged after stamp commits) |
+| skills-import-install — hexe auth audit harvest | 0 new | PRESENT DIVERGENT-BOUNDED (limiter permit before decrypt per candidate attempt incl. probes, fresh credential per attempt, permit match = limiter+company+caller, managed-import provenance stamps chosen credentials only, secret Debug redaction; connection stamp preserves an existing grant pin pairing — recorded divergence from upstream :339 unconditional stamp) |

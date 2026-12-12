@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use paperclip_server::services::skill_github_http::{
-    GITHUB_API_BODY_CAP, HttpGitHubRead, production_skill_scan_readers,
+    GITHUB_API_BODY_CAP, HttpGitHubRead, SharedGitHubDeps, production_skill_scan_readers,
 };
 use paperclip_server::services::skill_scan::{
     GitHubRead, OpenSnapshotInput, ScanError, ScannedSkillSource, SnapshotOptions,
@@ -565,6 +565,50 @@ async fn with_scan_op_panic_releases_sentinel_permit() {
         "panicking task must join as an error"
     );
     assert_second_scan_acquires(&reader).await;
+}
+
+#[tokio::test]
+async fn anonymous_probe_cannot_borrow_another_callers_permit() {
+    let shared = SharedGitHubDeps::new();
+    let reader = |company: &str, caller: &str| {
+        HttpGitHubRead::new_with_shared(
+            "invalid-api-base".into(),
+            None,
+            None,
+            None,
+            company.into(),
+            caller.into(),
+            shared.clone(),
+        )
+    };
+    let first = reader("company-a", "caller-a");
+    let other = reader("company-b", "caller-b");
+    let _other_permit = shared.limiter.acquire("company-b", "caller-b").unwrap();
+
+    let result = first
+        .with_scan(Box::pin(async {
+            let err = other.api_path("/repos/o/r", &cancel()).await.unwrap_err();
+            assert!(matches!(err, ScanError::TooManyRequests { .. }), "{err:?}");
+            let err = other
+                .open_snapshot(
+                    OpenSnapshotInput {
+                        repository_url: "invalid-repository".into(),
+                        ref_: "main".into(),
+                        commit_sha: None,
+                    },
+                    SnapshotOptions {
+                        cancel: cancel(),
+                        on_download: None,
+                    },
+                )
+                .await
+                .err()
+                .expect("snapshot should be limited");
+            assert!(matches!(err, ScanError::TooManyRequests { .. }), "{err:?}");
+            Err(ScanError::Cancelled)
+        }))
+        .await;
+    assert!(matches!(result, Err(ScanError::Cancelled)));
 }
 
 #[tokio::test]

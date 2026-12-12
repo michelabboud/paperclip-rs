@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.44 — 2026-12-12
+
+- Source-sync worker publish swap-in: the 5s ticker now
+  claims leases, authorizes the stored setup, reserves
+  import budget (new `company_import_budgets` table,
+  migration 0056, plus per-source automatic buckets),
+  scans via the Phase 41 fallback path, publishes through
+  the DL-B transaction, and links or stamps failures with
+  upstream retry backoff. Due sources refresh through the
+  checkCommit fast path with an oversized-degrade guard
+  and per-skill authorization. Grant-pinned rows fail
+  closed until the Phase 43 grants substrate.
+- Subscription hexe auth-audit fixes: limiter permits are
+  acquired before decrypt per candidate attempt, permits
+  match on limiter+company+caller, managed-import stamps
+  carry only the chosen credentials, and secret rows are
+  redacted in Debug output.
+- 1671 tests enumerated, full suite 1670 passed (+1
+  runner_spike flake isolated-green); scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase42-review.md.
+
 ## 0.1.43 — 2026-12-11
 
 - Per-connection grant resolution: company/caller are

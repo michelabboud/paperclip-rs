@@ -446,6 +446,40 @@ async fn source_count(store: &Store, company_id: Uuid) -> usize {
         .len()
 }
 
+#[tokio::test]
+async fn managed_probe_rejected_by_limiter_never_decrypts() {
+    let (state, store, provider) = setup("file:///invalid-api-base").await;
+    let company = make_company(&store, "G41LIMIT").await;
+    wired_connection(&store, &provider, company, "active", CONN_TOKEN).await;
+    let _running = state
+        .skill_scan_shared
+        .limiter
+        .acquire(&company.to_string(), "board:local_implicit")
+        .unwrap();
+    let router = skills_routes().with_state(state);
+    let uri = format!("/api/companies/{company}/skills/import");
+    let (status, body) = send(
+        router,
+        request(
+            Method::POST,
+            &uri,
+            json!({
+                "source": "https://github.com/Owner/Repo/tree/main/alpha"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let audit_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM secret_access_events WHERE company_id = ?")
+            .bind(company.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(audit_count, 0);
+    assert_eq!(source_count(&store, company).await, 0);
+}
+
 // ---- HTTP helpers ------------------------------------------------------
 
 /// Production-slot state (untouched `skill_scan`): routes
@@ -485,9 +519,13 @@ async fn send(router: Router, req: Request<Body>) -> (StatusCode, Value) {
 }
 
 fn create_body(connection_id: Option<Uuid>) -> Value {
+    create_body_for_commit(connection_id, &git_fixture().head_sha)
+}
+
+fn create_body_for_commit(connection_id: Option<Uuid>, commit_sha: &str) -> Value {
     let mut body = json!({
         "repositoryUrl": "https://github.com/Owner/Repo",
-        "commitSha": git_fixture().head_sha,
+        "commitSha": commit_sha,
         "selectedPaths": ["alpha/SKILL.md"],
     });
     if let Some(id) = connection_id {
@@ -537,10 +575,8 @@ async fn create_pinned_connection_scans_with_secret_and_stamps() {
 }
 
 #[tokio::test]
-async fn create_cross_company_or_disabled_connection_422_zero_hits_zero_rows() {
-    let fixture = git_fixture();
-    let (base, recorded) = spawn_stub(github_responder(fixture.head_sha.clone())).await;
-    let (state, store, provider) = setup(&base).await;
+async fn create_cross_company_or_disabled_connection_422_zero_rows() {
+    let (state, store, provider) = setup("file:///invalid-api-base").await;
     let router = skill_source_routes().with_state(state);
     let company_a = make_company(&store, "G41A").await;
     let company_b = make_company(&store, "G41B").await;
@@ -551,7 +587,11 @@ async fn create_cross_company_or_disabled_connection_422_zero_hits_zero_rows() {
     // before any scan (Phase 39 LOW fix, E41-12 step 2).
     let (status, body) = send(
         router.clone(),
-        request(Method::POST, &uri, create_body(Some(foreign))),
+        request(
+            Method::POST,
+            &uri,
+            create_body_for_commit(Some(foreign), &"a".repeat(40)),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
@@ -559,7 +599,6 @@ async fn create_cross_company_or_disabled_connection_422_zero_hits_zero_rows() {
         body["error"].as_str().unwrap().contains("connectionId"),
         "body: {body}"
     );
-    assert_eq!(recorded.lock().unwrap().len(), 0);
     assert_eq!(source_count(&store, company_a).await, 0);
 
     // Same-company but gate-failing (disabled): same 422.
@@ -575,7 +614,11 @@ async fn create_cross_company_or_disabled_connection_422_zero_hits_zero_rows() {
     .await;
     let (status, body) = send(
         router,
-        request(Method::POST, &uri, create_body(Some(disabled))),
+        request(
+            Method::POST,
+            &uri,
+            create_body_for_commit(Some(disabled), &"a".repeat(40)),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
@@ -583,15 +626,12 @@ async fn create_cross_company_or_disabled_connection_422_zero_hits_zero_rows() {
         body["error"].as_str().unwrap().contains("connectionId"),
         "body: {body}"
     );
-    assert_eq!(recorded.lock().unwrap().len(), 0);
     assert_eq!(source_count(&store, company_a).await, 0);
 }
 
 #[tokio::test]
 async fn create_pinned_missing_ref_exhausts_to_reconnect_422() {
-    let fixture = git_fixture();
-    let (base, recorded) = spawn_stub(github_responder(fixture.head_sha.clone())).await;
-    let (state, store, _provider) = setup(&base).await;
+    let (state, store, _provider) = setup("file:///invalid-api-base").await;
     let router = skill_source_routes().with_state(state);
     let company_id = make_company(&store, "G41MISS").await;
     // Gate passes but no materialized binding: resolution
@@ -609,13 +649,13 @@ async fn create_pinned_missing_ref_exhausts_to_reconnect_422() {
     .await;
 
     let uri = format!("/api/companies/{company_id}/skill-sources");
-    let (status, body) = send(router, request(Method::POST, &uri, create_body(Some(conn)))).await;
+    let body = create_body_for_commit(Some(conn), &"a".repeat(40));
+    let (status, body) = send(router, request(Method::POST, &uri, body)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
     assert_eq!(
         body["error"],
         json!("Reconnect an active GitHub authorization to read this repository.")
     );
-    assert_eq!(recorded.lock().unwrap().len(), 0);
     assert_eq!(source_count(&store, company_id).await, 0);
 }
 

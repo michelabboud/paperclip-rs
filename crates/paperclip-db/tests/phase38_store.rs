@@ -49,6 +49,8 @@ fn stamp() -> PublishSourceStamp {
         commit_sha: COMMIT.to_owned(),
         tree_sha: Some("tree-sha-1".to_owned()),
         repository_package_invalid: None,
+        connection_id: None,
+        refresh_grant_id: None,
     }
 }
 

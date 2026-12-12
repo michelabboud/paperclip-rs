@@ -17,13 +17,19 @@
 //! list/get_by_id/count over 0052.
 //!
 //! In-memory SQLite only (`Store::connect_memory`),
+//! Phase 42 migration: the deleted Phase 33
+//! `process_pending...` op's tests now drive
+//! claim \u2192 publish-fixture \u2192 link / error-stamp
+//! (contract E42-6..E42-8), assertion intent kept.
 //! created by each test itself. Fake fixtures only.
 
 use std::future::Future;
 
 use paperclip_db::{
-    AdoptProjectAuth, AuthorizationInputs, NewSecret, NewUserSecretDefinition,
-    ProjectSkillSourceSetup, SecretRef, Store, StoreError, WorkerBindingAuth,
+    AdoptProjectAuth, AuthorizationInputs, ClaimedSkillSourceBinding, NewSecret,
+    NewSkillSourceForPublish, NewUserSecretDefinition, ProjectSkillSourceSetup, PublishActor,
+    PublishSkillSourceScanInput, PublishSourceStamp, PublishSourceTarget, SecretRef, Store,
+    StoreError,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -36,6 +42,11 @@ const STAMP: &str = "2026-12-09T00:00:00.000Z";
 const PAST: &str = "2000-01-01T00:00:00.000Z";
 const FUTURE: &str = "2999-01-01T00:00:00.000Z";
 const WAIT: &str = "Waiting for earlier repository imports to finish.";
+/// Phase 42 claim stamps (E42-6): fixed `now` +
+/// 10-minute lease expiry + 5-minute retry next_sync.
+const NOW42: &str = "2026-12-09T00:00:00.000Z";
+const LEASE_EXP42: &str = "2026-12-09T00:10:00.000Z";
+const NEXT42: &str = "2026-12-09T00:05:00.000Z";
 
 async fn make_company(store: &Store, prefix: &str) -> Uuid {
     store
@@ -221,9 +232,9 @@ fn migration_0052_roundtrip_defaults_and_ledger() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        // Phase 37: 0055 is now the latest ledger row
+        // Phase 42: 0056 is now the latest ledger row
         // (0052 round-trip below unchanged).
-        assert_eq!(latest, "0055_skill_source_entries");
+        assert_eq!(latest, "0056_skill_import_budgets");
 
         let company_id = make_company(&store, "P32M").await;
         let id = Uuid::new_v4();
@@ -751,11 +762,110 @@ fn apply_malformed_and_blank_refs_rollback() {
 
 // -- S3 helpers ---------------------------------------------------------
 
-/// Allow-all worker authorize closure (Phase 33
-/// E33-4 mechanical signature update): every binding
-/// authorized.
-fn allow_all() -> impl FnMut(&WorkerBindingAuth) -> Result<(), String> {
-    |_| Ok(())
+/// Publish-fixture source via the DL-B Insert op
+/// (Phase 42 migration note: link-only reuse-or-create
+/// assertions become claim \u2192 publish fixture \u2192 link).
+/// Empty candidates: the source row + stamp land with
+/// no skill entries.
+async fn publish_source_fixture(
+    store: &Store,
+    company_id: Uuid,
+    repository_url: &str,
+    tracking_ref: &str,
+    access_scope: &str,
+) -> Uuid {
+    let source_id = Uuid::new_v4();
+    let full_name = repository_url
+        .strip_prefix("https://github.com/")
+        .unwrap_or("owner/repo")
+        .to_owned();
+    store
+        .publish_skill_source_scan(
+            company_id,
+            PublishSkillSourceScanInput {
+                target: PublishSourceTarget::Insert(NewSkillSourceForPublish {
+                    id: source_id,
+                    // Per-repo id: the identity partial unique
+                    // (company, repository_id, tracking_ref)
+                    // must not collide across fixture sources.
+                    repository_id: Some(format!("id-{full_name}")),
+                    repository_url: repository_url.to_owned(),
+                    full_name: full_name.clone(),
+                    package_mode: "repository".to_owned(),
+                    tracking_ref: tracking_ref.to_owned(),
+                    connection_id: Some("fake-connection-1".to_owned()),
+                    access_scope: access_scope.to_owned(),
+                    import_new_skills: true,
+                    refresh_user_id: Some("board-user-1".to_owned()),
+                    refresh_agent_id: None,
+                    refresh_local_trusted: true,
+                    refresh_grant_id: Some("fake-grant-1".to_owned()),
+                }),
+                stamp: PublishSourceStamp {
+                    repository_id: format!("id-{full_name}"),
+                    repository_url: repository_url.to_owned(),
+                    full_name,
+                    package_mode: "repository".to_owned(),
+                    repository_package_json: None,
+                    tracking_ref: tracking_ref.to_owned(),
+                    excluded_folders_json: "[]".to_owned(),
+                    commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                    tree_sha: Some("fedcba9876543210fedcba9876543210fedcba98".to_owned()),
+                    repository_package_invalid: None,
+                    connection_id: None,
+                    refresh_grant_id: None,
+                },
+                candidates: Vec::new(),
+                selected_paths: Vec::new(),
+                actor: PublishActor::System,
+                audit_actor_type: "user".to_owned(),
+                audit_actor_id: "board-user-1".to_owned(),
+                warning_count_pre_dedup: 0,
+            },
+        )
+        .await
+        .expect("publish fixture source");
+    source_id
+}
+
+/// Claim pending bindings at the fixed Phase 42 stamps.
+async fn claim_pending(
+    store: &Store,
+    company_id: Uuid,
+    budget: usize,
+) -> Vec<ClaimedSkillSourceBinding> {
+    store
+        .claim_pending_skill_source_bindings(company_id, budget, NOW42, LEASE_EXP42)
+        .await
+        .expect("claim pending")
+}
+
+/// Publish a fixture for this claim and link it.
+async fn publish_and_link(
+    store: &Store,
+    company_id: Uuid,
+    claimed: &ClaimedSkillSourceBinding,
+    access_scope: &str,
+) -> Uuid {
+    let source_id = publish_source_fixture(
+        store,
+        company_id,
+        &claimed.auth.repository_url,
+        claimed.auth.tracking_ref.as_deref().unwrap_or("HEAD"),
+        access_scope,
+    )
+    .await;
+    let linked = store
+        .link_claimed_skill_source_binding(
+            company_id,
+            claimed.auth.binding_id,
+            &claimed.lease_token,
+            source_id,
+        )
+        .await
+        .expect("link claimed");
+    assert!(linked, "fixture link must land");
+    source_id
 }
 
 /// Allow-all adopt authorize closure (Phase 34 E34-18
@@ -931,12 +1041,22 @@ async fn setup_adopted(
         )
         .await
         .expect("adopt");
+    // Adopt stamps next_sync_at with the wall clock; the
+    // Phase 42 claim helper uses fixed stamps, so make
+    // the adopted row due at PAST (landed op used the
+    // wall clock for its own selection stamp).
+    sqlx::query("UPDATE project_skill_sources SET next_sync_at = ? WHERE id = ?")
+        .bind(PAST)
+        .bind(binding_id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("mark adopted binding due");
     let skill_id = seed_skill(store, company_id, "repo-skill", "github", locator).await;
     (company_id, project.id, binding_id, skill_id)
 }
 
 #[test]
-fn process_happy_creates_source_links_and_stamps() {
+fn claim_link_happy_publishes_source_and_stamps() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let (company_id, _project_id, binding_id, skill_id) = setup_adopted(
@@ -965,11 +1085,9 @@ fn process_happy_creates_source_links_and_stamps() {
         )
         .await;
 
-        let processed = store
-            .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-            .await
-            .expect("process");
-        assert_eq!(processed, 1);
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1);
+        publish_and_link(&store, company_id, &claimed[0], "projects").await;
 
         let snap = binding_snapshot(&store, binding_id).await;
         let source_id_raw = snap.0.clone().expect("linked source");
@@ -979,7 +1097,9 @@ fn process_happy_creates_source_links_and_stamps() {
         assert_eq!(snap.5, 0);
         assert_eq!(snap.6, None);
 
-        // Created source carries the E32-4b pin.
+        // Published fixture source carries the DL-B pin
+        // (revision 1 stamp; budget stamp stays NULL —
+        // publish does not stamp the automatic bucket).
         type SourceRow = (
             String,
             String,
@@ -992,7 +1112,7 @@ fn process_happy_creates_source_links_and_stamps() {
             i64,
             i64,
             String,
-            String,
+            Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
@@ -1019,10 +1139,13 @@ fn process_happy_creates_source_links_and_stamps() {
         assert_eq!(source.6.as_deref(), Some("board-user-1"));
         assert_eq!(source.7, 1);
         assert_eq!(source.8, 1);
-        assert_eq!(source.9, 0);
-        assert_eq!(source.11, source.10);
-        assert_eq!(source.12, None);
-        assert_eq!(source.13, None);
+        assert_eq!(source.9, 1);
+        assert_eq!(source.11, None);
+        assert_eq!(source.12.as_deref(), Some("id-owner/repo"));
+        assert_eq!(
+            source.13.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
         assert_eq!(source.14, None);
         assert!(
             source.15 > source.10,
@@ -1043,7 +1166,7 @@ fn process_happy_creates_source_links_and_stamps() {
 }
 
 #[test]
-fn process_rerun_is_noop() {
+fn claim_link_rerun_claims_nothing() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let (company_id, _project_id, _binding_id, skill_id) = setup_adopted(
@@ -1053,28 +1176,18 @@ fn process_rerun_is_noop() {
             "https://github.com/owner/repo",
         )
         .await;
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("first process"),
-            1
-        );
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1);
+        publish_and_link(&store, company_id, &claimed[0], "projects").await;
         let before = skill_stamp(&store, skill_id).await;
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("second process"),
-            0
-        );
+        assert_eq!(claim_pending(&store, company_id, 10).await.len(), 0);
         assert_eq!(skill_stamp(&store, skill_id).await, before);
         assert_eq!(source_count(&store, company_id).await, 1);
     });
 }
 
 #[test]
-fn process_reuses_company_source_without_stamp() {
+fn claim_link_reuses_company_source_without_stamp() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P32J").await;
@@ -1112,6 +1225,14 @@ fn process_reuses_company_source_without_stamp() {
             )
             .await
             .expect("adopt");
+        // Adopt stamps wall-clock next_sync_at; make due
+        // at PAST for the fixed-stamp claim helper.
+        sqlx::query("UPDATE project_skill_sources SET next_sync_at = ? WHERE id = ?")
+            .bind(PAST)
+            .bind(binding_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("mark adopted binding due");
         let skill_id = seed_skill(
             &store,
             company_id,
@@ -1140,12 +1261,19 @@ fn process_reuses_company_source_without_stamp() {
             .expect("preset stamp");
         let preserved_before = skill_stamp(&store, preserved_id).await;
 
-        assert_eq!(
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].auth.binding_id, binding_id);
+        assert!(
             store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
+                .link_claimed_skill_source_binding(
+                    company_id,
+                    binding_id,
+                    &claimed[0].lease_token,
+                    existing_id,
+                )
                 .await
-                .expect("process"),
-            1
+                .expect("link reused source")
         );
         let snap = binding_snapshot(&store, binding_id).await;
         assert_eq!(snap.0.as_deref(), Some(existing_id.to_string().as_str()));
@@ -1174,7 +1302,7 @@ fn process_reuses_company_source_without_stamp() {
 }
 
 #[test]
-fn process_company_isolation() {
+fn claim_company_isolation() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let (company_a, _p, binding_id, _s) = setup_adopted(
@@ -1185,29 +1313,19 @@ fn process_company_isolation() {
         )
         .await;
         let company_b = make_company(&store, "P32L").await;
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_b, 10, &mut allow_all())
-                .await
-                .expect("process B"),
-            0
-        );
+        assert_eq!(claim_pending(&store, company_b, 10).await.len(), 0);
         let snap = binding_snapshot(&store, binding_id).await;
         assert_eq!(snap.0, None);
         assert_eq!(snap.1, "pending");
         assert_eq!(source_count(&store, company_a).await, 0);
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_a, 10, &mut allow_all())
-                .await
-                .expect("process A"),
-            1
-        );
+        let claimed = claim_pending(&store, company_a, 10).await;
+        assert_eq!(claimed.len(), 1);
+        publish_and_link(&store, company_a, &claimed[0], "projects").await;
     });
 }
 
 #[test]
-fn process_non_github_stays_pending_byte_identical() {
+fn claim_non_github_stays_pending_byte_identical() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P32M").await;
@@ -1272,13 +1390,21 @@ fn process_non_github_stays_pending_byte_identical() {
             )
             .await
             .expect("adopt github");
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("process"),
-            1
-        );
+        // Adopt stamps wall-clock next_sync_at; make the
+        // adopted row due at PAST for the claim helper
+        // (seeded neighbours already sit at PAST: no-op).
+        sqlx::query(
+            "UPDATE project_skill_sources SET next_sync_at = ? \
+             WHERE company_id = ? AND source_id IS NULL",
+        )
+        .bind(PAST)
+        .bind(company_id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("mark adopted binding due");
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1, "only the GitHub binding claimed");
+        publish_and_link(&store, company_id, &claimed[0], "projects").await;
         assert_eq!(binding_snapshot(&store, gitlab_id).await, gitlab_before);
         assert_eq!(binding_snapshot(&store, null_url_id).await, null_before);
         assert_eq!(gitlab_before.0, None);
@@ -1287,7 +1413,7 @@ fn process_non_github_stays_pending_byte_identical() {
 }
 
 #[test]
-fn process_admits_capacity_waiting_binding() {
+fn claim_admits_capacity_waiting_binding() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P32N").await;
@@ -1316,13 +1442,9 @@ fn process_admits_capacity_waiting_binding() {
             None,
         )
         .await;
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("process"),
-            1
-        );
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1);
+        publish_and_link(&store, company_id, &claimed[0], "projects").await;
         let snap = binding_snapshot(&store, waiting_id).await;
         assert_eq!(snap.1, "ready");
         assert_eq!(snap.2, 1);
@@ -1339,7 +1461,7 @@ fn process_admits_capacity_waiting_binding() {
 }
 
 #[test]
-fn process_company_cap_blocks_admit() {
+fn claim_company_cap_blocks_admit() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P32O").await;
@@ -1387,13 +1509,7 @@ fn process_company_cap_blocks_admit() {
         )
         .await;
         let before = binding_snapshot(&store, waiting_id).await;
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("process"),
-            0
-        );
+        assert_eq!(claim_pending(&store, company_id, 10).await.len(), 0);
         assert_eq!(binding_snapshot(&store, waiting_id).await, before);
         assert_eq!(before.2, 0);
         assert_eq!(before.3.as_deref(), Some(WAIT));
@@ -1402,7 +1518,7 @@ fn process_company_cap_blocks_admit() {
 }
 
 #[test]
-fn process_skips_leased_and_future_processes_null_and_expired_lease() {
+fn claim_skips_leased_and_future_claims_null_and_expired() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P32P").await;
@@ -1463,13 +1579,11 @@ fn process_skips_leased_and_future_processes_null_and_expired_lease() {
         )
         .await;
 
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("process"),
-            2
-        );
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 2);
+        for claim in &claimed {
+            publish_and_link(&store, company_id, claim, "projects").await;
+        }
         assert_eq!(binding_snapshot(&store, leased_id).await.0, None);
         assert_eq!(binding_snapshot(&store, leased_id).await.1, "pending");
         assert_eq!(binding_snapshot(&store, future_id).await.0, None);
@@ -1486,7 +1600,7 @@ fn process_skips_leased_and_future_processes_null_and_expired_lease() {
 // -- Phase 33 W hardening -------------------------------------------------
 
 #[test]
-fn process_reuses_projects_source_and_stamps() {
+fn claim_link_reuses_projects_source_and_stamps() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P33A").await;
@@ -1524,6 +1638,14 @@ fn process_reuses_projects_source_and_stamps() {
             )
             .await
             .expect("adopt");
+        // Adopt stamps wall-clock next_sync_at; make due
+        // at PAST for the fixed-stamp claim helper.
+        sqlx::query("UPDATE project_skill_sources SET next_sync_at = ? WHERE id = ?")
+            .bind(PAST)
+            .bind(binding_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("mark adopted binding due");
         let skill_id = seed_skill(
             &store,
             company_id,
@@ -1533,12 +1655,19 @@ fn process_reuses_projects_source_and_stamps() {
         )
         .await;
 
-        assert_eq!(
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].auth.binding_id, binding_id);
+        assert!(
             store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
+                .link_claimed_skill_source_binding(
+                    company_id,
+                    binding_id,
+                    &claimed[0].lease_token,
+                    existing_id,
+                )
                 .await
-                .expect("process"),
-            1
+                .expect("link reused source")
         );
         let snap = binding_snapshot(&store, binding_id).await;
         assert_eq!(snap.0.as_deref(), Some(existing_id.to_string().as_str()));
@@ -1554,7 +1683,7 @@ fn process_reuses_projects_source_and_stamps() {
 }
 
 #[test]
-fn process_poison_binding_isolated_from_good_binding() {
+fn claim_poison_binding_isolated_from_good_binding() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P33B").await;
@@ -1596,24 +1725,33 @@ fn process_poison_binding_isolated_from_good_binding() {
             "https://github.com/owner/good",
         )
         .await;
-        let mut deny_one = |auth: &WorkerBindingAuth| -> Result<(), String> {
-            if auth.binding_id == denied_id {
-                Err("fake denial".to_owned())
-            } else {
-                Ok(())
-            }
-        };
 
-        // E33-7 isolation: the denied binding parks on
-        // its own error row; the good binding in the
-        // SAME sweep still links and stamps.
-        assert_eq!(
+        // Phase 42 isolation: claim both rows, stamp the
+        // denied row's error, link the good row — the
+        // poison binding stalls nothing in the sweep.
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 2);
+        let denied_claim = claimed
+            .iter()
+            .find(|c| c.auth.binding_id == denied_id)
+            .expect("denied claimed");
+        assert!(
             store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut deny_one)
+                .write_claimed_skill_source_binding_error(
+                    company_id,
+                    denied_id,
+                    &denied_claim.lease_token,
+                    "fake denial",
+                    NEXT42,
+                )
                 .await
-                .expect("process"),
-            1
+                .expect("stamp denied")
         );
+        let good_claim = claimed
+            .iter()
+            .find(|c| c.auth.binding_id == good_id)
+            .expect("good claimed");
+        publish_and_link(&store, company_id, good_claim, "projects").await;
         let denied = binding_snapshot(&store, denied_id).await;
         assert_eq!(denied.0, None);
         assert_eq!(denied.1, "error");
@@ -1638,20 +1776,14 @@ fn process_poison_binding_isolated_from_good_binding() {
         // Second sweep (allow-all): the good binding is
         // done, the denied row is parked (not due) —
         // later bindings are not stalled by the poison.
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("second process"),
-            0
-        );
+        assert_eq!(claim_pending(&store, company_id, 10).await.len(), 0);
         assert_eq!(binding_snapshot(&store, denied_id).await, denied);
         assert_eq!(source_count(&store, company_id).await, 1);
     });
 }
 
 #[test]
-fn process_authorize_all_deny_errors_all_rows() {
+fn claim_all_then_error_stamps_all_rows() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P33C").await;
@@ -1685,16 +1817,22 @@ fn process_authorize_all_deny_errors_all_rows() {
             None,
         )
         .await;
-        let mut deny_all =
-            |_auth: &WorkerBindingAuth| -> Result<(), String> { Err("fake denial".to_owned()) };
-
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut deny_all)
-                .await
-                .expect("process"),
-            0
-        );
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 2);
+        for claim in &claimed {
+            assert!(
+                store
+                    .write_claimed_skill_source_binding_error(
+                        company_id,
+                        claim.auth.binding_id,
+                        &claim.lease_token,
+                        "fake denial",
+                        NEXT42,
+                    )
+                    .await
+                    .expect("stamp denial")
+            );
+        }
         assert_eq!(source_count(&store, company_id).await, 0);
         for binding_id in [first_id, second_id] {
             let snap = binding_snapshot(&store, binding_id).await;
@@ -1708,7 +1846,7 @@ fn process_authorize_all_deny_errors_all_rows() {
 }
 
 #[test]
-fn process_budget_one_links_exactly_one() {
+fn claim_budget_one_claims_exactly_one() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P33D").await;
@@ -1760,13 +1898,10 @@ fn process_budget_one_links_exactly_one() {
         let second_before = binding_snapshot(&store, second_id).await;
         let third_before = binding_snapshot(&store, third_id).await;
 
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 1, &mut allow_all())
-                .await
-                .expect("process"),
-            1
-        );
+        let claimed = claim_pending(&store, company_id, 1).await;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].auth.binding_id, first_id);
+        publish_and_link(&store, company_id, &claimed[0], "projects").await;
         let first = binding_snapshot(&store, first_id).await;
         assert_eq!(first.1, "ready");
         assert!(first.0.is_some(), "first binding linked");
@@ -1779,7 +1914,7 @@ fn process_budget_one_links_exactly_one() {
 }
 
 #[test]
-fn process_budget_zero_admits_without_linking() {
+fn claim_budget_zero_admits_without_claiming() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P33E").await;
@@ -1811,13 +1946,7 @@ fn process_budget_zero_admits_without_linking() {
 
         // E33-4: budget == 0 runs the admit pre-step
         // only and links 0.
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 0, &mut allow_all())
-                .await
-                .expect("process"),
-            0
-        );
+        assert_eq!(claim_pending(&store, company_id, 0).await.len(), 0);
         let snap = binding_snapshot(&store, waiting_id).await;
         assert_eq!(snap.0, None);
         assert_eq!(snap.1, "pending");
@@ -1826,19 +1955,15 @@ fn process_budget_zero_admits_without_linking() {
         assert_eq!(source_count(&store, company_id).await, 0);
 
         // A funded sweep then links the admitted row.
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("funded process"),
-            1
-        );
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1);
+        publish_and_link(&store, company_id, &claimed[0], "projects").await;
         assert_eq!(binding_snapshot(&store, waiting_id).await.1, "ready");
     });
 }
 
 #[test]
-fn process_admit_skips_nongithub_waiting_row() {
+fn claim_admit_skips_nongithub_waiting_row() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P33F").await;
@@ -1919,13 +2044,9 @@ fn process_admit_skips_nongithub_waiting_row() {
         // skipped WITHOUT consuming the cap slot, so the
         // waiting GitHub row admits (slot 100) and
         // processes; the poison row is byte-identical.
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("process"),
-            1
-        );
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1);
+        publish_and_link(&store, company_id, &claimed[0], "projects").await;
         assert_eq!(binding_snapshot(&store, poison_id).await, poison_before);
         assert_eq!(poison_before.2, 0);
         assert_eq!(poison_before.3.as_deref(), Some(WAIT));
@@ -1937,7 +2058,7 @@ fn process_admit_skips_nongithub_waiting_row() {
 }
 
 #[test]
-fn process_errored_binding_reselects_when_due() {
+fn claim_errored_binding_reselects_when_due() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P33G").await;
@@ -1958,14 +2079,19 @@ fn process_errored_binding_reselects_when_due() {
             None,
         )
         .await;
-        let mut deny_all =
-            |_auth: &WorkerBindingAuth| -> Result<(), String> { Err("fake denial".to_owned()) };
-        assert_eq!(
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1);
+        assert!(
             store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut deny_all)
+                .write_claimed_skill_source_binding_error(
+                    company_id,
+                    binding_id,
+                    &claimed[0].lease_token,
+                    "fake denial",
+                    NEXT42,
+                )
                 .await
-                .expect("denied process"),
-            0
+                .expect("stamp denial")
         );
         let errored = binding_snapshot(&store, binding_id).await;
         assert_eq!(errored.1, "error");
@@ -1974,13 +2100,7 @@ fn process_errored_binding_reselects_when_due() {
         // Immediate re-sweep: the denial parked
         // next_sync_at in the future, so the row is
         // not re-selected.
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("immediate re-sweep"),
-            0
-        );
+        assert_eq!(claim_pending(&store, company_id, 10).await.len(), 0);
         assert_eq!(binding_snapshot(&store, binding_id).await, errored);
 
         // Due again: the retry links and the link
@@ -1991,13 +2111,9 @@ fn process_errored_binding_reselects_when_due() {
             .execute(store.pool())
             .await
             .expect("mark due");
-        assert_eq!(
-            store
-                .process_pending_project_skill_source_bindings(company_id, 10, &mut allow_all())
-                .await
-                .expect("due re-sweep"),
-            1
-        );
+        let claimed = claim_pending(&store, company_id, 10).await;
+        assert_eq!(claimed.len(), 1);
+        publish_and_link(&store, company_id, &claimed[0], "projects").await;
         let retried = binding_snapshot(&store, binding_id).await;
         assert_eq!(retried.1, "ready");
         assert_eq!(retried.3, None);

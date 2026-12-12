@@ -131,16 +131,26 @@ async fn main() -> Result<()> {
         std::time::Duration::from_secs(30),
     );
 
-    // Skill-source worker ticker (Phase 33 E33-2): fixed
-    // 5 s poll mirroring upstream retryMs; Store clone
-    // bypasses AppState like the routines ticker.
-    let skill_source_ticker = paperclip_server::services::skill_source_worker::spawn_ticker(
-        store.clone(),
-        std::time::Duration::from_secs(5),
-    );
-
     let mut state = AppState::new(store, config);
     state.decision_signing_secret = decision_signing_secret;
+
+    // Skill-source worker ticker (Phase 42 E42-9): spawned
+    // AFTER AppState::new so the worker shares the once-built
+    // scan deps (limited/shared with the routes), config base
+    // URL, audit sink, and the global secret provider. Fixed
+    // 5 s poll mirroring upstream retryMs. `provider: None`
+    // (init Err) stamps every claimed row unavailable and the
+    // sweep continues (E42-9 posture).
+    let skill_source_ticker = paperclip_server::services::skill_source_worker::spawn_ticker(
+        state.store.clone(),
+        paperclip_server::services::skill_source_worker::SkillWorkerDeps {
+            shared: state.skill_scan_shared.clone(),
+            base_url: state.config.github_api_base_url.clone(),
+            audit: std::sync::Arc::clone(&state.skill_scan.audit),
+            provider: paperclip_server::services::secrets::global_provider(&state.config).ok(),
+        },
+        std::time::Duration::from_secs(5),
+    );
 
     // Plugin boot seed (Phase 9 contract 3.1): spawn a detached task
     // that starts every configured per-company plugin incarnation.

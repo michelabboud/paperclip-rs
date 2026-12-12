@@ -293,6 +293,11 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   keys, lazy per-candidate credentials, connection
   fence; grants substrate still blocked fail-closed).
   1616 workspace tests; scenarios still 10/10.
+- **Phase 42 (done):** source-sync worker publish
+  swap-in (import budgets 0056, lease claim/link/stamp
+  ops, checkCommit fast path; grants substrate deferred
+  fail-closed to Phase 43). 1671 workspace tests;
+  scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

@@ -16,6 +16,7 @@
 //! `docs/plans/2026-12-09-phase41-contract.md` section 1.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -222,6 +223,13 @@ impl HttpGitHubRead {
             &self.limiter_caller_id,
         )?)))
     }
+
+    fn scoped_permit(&self) -> Option<SharedScanPermit<LimiterClock>> {
+        ACTIVE_SCAN
+            .try_with(|scan| scan.matches(self).then(|| Arc::clone(&scan.permit)))
+            .ok()
+            .flatten()
+    }
 }
 
 /// E40-2 path guard + per-segment decode-then-encode. Raw
@@ -425,15 +433,47 @@ impl GitSkillSnapshot for OwnedPermitSnapshot {
 // in task-local storage instead of a per-instance slot, so
 // only the scoped scan future can reuse its lease — a
 // separately polled `open_snapshot`/`api_path` on the same
-// thread must acquire its own permit (matched by limiter
-// identity so foreign readers never borrow it).
+// thread must acquire its own permit. Readers with shared
+// dependencies can reuse a lease only for the same caller
+// and company.
 tokio::task_local! {
     static ACTIVE_SCAN: ActiveScanGuard;
 }
 
-struct ActiveScanGuard {
+pub(crate) struct ActiveScanGuard {
     limiter: Arc<SkillSourceScanLimiter<LimiterClock>>,
+    company_id: String,
+    caller_id: String,
+    candidate_attempt: bool,
     permit: SharedScanPermit<LimiterClock>,
+}
+
+impl ActiveScanGuard {
+    pub(crate) fn acquire(
+        limiter: &Arc<SkillSourceScanLimiter<LimiterClock>>,
+        company_id: &str,
+        caller_id: &str,
+        candidate_attempt: bool,
+    ) -> Result<Self, ScanError> {
+        let permit = limiter.acquire(company_id, caller_id)?;
+        Ok(Self {
+            limiter: Arc::clone(limiter),
+            company_id: company_id.to_owned(),
+            caller_id: caller_id.to_owned(),
+            candidate_attempt,
+            permit: Arc::new(Mutex::new(permit)),
+        })
+    }
+
+    fn matches(&self, reader: &HttpGitHubRead) -> bool {
+        Arc::ptr_eq(&self.limiter, &reader.limiter)
+            && self.company_id == reader.limiter_company_id
+            && self.caller_id == reader.limiter_caller_id
+    }
+
+    pub(crate) async fn run<F: Future>(self, op: F) -> F::Output {
+        ACTIVE_SCAN.scope(self, op).await
+    }
 }
 
 impl Drop for ActiveScanGuard {
@@ -454,20 +494,9 @@ impl GitHubRead for HttpGitHubRead {
     ) -> Result<Value, ScanError> {
         let encoded_path = encode_api_path(api_path)?;
         throw_if_cancelled(cancel)?;
-        // GAP-FIX limiter: a standalone probe (no scoped
-        // `with_scan` lease for this limiter) acquires under
-        // the stored true keys for the duration of this call,
-        // so managed-import ref probes are throttled like
-        // scans. Inside a scan the scoped permit already
-        // covers the call — acquiring a second would trip
-        // the caller-active cap (1).
-        let in_scan = ACTIVE_SCAN
-            .try_with(|scan| Arc::ptr_eq(&scan.limiter, &self.limiter))
-            .unwrap_or(false);
-        let _probe_permit = if in_scan {
-            None
-        } else {
-            Some(self.acquire_stored()?)
+        let _probe_permit = match self.scoped_permit() {
+            Some(permit) => permit,
+            None => self.acquire_stored()?,
         };
         let mut url = self.base_url.clone().ok_or_else(provider_error)?;
         let base_path = url.path().strip_suffix('/').unwrap_or(url.path());
@@ -524,13 +553,7 @@ impl GitHubRead for HttpGitHubRead {
         input: OpenSnapshotInput,
         opts: SnapshotOptions,
     ) -> Result<Arc<dyn GitSkillSnapshot>, ScanError> {
-        let scoped_permit = ACTIVE_SCAN
-            .try_with(|scan| {
-                Arc::ptr_eq(&scan.limiter, &self.limiter).then(|| Arc::clone(&scan.permit))
-            })
-            .ok()
-            .flatten();
-        let (permit, owns_lease) = match scoped_permit {
+        let (permit, owns_lease) = match self.scoped_permit() {
             Some(p) => (p, false),
             None => (self.acquire_stored()?, true),
         };
@@ -566,19 +589,21 @@ impl GitHubRead for HttpGitHubRead {
         &self,
         op: futures::future::BoxFuture<'_, Result<ScannedSkillSource, ScanError>>,
     ) -> Result<ScannedSkillSource, ScanError> {
-        let permit = self.acquire_stored()?;
-        // The guard releases on frame drop — normal exit,
-        // panic unwind, or future drop — not only when `op`
-        // returns (F1 shape, task-local scoping per harvest).
-        ACTIVE_SCAN
-            .scope(
-                ActiveScanGuard {
-                    limiter: Arc::clone(&self.limiter),
-                    permit,
-                },
-                op,
-            )
-            .await
+        // Resolved attempts reserve a lease before touching credentials.
+        if ACTIVE_SCAN
+            .try_with(|scan| scan.candidate_attempt && scan.matches(self))
+            .unwrap_or(false)
+        {
+            return op.await;
+        }
+        ActiveScanGuard::acquire(
+            &self.limiter,
+            &self.limiter_company_id,
+            &self.limiter_caller_id,
+            false,
+        )?
+        .run(op)
+        .await
     }
 }
 

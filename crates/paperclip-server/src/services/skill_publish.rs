@@ -159,6 +159,11 @@ pub struct PublishServiceInput {
     pub actor: PublishActor,
     pub audit_actor_type: String,
     pub audit_actor_id: String,
+    /// GAP-FIX C-F6: the fallback-chosen grant id,
+    /// stamped on the Existing arm when the stored
+    /// grant is still NULL (upstream `:340`). Always
+    /// `None` while B1 is deferred.
+    pub chosen_grant_id: Option<String>,
 }
 
 /// Service outcome (E38-24): db ids/counts per candidate in
@@ -404,6 +409,7 @@ pub async fn publish_skill_source_scan(
         actor,
         audit_actor_type,
         audit_actor_id,
+        chosen_grant_id,
     } = input;
     // Source identity + revision + access (E38-6/E38-8/
     // E38-15). Insert: revision 0 (upstream inserted-row
@@ -616,6 +622,11 @@ pub async fn publish_skill_source_scan(
         commit_sha: scan.commit_sha.clone(),
         tree_sha: scan.tree_sha.clone(),
         repository_package_invalid,
+        // GAP-FIX C-F6: the scan carries its chosen
+        // connection (`reader.connection_id()`); the
+        // grant rides the service input (no scan field).
+        connection_id: scan.connection_id.clone(),
+        refresh_grant_id: chosen_grant_id,
     };
     // E38-19: audit count is the pre-final-dedup length;
     // the service return below dedups preserve-first.
@@ -759,6 +770,7 @@ mod tests {
             actor: PublishActor::System,
             audit_actor_type: "user".to_string(),
             audit_actor_id: "user-1".to_string(),
+            chosen_grant_id: None,
         }
     }
 
