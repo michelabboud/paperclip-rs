@@ -125,17 +125,34 @@ fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
 /// Resolve a skill reference (UUID id, else key/slug) inside its
 /// company; absent or cross-company answers 404. Returns the row
 /// and its UUID.
+///
+/// Visibility choke point (Phase 35 E35-5.2): the row must
+/// also be visible to `actor` (`assert_skill_visible`);
+/// invisible answers the same 404 `Skill not found` as
+/// absent. Every caller holds an actor that already passed
+/// its `require_company`/board gate. Internal inventory
+/// reads (`list_company_skills` at the fork-precheck/
+/// inventory internals) are NOT routed through here and
+/// stay unfiltered by design (E35-5 pin: they operate on
+/// already-resolved rows).
 async fn resolve_skill(
     state: &AppState,
+    actor: &Actor,
     company_id: Uuid,
     reference: &str,
 ) -> Result<(Value, Uuid), ApiError> {
     let row = if let Ok(skill_uuid) = Uuid::parse_str(reference) {
+        // Absent UUID masks identically to invisible
+        // (Phase 35 MEDIUM): the store body would otherwise
+        // distinguish absent from restricted.
         state
             .store
             .get_company_skill(company_id, skill_uuid)
             .await
-            .map_err(ApiError::from)?
+            .map_err(|err| match err {
+                paperclip_db::StoreError::NotFound(_) => ApiError::not_found("Skill not found"),
+                other => ApiError::from(other),
+            })?
     } else {
         state
             .store
@@ -149,6 +166,13 @@ async fn resolve_skill(
         .and_then(Value::as_str)
         .and_then(|text| Uuid::parse_str(text).ok())
         .ok_or_else(|| ApiError::internal("skill row without id"))?;
+    crate::services::skill_access::assert_skill_visible(
+        &state.store,
+        Some(actor),
+        company_id,
+        &row,
+    )
+    .await?;
     Ok((row, id))
 }
 
@@ -222,7 +246,7 @@ async fn star_skill_inner(
     present: bool,
 ) -> JsonResult {
     actor.require_company(company_id)?;
-    let (_row, skill_uuid) = resolve_skill(state, company_id, reference).await?;
+    let (_row, skill_uuid) = resolve_skill(state, actor, company_id, reference).await?;
     let (kind, actor_id) = actor_identity(actor)?;
     let result = state
         .store
@@ -319,7 +343,7 @@ async fn list_skill_comments(
     into_response(
         async {
             actor.require_company(company_id)?;
-            let (_row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (_row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let comments = state
                 .store
                 .list_skill_comments(company_id, skill_uuid)
@@ -344,7 +368,7 @@ async fn create_skill_comment(
     into_response(
         async {
             actor.require_company(company_id)?;
-            let (_row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (_row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let (kind, actor_id) = actor_identity(&actor)?;
             let (text, parent) = comment_body(&body, &["body", "parentCommentId"])?;
             let comment = state
@@ -371,7 +395,7 @@ async fn update_skill_comment(
     into_response(
         async {
             actor.require_company(company_id)?;
-            let (_row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (_row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let comment_uuid = path_uuid(&comment_id)?;
             let existing = find_live_comment(&state, company_id, skill_uuid, comment_uuid).await?;
             assert_can_mutate_comment(&actor, &existing)?;
@@ -399,7 +423,7 @@ async fn delete_skill_comment(
     into_response(
         async {
             actor.require_company(company_id)?;
-            let (_row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (_row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let comment_uuid = path_uuid(&comment_id)?;
             let existing = find_live_comment(&state, company_id, skill_uuid, comment_uuid).await?;
             assert_can_mutate_comment(&actor, &existing)?;
@@ -428,7 +452,7 @@ async fn list_skill_versions(
     into_response(
         async {
             actor.require_company(company_id)?;
-            let (_row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (_row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let versions = state
                 .store
                 .list_skill_versions(company_id, skill_uuid)
@@ -452,7 +476,7 @@ async fn get_skill_version(
     into_response(
         async {
             actor.require_company(company_id)?;
-            let (_row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (_row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let version_uuid = Uuid::parse_str(&version_id)
                 .map_err(|_| ApiError::not_found("Skill version not found"))?;
             let version = state
@@ -479,7 +503,7 @@ async fn create_skill_version(
     into_response(
         async {
             require_company_board(&actor, company_id)?;
-            let (_row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (_row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let Some(object) = body.as_object() else {
                 return Err(ApiError::validation(
                     "version create body must be an object",
@@ -639,7 +663,7 @@ async fn delete_skill(
             require_company_board(&actor, company_id)?;
             // Absent/cross-company answers the contract-pinned
             // 404 wording (upstream route: "Skill not found").
-            let (row, skill_uuid) = resolve_skill(&state, company_id, &skill_id)
+            let (row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id)
                 .await
                 .map_err(|err| match err {
                     ApiError::NotFound(_) => ApiError::not_found("Skill not found"),
@@ -775,13 +799,12 @@ async fn rename_skill(
             require_company_board(&actor, company_id)?;
             // Absent/cross-company answers the contract-pinned
             // 404 wording (upstream route: "Skill not found").
-            let (_row, skill_uuid) =
-                resolve_skill(&state, company_id, &skill_id)
-                    .await
-                    .map_err(|err| match err {
-                        ApiError::NotFound(_) => ApiError::not_found("Skill not found"),
-                        other => other,
-                    })?;
+            let (_row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id)
+                .await
+                .map_err(|err| match err {
+                    ApiError::NotFound(_) => ApiError::not_found("Skill not found"),
+                    other => other,
+                })?;
             let object = write_body_object(&body, &["name", "slug", "expectedVersionId"])?;
             let name = match object.get("name") {
                 Some(Value::String(raw)) if raw.contains(['\r', '\n']) => {
@@ -882,7 +905,7 @@ async fn get_skill_file(
     into_response(
         async {
             actor.require_company(company_id)?;
-            let (row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             // Missing `path` defaults to SKILL.md (upstream route);
             // a present-but-empty path fails the ported validation.
             let requested = match query.get("path") {
@@ -1273,7 +1296,7 @@ async fn update_skill_subset(
     into_response(
         async {
             require_company_board(&actor, company_id)?;
-            let (row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let object = write_body_object(&body, &["description", "categories", "sharingScope"])?;
             let mut patch = serde_json::Map::new();
             if object.contains_key("description") {
@@ -1469,7 +1492,7 @@ async fn patch_skill_file(
     into_response(
         async {
             require_company_board(&actor, company_id)?;
-            let (row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let object = write_body_object(
                 &body,
                 &[
@@ -1658,7 +1681,7 @@ async fn delete_skill_file(
     into_response(
         async {
             require_company_board(&actor, company_id)?;
-            let (row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let object = write_body_object(&body, &["path", "target", "expectedVersionId"])?;
             let path = match object.get("path") {
                 Some(Value::String(raw)) if !raw.is_empty() => raw.clone(),
@@ -1814,7 +1837,7 @@ async fn get_fork_precheck(
     into_response(
         async {
             actor.require_company(company_id)?;
-            let (row, skill_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let agents = state
                 .store
                 .list_agents(company_id)
@@ -1931,7 +1954,7 @@ async fn fork_skill(
     into_response(
         async {
             require_company_board(&actor, company_id)?;
-            let (source, source_uuid) = resolve_skill(&state, company_id, &skill_id).await?;
+            let (source, source_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
             let Some(object) = body.as_object() else {
                 return Err(ApiError::validation("fork body must be an object"));
             };
@@ -2737,15 +2760,17 @@ fn normalize_source_locator_directory(source_locator: Option<&str>) -> Option<st
 /// set, migration 0050) whose protected roots
 /// (`__versions__/<id>`, runtime-materialized,
 /// source-locator directory) overlap the source in either
-/// direction deny — invisible under the board bound (no
-/// matching company-scope source row) ⇒ 404
-/// `Skill not found` (upstream `assertSkill` throws first),
-/// visible ⇒ 422 provenance verbatim. E25-2 discharged for
-/// gate+substrate; producers + project `decideReads`
-/// visibility deferred loud (E27-2/E27-3, fail-closed).
+/// direction deny — invisible under the board bound
+/// (Phase 35 E35-7: `visible_source_ids` for the importing
+/// actor) ⇒ 404 `Skill not found` (upstream `assertSkill`
+/// throws first), visible ⇒ 422 provenance verbatim.
+/// E25-2 discharged for gate+substrate; manual-create and
+/// `importFromUrl` producers stay BLOCKED loud (E35-12/
+/// E35-13, scan/publish substrate absent).
 async fn assert_local_import_source_allowed(
     store: &paperclip_db::Store,
     config: &crate::config::Config,
+    actor: &Actor,
     company_id: Uuid,
     resolved: &str,
 ) -> Result<(), Response> {
@@ -2803,12 +2828,14 @@ async fn assert_local_import_source_allowed(
     }
     // Provenance half (contract §12 E27-7; upstream
     // `:3068-3086`): scan restricted rows in id order —
-    // first overlap wins. Board visibility bound (E27-2):
-    // visible iff a same-company source row with
-    // `access_scope == 'company'` matches the skill's
-    // `access_source_id`; project-scope, orphaned, or
-    // cross-company ids are invisible (fail closed —
-    // `decideReads` deferred loud). Upstream asserts skill
+    // first overlap wins. Board visibility bound (Phase 35
+    // E35-7, superseding the Phase-27 company-scope-only
+    // bound): visible iff the skill's `access_source_id`
+    // is in `visible_source_ids` for the importing board
+    // actor — company-scope stamps always; projects-scope
+    // stamps exactly when the actor can `project:read` ≥1
+    // bound project; orphaned/cross-company/unparseable
+    // ids invisible (fail closed). Upstream asserts skill
     // visibility BEFORE the 422 throw, so invisible ⇒ 404
     // `Skill not found`, visible ⇒ 422 verbatim; this fn
     // returns `Result<(), Response>`, never remapped.
@@ -2819,10 +2846,12 @@ async fn assert_local_import_source_allowed(
     if restricted.is_empty() {
         return Ok(());
     }
-    let sources = store
-        .list_company_skill_sources(company_id)
-        .await
-        .map_err(|e| ApiError::from(e).into_response())?;
+    let visible_ids =
+        crate::services::skill_access::visible_source_ids(store, Some(actor), company_id)
+            .await
+            .map_err(|e| ApiError::from(e).into_response())?;
+    // `Some(actor)` never yields the unrestricted sentinel.
+    let visible_ids = visible_ids.unwrap_or_default();
     for skill in &restricted {
         let mut protected_roots = vec![
             managed_root.join("__versions__").join(skill.id.to_string()),
@@ -2845,9 +2874,8 @@ async fn assert_local_import_source_allowed(
         if !overlaps {
             continue;
         }
-        let visible = sources.iter().any(|source| {
-            source.access_scope == "company" && source.id.to_string() == skill.access_source_id
-        });
+        let visible =
+            Uuid::parse_str(&skill.access_source_id).is_ok_and(|id| visible_ids.contains(&id));
         if !visible {
             return Err(ApiError::not_found("Skill not found").into_response());
         }
@@ -2892,8 +2920,14 @@ async fn import_skills(
     };
     // Phase-25 G1 boundary gate: bespoke error bodies, before
     // any candidate read (contract E25-1/E25-7).
-    if let Err(response) =
-        assert_local_import_source_allowed(&state.store, &state.config, company_id, &resolved).await
+    if let Err(response) = assert_local_import_source_allowed(
+        &state.store,
+        &state.config,
+        &actor,
+        company_id,
+        &resolved,
+    )
+    .await
     {
         return response;
     }
@@ -3460,6 +3494,20 @@ mod tests {
         let (router, store) = setup().await;
         let company = store.create_company("Acme", "P28P").await.expect("company");
         let access_source_id = Uuid::now_v7();
+        // Phase 35: the restricted fixture must be VISIBLE
+        // to reach the public-link guards — seed its
+        // company-scope source row (company stamps are
+        // always visible, E35-4). An orphan stamp now
+        // masks as 404 at `resolve_skill` (E35-5.2).
+        sqlx::query(
+            "INSERT INTO company_skill_sources (id, company_id, access_scope, created_at) \
+             VALUES (?, ?, 'company', '2026-12-09T00:00:00.000Z')",
+        )
+        .bind(access_source_id.to_string())
+        .bind(company.id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("seed company-scope source row");
         let restricted_id = seed_company_skill(&store, company.id).await;
         sqlx::query("UPDATE company_skills SET access_source_id = ? WHERE id = ?")
             .bind(access_source_id.to_string())
@@ -3500,21 +3548,36 @@ mod tests {
         );
 
         // PATCH unrestricted + public_link -> past the guard
-        // into the standing 422 (E28-6); empty-string stamp is
-        // JS-falsy, same fall-through.
-        for target in [plain_id, empty_id] {
-            let uri = format!("/api/companies/{}/skills/{target}", company.id);
-            let (status, body) = send(
-                router.clone(),
-                board_request(
-                    Method::PATCH,
-                    &uri,
-                    json!({ "sharingScope": "public_link" }),
-                ),
-            )
-            .await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        }
+        // into the standing 422 (E28-6).
+        let uri = format!("/api/companies/{}/skills/{plain_id}", company.id);
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &uri,
+                json!({ "sharingScope": "public_link" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Empty-string stamp (Phase 35 E35-4 pin): `''` is
+        // NOT null upstream, so it reads as a
+        // never-matching id — hidden at `resolve_skill`
+        // (404 mask) before the JS-falsy guard fall-through
+        // (E28-6) can answer.
+        let uri = format!("/api/companies/{}/skills/{empty_id}", company.id);
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &uri,
+                json!({ "sharingScope": "public_link" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Skill not found"), "{body}");
 
         // Fork restricted source with public_link target -> 403.
         let fork_uri = format!("/api/companies/{}/skills/{restricted_id}/fork", company.id);

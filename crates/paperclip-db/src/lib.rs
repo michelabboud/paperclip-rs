@@ -7156,6 +7156,24 @@ fn project_skill_source_from(row: &sqlx::any::AnyRow) -> StoreResult<ProjectSkil
     })
 }
 
+/// One `(source_id, project_id)` binding pair for the
+/// skill-access visibility read (Phase 35 E35-2):
+/// `source_id` is non-NULL by the query predicate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSkillBindingAccessRow {
+    pub source_id: Uuid,
+    pub project_id: Uuid,
+}
+
+fn project_skill_binding_access_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<ProjectSkillBindingAccessRow> {
+    Ok(ProjectSkillBindingAccessRow {
+        source_id: parse_uuid("source_id", &text(row, "source_id")?)?,
+        project_id: parse_uuid("project_id", &text(row, "project_id")?)?,
+    })
+}
+
 /// One workspace⋈project row for the project-repositories
 /// read (Phase 31 S2, contract section 12 E31-8/E31-9):
 /// repo derivation inputs ride along raw (`repo_url`,
@@ -7245,6 +7263,10 @@ pub struct GrantSnapshot {
     pub scope: Option<Value>,
 }
 
+/// Per-project authorization overlay (Phase 35 E35-2):
+/// `(visibility, access subjects)` for one project.
+pub type ProjectVisibilityOverlay = (Option<String>, Vec<(String, String)>);
+
 /// Responsible-user snapshot for `decide()` (Phase 34
 /// E34-12): existence, membership, and grants of the
 /// user an agent acts for.
@@ -7264,6 +7286,10 @@ pub struct ResponsibleSnapshot {
 /// `(subject_type, subject_id)` pairs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AuthorizationInputs {
+    /// Principal user existence (Phase 35 E35-14):
+    /// `Some(true/false)` for `user` principals,
+    /// `None` for non-user principals.
+    pub principal_user_exists: Option<bool>,
     pub membership: Option<MembershipSnapshot>,
     pub grants: Vec<GrantSnapshot>,
     pub is_instance_admin: bool,
@@ -13899,6 +13925,93 @@ impl Store {
         rows.iter().map(company_skill_source_from).collect()
     }
 
+    /// `(source_id, project_id)` bindings for the
+    /// skill-access visibility read (Phase 35 E35-2):
+    /// `project_skill_sources` rows in the company with
+    /// `source_id IS NOT NULL`, optional source filter,
+    /// `created_at, id` store order. Read-only.
+    pub async fn list_project_skill_bindings_for_access(
+        &self,
+        company_id: Uuid,
+        source_id: Option<Uuid>,
+    ) -> StoreResult<Vec<ProjectSkillBindingAccessRow>> {
+        let rows = match source_id {
+            Some(source_id) => {
+                sqlx::query(
+                    "SELECT source_id, project_id FROM project_skill_sources \
+                     WHERE company_id = ? AND source_id IS NOT NULL AND source_id = ? \
+                     ORDER BY created_at ASC, id ASC",
+                )
+                .bind(company_id.to_string())
+                .bind(source_id.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT source_id, project_id FROM project_skill_sources \
+                     WHERE company_id = ? AND source_id IS NOT NULL \
+                     ORDER BY created_at ASC, id ASC",
+                )
+                .bind(company_id.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(project_skill_binding_access_from).collect()
+    }
+
+    /// Non-removed company-skill-source detail rows,
+    /// both scopes (Phase 35 E35-6.1 widening for the
+    /// visibility-filtered sources list), `full_name`
+    /// order. Read-only.
+    pub async fn list_nonremoved_company_skill_sources(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<CompanySkillSourceDetailRow>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,repository_id,repository_url,full_name,\
+             tracking_ref,connection_id,package_mode,repository_package,\
+             excluded_folders,enabled,automatic_updates,import_new_skills,\
+             access_scope,revision,last_attempt_at,last_success_at,\
+             last_scan_commit,last_error,lease_token,lease_expires_at \
+             FROM company_skill_sources \
+             WHERE company_id = ? AND removed_at IS NULL \
+             ORDER BY full_name ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(company_skill_source_detail_from).collect()
+    }
+
+    /// Single source detail row by id ignoring scope
+    /// and removal (Phase 35 E35-6.2 settings pre-check):
+    /// `None` when absent or cross-company. Read-only.
+    pub async fn get_company_skill_source_any_scope(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<CompanySkillSourceDetailRow>> {
+        let row = sqlx::query(
+            "SELECT id,company_id,repository_id,repository_url,full_name,\
+             tracking_ref,connection_id,package_mode,repository_package,\
+             excluded_folders,enabled,automatic_updates,import_new_skills,\
+             access_scope,revision,last_attempt_at,last_success_at,\
+             last_scan_commit,last_error,lease_token,lease_expires_at \
+             FROM company_skill_sources \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(company_skill_source_detail_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Visible company-skill-source list (Phase 31 S2,
     /// contract section 12 E31-8/E31-9): ONLY
     /// `access_scope='company'` rows with `removed_at IS
@@ -14044,26 +14157,25 @@ impl Store {
         Ok(updated)
     }
 
-    /// Preload every input the pure authorization
-    /// `decide()` needs (Phase 34 E34-12): principal
-    /// membership + grants, instance-admin flag (user
-    /// principals), loaded-agent company (agent
-    /// principals), responsible-user snapshot, and
-    /// project visibility + access-member subjects.
-    /// Principal ids bind verbatim as TEXT — non-UUID
-    /// strings simply miss, never error. The domain
-    /// `Project` carries no visibility field, so the
-    /// project read selects `company_id, visibility`
-    /// directly (company mismatch reads as absent).
-    /// `project_memberships` is never read — it is not
-    /// an authz input.
-    pub async fn load_authorization_inputs(
+    /// Shared base preload for the authorization
+    /// loaders (Phase 35 E35-2; Phase 34 E34-12 body):
+    /// principal membership + grants, principal
+    /// user-existence + instance-admin flag (user
+    /// principals, one `get_user` read, E35-14),
+    /// loaded-agent company (agent principals), and
+    /// the responsible-user snapshot (zeroed when the
+    /// responsible user is absent, E35-15). Project
+    /// fields stay `None`/empty; the single and batch
+    /// loaders overlay them per project. Principal ids
+    /// bind verbatim as TEXT — non-UUID strings simply
+    /// miss, never error. `project_memberships` is
+    /// never read — it is not an authz input.
+    async fn load_authorization_base(
         &self,
         company_id: Uuid,
         principal_type: &str,
         principal_id: &str,
         responsible_user_id: Option<&str>,
-        project_id: Option<Uuid>,
     ) -> StoreResult<AuthorizationInputs> {
         fn membership_snapshot(value: &Value) -> MembershipSnapshot {
             MembershipSnapshot {
@@ -14103,17 +14215,19 @@ impl Store {
             self.list_principal_grants(company_id, principal_type, principal_id)
                 .await?,
         );
-        let is_instance_admin = if principal_type == "user" {
+        // E35-14: one `get_user` read yields both the
+        // existence flag and the instance-admin flag.
+        let (principal_user_exists, is_instance_admin) = if principal_type == "user" {
             match Uuid::parse_str(principal_id) {
                 Ok(user_id) => match self.get_user(user_id).await {
-                    Ok(user) => user.is_instance_admin,
-                    Err(StoreError::NotFound(_)) => false,
+                    Ok(user) => (Some(true), user.is_instance_admin),
+                    Err(StoreError::NotFound(_)) => (Some(false), false),
                     Err(error) => return Err(error),
                 },
-                Err(_) => false,
+                Err(_) => (Some(false), false),
             }
         } else {
-            false
+            (None, false)
         };
         let agent_company_id = if principal_type == "agent" {
             match Uuid::parse_str(principal_id) {
@@ -14137,55 +14251,173 @@ impl Store {
                     },
                     Err(_) => false,
                 };
+                // E35-15: an absent responsible user
+                // zeroes the snapshot (upstream
+                // `user ? membership : null`); orphan
+                // membership/grant rows are not loaded.
+                let (membership, grants) = if user_exists {
+                    (
+                        self.find_membership(company_id, "user", user_id)
+                            .await?
+                            .as_ref()
+                            .map(membership_snapshot),
+                        grant_snapshots(
+                            self.list_principal_grants(company_id, "user", user_id)
+                                .await?,
+                        ),
+                    )
+                } else {
+                    (None, Vec::new())
+                };
                 Some(ResponsibleSnapshot {
                     user_exists,
-                    membership: self
-                        .find_membership(company_id, "user", user_id)
-                        .await?
-                        .as_ref()
-                        .map(membership_snapshot),
-                    grants: grant_snapshots(
-                        self.list_principal_grants(company_id, "user", user_id)
-                            .await?,
-                    ),
+                    membership,
+                    grants,
                 })
             }
             _ => None,
         };
-        let (project_visibility, project_access_subjects) = match project_id {
-            Some(project_id) => {
-                let row = sqlx::query("SELECT company_id, visibility FROM projects WHERE id = ?")
-                    .bind(project_id.to_string())
-                    .fetch_optional(&self.pool)
-                    .await?;
-                let in_company = row.as_ref().is_some_and(|row| {
-                    text(row, "company_id").ok().as_deref() == Some(company_id.to_string().as_str())
-                });
-                if in_company {
-                    let visibility =
-                        text(row.as_ref().expect("in-company project row"), "visibility")?;
-                    let subjects = self
-                        .list_project_access_members(company_id, project_id)
-                        .await?
-                        .iter()
-                        .map(|member| (member.subject_type.clone(), member.subject_id.clone()))
-                        .collect();
-                    (Some(visibility), subjects)
-                } else {
-                    (None, Vec::new())
-                }
-            }
-            None => (None, Vec::new()),
-        };
         Ok(AuthorizationInputs {
+            principal_user_exists,
             membership,
             grants,
             is_instance_admin,
             agent_company_id,
             responsible,
-            project_visibility,
-            project_access_subjects,
+            project_visibility: None,
+            project_access_subjects: Vec::new(),
         })
+    }
+
+    /// Per-project overlay reads for the authorization
+    /// loaders (Phase 35 E35-2): chunked (500) project
+    /// visibility + access-member subjects for
+    /// in-company projects; missing/cross-company ids
+    /// are absent from the map (callers read them as
+    /// visibility `None` + empty subjects, E34-11).
+    async fn load_project_overlays(
+        &self,
+        company_id: Uuid,
+        project_ids: &[Uuid],
+    ) -> StoreResult<std::collections::HashMap<Uuid, ProjectVisibilityOverlay>> {
+        let mut deduped: Vec<Uuid> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for project_id in project_ids {
+            if seen.insert(*project_id) {
+                deduped.push(*project_id);
+            }
+        }
+        let mut overlays: std::collections::HashMap<Uuid, ProjectVisibilityOverlay> =
+            std::collections::HashMap::new();
+        for chunk in deduped.chunks(500) {
+            // `placeholders` is one literal `?` per id
+            // (count only, never id text); AssertSqlSafe
+            // records that audit at the call site.
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT id, visibility FROM projects \
+                 WHERE company_id = ? AND id IN ({placeholders})"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+            for project_id in chunk {
+                query = query.bind(project_id.to_string());
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                let project_id = parse_uuid("id", &text(&row, "id")?)?;
+                let visibility = text(&row, "visibility")?;
+                overlays.insert(project_id, (Some(visibility), Vec::new()));
+            }
+            let sql = format!(
+                "SELECT project_id, subject_type, subject_id \
+                 FROM project_access_members \
+                 WHERE company_id = ? AND project_id IN ({placeholders}) \
+                 ORDER BY created_at ASC, id ASC"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+            for project_id in chunk {
+                query = query.bind(project_id.to_string());
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                let project_id = parse_uuid("project_id", &text(&row, "project_id")?)?;
+                if let Some((_, subjects)) = overlays.get_mut(&project_id) {
+                    subjects.push((text(&row, "subject_type")?, text(&row, "subject_id")?));
+                }
+            }
+        }
+        Ok(overlays)
+    }
+
+    /// Preload every input the pure authorization
+    /// `decide()` needs for one project (Phase 34
+    /// E34-12/E34-11, shared base Phase 35 E35-2). The
+    /// domain `Project` carries no visibility field, so
+    /// the overlay read selects `visibility` directly
+    /// (company mismatch reads as absent).
+    pub async fn load_authorization_inputs(
+        &self,
+        company_id: Uuid,
+        principal_type: &str,
+        principal_id: &str,
+        responsible_user_id: Option<&str>,
+        project_id: Option<Uuid>,
+    ) -> StoreResult<AuthorizationInputs> {
+        let mut inputs = self
+            .load_authorization_base(
+                company_id,
+                principal_type,
+                principal_id,
+                responsible_user_id,
+            )
+            .await?;
+        if let Some(project_id) = project_id {
+            let overlays = self
+                .load_project_overlays(company_id, &[project_id])
+                .await?;
+            if let Some((visibility, subjects)) = overlays.get(&project_id) {
+                inputs.project_visibility = visibility.clone();
+                inputs.project_access_subjects = subjects.clone();
+            }
+        }
+        Ok(inputs)
+    }
+
+    /// Batch preload for `decide_reads` (Phase 35
+    /// E35-2): the shared base loaded once, per-project
+    /// overlays chunked at 500. The result aligns 1:1
+    /// with `project_ids` order (duplicates repeat their
+    /// entry). Empty input early-returns `vec![]`
+    /// before any base load.
+    pub async fn load_authorization_inputs_for_projects(
+        &self,
+        company_id: Uuid,
+        principal_type: &str,
+        principal_id: &str,
+        responsible_user_id: Option<&str>,
+        project_ids: &[Uuid],
+    ) -> StoreResult<Vec<(Uuid, AuthorizationInputs)>> {
+        if project_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let base = self
+            .load_authorization_base(
+                company_id,
+                principal_type,
+                principal_id,
+                responsible_user_id,
+            )
+            .await?;
+        let overlays = self.load_project_overlays(company_id, project_ids).await?;
+        Ok(project_ids
+            .iter()
+            .map(|project_id| {
+                let mut inputs = base.clone();
+                if let Some((visibility, subjects)) = overlays.get(project_id) {
+                    inputs.project_visibility = visibility.clone();
+                    inputs.project_access_subjects = subjects.clone();
+                }
+                (*project_id, inputs)
+            })
+            .collect())
     }
 
     /// Access-member rows for one project (Phase 34
@@ -24372,12 +24604,17 @@ impl Store {
         Ok(pre_delete)
     }
 
-    /// Fork a skill DB-only (Phase 10; Phase 28 E28-5):
-    /// the INSERT binds `access_source_id` verbatim from
-    /// the source row read in the same tx (copy-through,
-    /// NULL included; upstream `retainProjectSkillAccess`
-    /// re-scope deferred loud with the skill-sources
-    /// producer family).
+    /// Fork a skill DB-only (Phase 10; Phase 28 E28-5;
+    /// Phase 35 E35-11 retain): the INSERT binds the
+    /// retain decision from the source row read in the
+    /// same tx — NULL binds NULL; a missing, removed, or
+    /// non-`projects` origin source binds the original
+    /// id verbatim; a live `projects`-scope origin
+    /// mints a removed clone source with snapshot
+    /// bindings (inactive, `ready`) over its distinct
+    /// origin projects and the fork binds the clone id
+    /// (upstream `retainProjectSkillAccess`,
+    /// `skill-access.ts:78-97`).
     pub async fn fork_skill_db_only(
         &self,
         company_id: Uuid,
@@ -24405,6 +24642,85 @@ impl Store {
         }
         let stamp = fmt_time(now());
         let id = new_id();
+        // E35-11 retain (in-tx recheck against the tx-
+        // visible source row): only a live `projects`-
+        // scope origin clones; every other arm copies
+        // the original id verbatim (NULL included).
+        let fork_access_source_id = match opt_text(&source, "access_source_id")? {
+            None => None,
+            Some(origin_source_id) => {
+                let origin = sqlx::query(
+                    "SELECT id, access_scope, removed_at, repository_id, \
+                     repository_url, full_name, tracking_ref \
+                     FROM company_skill_sources \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(&origin_source_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match origin {
+                    Some(origin_row)
+                        if opt_text(&origin_row, "removed_at")?.is_none()
+                            && text(&origin_row, "access_scope")? == "projects" =>
+                    {
+                        let origins = sqlx::query(
+                            "SELECT project_id FROM project_skill_sources \
+                             WHERE company_id = ? AND source_id = ? \
+                             ORDER BY created_at ASC, id ASC",
+                        )
+                        .bind(company_id.to_string())
+                        .bind(&origin_source_id)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                        let clone_id = new_id();
+                        sqlx::query(
+                            "INSERT INTO company_skill_sources (id, company_id, \
+                             access_scope, created_at, repository_id, \
+                             repository_url, full_name, tracking_ref, \
+                             removed_at, enabled, automatic_updates) \
+                             VALUES (?, ?, 'projects', ?, ?, ?, ?, ?, ?, 0, 0)",
+                        )
+                        .bind(clone_id.to_string())
+                        .bind(company_id.to_string())
+                        .bind(&stamp)
+                        .bind(opt_text(&origin_row, "repository_id")?)
+                        .bind(opt_text(&origin_row, "repository_url")?)
+                        .bind(opt_text(&origin_row, "full_name")?)
+                        .bind(opt_text(&origin_row, "tracking_ref")?)
+                        .bind(&stamp)
+                        .execute(&mut *tx)
+                        .await?;
+                        let mut seen_projects = std::collections::HashSet::new();
+                        for origin_binding in &origins {
+                            let project_id =
+                                parse_uuid("project_id", &text(origin_binding, "project_id")?)?;
+                            if !seen_projects.insert(project_id) {
+                                continue;
+                            }
+                            sqlx::query(
+                                "INSERT INTO project_skill_sources \
+                                 (id, company_id, project_id, source_id, \
+                                 repository_url, tracking_ref, active, \
+                                 status, created_at) \
+                                 VALUES (?, ?, ?, ?, ?, ?, 0, 'ready', ?)",
+                            )
+                            .bind(new_id().to_string())
+                            .bind(company_id.to_string())
+                            .bind(project_id.to_string())
+                            .bind(clone_id.to_string())
+                            .bind(opt_text(&origin_row, "repository_url")?)
+                            .bind(opt_text(&origin_row, "tracking_ref")?)
+                            .bind(&stamp)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        Some(clone_id.to_string())
+                    }
+                    _ => Some(origin_source_id),
+                }
+            }
+        };
         sqlx::query(
             "INSERT INTO company_skills (id, company_id, key, slug, name, description, \
              markdown, categories_json, sharing_scope, star_count, fork_count, \
@@ -24423,7 +24739,7 @@ impl Store {
         .bind(text(&source, "sharing_scope")?)
         .bind(source_skill_id.to_string())
         .bind(company_id.to_string())
-        .bind(&opt_text(&source, "access_source_id")?)
+        .bind(&fork_access_source_id)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *tx)

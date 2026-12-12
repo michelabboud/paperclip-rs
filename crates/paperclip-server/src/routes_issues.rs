@@ -1937,7 +1937,84 @@ async fn list_activity(
         .list_activity(cid, limit)
         .await
         .map_err(ApiError::from)?;
-    Ok(json_response(StatusCode::OK, Value::Array(rows)))
+    // Visibility post-filter (Phase 35 E35-9; upstream
+    // `activityCondition`, `skill-access.ts:58-71`): the
+    // HTTP handler always has an actor, so upstream's
+    // no-actor⇒true arm is unreachable here (pinned, no
+    // fake branch). `company_skill` rows keep only when
+    // the entity skill is visible (absent skill ⇒ drop,
+    // the EXISTS arm); `company_skill_source` rows keep
+    // only when the entity id is in the visible set
+    // (unrestricted ⇒ keep all; DenyAll ⇒ drop all). The
+    // `project` arm rides the deferred issue/project
+    // read-privacy slice (§8) and passes through, as do
+    // all other entity types.
+    let mut visibility: Option<crate::services::skill_access::SkillVisibility> = None;
+    let mut source_ids: Option<Option<std::collections::HashSet<Uuid>>> = None;
+    let mut kept: Vec<Value> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let entity_type = row.get("entityType").and_then(Value::as_str).unwrap_or("");
+        let entity_id = row.get("entityId").and_then(Value::as_str).unwrap_or("");
+        let keep = match entity_type {
+            "company_skill" => {
+                let visible = match &visibility {
+                    Some(visible) => visible,
+                    None => {
+                        visibility = Some(
+                            crate::services::skill_access::skill_visibility(
+                                &state.store,
+                                Some(&actor),
+                                cid,
+                            )
+                            .await
+                            .map_err(ApiError::from)?,
+                        );
+                        visibility.as_ref().expect("visibility set above")
+                    }
+                };
+                // Absent (NotFound) or unparseable skill
+                // id: EXISTS arm drops the row. Other
+                // store errors propagate.
+                let skill_row = match Uuid::parse_str(entity_id) {
+                    Ok(skill_id) => match state.store.get_company_skill(cid, skill_id).await {
+                        Ok(skill) => Some(skill),
+                        Err(paperclip_db::StoreError::NotFound(_)) => None,
+                        Err(error) => return Err(ApiError::from(error)),
+                    },
+                    Err(_) => None,
+                };
+                skill_row.is_some_and(|skill| {
+                    crate::services::skill_access::skill_visible(visible, &skill)
+                })
+            }
+            "company_skill_source" => {
+                let ids = match &source_ids {
+                    Some(ids) => ids,
+                    None => {
+                        source_ids = Some(
+                            crate::services::skill_access::visible_source_ids(
+                                &state.store,
+                                Some(&actor),
+                                cid,
+                            )
+                            .await
+                            .map_err(ApiError::from)?,
+                        );
+                        source_ids.as_ref().expect("source ids set above")
+                    }
+                };
+                match ids {
+                    None => true,
+                    Some(ids) => Uuid::parse_str(entity_id).is_ok_and(|id| ids.contains(&id)),
+                }
+            }
+            _ => true,
+        };
+        if keep {
+            kept.push(row);
+        }
+    }
+    Ok(json_response(StatusCode::OK, Value::Array(kept)))
 }
 
 async fn create_activity(

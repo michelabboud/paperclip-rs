@@ -1,0 +1,397 @@
+//! Skill-access visibility service (Phase 35 E35-1/E35-4):
+//! the Rust shape of upstream `skillAccessService`
+//! (`server/src/services/skill-access.ts`, opened whole).
+//! Construction is per-call with the explicit actor — no
+//! AsyncLocalStorage port (E35-1). Projects-scope sources
+//! become visible per bound project through the Phase-34
+//! `decide()` substrate via `decide_reads` (E35-3) over
+//! the batch loader (E35-2); company-scope sources are
+//! always visible to a company-readable actor.
+//!
+//! Actor carriage pins (E35-1): `None` means NO identity
+//! context (internal/trusted callers only — upstream
+//! `!actor` branches: bindings unfiltered, source ids
+//! unrestricted). HTTP handlers never pass `None`; they
+//! pass `Some(&actor)`, and the existing
+//! `require_company` gate refuses unauthenticated actors
+//! before any helper here runs.
+
+use std::collections::HashSet;
+
+use paperclip_db::Store;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::auth::{Actor, BoardSource};
+use crate::error::ApiError;
+use crate::services::authorization::{DecideResource, decide_reads, http_actor};
+
+/// Visibility verdict for one company (E35-4): the Rust
+/// reduction of upstream `visibleSourceIds`
+/// (`null` unrestricted sentinel vs `[]` deny-all).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkillVisibility {
+    /// No actor: every skill row is visible.
+    Unrestricted,
+    /// Actor cannot read the company: nothing is visible.
+    DenyAll,
+    /// Visible `access_source_id`s (company-scope ids are
+    /// in the set by construction; projects-scope ids only
+    /// via a readable bound project). NULL-source skills
+    /// are visible in this arm too (see `skill_visible`).
+    VisibleIds(HashSet<Uuid>),
+}
+
+/// `canReadCompany` (E35-1; upstream `skill-access.ts:19-23`)
+/// over Rust `Actor`. Visibility pre-filter ONLY: handlers
+/// keep their `require_company` gates first, so the
+/// scoped-key and membership arms mirror that gate's
+/// precedence (company scope before instance-admin).
+pub fn can_read_company(actor: &Actor, company_id: Uuid) -> bool {
+    match actor {
+        Actor::None => false,
+        Actor::Agent {
+            company_id: own, ..
+        } => *own == company_id,
+        Actor::Board {
+            source,
+            company_scope,
+            instance_admin,
+            memberships,
+            ..
+        } => {
+            if *source == BoardSource::LocalImplicit {
+                return true;
+            }
+            if let Some(scope) = company_scope {
+                return *scope == company_id;
+            }
+            if *instance_admin {
+                return true;
+            }
+            if memberships.contains(&company_id) {
+                return true;
+            }
+            // Unscoped board key reaches any company
+            // (`auth.rs` `require_company` precedent).
+            *source == BoardSource::BoardKey && memberships.is_empty()
+        }
+    }
+}
+
+/// Principal derivation mirroring the adopt handler
+/// (E34-17): board ⇒ `("user", user_id, None)`; agent ⇒
+/// `("agent", agent_id, trimmed non-empty responsible)`.
+/// `Actor::None` yields no principal: callers short-circuit
+/// before the loader.
+fn principal(actor: &Actor) -> Option<(&'static str, String, Option<String>)> {
+    match actor {
+        Actor::Board { user_id, .. } => Some(("user", user_id.to_string(), None)),
+        Actor::Agent {
+            agent_id,
+            responsible_user_id,
+            ..
+        } => {
+            let trimmed = responsible_user_id.trim();
+            let responsible = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            Some(("agent", agent_id.to_string(), responsible))
+        }
+        Actor::None => None,
+    }
+}
+
+/// Readable subset of `project_ids` for `actor` (E35-4):
+/// dedup (stable order), ONE batch loader call, then
+/// `decide_reads`. Denied ids are simply absent from the
+/// result (upstream returns filtered bindings,
+/// `skill-access.ts:33`); no error carrier.
+pub async fn readable_project_ids(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+    project_ids: &[Uuid],
+) -> Result<HashSet<Uuid>, paperclip_db::StoreError> {
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    let mut distinct: Vec<Uuid> = Vec::with_capacity(project_ids.len());
+    for project_id in project_ids {
+        if seen.insert(*project_id) {
+            distinct.push(*project_id);
+        }
+    }
+    if distinct.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let Some((principal_type, principal_id, responsible)) = principal(actor) else {
+        return Ok(HashSet::new());
+    };
+    let loaded = store
+        .load_authorization_inputs_for_projects(
+            company_id,
+            principal_type,
+            &principal_id,
+            responsible.as_deref(),
+            &distinct,
+        )
+        .await?;
+    let resources: Vec<DecideResource> = loaded
+        .iter()
+        .map(|(project_id, _)| DecideResource::Project {
+            company_id,
+            project_id: Some(*project_id),
+        })
+        .collect();
+    let inputs: Vec<_> = loaded.into_iter().map(|(_, inputs)| inputs).collect();
+    let decide_actor = http_actor(actor);
+    let decisions = decide_reads(&decide_actor, &resources, &inputs);
+    let mut readable = HashSet::new();
+    for (resource, decision) in resources.iter().zip(decisions.iter()) {
+        if decision.allowed
+            && let DecideResource::Project {
+                project_id: Some(project_id),
+                ..
+            } = resource
+        {
+            readable.insert(*project_id);
+        }
+    }
+    Ok(readable)
+}
+
+/// Visible source ids (E35-4): `None` = unrestricted (no
+/// actor sentinel); `Some(set)` otherwise —
+/// `!can_read_company` ⇒ `Some(empty)` (the upstream `[]`
+/// deny-all arm, NOT the unrestricted sentinel); else
+/// company-scope source ids UNION source ids bound to a
+/// readable project (`projectIds` filter,
+/// `skill-access.ts:24-42`). ALL company source rows feed
+/// the company arm (no removed filter, upstream `:35-42`).
+pub async fn visible_source_ids(
+    store: &Store,
+    actor: Option<&Actor>,
+    company_id: Uuid,
+) -> Result<Option<HashSet<Uuid>>, paperclip_db::StoreError> {
+    let Some(actor) = actor else {
+        return Ok(None);
+    };
+    if !can_read_company(actor, company_id) {
+        return Ok(Some(HashSet::new()));
+    }
+    let sources = store.list_company_skill_sources(company_id).await?;
+    let mut ids: HashSet<Uuid> = sources
+        .iter()
+        .filter(|source| source.access_scope == "company")
+        .map(|source| source.id)
+        .collect();
+    let bindings = store
+        .list_project_skill_bindings_for_access(company_id, None)
+        .await?;
+    if !bindings.is_empty() {
+        let bound_projects: Vec<Uuid> = bindings.iter().map(|row| row.project_id).collect();
+        let readable = readable_project_ids(store, actor, company_id, &bound_projects).await?;
+        for binding in &bindings {
+            if readable.contains(&binding.project_id) {
+                ids.insert(binding.source_id);
+            }
+        }
+    }
+    Ok(Some(ids))
+}
+
+/// Company visibility verdict (E35-4): no actor ⇒
+/// `Unrestricted`; `!can_read_company` ⇒ `DenyAll`; else
+/// `VisibleIds(visible_source_ids)`.
+pub async fn skill_visibility(
+    store: &Store,
+    actor: Option<&Actor>,
+    company_id: Uuid,
+) -> Result<SkillVisibility, paperclip_db::StoreError> {
+    let Some(actor) = actor else {
+        return Ok(SkillVisibility::Unrestricted);
+    };
+    if !can_read_company(actor, company_id) {
+        return Ok(SkillVisibility::DenyAll);
+    }
+    match visible_source_ids(store, Some(actor), company_id).await? {
+        Some(ids) => Ok(SkillVisibility::VisibleIds(ids)),
+        // Unreachable: `Some(actor)` never yields the
+        // unrestricted sentinel.
+        None => Ok(SkillVisibility::Unrestricted),
+    }
+}
+
+/// One skill row visible under `visibility` (E35-4,
+/// upstream `condition` arm `skill-access.ts:43-48`):
+/// `Unrestricted` ⇒ visible; `DenyAll` ⇒ hidden (NULL rows
+/// included); `VisibleIds` ⇒ row's `accessSourceId` NULL
+/// or absent is visible, a parseable id must be in the
+/// set, and anything else — including the empty string
+/// the Phase-27 gate tests stamp as a restricted-row
+/// fake — reads as a never-matching id and is hidden
+/// (upstream `isNull` only; `''` is NOT null).
+pub fn skill_visible(visibility: &SkillVisibility, skill: &Value) -> bool {
+    match visibility {
+        SkillVisibility::Unrestricted => true,
+        SkillVisibility::DenyAll => false,
+        SkillVisibility::VisibleIds(ids) => match skill.get("accessSourceId") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => Uuid::parse_str(text).is_ok_and(|id| ids.contains(&id)),
+            Some(_) => false,
+        },
+    }
+}
+
+/// Filter skill rows to the visible subset, order kept.
+pub fn filter_visible_skills(rows: Vec<Value>, visibility: &SkillVisibility) -> Vec<Value> {
+    rows.into_iter()
+        .filter(|row| skill_visible(visibility, row))
+        .collect()
+}
+
+/// Upstream `assertSkill` (`skill-access.ts:49-53`): an
+/// invisible skill answers the verbatim 404
+/// `Skill not found` (no period) — indistinguishable from
+/// an absent row.
+pub async fn assert_skill_visible(
+    store: &Store,
+    actor: Option<&Actor>,
+    company_id: Uuid,
+    skill: &Value,
+) -> Result<(), ApiError> {
+    let visibility = skill_visibility(store, actor, company_id)
+        .await
+        .map_err(ApiError::from)?;
+    if skill_visible(&visibility, skill) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("Skill not found"))
+    }
+}
+
+/// Upstream `assertSource` (`skill-access.ts:54-57`):
+/// unrestricted (no actor) ⇒ pass; else the id must be in
+/// the visible set (company-scope ids are in by
+/// construction), else the verbatim 404
+/// `Skill source not found` (no period — distinct from
+/// the DB op's period message, E35-6.2).
+pub async fn assert_source_visible(
+    store: &Store,
+    actor: Option<&Actor>,
+    company_id: Uuid,
+    source_id: Uuid,
+) -> Result<(), ApiError> {
+    match visible_source_ids(store, actor, company_id)
+        .await
+        .map_err(ApiError::from)?
+    {
+        None => Ok(()),
+        Some(ids) if ids.contains(&source_id) => Ok(()),
+        Some(_) => Err(ApiError::not_found("Skill source not found")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::auth::BoardSource;
+
+    fn board(
+        source: BoardSource,
+        company_scope: Option<Uuid>,
+        instance_admin: bool,
+        memberships: Vec<Uuid>,
+    ) -> Actor {
+        Actor::Board {
+            user_id: Uuid::new_v4(),
+            source,
+            company_scope,
+            instance_admin,
+            memberships,
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn can_read_company_matrix() {
+        let company = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        assert!(!can_read_company(&Actor::None, company));
+        let agent = Actor::Agent {
+            agent_id: Uuid::new_v4(),
+            company_id: company,
+            responsible_user_id: String::new(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        assert!(can_read_company(&agent, company));
+        assert!(!can_read_company(&agent, other));
+        // Local implicit and instance admin reach any company.
+        assert!(can_read_company(
+            &board(BoardSource::LocalImplicit, None, true, vec![]),
+            other
+        ));
+        assert!(can_read_company(
+            &board(BoardSource::Session, None, true, vec![]),
+            other
+        ));
+        // Scoped board key reaches only its scope.
+        let scoped = board(BoardSource::BoardKey, Some(company), false, vec![]);
+        assert!(can_read_company(&scoped, company));
+        assert!(!can_read_company(&scoped, other));
+        // Session board: membership list governs.
+        let member = board(BoardSource::Session, None, false, vec![company]);
+        assert!(can_read_company(&member, company));
+        assert!(!can_read_company(&member, other));
+        let non_member = board(BoardSource::Session, None, false, vec![other]);
+        assert!(!can_read_company(&non_member, company));
+        // Unscoped board key reaches any company; a session
+        // board with empty memberships reaches none.
+        assert!(can_read_company(
+            &board(BoardSource::BoardKey, None, false, vec![]),
+            other
+        ));
+        assert!(!can_read_company(
+            &board(BoardSource::Session, None, false, vec![]),
+            company
+        ));
+    }
+
+    #[test]
+    fn skill_visible_predicate_matrix() {
+        let company_source = Uuid::new_v4();
+        let project_source = Uuid::new_v4();
+        let ids: HashSet<Uuid> = [company_source].into_iter().collect();
+        let visible = SkillVisibility::VisibleIds(ids);
+        let row = |value: Value| json!({ "accessSourceId": value });
+        // NULL and absent are the unrestricted-null arm.
+        assert!(skill_visible(&visible, &row(Value::Null)));
+        assert!(skill_visible(&visible, &json!({})));
+        // Company id in the set is visible.
+        assert!(skill_visible(
+            &visible,
+            &row(json!(company_source.to_string()))
+        ));
+        // Projects id without a readable binding is hidden.
+        assert!(!skill_visible(
+            &visible,
+            &row(json!(project_source.to_string()))
+        ));
+        // Empty string is NOT null upstream: hidden.
+        assert!(!skill_visible(&visible, &row(json!(""))));
+        // Unparseable and non-string ids are hidden.
+        assert!(!skill_visible(&visible, &row(json!("nope"))));
+        assert!(!skill_visible(&visible, &row(json!(7))));
+        // Unrestricted shows everything; DenyAll hides all,
+        // NULL-source rows included.
+        assert!(skill_visible(
+            &SkillVisibility::Unrestricted,
+            &row(json!(""))
+        ));
+        assert!(!skill_visible(&SkillVisibility::DenyAll, &row(Value::Null)));
+        assert!(!skill_visible(
+            &SkillVisibility::DenyAll,
+            &row(json!(company_source.to_string()))
+        ));
+    }
+}

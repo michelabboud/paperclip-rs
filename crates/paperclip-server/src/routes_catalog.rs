@@ -326,12 +326,50 @@ async fn list_skill_categories_inner(
     company_id: Uuid,
 ) -> JsonResult {
     actor.require_company(company_id)?;
-    let counts = state
+    // Visibility-filtered counts (Phase 35 E35-5.4): tallies
+    // must not leak invisible skills' categories. The
+    // store op (`skill_category_counts`) is unchanged for
+    // trusted internal callers; this HTTP surface counts
+    // over the actor-visible subset, mirroring the store
+    // op's tally rules (per-skill dedup, count DESC then
+    // slug ASC).
+    let rows = state
         .store
-        .skill_category_counts(company_id)
+        .list_company_skills(company_id, None)
         .await
         .map_err(ApiError::from)?;
-    ok(Value::Array(counts))
+    let visibility =
+        crate::services::skill_access::skill_visibility(&state.store, Some(actor), company_id)
+            .await
+            .map_err(ApiError::from)?;
+    let rows = crate::services::skill_access::filter_visible_skills(rows, &visibility);
+    let mut counts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for row in &rows {
+        let Some(items) = row.get("categories").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for item in items {
+            let slug = match item.as_str() {
+                Some(slug) => Some(slug.to_owned()),
+                None => item.get("slug").and_then(Value::as_str).map(str::to_owned),
+            };
+            if let Some(slug) = slug.filter(|s| !s.is_empty()) {
+                seen.insert(slug);
+            }
+        }
+        for slug in seen {
+            *counts.entry(slug).or_insert(0) += 1;
+        }
+    }
+    let mut pairs: Vec<(String, i64)> = counts.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ok(Value::Array(
+        pairs
+            .into_iter()
+            .map(|(slug, count)| json!({ "slug": slug, "count": count }))
+            .collect(),
+    ))
 }
 
 async fn get_company_skill_detail(
@@ -361,20 +399,37 @@ async fn get_company_skill_detail_inner(
     skill_id: &str,
 ) -> JsonResult {
     actor.require_company(company_id)?;
-    if let Ok(skill_uuid) = Uuid::parse_str(skill_id) {
-        let skill = state
+    // Visibility assert (Phase 35 E35-5.3): invisible
+    // answers the same 404 `Skill not found` as absent
+    // (upstream `getByRouteRef` rides the conditioned
+    // getters). Both lookup arms assert.
+    let skill = if let Ok(skill_uuid) = Uuid::parse_str(skill_id) {
+        // Absent UUID masks identically to invisible
+        // (Phase 35 MEDIUM): the store body would otherwise
+        // distinguish absent from restricted.
+        state
             .store
             .get_company_skill(company_id, skill_uuid)
             .await
-            .map_err(ApiError::from)?;
-        return ok(skill);
-    }
-    let skill = state
-        .store
-        .get_company_skill_by_ref(company_id, skill_id)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::not_found("Skill not found"))?;
+            .map_err(|err| match err {
+                paperclip_db::StoreError::NotFound(_) => ApiError::not_found("Skill not found"),
+                other => ApiError::from(other),
+            })?
+    } else {
+        state
+            .store
+            .get_company_skill_by_ref(company_id, skill_id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Skill not found"))?
+    };
+    crate::services::skill_access::assert_skill_visible(
+        &state.store,
+        Some(actor),
+        company_id,
+        &skill,
+    )
+    .await?;
     ok(skill)
 }
 

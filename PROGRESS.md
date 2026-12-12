@@ -536,3 +536,18 @@
   fmt/clippy clean, audit 1 allowed; smokes PASS; scenarios
   10/10 at 0.1.36.
   See docs/reviews/2026-12-09-phase34-review.md.
+- 2026-12-11 — Phase 35 built (13-agent workflow, DB-first):
+  V decideReads consumers PASS as bounded (batch loader +
+  decide_reads + skill_access wired into list/resolve/
+  detail/categories/provenance/sources/repositories/
+  activity) + P fork retain clone landed (manual create +
+  importFromUrl BLOCKED on scan/publish substrate) + L
+  loader existence PASS (E34-14 stricter divergence
+  ratified). Both reviewers shared one MEDIUM (UUID-ref
+  absent-vs-invisible body oracle) — gap-fix skipped again
+  by script notes blind spot; coordinator fixed inline
+  (NotFound remap at both UUID arms + test) plus a
+  clippy type-alias fix. 1418 tests enumerated, 0 failed
+  at coordinator gates; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.37.
+  See docs/reviews/2026-12-09-phase35-review.md.

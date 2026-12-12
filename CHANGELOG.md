@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.37 — 2026-12-11
+
+- decideReads visibility consumers: batch authorization
+  loader + `decide_reads` + skill-access service wired
+  into skill list/detail/categories, resolve choke point,
+  provenance gate, source list/settings, project
+  repositories, and activity arms. Projects-scope
+  sources are now visible exactly when a bound project
+  passes `project:read`.
+- Fork retain producer: forking a projects-scope skill
+  mints a removed, disabled provenance clone with
+  snapshot bindings. Manual create and remote import
+  stay blocked on the scan/publish substrate (loud).
+- Loader user-existence gates (principal + responsible),
+  fail-closed. Absent-vs-invisible UUID mask unified.
+- 1418 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase35-review.md.
+
 ## 0.1.36 — 2026-12-11
 
 - Authorization substrate tranche (migration 0053):

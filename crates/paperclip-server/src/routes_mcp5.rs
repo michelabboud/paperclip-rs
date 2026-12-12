@@ -315,7 +315,18 @@ async fn list_skills_inner(
         .list_company_skills(company_id, q)
         .await
         .map_err(ApiError::from)?;
-    ok(Value::Array(rows))
+    // Visibility filter (Phase 35 E35-5.1): post-filter by
+    // `skill_visibility(Some(&actor))` — upstream
+    // conditioned getters (`skill-access.ts` `condition`).
+    // `DenyAll` is unreachable post-`require_company` for a
+    // same-company board/agent; the arm stays total.
+    let visibility =
+        crate::services::skill_access::skill_visibility(&state.store, Some(actor), company_id)
+            .await
+            .map_err(ApiError::from)?;
+    ok(Value::Array(
+        crate::services::skill_access::filter_visible_skills(rows, &visibility),
+    ))
 }
 
 // -- G3 workspace read -------------------------------------------------------

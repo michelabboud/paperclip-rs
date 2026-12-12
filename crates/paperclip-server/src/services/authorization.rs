@@ -152,6 +152,41 @@ fn deny(
     }
 }
 
+/// Batch `project:read` evaluation (Phase 35 E35-3):
+/// upstream `decideReads` reduced to the tranche —
+/// `decide(actor, ProjectRead, resource, inputs[i])` per
+/// index, order preserved (the pure sync `decide()` makes
+/// the sequential map the faithful reduction of upstream's
+/// concurrency-8 pool). ONLY `Project` resources are
+/// accepted: the upstream issue/company action mapping
+/// names actions the Rust tranche does not have (E34-1),
+/// so a non-Project resource is a caller bug pinned by
+/// `debug_assert`, never a silent company-scope fallback.
+/// Lengths must match (`assert_eq!`, house fail-loud:
+/// silent zip-truncation would manufacture denials).
+pub fn decide_reads(
+    actor: &DecideActor,
+    resources: &[DecideResource],
+    inputs: &[AuthorizationInputs],
+) -> Vec<AuthorizationDecision> {
+    assert_eq!(
+        resources.len(),
+        inputs.len(),
+        "decide_reads resources/inputs length mismatch"
+    );
+    resources
+        .iter()
+        .zip(inputs.iter())
+        .map(|(resource, input)| {
+            debug_assert!(
+                matches!(resource, DecideResource::Project { .. }),
+                "decide_reads accepts only Project resources (E35-3)"
+            );
+            decide(actor, DecideAction::ProjectRead, resource, input)
+        })
+        .collect()
+}
+
 /// Pure authorization decision (E34-1): base arms →
 /// responsible-user intersection → project-privacy overlay.
 /// Authorizing-user intersection (E34-9) and interaction
@@ -205,6 +240,22 @@ fn decide_base(
                     action,
                     "allow_local_board",
                     "Allowed because the actor is the local implicit board.",
+                    None,
+                );
+            }
+            // E35-14 (Phase-34 LOW-1, pinned divergence):
+            // a stored principal-existence miss denies
+            // BEFORE the instance-admin arm — an orphaned
+            // membership row for a deleted user must not
+            // pass. Upstream board arms never check this;
+            // the LocalImplicit arm above still wins (the
+            // nil-UUID local board has no user row). `None`
+            // (agent principals, hand-built inputs) skips.
+            if inputs.principal_user_exists == Some(false) {
+                return deny(
+                    action,
+                    "deny_missing_membership",
+                    "This user is not an active member of this company.",
                     None,
                 );
             }
@@ -532,7 +583,12 @@ fn apply_responsible_user_intersection(
     // E34-8 step 1: skill exception — the agent's own direct
     // grant plus an active NON-VIEWER responsible user
     // suffices; no duplicate board grant required.
+    // E35-15: hand-built inputs must also carry
+    // `user_exists` (the loader zeroes membership/grants
+    // for an absent responsible user upstream-faithfully;
+    // this guard keeps pure callers on the same contract).
     let skill_exception = action == DecideAction::SkillConfigUpdate
+        && user_exists
         && responsible_active
         && responsible_membership
             .is_none_or(|membership| membership.role.as_deref() != Some("viewer"))
@@ -1390,5 +1446,134 @@ mod tests {
                 ignore_instance_admin: false,
             }
         );
+    }
+
+    #[test]
+    fn decide_reads_preserves_order_and_empty_is_empty() {
+        let board = board_actor(BoardSource::Session);
+        let member = AuthorizationInputs {
+            membership: membership("active", Some("member")),
+            project_visibility: Some("open".to_owned()),
+            ..AuthorizationInputs::default()
+        };
+        let outsider = AuthorizationInputs {
+            project_visibility: Some("open".to_owned()),
+            ..AuthorizationInputs::default()
+        };
+        let other_project = Uuid::parse_str("77777777-7777-7777-7777-777777777777").unwrap();
+        let resources = vec![
+            project_resource(),
+            DecideResource::Project {
+                company_id: company(),
+                project_id: Some(other_project),
+            },
+            project_resource(),
+        ];
+        let decisions = decide_reads(&board, &resources, &[member.clone(), outsider, member]);
+        assert_eq!(decisions.len(), 3);
+        assert!(decisions[0].allowed, "{:?}", decisions[0]);
+        assert!(!decisions[1].allowed, "{:?}", decisions[1]);
+        assert_eq!(decisions[1].reason, "deny_missing_membership");
+        assert!(decisions[2].allowed, "{:?}", decisions[2]);
+        assert!(
+            decide_reads(&board, &[], &[]).is_empty(),
+            "empty input decides nothing (E35-3)"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn decide_reads_length_mismatch_panics() {
+        let board = board_actor(BoardSource::Session);
+        let _ = decide_reads(
+            &board,
+            &[project_resource()],
+            &[
+                AuthorizationInputs::default(),
+                AuthorizationInputs::default(),
+            ],
+        );
+    }
+
+    #[test]
+    fn principal_existence_gate_denies_before_instance_admin() {
+        // E35-14: Some(false) denies even with an active
+        // membership and the instance-admin actor flag.
+        let mut flagged = board_actor(BoardSource::Session);
+        if let DecideActor::Board {
+            is_instance_admin, ..
+        } = &mut flagged
+        {
+            *is_instance_admin = true;
+        }
+        let ghost = AuthorizationInputs {
+            principal_user_exists: Some(false),
+            membership: membership("active", Some("member")),
+            is_instance_admin: true,
+            ..AuthorizationInputs::default()
+        };
+        let decision = decide(
+            &flagged,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &ghost,
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_missing_membership");
+        assert_eq!(
+            decision.explanation,
+            "This user is not an active member of this company."
+        );
+
+        // LocalImplicit still wins: the nil-UUID local
+        // board has no user row and never consults it.
+        let local = DecideActor::Board {
+            user_id: None,
+            source: BoardSource::LocalImplicit,
+            is_instance_admin: false,
+            ignore_instance_admin: false,
+        };
+        let decision = decide(
+            &local,
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &ghost,
+        );
+        assert!(decision.allowed, "{decision:?}");
+        assert_eq!(decision.reason, "allow_local_board");
+
+        // Some(true) passes through to the existing arms.
+        let live = AuthorizationInputs {
+            principal_user_exists: Some(true),
+            membership: membership("active", Some("member")),
+            ..AuthorizationInputs::default()
+        };
+        let decision = decide(
+            &board_actor(BoardSource::Session),
+            DecideAction::ProjectRead,
+            &project_resource(),
+            &live,
+        );
+        assert!(decision.allowed, "{decision:?}");
+    }
+
+    #[test]
+    fn responsible_exception_requires_existing_user() {
+        // E35-15: hand-built inputs with a deleted
+        // responsible user (orphan membership + agent
+        // direct grant) must NOT fire the skill exception.
+        let mut inputs = agent_inputs();
+        inputs.membership = membership("active", Some("member"));
+        inputs.grants = vec![grant("skills:create", None)];
+        inputs.responsible =
+            responsible_snapshot(false, membership("active", Some("admin")), vec![]);
+        let decision = decide(
+            &agent_actor(Some(RESPONSIBLE)),
+            DecideAction::SkillConfigUpdate,
+            &company_resource(),
+            &inputs,
+        );
+        assert!(!decision.allowed, "{decision:?}");
+        assert_eq!(decision.code, Some("RESPONSIBLE_USER_UNAVAILABLE"));
     }
 }

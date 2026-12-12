@@ -7,6 +7,7 @@ pub mod heartbeat;
 pub mod routines;
 pub mod run_token;
 pub mod secrets;
+pub mod skill_access;
 pub mod skill_policy;
 pub mod skill_source_worker;
 pub mod trust_preset;

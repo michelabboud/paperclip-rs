@@ -20,8 +20,10 @@
 //! unregistered deferred (network substrates). Detail
 //! answers are the bounded `detail()` port (E31-9):
 //! lease/refresh columns stripped, `entries: []`,
-//! `projects: []` loud (no entries substrate, fail-closed
-//! visibility E31-4/E31-8).
+//! `projects: []` loud (no entries substrate). Phase 35
+//! wires the E31-8 fail-closed visibility bound to the
+//! `decideReads` substrate (E35-6/E35-8): projects-scope
+//! rows appear exactly when a bound project is readable.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -153,9 +155,9 @@ fn repair_action(last_error: Option<&str>) -> Value {
 /// `skill-sources.ts:67-85`, opened): leaseToken,
 /// leaseExpiresAt and the refresh/budget columns are
 /// stripped, `entries`/`projects` are always `[]` loud.
-/// Visible rows are company-scope only (E31-8), so
-/// `trackingActive`'s bound-projects arm is unreachable
-/// behind the visibility pin; the formula is kept.
+/// `trackingActive`'s bound-projects arm stays
+/// unreachable behind the loud `projects: []` (E35-6.3);
+/// the company-scope formula is kept.
 fn detail_json(row: &CompanySkillSourceDetailRow) -> Value {
     let tracking_active = row.access_scope == "company";
     let refreshing = lease_refreshing(&row.lease_token, row.lease_expires_at);
@@ -214,11 +216,27 @@ async fn list_skill_sources(
 ) -> JsonResult {
     let company_id = parse_company(&company_id)?;
     actor.require_company(company_id)?;
+    // Visibility-filtered list (Phase 35 E35-6.1): all
+    // non-removed detail rows (both scopes), filtered by
+    // `visible_source_ids` — company-scope ids always in
+    // the set; projects-scope only via a readable bound
+    // project. Removed rows stay absent (the nonremoved
+    // op). Response shape unchanged; `projects: []` loud
+    // divergence stands (entries/projects substrate
+    // absent, E35-6.3).
     let rows = state
         .store
-        .list_visible_company_skill_sources(company_id)
+        .list_nonremoved_company_skill_sources(company_id)
         .await?;
-    ok(Value::Array(rows.iter().map(detail_json).collect()))
+    let visible =
+        crate::services::skill_access::visible_source_ids(&state.store, Some(&actor), company_id)
+            .await?;
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|row| visible.as_ref().is_none_or(|ids| ids.contains(&row.id)))
+        .map(detail_json)
+        .collect();
+    ok(Value::Array(rows))
 }
 
 /// Project-repositories read (E31-9; upstream
@@ -226,8 +244,15 @@ async fn list_skill_sources(
 /// opened): owner rows derive the repo via
 /// `project_skill_repository` (unparseable skipped) and
 /// bind-match active (or errored source-less) bindings on
-/// workspace+url+ref; agent actors see `[]` (no
-/// decideReads substrate, E31-8 board bound).
+/// workspace+url+ref. Phase 35 E35-8: the agent `[]`
+/// shortcut is removed — per-distinct-project
+/// `project:read` decides (batched via E35-2/E35-3) skip
+/// unreadable projects for board and agent alike;
+/// unreadable answers an absent row, never 403.
+/// Removed-source reporting (`sourceId: null`,
+/// `status: 'available'`) verified against upstream
+/// `:47-50` — the row builder below already matches, so
+/// it is unchanged.
 async fn list_project_repositories(
     State(state): State<AppState>,
     actor: Actor,
@@ -235,16 +260,26 @@ async fn list_project_repositories(
 ) -> JsonResult {
     let company_id = parse_company(&company_id)?;
     actor.require_company(company_id)?;
-    if matches!(actor, Actor::Agent { .. }) {
-        return ok(json!([]));
-    }
     let workspaces = state
         .store
         .list_project_skill_repository_workspaces(company_id)
         .await?;
+    let readable = crate::services::skill_access::readable_project_ids(
+        &state.store,
+        &actor,
+        company_id,
+        &workspaces
+            .iter()
+            .map(|row| row.project_id)
+            .collect::<Vec<_>>(),
+    )
+    .await?;
     let bindings = state.store.list_project_skill_sources(company_id).await?;
     let mut rows = Vec::with_capacity(workspaces.len());
     for workspace in &workspaces {
+        if !readable.contains(&workspace.project_id) {
+            continue;
+        }
         let Some((repository_url, tracking_ref)) = paperclip_db::project_skill_repository(
             workspace.repo_url.as_deref(),
             workspace.default_ref.as_deref(),
@@ -444,7 +479,7 @@ fn optional_bool(body: &Value, key: &str) -> Result<Option<bool>, ApiError> {
 
 /// PATCH :sourceId/settings, DB arm only (E31-7; upstream
 /// `settings()`, `skill-sources.ts:362-409`, opened):
-/// board gate → visible-source 404 → any
+/// board gate → source pre-check 404s (E35-6.2) → any
 /// `connectionId`/`trackingRef` key (null included)
 /// answers the pinned deferred 422 → store CAS. The
 /// validator mirror pins `revision` int ≥ 0 required and
@@ -460,13 +495,42 @@ async fn patch_skill_source_settings(
     require_company_board(&actor, company_id)?;
     let source_uuid =
         Uuid::parse_str(&source_id).map_err(|_| ApiError::not_found("Skill source not found."))?;
-    // Visible-source 404 before any body verdict (E31-7
-    // route order): projects-scope, removed, absent and
-    // cross-company all read the same store 404.
-    state
+    // Source pre-check before any body verdict (E31-7
+    // route order; Phase 35 E35-6.2 pin): absent,
+    // cross-company, or removed ⇒ 404 `Skill source not
+    // found.` (the DB op's period message, today's
+    // surface); present, live, but invisible to this
+    // board actor ⇒ 404 `Skill source not found`
+    // (upstream `assertSource`, no period). Two
+    // near-identical strings on one surface are
+    // upstream-faithful — do not normalize. A visible
+    // projects-scope source proceeds to the settings CAS
+    // (no scope predicate on the CAS op).
+    if state
         .store
-        .get_visible_company_skill_source(company_id, source_uuid)
-        .await?;
+        .get_company_skill_source_any_scope(company_id, source_uuid)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::not_found("Skill source not found."));
+    }
+    let live_ids: std::collections::HashSet<Uuid> = state
+        .store
+        .list_nonremoved_company_skill_sources(company_id)
+        .await?
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    if !live_ids.contains(&source_uuid) {
+        return Err(ApiError::not_found("Skill source not found."));
+    }
+    crate::services::skill_access::assert_source_visible(
+        &state.store,
+        Some(&actor),
+        company_id,
+        source_uuid,
+    )
+    .await?;
     let Some(obj) = body.as_object() else {
         return Err(ApiError::validation("settings body must be an object"));
     };

@@ -267,6 +267,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   decide() tranche) + worker platform re-decide arm +
   adopt project:read gate. 1395 workspace tests;
   scenarios still 10/10.
+- **Phase 35 (done):** decideReads consumers (visibility
+  wired into 8 surfaces) + fork retain producer + loader
+  existence gates. 1418 workspace tests; scenarios
+  still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

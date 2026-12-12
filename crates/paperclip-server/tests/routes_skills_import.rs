@@ -1111,9 +1111,11 @@ async fn provenance_overlap_project_scope_and_orphan_are_404() {
     let workspace = temp_root("p27-workspace-404");
     seed_project_workspace(&store, company.id, Some(&workspace.to_string_lossy()), None).await;
 
-    // Project-scope source: invisible under the board bound
-    // (decideReads deferred loud, fail-closed) => 404, NOT
+    // Project-scope source with NO binding row: invisible
+    // under the board bound (Phase 35 E35-7) => 404, NOT
     // the 422 (E27-2: assertSkill throws first upstream).
+    // The bound-readable flip is pinned by
+    // `provenance_project_scope_bound_readable_is_422_...`.
     let project_dir = workspace.join("project-skill");
     write_file(
         &project_dir.join("SKILL.md"),
@@ -1176,6 +1178,83 @@ async fn provenance_overlap_project_scope_and_orphan_are_404() {
         2,
         "denied imports persist nothing beyond the seeds"
     );
+    cleanup(&workspace);
+    cleanup(&home);
+}
+
+/// Phase 35 E35-7: a projects-scope overlap becomes
+/// visible (422 provenance) exactly when the importing
+/// board actor can read a bound project; deleting the
+/// binding row flips the same import back to the 404
+/// `Skill not found` mask (mutation pin).
+#[tokio::test]
+async fn provenance_project_scope_bound_readable_is_422_until_binding_deleted() {
+    let home = temp_root("p35-home-bound");
+    let (router, store) = setup_with_home(&home).await;
+    let company = store.create_company("Acme", "P35B").await.expect("company");
+    let workspace = temp_root("p35-workspace-bound");
+    let project_id =
+        seed_project_workspace(&store, company.id, Some(&workspace.to_string_lossy()), None).await;
+
+    let skill_dir = workspace.join("bound-skill");
+    write_file(
+        &skill_dir.join("SKILL.md"),
+        "---\nslug: bound-skill\ndescription: Bound skill\n---\n# Bound\n",
+    );
+    let project_source = seed_skill_source(&store, company.id, Some("projects")).await;
+    seed_restricted_skill(
+        &store,
+        company.id,
+        "company/seeded/bound-skill",
+        "bound-skill",
+        project_source,
+        Some("local_path"),
+        Some(&skill_dir.to_string_lossy()),
+    )
+    .await;
+    let binding_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO project_skill_sources (id, company_id, project_id, \
+         source_id, repository_url, tracking_ref, active, status, created_at) \
+         VALUES (?, ?, ?, ?, 'https://github.com/owner/repo', 'main', 1, 'ready', ?)",
+    )
+    .bind(binding_id.to_string())
+    .bind(company.id.to_string())
+    .bind(project_id.to_string())
+    .bind(project_source.to_string())
+    .bind(PROVENANCE_STAMP)
+    .execute(store.pool())
+    .await
+    .expect("seed binding");
+
+    // Bound + readable (open project, local board):
+    // visible ⇒ 422 provenance verbatim.
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(skill_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body, provenance_denied_body(), "{body}");
+
+    // Mutation: delete the binding row ⇒ invisible ⇒ 404.
+    sqlx::query("DELETE FROM project_skill_sources WHERE id = ?")
+        .bind(binding_id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("delete binding");
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!(skill_dir.to_string_lossy()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "Skill not found" }), "{body}");
+
     cleanup(&workspace);
     cleanup(&home);
 }

@@ -2390,3 +2390,11 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 | access Tier C — authorization substrate (A) | 0 new | PRESENT DIVERGENT-BOUNDED (pure sync decide() for project:read + skill_config:update over DB-preloaded inputs; board arms + protected tri-state + responsible intersection + privacy overlay; migration 0053 project_access_members; authorizing-user intersection + keyScope/low-trust arms ABSENT-BLOCKED on Actor extensions; decideReads consumers ABSENT-FEASIBLE deferred) |
 | skills-import-install — worker platform arm (W) | 0 new | PRESENT DIVERGENT-BOUNDED (stored-setup re-decide project:read fatal + skill_config:update fatal-except-tolerated, verbatim messages, E33-6 discharged for ordinary revocation; instance-admin non-member residual D-W2 accepted loud; 403-deactivation ABSENT-FEASIBLE) |
 | skills-import-install — adopt gate (AD) | 0 new | PRESENT DIVERGENT-BOUNDED (pre-tx project:read decide with masked 404 + in-tx callback arm; skills.import policy evaluate at adopt ABSENT-FEASIBLE deferred loud per E34-19) |
+
+### 32. Phase 35 addendum (2026-12-09-phase35-contract)
+
+| Slice id | Routes | Phase-35 classification |
+|---|---|---|
+| skills-import-install — decideReads visibility consumers (V) | 0 new | PRESENT DIVERGENT-BOUNDED (decide_reads batch wrapper + skill_access service wired into skills list/resolve/detail/categories/provenance, sources list/settings, project-repositories, activity skill/source arms; company-scope unconditional, projects-scope iff any bound project passes project:read; enforce-only, no shadow/off, no projectDiscoveryCandidateIds) |
+| skills-import-install — fork retain producer (P) | 0 new | PRESENT DIVERGENT-BOUNDED (fork of live projects-scope skill mints removed/disabled clone + inactive ready snapshot bindings, binds clone id; manual create + importFromUrl ABSENT-BLOCKED on scan/publish/entries substrate) |
+| access Tier C — loader existence (L) | 0 new | PRESENT DIVERGENT-BOUNDED (principal_user_exists gate after LocalImplicit — stricter-than-upstream pinned divergence; responsible zeroing mirrors upstream snapshot) |

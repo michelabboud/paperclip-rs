@@ -7,7 +7,10 @@
 //! unknown/projects-scope 404, adopt 202 `{bindingId}` +
 //! binding visible in project-repositories + activity
 //! persisted, agent 403 on mutations, agent `[]` on
-//! repositories, cross-company 404s, invalid bodies 422.
+//! repositories when its responsible user is missing
+//! (Phase 35 E35-8 decide pin; the same-company agent
+//! with a live responsible user sees readable rows),
+//! cross-company 404s, invalid bodies 422.
 //!
 //! Oneshot + in-memory SQLite only; no ports, no network.
 
@@ -480,12 +483,9 @@ async fn settings_unknown_projects_scope_and_cross_company_404() {
     )
     .await;
 
-    for source_id in [
-        Uuid::new_v4(),
-        foreign_source,
-        projects_source,
-        removed_source,
-    ] {
+    // Absent / cross-company / removed answer the DB op's
+    // period message (E35-6.2 first arm).
+    for source_id in [Uuid::new_v4(), foreign_source, removed_source] {
         let uri = settings_uri(company_id, source_id);
         let (status, body) = send(
             router.clone(),
@@ -495,6 +495,19 @@ async fn settings_unknown_projects_scope_and_cross_company_404() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body["error"], json!("Skill source not found."), "{body}");
     }
+
+    // Present, live, but invisible projects-scope source
+    // (no binding) answers the upstream assertSource
+    // no-period message (E35-6.2 second arm) — pinned
+    // distinct from the period string above.
+    let uri = settings_uri(company_id, projects_source);
+    let (status, body) = send(
+        router.clone(),
+        request(Method::PATCH, &uri, None, json!({"revision": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], json!("Skill source not found"), "{body}");
 
     // Malformed source segment answers the same 404.
     let uri = format!("/api/companies/{company_id}/skill-sources/nope/settings");
@@ -665,7 +678,12 @@ async fn gates_agent_403_mutations_empty_repositories_and_cross_company_404() {
     .await;
 
     // Agent reads the list in its own company (200), but
-    // project-repositories answers [] (E31-8 fail-closed).
+    // project-repositories answers []: this fixture
+    // agent's responsible user `user-1` does not exist,
+    // so the E35-8 `project:read` decide denies every
+    // project (responsible intersection). The shortcut
+    // is gone; a live responsible user reads open rows
+    // (Phase 35 visibility tests).
     let (status, body) = send(
         router.clone(),
         request(

@@ -1,14 +1,14 @@
 # Handoff
 
-Current seam: migration Phases 8-34 done + live scenarios 10/10.
+Current seam: migration Phases 8-35 done + live scenarios 10/10.
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.36 (see VERSION). 1395 workspace tests
+HEAD: checkpoint/0.1.37 (see VERSION). 1418 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
-phase34-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
+phase35-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
 (script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
 
 Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;
@@ -30,11 +30,14 @@ labeled gap-fix self-review. If the session model is
 switched to a catalogued muse-wonder id, routing resumes.
 Phase 22 reviews ran as independent session-model lanes.
 
-Next: Phase 35+ in SMALLER chunks from BACKLOG.md
-(decideReads consumers first over the Phase-34 substrate:
-skill-access visibility + sources.create producers; then
-connection CRUD/routes/grants. Disk: coordinator cargo
-clean BEFORE gates whenever free disk < 30G.)
+Next: Phase 36+ in SMALLER chunks from BACKLOG.md
+(scan/publish substrate discovery first: sizes the
+manual-create/importFromUrl chunk; then connection
+CRUD/routes/grants. Disk: coordinator cargo clean
+BEFORE gates whenever free disk < 30G. Workflow
+findingsOf notes-fallback exists but lanes still return
+findings via notes — coordinator MUST read review notes
+and disposition gap-fix skips inline.)
 (2-3 slices each; cleanup after every phase: cargo clean +
 /tmp sweep + df check). Method per phase:
 6 research lanes -> contract docs/plans/<date>-phaseN-contract.md
