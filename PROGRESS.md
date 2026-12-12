@@ -589,3 +589,16 @@
   gates; fmt/clippy clean, audit 1 allowed; smokes PASS;
   scenarios 10/10 at 0.1.40.
   See docs/reviews/2026-12-09-phase38-review.md.
+- 2026-12-11 — Phase 39 built (workflow; CORE inside SRV-MC
+  lane): DL-C wiring PASS as bounded (MC manual create 201
+  with strict allowlist, wire-hash ban, caps->422 mapping,
+  actor-from-auth; IU importFromUrl managed GitHub arm with
+  ref probe, visible dedup + HEAD-match, union-prev publish,
+  legacy forms stay DEFERRED loud; ER detail entries widening
+  + GET detail 404 pair). Security MEDIUM probe path
+  injection fixed inline by coordinator (+ traversal test);
+  catalog omission caught by recount gate, fixed inline
+  (286/375). 1527 tests enumerated, 0 failed at coordinator
+  gates; fmt/clippy clean, audit 1 allowed; smokes PASS;
+  scenarios 10/10 at 0.1.41.
+  See docs/reviews/2026-12-09-phase39-review.md.

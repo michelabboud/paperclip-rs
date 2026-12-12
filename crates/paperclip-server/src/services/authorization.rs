@@ -29,11 +29,15 @@
 //!   scope when no requested scope is supplied (both
 //!   tranche callers pass none), whatever its keys.
 
-use paperclip_db::{AuthorizationInputs, GrantSnapshot, MembershipSnapshot, WorkerBindingAuth};
+use paperclip_db::{
+    AuthorizationInputs, GrantSnapshot, MembershipSnapshot, Store, WorkerBindingAuth,
+};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::auth::{Actor, BoardSource};
+use crate::error::ApiError;
+use crate::services::skill_policy::{SkillPolicyPrincipal, evaluate};
 
 /// Direct skill-change permission (E34-6).
 const SKILLS_CREATE: &str = "skills:create";
@@ -796,6 +800,87 @@ pub fn http_actor(actor: &Actor) -> DecideActor {
                 .map(ToOwned::to_owned),
         },
         Actor::None => DecideActor::None,
+    }
+}
+
+/// Skill-import authorize glue (E39-7, route layer,
+/// pre-publish): mirrors upstream
+/// `assertCanMutateCompanySkills` in order — (1) platform
+/// `skill_config:update` decide, where a deny whose reason
+/// is outside the fatal-except set
+/// `{deny_no_grant, deny_missing_consent, deny_missing_grant}`
+/// answers `forbidden(decision.explanation)` verbatim;
+/// (2) company skill-policy `evaluate`, where a denial
+/// answers the pinned verbatim 403. Callers run this
+/// BEFORE the publish tx, so a deny writes nothing.
+pub async fn assert_skill_import_authorized(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+    action: &str,
+    resource: &Value,
+) -> Result<(), ApiError> {
+    // Principal identity shared by both stages (upstream
+    // `:192-200`): board id uses the `local-board` form for
+    // the nil-UUID implicit board (`routes_skill_sources`
+    // precedent); the agent role lookup stays deferred
+    // (arm unreachable behind the board gate, E39-6).
+    let (principal_type, principal_id, responsible_user_id) = match actor {
+        Actor::Board { user_id, .. } => {
+            let id = if user_id.is_nil() {
+                "local-board".to_owned()
+            } else {
+                user_id.to_string()
+            };
+            ("user", id, None)
+        }
+        Actor::Agent {
+            agent_id,
+            responsible_user_id,
+            ..
+        } => (
+            "agent",
+            agent_id.to_string(),
+            Some(responsible_user_id.trim())
+                .filter(|id| !id.is_empty())
+                .map(ToOwned::to_owned),
+        ),
+        Actor::None => return Err(ApiError::unauthorized("Authentication required")),
+    };
+    let inputs = store
+        .load_authorization_inputs(
+            company_id,
+            principal_type,
+            &principal_id,
+            responsible_user_id.as_deref(),
+            None,
+        )
+        .await?;
+    let decision = decide(
+        &http_actor(actor),
+        DecideAction::SkillConfigUpdate,
+        &DecideResource::Company { company_id },
+        &inputs,
+    );
+    if !decision.allowed
+        && !matches!(
+            decision.reason,
+            "deny_no_grant" | "deny_missing_consent" | "deny_missing_grant"
+        )
+    {
+        return Err(ApiError::forbidden(decision.explanation));
+    }
+    let policy = store.get_skill_policy(company_id).await?;
+    let principal = if principal_type == "agent" {
+        SkillPolicyPrincipal::agent(principal_id, None)
+    } else {
+        SkillPolicyPrincipal::board(principal_id)
+    };
+    let verdict = evaluate(&policy, &principal, action, resource);
+    if verdict.get("allowed").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("Skill action denied by company policy"))
     }
 }
 
@@ -1575,5 +1660,170 @@ mod tests {
         );
         assert!(!decision.allowed, "{decision:?}");
         assert_eq!(decision.code, Some("RESPONSIBLE_USER_UNAVAILABLE"));
+    }
+
+    // -- E39-7 assert_skill_import_authorized (store-backed) --
+
+    fn authz_board_actor(user_id: Uuid, source: BoardSource) -> Actor {
+        Actor::Board {
+            user_id,
+            source,
+            company_scope: None,
+            instance_admin: false,
+            memberships: Vec::new(),
+            read_only: false,
+        }
+    }
+
+    async fn authz_company(store: &Store) -> Uuid {
+        store
+            .create_company("Authz Co", "AUTHZ39")
+            .await
+            .expect("company")
+            .id
+    }
+
+    fn import_resource() -> Value {
+        json!({"sourceType": "git", "sourceLocator": "https://github.com/Owner/Repo"})
+    }
+
+    #[tokio::test]
+    async fn import_authorized_none_actor_unauthorized() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = authz_company(&store).await;
+        match assert_skill_import_authorized(
+            &store,
+            &Actor::None,
+            company_id,
+            "skills.import",
+            &import_resource(),
+        )
+        .await
+        {
+            Err(ApiError::Unauthorized(msg)) => assert_eq!(msg, "Authentication required"),
+            Err(other) => panic!("expected Unauthorized, got {other:?}"),
+            Ok(()) => panic!("expected Unauthorized, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_authorized_local_board_no_policy_allowed() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = authz_company(&store).await;
+        let actor = authz_board_actor(Uuid::nil(), BoardSource::LocalImplicit);
+        assert_skill_import_authorized(
+            &store,
+            &actor,
+            company_id,
+            "skills.import",
+            &import_resource(),
+        )
+        .await
+        .expect("local board import authorized");
+    }
+
+    #[tokio::test]
+    async fn import_authorized_policy_deny_forbidden_verbatim() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = authz_company(&store).await;
+        store
+            .replace_skill_policy(
+                company_id,
+                0,
+                &json!({"defaultEffect": "deny", "rules": []}),
+            )
+            .await
+            .expect("deny policy");
+        let actor = authz_board_actor(Uuid::nil(), BoardSource::LocalImplicit);
+        match assert_skill_import_authorized(
+            &store,
+            &actor,
+            company_id,
+            "skills.import",
+            &import_resource(),
+        )
+        .await
+        {
+            Err(ApiError::Forbidden(msg)) => {
+                assert_eq!(msg, "Skill action denied by company policy");
+            }
+            Err(other) => panic!("expected Forbidden, got {other:?}"),
+            Ok(()) => panic!("expected Forbidden, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_authorized_platform_non_exempt_deny_explanation_verbatim() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = authz_company(&store).await;
+        // Session board user with no user row: the loader's
+        // principal-existence miss denies
+        // `deny_missing_membership` (outside the fatal-except
+        // set), so the decide explanation passes verbatim.
+        let actor = authz_board_actor(Uuid::new_v4(), BoardSource::Session);
+        match assert_skill_import_authorized(
+            &store,
+            &actor,
+            company_id,
+            "skills.import",
+            &import_resource(),
+        )
+        .await
+        {
+            Err(ApiError::Forbidden(msg)) => {
+                assert_eq!(msg, "This user is not an active member of this company.");
+            }
+            Err(other) => panic!("expected Forbidden, got {other:?}"),
+            Ok(()) => panic!("expected Forbidden, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_authorized_deny_no_grant_exempt_reaches_policy() {
+        use paperclip_domain::{AdapterType, AgentRole};
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = authz_company(&store).await;
+        let agent = store
+            .create_agent(
+                company_id,
+                "Worker",
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("agent");
+        // Active membership but no skills grant: the
+        // platform stage denies deny_missing_grant, which
+        // is in the fatal-except set (E39-7).
+        sqlx::query(
+            "INSERT INTO company_memberships \
+             (id, company_id, principal_type, principal_id, status, created_at, updated_at) \
+             VALUES (?, ?, 'agent', ?, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(company_id.to_string())
+        .bind(agent.id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("membership");
+        let actor = Actor::Agent {
+            agent_id: agent.id,
+            company_id,
+            responsible_user_id: "user-1".to_string(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        assert_skill_import_authorized(
+            &store,
+            &actor,
+            company_id,
+            "skills.import",
+            &import_resource(),
+        )
+        .await
+        .expect("deny_missing_grant exempt");
     }
 }

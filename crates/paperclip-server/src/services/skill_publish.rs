@@ -18,9 +18,10 @@ use paperclip_db::{
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::auth::sha256_hex;
+use crate::auth::{Actor, sha256_hex};
+use crate::error::ApiError;
 use crate::services::skill_scan::{
-    InspectionFile, InventoryFile, PackageMode, RepositoryPackage, ScannedSkillSource,
+    InspectionFile, InventoryFile, PackageMode, RepositoryPackage, ScanError, ScannedSkillSource,
     SkillPackageInspection, posix_dirname, skill_snapshot_hash,
 };
 
@@ -52,14 +53,93 @@ impl std::error::Error for PublishServiceError {}
 
 fn map_store_error(error: StoreError) -> PublishServiceError {
     match error {
+        // E39-4 (DL-B must-fix): the db caps on candidates/
+        // markdown/fileInventory (and the pre-existing
+        // selectedPaths/repositoryPackage/candidate arms)
+        // answer 422, not the generic 500 `ApiError` gives
+        // every other `InvalidData`.
         StoreError::InvalidData(what, msg)
-            if what == "selectedPaths" || what == "repositoryPackage" =>
+            if matches!(
+                what.as_str(),
+                "selectedPaths"
+                    | "repositoryPackage"
+                    | "candidates"
+                    | "markdown"
+                    | "fileInventory"
+                    | "candidate"
+            ) =>
         {
             PublishServiceError::Unprocessable(msg)
         }
         StoreError::Conflict(msg) => PublishServiceError::Conflict(msg),
         StoreError::NotFound(msg) => PublishServiceError::NotFound(msg),
         other => PublishServiceError::Store(other.to_string()),
+    }
+}
+
+/// HTTP mapping (E39-3): `Store` answers the generic 500
+/// body (`error.rs` keeps the detail in logs only).
+impl From<PublishServiceError> for ApiError {
+    fn from(err: PublishServiceError) -> Self {
+        match err {
+            PublishServiceError::Unprocessable(msg) => ApiError::validation(msg),
+            PublishServiceError::Conflict(msg) => ApiError::conflict(msg),
+            PublishServiceError::NotFound(msg) => ApiError::not_found(msg),
+            PublishServiceError::Store(msg) => ApiError::internal(msg),
+        }
+    }
+}
+
+/// HTTP mapping for scan failures (E39-5), shared by the
+/// MC/IU route glue: client-caused scan verdicts pass
+/// through verbatim at 422; provider/path/cancel defects
+/// answer the generic 500 (detail logged by `ApiError`).
+pub fn scan_api_error(err: ScanError) -> ApiError {
+    match err {
+        ScanError::Unprocessable(msg) => ApiError::validation(msg),
+        ScanError::RepositoryPackageExceeds(msg) => ApiError::validation(msg),
+        ScanError::TooManyRequests { msg, .. } => ApiError::too_many_requests(msg),
+        ScanError::NotFound(msg) => ApiError::validation(msg),
+        ScanError::Provider(msg) => ApiError::internal(msg),
+        ScanError::InvalidPath(msg) => ApiError::internal(msg),
+        ScanError::Cancelled => ApiError::internal("The operation was cancelled."),
+    }
+}
+
+/// `PublishActor` derivation from the authenticated actor
+/// (E39-6, DL-B must-fix): NEVER from wire input — the
+/// snapshot hash likewise is always service-computed, and
+/// `PublishServiceInput` carries no hash field. Returns
+/// `(actor, audit_type, audit_id)`; the agent cross-company
+/// arm 404-masks (`auth.rs` parity) as defense-in-depth
+/// behind the route's company gate.
+pub fn publish_actor(
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<(PublishActor, String, String), ApiError> {
+    match actor {
+        Actor::Board { user_id, .. } if !user_id.is_nil() => {
+            let id = user_id.to_string();
+            Ok((PublishActor::User(id.clone()), "user".to_string(), id))
+        }
+        Actor::Board { .. } => Ok((
+            PublishActor::User("local-board".to_string()),
+            "user".to_string(),
+            "local-board".to_string(),
+        )),
+        Actor::Agent {
+            agent_id,
+            company_id: own,
+            ..
+        } if *own == company_id => Ok((
+            PublishActor::Agent(*agent_id),
+            "agent".to_string(),
+            agent_id.to_string(),
+        )),
+        Actor::Agent { .. } => Err(ApiError::not_found(format!(
+            "company {company_id} not found"
+        ))),
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
     }
 }
 
@@ -568,6 +648,8 @@ pub async fn publish_skill_source_scan(
 mod tests {
     use super::*;
     use paperclip_db::{NewSkillSourceForPublish, PublishCandidateKind};
+
+    use crate::auth::BoardSource;
 
     use crate::services::skill_scan::{DiscoveredSkill, PackageReference};
 
@@ -1274,6 +1356,147 @@ mod tests {
             }
             Err(other) => panic!("expected Unprocessable, got {other:?}"),
             Ok(_) => panic!("expected Unprocessable, got Ok"),
+        }
+    }
+
+    #[test]
+    fn caps_map_to_unprocessable_e39_4() {
+        for what in [
+            "selectedPaths",
+            "repositoryPackage",
+            "candidates",
+            "markdown",
+            "fileInventory",
+            "candidate",
+        ] {
+            match map_store_error(StoreError::InvalidData(what.to_string(), "cap".to_string())) {
+                PublishServiceError::Unprocessable(msg) => assert_eq!(msg, "cap"),
+                other => panic!("{what} expected Unprocessable, got {other:?}"),
+            }
+        }
+        match map_store_error(StoreError::InvalidData(
+            "bogus".to_string(),
+            "x".to_string(),
+        )) {
+            PublishServiceError::Store(_) => {}
+            other => panic!("unknown InvalidData expected Store, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn publish_error_http_mapping_e39_3() {
+        use axum::http::StatusCode;
+        let api = ApiError::from(PublishServiceError::Unprocessable("m".to_string()));
+        assert_eq!(api.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let api = ApiError::from(PublishServiceError::Conflict("m".to_string()));
+        assert_eq!(api.status(), StatusCode::CONFLICT);
+        let api = ApiError::from(PublishServiceError::NotFound("m".to_string()));
+        assert_eq!(api.status(), StatusCode::NOT_FOUND);
+        let api = ApiError::from(PublishServiceError::Store("secret detail".to_string()));
+        assert_eq!(api.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn scan_error_http_mapping_e39_5() {
+        use axum::http::StatusCode;
+        let cases = [
+            (
+                ScanError::Unprocessable("bad repo".to_string()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                ScanError::RepositoryPackageExceeds("too big".to_string()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                ScanError::TooManyRequests {
+                    msg: "slow down".to_string(),
+                    code: "rate".to_string(),
+                    retry_after_seconds: 3,
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                ScanError::NotFound("GitHub resource not found (404)".to_string()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                ScanError::Provider("deferred".to_string()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                ScanError::InvalidPath("Invalid skill file path".to_string()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (ScanError::Cancelled, StatusCode::INTERNAL_SERVER_ERROR),
+        ];
+        for (err, want) in cases {
+            assert_eq!(scan_api_error(err).status(), want);
+        }
+        // Verbatim messages pass through on the 422 arms.
+        match scan_api_error(ScanError::Unprocessable("bad repo".to_string())) {
+            ApiError::Validation(msg) => assert_eq!(msg, "bad repo"),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+    }
+
+    fn board_actor(user_id: Uuid) -> Actor {
+        Actor::Board {
+            user_id,
+            source: BoardSource::Session,
+            company_scope: None,
+            instance_admin: false,
+            memberships: Vec::new(),
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn publish_actor_table_e39_6() {
+        let company = Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid");
+        let other_company = Uuid::parse_str("22222222-2222-4222-8222-222222222222").expect("uuid");
+        let user = Uuid::parse_str("33333333-3333-4333-8333-333333333333").expect("uuid");
+        // Board non-nil.
+        let (actor, audit_type, audit_id) = publish_actor(&board_actor(user), company).expect("ok");
+        assert!(matches!(actor, PublishActor::User(ref id) if id == &user.to_string()));
+        assert_eq!(
+            (audit_type.as_str(), audit_id.as_str()),
+            ("user", user.to_string().as_str())
+        );
+        // Board nil-UUID -> local-board.
+        let (actor, audit_type, audit_id) =
+            publish_actor(&board_actor(Uuid::nil()), company).expect("ok");
+        assert!(matches!(actor, PublishActor::User(ref id) if id == "local-board"));
+        assert_eq!(
+            (audit_type.as_str(), audit_id.as_str()),
+            ("user", "local-board")
+        );
+        // Agent same-company.
+        let agent_id = Uuid::parse_str("44444444-4444-4444-8444-444444444444").expect("uuid");
+        let agent = Actor::Agent {
+            agent_id,
+            company_id: company,
+            responsible_user_id: "user-1".to_string(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let (actor, audit_type, audit_id) = publish_actor(&agent, company).expect("ok");
+        assert!(matches!(actor, PublishActor::Agent(id) if id == agent_id));
+        assert_eq!(audit_type, "agent");
+        assert_eq!(audit_id, agent_id.to_string());
+        // Agent cross-company -> 404 mask.
+        match publish_actor(&agent, other_company) {
+            Err(ApiError::NotFound(msg)) => {
+                assert_eq!(msg, format!("company {other_company} not found"));
+            }
+            Err(other) => panic!("expected NotFound, got {other:?}"),
+            Ok(_) => panic!("expected NotFound, got Ok"),
+        }
+        // None -> unauthorized.
+        match publish_actor(&Actor::None, company) {
+            Err(ApiError::Unauthorized(_)) => {}
+            Err(other) => panic!("expected Unauthorized, got {other:?}"),
+            Ok(_) => panic!("expected Unauthorized, got Ok"),
         }
     }
 }

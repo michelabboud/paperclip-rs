@@ -67,6 +67,10 @@ pub struct AppState {
     pub plugins: std::sync::Arc<plugin_worker::PluginManager>,
     pub runner: std::sync::Arc<routes_runner::RunnerRegistry>,
     pub decision_signing_secret: String,
+    /// Skill-scan reader/audit injection slot (E39-1):
+    /// deferred (loud Provider) until DL-D wires real
+    /// readers; tests assign fakes after `AppState::new`.
+    pub skill_scan: std::sync::Arc<services::skill_scan::SkillScanReaders>,
     ready: watch::Sender<bool>,
 }
 
@@ -86,6 +90,7 @@ impl AppState {
             plugins,
             runner: std::sync::Arc::new(routes_runner::RunnerRegistry::new()),
             decision_signing_secret,
+            skill_scan: std::sync::Arc::new(services::skill_scan::SkillScanReaders::deferred()),
             ready: tx,
         }
     }
@@ -1632,8 +1637,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{companyId}/skill-sources",
-        &["get"],
-        "List visible company skill sources",
+        &["get", "post"],
+        "List or manually create a company skill source",
     ),
     (
         "/api/companies/{companyId}/skill-sources/project-repositories",
@@ -1649,6 +1654,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/skill-sources/{sourceId}/settings",
         &["patch"],
         "Patch skill source settings (automatic updates)",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources/{sourceId}",
+        &["get"],
+        "Get a visible company skill source with its scan entries",
     ),
     (
         "/api/companies/{companyId}/tools/connections",

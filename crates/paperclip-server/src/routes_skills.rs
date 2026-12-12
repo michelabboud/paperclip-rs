@@ -7,8 +7,8 @@
 //! inventory-aware files publish/delete (board-only; skill
 //! DELETE ships board-only behind the Phase 15 W1 guarded
 //! prechecks; rename ships board-only (Phase 20 B2); import
-//! ships local-arm only (Phase 24 S1; remote arms deferred
-//! loud pending the owner SSRF decision).
+//! ships local arm + Phase 39 managed-GitHub arm (legacy
+//! remote forms stay loud-deferred, E39-15).
 //!
 //! Gates: reads/stars/comments use `require_company` (contract
 //! pins, mirroring upstream `assertCompanyAccess`); version-create
@@ -20,7 +20,7 @@
 //! pinned L-DB signatures (contract S7.1); rows come from the
 //! widened `company_skill_from` projection (migration 0028).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -30,9 +30,20 @@ use axum::routing::{get, patch, post};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use paperclip_db::{NewSkillSourceForPublish, PublishSourceTarget};
+
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::services::authorization::assert_skill_import_authorized;
+use crate::services::skill_publish::{
+    PublishServiceInput, new_skill_key, normalize_agent_url_key, publish_actor,
+    publish_skill_source_scan, scan_api_error,
+};
+use crate::services::skill_scan::{
+    PackageMode, ScanError, ScanInput, ScanOptions, ScannedSkillSource, decode_uri_component,
+    encode_uri_component, scan_github_skills_with_package_fallback,
+};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -2073,7 +2084,28 @@ enum ImportArm {
         resolved: String,
         requested_slug: Option<String>,
     },
-    Remote,
+    /// Managed GitHub arm (E39-15): direct `https://github.com/`
+    /// URLs (normalized) and bare 2-seg `org/repo` key-forms
+    /// proceed to the scan+publish glue. `resolved` always
+    /// starts `https://github.com/`.
+    ManagedGitHub {
+        resolved: String,
+        requested_slug: Option<String>,
+    },
+    /// Legacy remote forms (skills.sh, 3-seg key-forms,
+    /// non-github https hosts, single-file `.md` URLs): the
+    /// loud `REMOTE_IMPORT_DEFERRED` 422 stands (E39-15).
+    DeferredRemote,
+}
+
+/// Strip a trailing `.git` (case-insensitive) from a repo
+/// segment (upstream `replace(/\.git$/i, "")`).
+fn strip_git_suffix(segment: &str) -> &str {
+    if segment.to_ascii_lowercase().ends_with(".git") {
+        &segment[..segment.len() - 4]
+    } else {
+        segment
+    }
 }
 
 fn is_key_segment(segment: &str) -> bool {
@@ -2190,10 +2222,14 @@ fn unwrap_npx_skills_add(trimmed: &str) -> Option<(String, Option<String>)> {
     Some((source, requested))
 }
 
-/// Arm detection (§12-S order): trim/empty ⇒ 422; npx unwrap;
-/// `org/repo[/skill]` key-forms ⇒ REMOTE; skills.sh ⇒ REMOTE;
-/// non-https `scheme://` ⇒ 422 HTTPS; `https://` ⇒ REMOTE;
-/// else LOCAL with the trimmed source unchanged.
+/// Arm detection (§12-S order, E39-15 fork): trim/empty ⇒
+/// 422; npx unwrap; skills.sh ⇒ deferred; non-https
+/// `scheme://` ⇒ 422 HTTPS; `https://` ⇒ credentials/query/
+/// fragment 422, then managed-GitHub (normalized: bare
+/// host, owner/repo lowercased + `.git` stripped, suffix
+/// case kept) vs deferred (other hosts, `.md` single-file,
+/// <2 segments); bare 2-seg key-form ⇒ managed; 3-seg
+/// key-form ⇒ deferred; else LOCAL unchanged.
 fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2207,27 +2243,59 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
     if normalized.is_empty() {
         return Err(ApiError::validation("Skill source is required."));
     }
-    let lower = normalized.to_ascii_lowercase();
-    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
-    if !is_http {
-        let segments: Vec<&str> = normalized.split('/').collect();
-        if segments.len() == 3 && segments.iter().all(|s| is_key_segment(s)) {
-            // 3-segment key form (org/repo/skill): REMOTE arm —
-            // the deferred string fires before any slug filter.
-            return Ok(ImportArm::Remote);
-        }
-        if segments.len() == 2 && segments.iter().all(|s| is_key_segment(s)) {
-            return Ok(ImportArm::Remote);
-        }
-    }
     if is_skills_sh_url(&normalized) {
-        return Ok(ImportArm::Remote);
+        return Ok(ImportArm::DeferredRemote);
     }
     if let Some(scheme) = scheme_prefix(&normalized) {
         if scheme != "https" {
             return Err(ApiError::validation("Remote skill sources must use HTTPS"));
         }
-        return Ok(ImportArm::Remote);
+        // `scheme://` is present by construction.
+        let rest = normalized
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        let (authority, path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, path),
+            None => (rest, ""),
+        };
+        if authority.contains('@') || rest.contains('?') || rest.contains('#') {
+            return Err(ApiError::validation(
+                "Remote skill source URLs cannot include credentials, query parameters, or fragments.",
+            ));
+        }
+        let host = authority.split(':').next().unwrap_or("");
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let is_github_host =
+            host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com");
+        let is_single_file_md = segments.last().is_some_and(|s| s.ends_with(".md"));
+        if is_github_host && segments.len() >= 2 && !is_single_file_md {
+            let owner = segments[0].to_ascii_lowercase();
+            let repo = strip_git_suffix(segments[1]).to_ascii_lowercase();
+            let mut resolved = format!("https://github.com/{owner}/{repo}");
+            for segment in &segments[2..] {
+                resolved.push('/');
+                resolved.push_str(segment);
+            }
+            return Ok(ImportArm::ManagedGitHub {
+                resolved,
+                requested_slug,
+            });
+        }
+        return Ok(ImportArm::DeferredRemote);
+    }
+    let segments: Vec<&str> = normalized.split('/').collect();
+    if segments.len() == 2 && segments.iter().all(|s| is_key_segment(s)) {
+        // Bare `org/repo`: the ONLY managed key-form
+        // (E39-15); resolvedSource keeps the typed case.
+        return Ok(ImportArm::ManagedGitHub {
+            resolved: format!("https://github.com/{normalized}"),
+            requested_slug,
+        });
+    }
+    if segments.len() == 3 && segments.iter().all(|s| is_key_segment(s)) {
+        // 3-seg key-forms are skills.sh-shaped: deferred.
+        return Ok(ImportArm::DeferredRemote);
     }
     Ok(ImportArm::Local {
         resolved: normalized,
@@ -2884,6 +2952,384 @@ async fn assert_local_import_source_allowed(
     Ok(())
 }
 
+/// Selection defaults (E39-18): prefix containment over
+/// the scan candidates, then the npx slug filter —
+/// normalized candidate name OR the RAW parent path
+/// segment (second-to-last) equals the slug.
+fn managed_selection(
+    scan: &ScannedSkillSource,
+    prefix: &str,
+    slug: &Option<String>,
+) -> Vec<String> {
+    scan.candidates
+        .iter()
+        .filter(|candidate| {
+            let prefix_ok = prefix.is_empty()
+                || candidate.path == prefix
+                || candidate.path.starts_with(&format!("{prefix}/"));
+            let slug_ok = match slug {
+                None => true,
+                Some(wanted) => {
+                    let segments: Vec<&str> = candidate.path.split('/').collect();
+                    let parent = if segments.len() >= 2 {
+                        Some(segments[segments.len() - 2])
+                    } else {
+                        None
+                    };
+                    normalize_agent_url_key(&candidate.name).as_deref() == Some(wanted.as_str())
+                        || parent == Some(wanted.as_str())
+                }
+            };
+            prefix_ok && slug_ok
+        })
+        .map(|candidate| candidate.path.clone())
+        .collect()
+}
+
+/// Managed GitHub import arm (E39-16..E39-20; upstream
+/// `importFromUrl`, `skill-sources.ts:463-505`): route
+/// authorize → URL parse + longest-ref probe → service
+/// authorize → fallback scan → visible dedup → selection
+/// (+ pinned rescan) → union → per-skill authorize →
+/// one-tx publish → 201 `{imported, warnings}` rebuilt
+/// post-publish. The slot reader serves every read (DL-D
+/// resolves per-connection grants); `connectionId` is a
+/// stamp preference only (E39-17/E39-19).
+async fn import_managed_github(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    resolved: &str,
+    requested_slug: Option<String>,
+) -> JsonResult {
+    let (publish_actor_value, audit_actor_type, audit_actor_id) = publish_actor(actor, company_id)?;
+    // (a) Route-stage authorize (E39-19): resource from the
+    // normalized resolved source WITH its suffix.
+    assert_skill_import_authorized(
+        &state.store,
+        actor,
+        company_id,
+        "skills.import",
+        &json!({"sourceType": "git", "sourceLocator": resolved}),
+    )
+    .await?;
+    // E39-16 parse: segments percent-decoded (malformed
+    // `%` ⇒ 422; the upstream crash shapes are not
+    // replicated).
+    let path = resolved
+        .strip_prefix("https://github.com/")
+        .ok_or_else(|| ApiError::validation("Invalid remote skill source URL."))?;
+    let mut parts: Vec<String> = Vec::new();
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        parts.push(
+            decode_uri_component(segment)
+                .ok_or_else(|| ApiError::validation("Invalid remote skill source URL."))?,
+        );
+    }
+    if parts.len() < 2 {
+        return Err(ApiError::validation("Invalid remote skill source URL."));
+    }
+    // Decoded owner/repo must satisfy the scan charset
+    // BEFORE probe interpolation (Phase 39 MEDIUM):
+    // `%2F`/`%2E%2E` decode to traversal that would
+    // otherwise ride the probe path into the reader.
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+            && segment != "."
+            && segment != ".."
+    };
+    if !valid_segment(&parts[0]) || !valid_segment(&parts[1]) {
+        return Err(ApiError::validation("Invalid remote skill source URL."));
+    }
+    let repo_segment = strip_git_suffix(&parts[1]).to_string();
+    let repository_url = format!("https://github.com/{}/{}", parts[0], repo_segment).to_lowercase();
+    let options = ScanOptions::default();
+    let mut tracking_ref: Option<String> = None;
+    let mut prefix = String::new();
+    if parts.len() > 2 {
+        if parts[2] != "tree" && parts[2] != "blob" {
+            return Err(ApiError::validation(
+                "Use a GitHub repository, folder, or SKILL.md URL.",
+            ));
+        }
+        let suffix = &parts[3..];
+        let mut resolved_ref: Option<(String, String)> = None;
+        for count in (1..=suffix.len()).rev() {
+            let candidate = suffix[..count].join("/");
+            let probe_path = format!(
+                "/repos/{}/{}/commits/{}",
+                parts[0],
+                repo_segment,
+                encode_uri_component(&candidate)
+            );
+            match state
+                .skill_scan
+                .github
+                .api_path(&probe_path, &options.cancel)
+                .await
+            {
+                Ok(_) => {
+                    resolved_ref = Some((candidate, suffix[count..].join("/")));
+                    break;
+                }
+                Err(ScanError::NotFound(_)) => continue,
+                Err(err) => return Err(scan_api_error(err)),
+            }
+        }
+        let Some((candidate, found_prefix)) = resolved_ref else {
+            return Err(ApiError::validation(
+                "GitHub branch or commit was not found.",
+            ));
+        };
+        tracking_ref = Some(candidate);
+        prefix = found_prefix;
+    }
+    // (b) Service-stage authorize (E39-19) before the scan.
+    assert_skill_import_authorized(
+        &state.store,
+        actor,
+        company_id,
+        "skills.import",
+        &json!({"sourceType": "git", "sourceLocator": repository_url}),
+    )
+    .await?;
+    let mut scan = scan_github_skills_with_package_fallback(
+        &ScanInput {
+            package_mode: None,
+            repository_url: repository_url.clone(),
+            tracking_ref,
+            commit_sha: None,
+            only_skill_path: None,
+        },
+        &*state.skill_scan.github,
+        &*state.skill_scan.audit,
+        &options,
+    )
+    .await
+    .map_err(scan_api_error)?;
+    // E39-17 dedup pre-read over the VISIBLE sources only.
+    let visible =
+        crate::services::skill_access::visible_source_ids(&state.store, Some(actor), company_id)
+            .await
+            .map_err(ApiError::from)?;
+    let all_sources = state
+        .store
+        .list_nonremoved_company_skill_sources(company_id)
+        .await
+        .map_err(ApiError::from)?;
+    let visible_sources: Vec<_> = all_sources
+        .iter()
+        .filter(|row| visible.as_ref().is_none_or(|ids| ids.contains(&row.id)))
+        .collect();
+    let lower_url = repository_url.to_lowercase();
+    let existing = visible_sources
+        .iter()
+        .find(|row| {
+            row.repository_url
+                .as_deref()
+                .is_some_and(|url| url.to_lowercase() == lower_url)
+                && (row.tracking_ref.as_deref() == Some(scan.tracking_ref.as_str())
+                    || (scan.tracking_ref == scan.default_branch
+                        && row.tracking_ref.as_deref() == Some("HEAD")))
+        })
+        .copied();
+    let pref_connection_id = visible_sources
+        .iter()
+        .find(|row| {
+            row.enabled
+                && row
+                    .repository_url
+                    .as_deref()
+                    .is_some_and(|url| url.to_lowercase() == lower_url)
+        })
+        .and_then(|row| row.connection_id.clone());
+    // E39-18 rescan rule: repository-mode or projects-scope
+    // matches rescan pinned; selection recomputes from the
+    // SECOND scan's candidates.
+    if existing
+        .is_some_and(|row| row.package_mode == "repository" || row.access_scope == "projects")
+    {
+        scan = scan_github_skills_with_package_fallback(
+            &ScanInput {
+                package_mode: Some(PackageMode::Repository),
+                repository_url: repository_url.clone(),
+                tracking_ref: Some(scan.tracking_ref.clone()),
+                commit_sha: Some(scan.commit_sha.clone()),
+                only_skill_path: None,
+            },
+            &*state.skill_scan.github,
+            &*state.skill_scan.audit,
+            &options,
+        )
+        .await
+        .map_err(scan_api_error)?;
+    }
+    let new_selected = managed_selection(&scan, &prefix, &requested_slug);
+    if new_selected.is_empty() {
+        return Err(ApiError::validation(
+            "No matching SKILL.md files were found in this repository.",
+        ));
+    }
+    // E39-19 target + union. Existing: prev `selected` paths
+    // (entries path order) then the new selection,
+    // dedup-preserve-first; excluded folders from the
+    // stored row (tolerant parse). Lease token is never
+    // fabricated — `None` CASes against a stored NULL.
+    let (target, source_id, revision, selected_paths, excluded_folders) = match existing {
+        Some(row) => {
+            let prev_entries = state
+                .store
+                .list_skill_source_entries(company_id, row.id)
+                .await
+                .map_err(ApiError::from)?;
+            let mut union: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for entry in &prev_entries {
+                if entry.get("selection").and_then(Value::as_str) == Some("selected")
+                    && let Some(path) = entry.get("path").and_then(Value::as_str)
+                    && seen.insert(path.to_string())
+                {
+                    union.push(path.to_string());
+                }
+            }
+            for path in &new_selected {
+                if seen.insert(path.clone()) {
+                    union.push(path.clone());
+                }
+            }
+            let excluded = serde_json::from_str::<Value>(&row.excluded_folders)
+                .ok()
+                .filter(|value| value.is_array())
+                .and_then(|value| value.as_array().cloned())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            (
+                PublishSourceTarget::Existing {
+                    source_id: row.id,
+                    expected_revision: row.revision,
+                    expected_lease_token: None,
+                },
+                row.id,
+                row.revision,
+                union,
+                excluded,
+            )
+        }
+        None => {
+            let source_id = Uuid::new_v4();
+            let package_mode = match scan.package_mode {
+                Some(PackageMode::Repository) => "repository",
+                _ => "skills",
+            };
+            (
+                PublishSourceTarget::Insert(NewSkillSourceForPublish {
+                    id: source_id,
+                    repository_id: Some(scan.repository_id.clone()),
+                    repository_url: scan.repository_url.clone(),
+                    full_name: scan.full_name.clone(),
+                    package_mode: package_mode.to_string(),
+                    tracking_ref: scan.tracking_ref.clone(),
+                    connection_id: scan.connection_id.clone().or(pref_connection_id),
+                    access_scope: "company".to_string(),
+                    import_new_skills: true,
+                    refresh_user_id: Some(audit_actor_id.clone()),
+                    refresh_agent_id: None,
+                    refresh_local_trusted: matches!(
+                        actor,
+                        Actor::Board {
+                            source: BoardSource::LocalImplicit,
+                            ..
+                        }
+                    ),
+                    refresh_grant_id: state.skill_scan.github.grant_id().map(str::to_owned),
+                }),
+                source_id,
+                0,
+                new_selected.clone(),
+                Vec::new(),
+            )
+        }
+    };
+    // (c) Per-skill authorize over minted keys, pre-publish.
+    let new_set: HashSet<&str> = new_selected.iter().map(String::as_str).collect();
+    for skill in &scan.skills {
+        if new_set.contains(skill.path.as_str()) && skill.error.is_none() {
+            let skill_key = new_skill_key(
+                &scan.repository_id,
+                source_id,
+                revision,
+                &skill.path,
+                &skill.name,
+            );
+            assert_skill_import_authorized(
+                &state.store,
+                actor,
+                company_id,
+                "skills.import",
+                &json!({"sourceType": "git", "sourceLocator": skill_key}),
+            )
+            .await?;
+        }
+    }
+    let outcome = publish_skill_source_scan(
+        &state.store,
+        PublishServiceInput {
+            company_id,
+            target,
+            scan,
+            selected_paths,
+            excluded_folders,
+            selection_reviewed: true,
+            actor: publish_actor_value,
+            audit_actor_type,
+            audit_actor_id,
+        },
+    )
+    .await
+    .map_err(ApiError::from)?;
+    // E39-20 response rebuilt post-publish: entries in path
+    // order filtered to the NEW selection with a live,
+    // error-free skill link (unchanged re-imports included).
+    let entries = state
+        .store
+        .list_skill_source_entries(company_id, source_id)
+        .await
+        .map_err(ApiError::from)?;
+    let rebuilt_set: HashSet<&str> = new_selected.iter().map(String::as_str).collect();
+    let mut imported = Vec::new();
+    for entry in &entries {
+        let Some(path) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if !rebuilt_set.contains(path) {
+            continue;
+        }
+        if entry.get("error").is_some_and(|value| !value.is_null()) {
+            continue;
+        }
+        let Some(skill_id_text) = entry.get("skillId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(skill_uuid) = Uuid::parse_str(skill_id_text) else {
+            continue;
+        };
+        match state.store.get_company_skill(company_id, skill_uuid).await {
+            Ok(row) => imported.push(row),
+            Err(paperclip_db::StoreError::NotFound(_)) => continue,
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
+    created(json!({ "imported": imported, "warnings": outcome.warnings }))
+}
+
 async fn import_skills(
     State(state): State<AppState>,
     actor: Actor,
@@ -2894,9 +3340,9 @@ async fn import_skills(
         Ok(company_id) => company_id,
         Err(response) => return response,
     };
-    // Board gate, body validation, arm detection (sync
-    // prelude; remote arm keeps its loud 422 unchanged).
-    let (resolved, requested_slug) = match (|| -> Result<_, ApiError> {
+    // Board gate, body validation, arm fork (sync prelude;
+    // legacy remote forms keep their loud 422, E39-15).
+    let arm = match (|| -> Result<ImportArm, ApiError> {
         require_company_board(&actor, company_id)?;
         let object = write_body_object(&body, &["source"])?;
         let source = match object.get("source") {
@@ -2907,16 +3353,27 @@ async fn import_skills(
                 ));
             }
         };
-        match classify_import_source(&source)? {
-            ImportArm::Remote => Err(ApiError::validation(REMOTE_IMPORT_DEFERRED)),
-            ImportArm::Local {
-                resolved,
-                requested_slug,
-            } => Ok((resolved, requested_slug)),
-        }
+        classify_import_source(&source)
     })() {
-        Ok(pair) => pair,
+        Ok(arm) => arm,
         Err(error) => return error.into_response(),
+    };
+    let (resolved, requested_slug) = match arm {
+        ImportArm::DeferredRemote => {
+            return ApiError::validation(REMOTE_IMPORT_DEFERRED).into_response();
+        }
+        ImportArm::ManagedGitHub {
+            resolved,
+            requested_slug,
+        } => {
+            return into_response(
+                import_managed_github(&state, &actor, company_id, &resolved, requested_slug).await,
+            );
+        }
+        ImportArm::Local {
+            resolved,
+            requested_slug,
+        } => (resolved, requested_slug),
     };
     // Phase-25 G1 boundary gate: bespoke error bodies, before
     // any candidate read (contract E25-1/E25-7).

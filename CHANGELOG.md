@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.41 — 2026-12-11
+
+- DL-C wiring: manual skill-source create (201; strict
+  body allowlist with wire-hash ban, publish caps map
+  to 422, publish actor derived from auth) and the
+  importFromUrl managed GitHub arm (longest-ref probe,
+  visible dedup with HEAD-match, union-prev publish;
+  legacy remote forms stay loud-deferred). The detail
+  projection now carries scan entries at every caller,
+  and GET detail answers the pinned 404 pair.
+- Production scan routes still answer the loud deferred
+  reader until DL-D wires the real adapters.
+- 1527 tests enumerated, 0 failed; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase39-review.md.
+
 ## 0.1.40 — 2026-12-11
 
 - DL-B publish transaction: one database operation owns

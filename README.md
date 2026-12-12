@@ -281,6 +281,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
 - **Phase 38 (done):** DL-B publish tx (one-tx publish op,
   caps, hash pinned byte-order V0–V11). 1502 workspace
   tests; scenarios still 10/10.
+- **Phase 39 (done):** DL-C wiring (manual create +
+  importFromUrl managed arm + detail entries; caps->422,
+  wire-hash ban, actor-from-auth). 1527 workspace
+  tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

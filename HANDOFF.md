@@ -1,14 +1,14 @@
 # Handoff
 
-Current seam: migration Phases 8-38 done + live scenarios 10/10.
+Current seam: migration Phases 8-39 done + live scenarios 10/10.
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.40 (see VERSION). 1502 workspace tests
+HEAD: checkpoint/0.1.41 (see VERSION). 1527 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
-phase38-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
+phase39-review.md; scenarios: docs/reviews/2026-12-09-scenarios.md
 (script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
 
 Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;
@@ -30,11 +30,12 @@ labeled gap-fix self-review. If the session model is
 switched to a catalogued muse-wonder id, routing resumes.
 Phase 22 reviews ran as independent session-model lanes.
 
-Next: Phase 39+ in SMALLER chunks from BACKLOG.md
-(DL-C wiring first: manual create + importFromUrl over
-DL-A scan + DL-B publish, with caps->422 mapping,
-wire-hash ban, actor-from-auth, detail entries route;
-then DL-D real adapters. Disk: coordinator cargo
+Next: Phase 40+ in SMALLER chunks from BACKLOG.md
+(DL-D real adapters first: GitHubRead HTTP client
+with probe re-encoding, git snapshot subprocess,
+limiter wiring, audit delegate E37-9 — replacing the
+loud deferred reader; then connection grants/runtime.
+Disk: coordinator cargo
 clean BEFORE gates whenever free disk < 30G, build
 BOTH binaries before scenarios; hygiene hold at
 50G+ free applies if triggered again. Workflow findings

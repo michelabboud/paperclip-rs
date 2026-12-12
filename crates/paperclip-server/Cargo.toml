@@ -46,5 +46,9 @@ futures.workspace = true
 reqwest.workspace = true
 nix = { version = "=0.32.0", features = ["signal", "process"] }
 
+[features]
+test-support = []
+
 [dev-dependencies]
+paperclip-server = { path = ".", features = ["test-support"] }
 tower = { version = "0.5", features = ["util"] }

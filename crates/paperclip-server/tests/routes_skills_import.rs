@@ -2,9 +2,11 @@
 //! `docs/plans/2026-12-09-phase24-contract.md` §5/§12-S):
 //! local file + dir arms over absolute temp fixtures the test
 //! creates, missing-path / no-SKILL.md / slug-filter 422s
-//! verbatim, remote arms (https, key-form, skills.sh) loud
-//! 422 deferred, non-https scheme 422, body validation, and
-//! the board-only + cross-company gates.
+//! verbatim, legacy remote arms (skills.sh, 3-seg, non-github
+//! https, single-file `.md`) loud 422 deferred, non-https
+//! scheme 422, body validation, and the board-only +
+//! cross-company gates. Phase 39 IU adds the managed
+//! GitHub arm tests at the tail (fake readers only).
 //!
 //! Phase 25 G1 boundary gate (contract §4.1/§12 E25-6/E25-7):
 //! realpath availability 422, `__packages__` cache exclusion
@@ -431,17 +433,20 @@ async fn missing_path_and_no_skill_md_are_verbatim_422() {
     cleanup(&root);
 }
 
+/// Phase 39 IU split (E39-15): managed GitHub forms now
+/// proceed to scan+publish (see the `managed_*` tests
+/// below); LEGACY remote forms keep the loud deferred 422
+/// verbatim and persist nothing.
 #[tokio::test]
 async fn remote_arms_are_loud_deferred_and_scheme_gate_fires() {
     let (router, store) = setup().await;
     let company = store.create_company("Acme", "PIR").await.expect("company");
     for source in [
-        "https://github.com/org/repo",
-        "https://github.com/org/repo/tree/main/skills/alpha",
-        "org/repo",
         "org/repo/alpha",
         "https://skills.sh/org/repo/alpha",
         "https://www.skills.sh/org/repo",
+        "https://example.com/org/repo",
+        "https://github.com/org/repo/blob/main/skills/alpha/SKILL.md",
     ] {
         let (status, body) = import(router.clone(), company.id, None, json!(source)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{source}: {body}");
@@ -456,6 +461,23 @@ async fn remote_arms_are_loud_deferred_and_scheme_gate_fires() {
             "{source}: {body}"
         );
     }
+    // Credentials/query/fragment on an https URL ⇒ the
+    // pinned 422 validation (E39-15 normalization).
+    for source in [
+        "https://github.com/org/repo?tab=readme",
+        "https://user:pw@github.com/org/repo",
+        "https://github.com/org/repo#files",
+    ] {
+        let (status, body) = import(router.clone(), company.id, None, json!(source)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{source}: {body}");
+        assert_eq!(
+            body,
+            json!({
+                "error": "Remote skill source URLs cannot include credentials, query parameters, or fragments."
+            }),
+            "{source}: {body}"
+        );
+    }
     assert_eq!(
         store
             .list_company_skills(company.id, None)
@@ -463,7 +485,7 @@ async fn remote_arms_are_loud_deferred_and_scheme_gate_fires() {
             .expect("list")
             .len(),
         0,
-        "remote arms never persist rows"
+        "legacy remote arms never persist rows"
     );
 }
 
@@ -1381,4 +1403,283 @@ async fn provenance_non_overlapping_restricted_skill_allows_import() {
     assert_eq!(body["imported"][0]["slug"], json!("free-skill"), "{body}");
     cleanup(&workspace);
     cleanup(&home);
+}
+
+// -- Phase 39 IU: managed GitHub arm (E39-16..E39-20) --------
+// Fake readers only (test_fakes, E39-2); zero network/git.
+
+use std::sync::Arc;
+
+use paperclip_server::services::skill_scan::SkillScanReaders;
+use paperclip_server::services::skill_scan::test_fakes::{
+    FakeAudit, Rig, blob_entry, make_rig, skill_md,
+};
+
+/// Two-skill fake repo (`Owner/Repo` seeded by `make_rig`,
+/// plus the lowercase api keys the normalized IU scan
+/// reads: owner/repo are lowercased before scanning,
+/// E39-15/E39-16).
+fn two_skill_rig() -> Rig {
+    let mut blobs = std::collections::HashMap::new();
+    let entries = vec![
+        skill_md("alpha/SKILL.md", "# Alpha", &mut blobs),
+        skill_md("beta/SKILL.md", "# Beta", &mut blobs),
+        blob_entry("README.md", b"# Repo\n", &mut blobs),
+    ];
+    let mut rig = make_rig(entries, blobs);
+    rig.read.api.insert(
+        "/repos/owner/repo".to_string(),
+        json!({"id": 7, "full_name": "Owner/Repo", "default_branch": "main"}),
+    );
+    rig.read.api.insert(
+        "/repos/owner/repo/commits/main".to_string(),
+        json!({"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+    );
+    rig
+}
+
+async fn setup_with_rig(rig: Rig) -> (Router, paperclip_db::Store) {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let config = Config::from_getter(|_| None).expect("local_trusted config");
+    let mut state = AppState::new(store.clone(), config);
+    state.skill_scan = Arc::new(SkillScanReaders {
+        github: Arc::new(rig.read),
+        audit: Arc::new(FakeAudit::empty()),
+    });
+    (skills_routes().with_state(state), store)
+}
+
+async fn source_ids(store: &paperclip_db::Store, company_id: Uuid) -> Vec<Uuid> {
+    store
+        .list_nonremoved_company_skill_sources(company_id)
+        .await
+        .expect("sources")
+        .iter()
+        .map(|row| row.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn managed_github_url_happy_path_and_replay_includes_unchanged() {
+    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let company = store.create_company("Acme", "MIU1").await.expect("company");
+
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!("https://github.com/Owner/Repo"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // E39-20: ONLY {imported, warnings}.
+    let keys: Vec<&str> = body
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, vec!["imported", "warnings"], "{body}");
+    let imported = body["imported"].as_array().expect("imported array");
+    assert_eq!(imported.len(), 2, "{body}");
+    assert!(body["warnings"].is_array());
+    let paths: Vec<&str> = imported
+        .iter()
+        .map(|row| {
+            row["metadata"]["skillSourcePath"]
+                .as_str()
+                .expect("source path")
+        })
+        .collect();
+    assert_eq!(paths, vec!["alpha/SKILL.md", "beta/SKILL.md"], "{body}");
+    let sources = source_ids(&store, company.id).await;
+    assert_eq!(sources.len(), 1, "one source persisted");
+    let first_skill_ids: Vec<String> = imported
+        .iter()
+        .map(|row| row["id"].as_str().expect("skill id").to_string())
+        .collect();
+
+    // Replay: same source id (union, no duplicate), and the
+    // rebuilt imported list still includes both skills even
+    // though both are unchanged this time (E39-20).
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!("https://github.com/Owner/Repo"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let imported = body["imported"].as_array().expect("imported array");
+    assert_eq!(imported.len(), 2, "unchanged re-import included: {body}");
+    let replay_ids: Vec<String> = imported
+        .iter()
+        .map(|row| row["id"].as_str().expect("skill id").to_string())
+        .collect();
+    assert_eq!(replay_ids, first_skill_ids, "{body}");
+    assert_eq!(source_ids(&store, company.id).await, sources);
+}
+
+#[tokio::test]
+async fn managed_bare_key_form_proceeds() {
+    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let company = store.create_company("Acme", "MIU2").await.expect("company");
+    let (status, body) = import(router.clone(), company.id, None, json!("Owner/Repo")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["imported"].as_array().expect("array").len(),
+        2,
+        "{body}"
+    );
+    assert_eq!(source_ids(&store, company.id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn managed_tree_url_longest_ref_probe_and_prefix_subset() {
+    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let company = store.create_company("Acme", "MIU3").await.expect("company");
+    // Probe order: `main/alpha` (encoded) 404s in the fake,
+    // then `main` hits — longest-valid-ref wins, remaining
+    // suffix `alpha` is the selection prefix (E39-16).
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!("https://github.com/Owner/Repo/tree/main/alpha"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let imported = body["imported"].as_array().expect("imported array");
+    assert_eq!(imported.len(), 1, "prefix selects alpha only: {body}");
+    assert_eq!(
+        imported[0]["metadata"]["skillSourcePath"],
+        json!("alpha/SKILL.md"),
+        "{body}"
+    );
+    assert_eq!(source_ids(&store, company.id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn managed_npx_slug_filter_uses_parent_segment() {
+    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let company = store.create_company("Acme", "MIU4").await.expect("company");
+    // Both fake skills share the name "Test Skill", so the
+    // normalized-name arm cannot discriminate; the RAW
+    // parent segment `alpha` does (E39-18).
+    let source = "npx skills add https://github.com/Owner/Repo --skill alpha";
+    let (status, body) = import(router.clone(), company.id, None, json!(source)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let imported = body["imported"].as_array().expect("imported array");
+    assert_eq!(imported.len(), 1, "{body}");
+    assert_eq!(
+        imported[0]["metadata"]["skillSourcePath"],
+        json!("alpha/SKILL.md"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn managed_empty_selection_and_bad_ref_422_zero_rows() {
+    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let company = store.create_company("Acme", "MIU5").await.expect("company");
+    // Prefix hits no candidate.
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!("https://github.com/Owner/Repo/tree/main/nope"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body,
+        json!({"error": "No matching SKILL.md files were found in this repository."}),
+        "{body}"
+    );
+    assert!(source_ids(&store, company.id).await.is_empty());
+    // No probe candidate resolves.
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!("https://github.com/Owner/Repo/tree/no-such-ref/alpha"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body,
+        json!({"error": "GitHub branch or commit was not found."}),
+        "{body}"
+    );
+    assert!(source_ids(&store, company.id).await.is_empty());
+    // Non-tree/blob third segment.
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!("https://github.com/Owner/Repo/issues/1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body,
+        json!({"error": "Use a GitHub repository, folder, or SKILL.md URL."}),
+        "{body}"
+    );
+    assert!(source_ids(&store, company.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn managed_traversal_owner_422_zero_rows() {
+    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let company = store.create_company("Acme", "MIU8").await.expect("company");
+    // Percent-encoded traversal in the owner segment must
+    // reject before any probe interpolation (Phase 39
+    // MEDIUM): `%2F` decodes to `/`, `%2E%2E` to `..`.
+    for url in [
+        "https://github.com/own%2Fer/repo",
+        "https://github.com/%2e%2e/repo",
+        "https://github.com/owner/re%2Fpo",
+    ] {
+        let (status, body) = import(router.clone(), company.id, None, json!(url)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url} {body}");
+        assert_eq!(
+            body,
+            json!({"error": "Invalid remote skill source URL."}),
+            "{url}"
+        );
+    }
+    assert!(source_ids(&store, company.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn managed_agent_403_and_cross_company_404() {
+    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let company = store.create_company("Acme", "MIU6").await.expect("company");
+    let other = store
+        .create_company("Other", "MIU7")
+        .await
+        .expect("company");
+    seed_agent(&store, company.id, "agent-key").await;
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        Some("agent-key"),
+        json!("https://github.com/Owner/Repo"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], json!("board access required"), "{body}");
+    assert!(source_ids(&store, company.id).await.is_empty());
+    let (status, body) = import(
+        router.clone(),
+        other.id,
+        Some("agent-key"),
+        json!("https://github.com/Owner/Repo"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(source_ids(&store, other.id).await.is_empty());
 }

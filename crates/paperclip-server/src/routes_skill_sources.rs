@@ -19,8 +19,9 @@
 //! 422 (E31-7). Branches/repositories/discover stay
 //! unregistered deferred (network substrates). Detail
 //! answers are the bounded `detail()` port (E31-9):
-//! lease/refresh columns stripped, `entries: []`,
-//! `projects: []` loud (no entries substrate). Phase 35
+//! lease/refresh columns stripped, `projects: []` loud
+//! (E35-6.3). Phase 39 widens `entries` to the real rows
+//! (E39-21/E39-22). Phase 35
 //! wires the E31-8 fail-closed visibility bound to the
 //! `decideReads` substrate (E35-6/E35-8): projects-scope
 //! rows appear exactly when a bound project is readable.
@@ -34,13 +35,20 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use paperclip_db::{
-    AdoptProjectAuth, CompanySkillSourceDetailRow, ProjectSkillSourceRow, ProjectSkillSourceSetup,
+    AdoptProjectAuth, CompanySkillSourceDetailRow, NewSkillSourceForPublish, ProjectSkillSourceRow,
+    ProjectSkillSourceSetup, PublishSourceTarget, Store,
 };
 
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
-use crate::services::authorization::{DecideAction, DecideResource, decide, http_actor};
+use crate::services::authorization::{
+    DecideAction, DecideResource, assert_skill_import_authorized, decide, http_actor,
+};
+use crate::services::skill_publish::{
+    new_skill_key, publish_actor, publish_skill_source_scan, scan_api_error,
+};
+use crate::services::skill_scan::{PackageMode, ScanInput, ScanOptions, scan_github_skills};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -48,7 +56,7 @@ pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route(
             "/api/companies/{companyId}/skill-sources",
-            get(list_skill_sources),
+            get(list_skill_sources).post(create_skill_source),
         )
         .route(
             "/api/companies/{companyId}/skill-sources/project-repositories",
@@ -61,6 +69,10 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/companies/{companyId}/skill-sources/{sourceId}/settings",
             patch(patch_skill_source_settings),
+        )
+        .route(
+            "/api/companies/{companyId}/skill-sources/{sourceId}",
+            get(get_skill_source_detail),
         )
 }
 
@@ -154,11 +166,22 @@ fn repair_action(last_error: Option<&str>) -> Value {
 /// Bounded `detail()` port (E31-9; upstream
 /// `skill-sources.ts:67-85`, opened): leaseToken,
 /// leaseExpiresAt and the refresh/budget columns are
-/// stripped, `entries`/`projects` are always `[]` loud.
-/// `trackingActive`'s bound-projects arm stays
+/// stripped, `projects` stays always `[]` loud
+/// (E35-6.3). `entries` widens to the real rows
+/// (E39-21): `list_skill_source_entries` (`ORDER BY
+/// path`) verbatim, source-level visibility only
+/// (E39-23). `trackingActive`'s bound-projects arm stays
 /// unreachable behind the loud `projects: []` (E35-6.3);
 /// the company-scope formula is kept.
-fn detail_json(row: &CompanySkillSourceDetailRow) -> Value {
+async fn detail_json(
+    store: &Store,
+    company_id: Uuid,
+    row: &CompanySkillSourceDetailRow,
+) -> Result<Value, ApiError> {
+    let entries = store
+        .list_skill_source_entries(company_id, row.id)
+        .await
+        .map_err(ApiError::from)?;
     let tracking_active = row.access_scope == "company";
     let refreshing = lease_refreshing(&row.lease_token, row.lease_expires_at);
     let sync_state = if !row.enabled || !row.automatic_updates || !tracking_active {
@@ -181,7 +204,7 @@ fn detail_json(row: &CompanySkillSourceDetailRow) -> Value {
         .ok()
         .filter(|value| value.is_array())
         .unwrap_or_else(|| json!([]));
-    json!({
+    Ok(json!({
         "id": row.id.to_string(),
         "companyId": row.company_id.to_string(),
         "repositoryId": row.repository_id,
@@ -204,9 +227,9 @@ fn detail_json(row: &CompanySkillSourceDetailRow) -> Value {
         "repairAction": repair_action(row.last_error.as_deref()),
         "trackingActive": tracking_active,
         "syncState": sync_state,
-        "entries": [],
+        "entries": entries,
         "projects": [],
-    })
+    }))
 }
 
 async fn list_skill_sources(
@@ -221,9 +244,8 @@ async fn list_skill_sources(
     // `visible_source_ids` — company-scope ids always in
     // the set; projects-scope only via a readable bound
     // project. Removed rows stay absent (the nonremoved
-    // op). Response shape unchanged; `projects: []` loud
-    // divergence stands (entries/projects substrate
-    // absent, E35-6.3).
+    // op). `projects: []` loud divergence stands
+    // (E35-6.3); entries widen per E39-21.
     let rows = state
         .store
         .list_nonremoved_company_skill_sources(company_id)
@@ -231,12 +253,17 @@ async fn list_skill_sources(
     let visible =
         crate::services::skill_access::visible_source_ids(&state.store, Some(&actor), company_id)
             .await?;
-    let rows: Vec<_> = rows
+    let visible_rows: Vec<_> = rows
         .iter()
         .filter(|row| visible.as_ref().is_none_or(|ids| ids.contains(&row.id)))
-        .map(detail_json)
         .collect();
-    ok(Value::Array(rows))
+    // Per-row entries fetch (E39-21; N+1 accepted,
+    // upstream per-row parity).
+    let mut out = Vec::with_capacity(visible_rows.len());
+    for row in visible_rows {
+        out.push(detail_json(&state.store, company_id, row).await?);
+    }
+    ok(Value::Array(out))
 }
 
 /// Project-repositories read (E31-9; upstream
@@ -565,5 +592,323 @@ async fn patch_skill_source_settings(
             &actor_id,
         )
         .await?;
-    ok(detail_json(&updated))
+    ok(detail_json(&state.store, company_id, &updated).await?)
+}
+
+/// GET :sourceId detail (E39-22; upstream
+/// `GET /companies/:companyId/skill-sources/:sourceId`
+/// -> `detail()`, opened): `require_company` only (no
+/// board gate). Order is pinned upstream-faithful and
+/// deliberately differs from the settings handler:
+/// visibility assert FIRST (absent/invisible/malformed
+/// ⇒ 404 `Skill source not found`, no period), then the
+/// row + removed cross-check (⇒ period 404). `DetailRow`
+/// carries no `removed_at`, so the nonremoved list is
+/// the server-only removed check (no new DB op).
+async fn get_skill_source_detail(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((company_id, source_id)): Path<(String, String)>,
+) -> JsonResult {
+    let company_id = parse_company(&company_id)?;
+    actor.require_company(company_id)?;
+    let source_uuid =
+        Uuid::parse_str(&source_id).map_err(|_| ApiError::not_found("Skill source not found"))?;
+    crate::services::skill_access::assert_source_visible(
+        &state.store,
+        Some(&actor),
+        company_id,
+        source_uuid,
+    )
+    .await?;
+    let row = state
+        .store
+        .get_company_skill_source_any_scope(company_id, source_uuid)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Skill source not found."))?;
+    let live_ids: std::collections::HashSet<Uuid> = state
+        .store
+        .list_nonremoved_company_skill_sources(company_id)
+        .await?
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    if !live_ids.contains(&source_uuid) {
+        return Err(ApiError::not_found("Skill source not found."));
+    }
+    ok(detail_json(&state.store, company_id, &row).await?)
+}
+
+// -- POST create (E39-10..E39-14, manual create) ----------------
+
+/// Body allowlist (E39-8/E39-10): any other key — explicitly
+/// including a wire-supplied `snapshotHash`/`hash`/`commitHash`
+/// — answers 422 `unknown field: {key}`. The snapshot hash is
+/// always service-computed, never accepted from the wire.
+const CREATE_ALLOWED_FIELDS: &[&str] = &[
+    "repositoryUrl",
+    "packageMode",
+    "trackingRef",
+    "connectionId",
+    "commitSha",
+    "selectedPaths",
+    "excludedFolders",
+];
+const MAX_CREATE_PATHS: usize = 10_000;
+const MAX_REPO_PATH_CHARS: usize = 4096;
+
+/// RepoPath rule (upstream validator `:4`): at most 4096
+/// chars, no leading `/`, no `\`, no NUL, no `.`/`..` segment.
+fn valid_repo_path(path: &str) -> bool {
+    path.chars().count() <= MAX_REPO_PATH_CHARS
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && !path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+}
+
+fn parse_repo_path_array(
+    body: &Value,
+    field: &str,
+    required: bool,
+) -> Result<Vec<String>, ApiError> {
+    let Some(raw) = body.get(field).filter(|value| !value.is_null()) else {
+        return if required {
+            Err(ApiError::validation(format!("{field} is required")))
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(ApiError::validation(format!("{field} must be an array")));
+    };
+    if items.len() > MAX_CREATE_PATHS {
+        return Err(ApiError::validation(format!(
+            "{field} must contain at most {MAX_CREATE_PATHS} entries"
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(text) = item.as_str() else {
+            return Err(ApiError::validation(format!(
+                "{field}[{index}] must be a string"
+            )));
+        };
+        if !valid_repo_path(text) {
+            return Err(ApiError::validation(format!(
+                "{field}[{index}] must be a valid repository path"
+            )));
+        }
+        out.push(text.to_string());
+    }
+    Ok(out)
+}
+
+/// POST /companies/:companyId/skill-sources (E39-10..E39-14;
+/// upstream `create` → `sourceOperation(create)`): board
+/// gate → actor derivation → strict body → pre-scan
+/// authorize → plain scan (slot readers, E39-1) → per-skill
+/// authorize over service-minted keys → one-tx publish →
+/// 201 `{source, imported, updated, unchanged, warnings}`.
+/// Scan/authorize failures write zero rows (the publish tx
+/// never begins); a duplicate answers the db unique-conflict
+/// 409 via E39-3. Production scans answer the deferred
+/// reader's loud 500 until DL-D (E39-1).
+async fn create_skill_source(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(company_id): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let company_id = parse_company(&company_id)?;
+    require_company_board(&actor, company_id)?;
+    let (publish_actor_value, audit_actor_type, audit_actor_id) =
+        publish_actor(&actor, company_id)?;
+    // Strict allowlist body (E39-8): unknown keys 422 before
+    // anything else reads the wire.
+    let Some(object) = body.as_object() else {
+        return Err(ApiError::validation("request body must be an object"));
+    };
+    for key in object.keys() {
+        if !CREATE_ALLOWED_FIELDS.contains(&key.as_str()) {
+            return Err(ApiError::validation(format!("unknown field: {key}")));
+        }
+    }
+    // repositoryUrl: trimmed, 1..=2048 chars, https github
+    // prefix (owner/repo/branch resolution is scan-owned).
+    let repository_url_raw = body
+        .get("repositoryUrl")
+        .ok_or_else(|| ApiError::validation("repositoryUrl is required"))?
+        .as_str()
+        .ok_or_else(|| ApiError::validation("repositoryUrl must be a string"))?;
+    let repository_url = repository_url_raw.trim().to_string();
+    let url_chars = repository_url.chars().count();
+    if url_chars == 0 || url_chars > 2048 {
+        return Err(ApiError::validation(
+            "repositoryUrl must be between 1 and 2048 characters",
+        ));
+    }
+    if !repository_url
+        .to_lowercase()
+        .starts_with("https://github.com/")
+    {
+        return Err(ApiError::validation(
+            "repositoryUrl must be an https://github.com/ URL",
+        ));
+    }
+    // packageMode: skills | repository.
+    let package_mode = match body.get("packageMode").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(text)) if text == "skills" => Some(PackageMode::Skills),
+        Some(Value::String(text)) if text == "repository" => Some(PackageMode::Repository),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "packageMode must be one of: skills, repository",
+            ));
+        }
+    };
+    // trackingRef: trimmed, 1..=255 chars.
+    let tracking_ref = match body.get("trackingRef").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim().to_string();
+            let chars = trimmed.chars().count();
+            if chars == 0 || chars > 255 {
+                return Err(ApiError::validation(
+                    "trackingRef must be between 1 and 255 characters",
+                ));
+            }
+            Some(trimmed)
+        }
+        Some(_) => return Err(ApiError::validation("trackingRef must be a string")),
+    };
+    // connectionId: uuid-or-null; validated and threaded as
+    // a stamp fallback only (the slot reader never changes).
+    let body_connection_id = match body.get("connectionId").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(text)) => Some(
+            Uuid::parse_str(text)
+                .map_err(|_| ApiError::validation("connectionId must be a UUID"))?,
+        ),
+        Some(_) => return Err(ApiError::validation("connectionId must be a UUID")),
+    };
+    // commitSha: required ^[a-f0-9]{40}$/i, passed verbatim.
+    let commit_sha = body
+        .get("commitSha")
+        .ok_or_else(|| ApiError::validation("commitSha is required"))?
+        .as_str()
+        .filter(|text| text.len() == 40 && text.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| ApiError::validation("commitSha must be a 40-character hex string"))?
+        .to_string();
+    let selected_paths = parse_repo_path_array(&body, "selectedPaths", true)?;
+    let excluded_folders = parse_repo_path_array(&body, "excludedFolders", false)?;
+    // Pre-scan authorize (E39-11 step 1).
+    assert_skill_import_authorized(
+        &state.store,
+        &actor,
+        company_id,
+        "skills.import",
+        &json!({"sourceType": "git", "sourceLocator": repository_url}),
+    )
+    .await?;
+    // Plain scan (no package fallback on create), slot
+    // readers only; errors map verbatim via E39-5.
+    let scan = scan_github_skills(
+        &ScanInput {
+            package_mode,
+            repository_url: repository_url.clone(),
+            tracking_ref,
+            commit_sha: Some(commit_sha),
+            only_skill_path: None,
+        },
+        &*state.skill_scan.github,
+        &*state.skill_scan.audit,
+        &ScanOptions::default(),
+    )
+    .await
+    .map_err(scan_api_error)?;
+    // Mint the source id up front so per-skill keys are
+    // computable pre-publish (E39-11 step 3).
+    let source_id = Uuid::new_v4();
+    let selected_set: std::collections::HashSet<&str> =
+        selected_paths.iter().map(String::as_str).collect();
+    for skill in &scan.skills {
+        if selected_set.contains(skill.path.as_str()) && skill.error.is_none() {
+            let skill_key =
+                new_skill_key(&scan.repository_id, source_id, 0, &skill.path, &skill.name);
+            assert_skill_import_authorized(
+                &state.store,
+                &actor,
+                company_id,
+                "skills.import",
+                &json!({"sourceType": "git", "sourceLocator": skill_key}),
+            )
+            .await?;
+        }
+    }
+    let package_mode_str = match scan.package_mode {
+        Some(PackageMode::Repository) => "repository",
+        _ => "skills",
+    };
+    let refresh_local_trusted = matches!(
+        actor,
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        }
+    );
+    let target = PublishSourceTarget::Insert(NewSkillSourceForPublish {
+        id: source_id,
+        repository_id: Some(scan.repository_id.clone()),
+        repository_url: scan.repository_url.clone(),
+        full_name: scan.full_name.clone(),
+        package_mode: package_mode_str.to_string(),
+        tracking_ref: scan.tracking_ref.clone(),
+        connection_id: scan
+            .connection_id
+            .clone()
+            .or_else(|| body_connection_id.map(|id| id.to_string())),
+        access_scope: "company".to_string(),
+        import_new_skills: true,
+        refresh_user_id: Some(audit_actor_id.clone()),
+        refresh_agent_id: None,
+        refresh_local_trusted,
+        refresh_grant_id: state.skill_scan.github.grant_id().map(str::to_owned),
+    });
+    let outcome = publish_skill_source_scan(
+        &state.store,
+        crate::services::skill_publish::PublishServiceInput {
+            company_id,
+            target,
+            scan,
+            selected_paths,
+            excluded_folders,
+            selection_reviewed: true,
+            actor: publish_actor_value,
+            audit_actor_type,
+            audit_actor_id,
+        },
+    )
+    .await
+    .map_err(ApiError::from)?;
+    // 201 source = widened detail re-read post-publish
+    // (E39-13/E39-21 shared projection).
+    let row = state
+        .store
+        .get_company_skill_source_any_scope(company_id, source_id)
+        .await?
+        .ok_or_else(|| ApiError::internal("created skill source missing on re-read"))?;
+    let source = detail_json(&state.store, company_id, &row).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "source": source,
+            "imported": outcome.imported.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "updated": outcome.updated.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "unchanged": outcome.unchanged,
+            "warnings": outcome.warnings,
+        })),
+    ))
 }

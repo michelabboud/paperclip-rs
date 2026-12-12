@@ -51,6 +51,11 @@ pub enum ScanError {
         retry_after_seconds: u64,
     },
     Cancelled,
+    /// HTTP 404 from the GitHub API (E39-9): `api_path`
+    /// impls return this so callers can distinguish a
+    /// missing resource (ref-probe continuation, 422
+    /// mapping) from a provider failure (500).
+    NotFound(String),
     Provider(String),
     /// Plain (non-422) upstream `Error('Invalid skill
     /// file path')` from `assertSkillSnapshotPath`.
@@ -62,6 +67,7 @@ impl std::fmt::Display for ScanError {
         match self {
             ScanError::Unprocessable(m)
             | ScanError::RepositoryPackageExceeds(m)
+            | ScanError::NotFound(m)
             | ScanError::Provider(m)
             | ScanError::InvalidPath(m) => write!(f, "{m}"),
             ScanError::TooManyRequests { msg, .. } => write!(f, "{msg}"),
@@ -206,6 +212,73 @@ pub struct AuditFinding {
     pub severity: AuditSeverity,
     pub message: String,
     pub path: Option<String>,
+}
+
+/// Reader bundle injected through `AppState` (E39-1):
+/// handlers thread `&*state.skill_scan.github` /
+/// `&*state.skill_scan.audit` into scan calls. Tests
+/// assign fakes by mutating the `AppState` field after
+/// `AppState::new`.
+pub struct SkillScanReaders {
+    pub github: Arc<dyn GitHubRead>,
+    pub audit: Arc<dyn SkillAudit>,
+}
+
+impl SkillScanReaders {
+    /// Production placeholder until DL-D wires real
+    /// readers: every scan fails loudly with the pinned
+    /// deferred Provider message (500 via E39-5).
+    pub fn deferred() -> Self {
+        SkillScanReaders {
+            github: Arc::new(DeferredGitHubRead),
+            audit: Arc::new(DeferredSkillAudit),
+        }
+    }
+}
+
+/// Deferred production reader (E39-1): fails every
+/// `api_path`/`open_snapshot` loud; `with_scan` keeps
+/// the trait default pass-through. DL-D replaces this
+/// slot together with a real audit delegate.
+pub struct DeferredGitHubRead;
+
+#[async_trait]
+impl GitHubRead for DeferredGitHubRead {
+    async fn api_path(
+        &self,
+        _api_path: &str,
+        _cancel: &CancellationToken,
+    ) -> Result<Value, ScanError> {
+        Err(ScanError::Provider(
+            "GitHub skill source reading is deferred pending DL-D".to_string(),
+        ))
+    }
+
+    async fn open_snapshot(
+        &self,
+        _input: OpenSnapshotInput,
+        _opts: SnapshotOptions,
+    ) -> Result<Arc<dyn GitSkillSnapshot>, ScanError> {
+        Err(ScanError::Provider(
+            "GitHub skill source reading is deferred pending DL-D".to_string(),
+        ))
+    }
+}
+
+/// Empty-findings audit (E39-1): unreachable in
+/// production until DL-D, because the deferred reader
+/// fails every scan before audit matters.
+pub struct DeferredSkillAudit;
+
+#[async_trait]
+impl SkillAudit for DeferredSkillAudit {
+    async fn audit(
+        &self,
+        _files: &[InventoryFile],
+        _require_entrypoint: bool,
+    ) -> Vec<AuditFinding> {
+        Vec::new()
+    }
 }
 
 /// `CompanySkillVersionFileInventoryEntry` (shared
@@ -2467,23 +2540,26 @@ async fn scan_with_snapshot(
     })
 }
 
-#[cfg(test)]
-mod tests {
+/// Shared fake reader/snapshot/audit fixtures for unit
+/// and integration tests (E39-2). Zero network/git.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fakes {
     use super::*;
+    use async_trait::async_trait;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn sha40(c: char) -> String {
+    pub fn sha40(c: char) -> String {
         std::iter::repeat_n(c, 40).collect()
     }
 
-    struct FakeSnapshot {
-        entries: Vec<TreeEntry>,
-        blobs: HashMap<String, Vec<u8>>,
-        commit: String,
-        release_count: Arc<AtomicUsize>,
-        batch: bool,
-        batch_calls: Arc<AtomicUsize>,
+    pub struct FakeSnapshot {
+        pub entries: Vec<TreeEntry>,
+        pub blobs: HashMap<String, Vec<u8>>,
+        pub commit: String,
+        pub release_count: Arc<AtomicUsize>,
+        pub batch: bool,
+        pub batch_calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -2533,14 +2609,14 @@ mod tests {
         }
     }
 
-    struct FakeGitHubRead {
-        api: HashMap<String, Value>,
-        snapshot: Arc<FakeSnapshot>,
-        api_calls: Arc<AtomicUsize>,
-        opens: Arc<AtomicUsize>,
-        open_inputs: Arc<Mutex<Vec<OpenSnapshotInput>>>,
-        cancel_on: Option<String>,
-        token: Arc<Mutex<Option<CancellationToken>>>,
+    pub struct FakeGitHubRead {
+        pub api: HashMap<String, Value>,
+        pub snapshot: Arc<FakeSnapshot>,
+        pub api_calls: Arc<AtomicUsize>,
+        pub opens: Arc<AtomicUsize>,
+        pub open_inputs: Arc<Mutex<Vec<OpenSnapshotInput>>>,
+        pub cancel_on: Option<String>,
+        pub token: Arc<Mutex<Option<CancellationToken>>>,
     }
 
     #[async_trait]
@@ -2559,7 +2635,7 @@ mod tests {
             self.api
                 .get(api_path)
                 .cloned()
-                .ok_or_else(|| ScanError::Provider(format!("no fake api entry for {api_path}")))
+                .ok_or_else(|| ScanError::NotFound("GitHub resource not found (404)".to_string()))
         }
         async fn open_snapshot(
             &self,
@@ -2576,23 +2652,23 @@ mod tests {
     }
 
     /// Recorded audit detail: `(paths, require)` per call.
-    type AuditDetailLog = Vec<(Vec<String>, bool)>;
+    pub type AuditDetailLog = Vec<(Vec<String>, bool)>;
 
-    struct FakeAudit {
-        findings: Vec<AuditFinding>,
-        calls: Arc<AtomicUsize>,
-        detail: Arc<Mutex<AuditDetailLog>>,
+    pub struct FakeAudit {
+        pub findings: Vec<AuditFinding>,
+        pub calls: Arc<AtomicUsize>,
+        pub detail: Arc<Mutex<AuditDetailLog>>,
     }
 
     impl FakeAudit {
-        fn new(findings: Vec<AuditFinding>) -> Self {
+        pub fn new(findings: Vec<AuditFinding>) -> Self {
             FakeAudit {
                 findings,
                 calls: Arc::new(AtomicUsize::new(0)),
                 detail: Arc::new(Mutex::new(Vec::new())),
             }
         }
-        fn empty() -> Self {
+        pub fn empty() -> Self {
             Self::new(Vec::new())
         }
     }
@@ -2621,16 +2697,16 @@ mod tests {
         }
     }
 
-    struct Rig {
-        read: FakeGitHubRead,
-        release_count: Arc<AtomicUsize>,
-        batch_calls: Arc<AtomicUsize>,
-        api_calls: Arc<AtomicUsize>,
-        opens: Arc<AtomicUsize>,
-        open_inputs: Arc<Mutex<Vec<OpenSnapshotInput>>>,
+    pub struct Rig {
+        pub read: FakeGitHubRead,
+        pub release_count: Arc<AtomicUsize>,
+        pub batch_calls: Arc<AtomicUsize>,
+        pub api_calls: Arc<AtomicUsize>,
+        pub opens: Arc<AtomicUsize>,
+        pub open_inputs: Arc<Mutex<Vec<OpenSnapshotInput>>>,
     }
 
-    fn entry(path: &str, sha: &str, mode: &str, type_: &str, size: Option<u64>) -> TreeEntry {
+    pub fn entry(path: &str, sha: &str, mode: &str, type_: &str, size: Option<u64>) -> TreeEntry {
         TreeEntry {
             path: path.to_string(),
             type_: type_.to_string(),
@@ -2640,22 +2716,26 @@ mod tests {
         }
     }
 
-    fn blob_entry(path: &str, content: &[u8], blobs: &mut HashMap<String, Vec<u8>>) -> TreeEntry {
+    pub fn blob_entry(
+        path: &str,
+        content: &[u8],
+        blobs: &mut HashMap<String, Vec<u8>>,
+    ) -> TreeEntry {
         let sha = format!("blob:{path}");
         blobs.insert(sha.clone(), content.to_vec());
         entry(path, &sha, "100644", "blob", Some(content.len() as u64))
     }
 
-    fn skill_md(path: &str, body: &str, blobs: &mut HashMap<String, Vec<u8>>) -> TreeEntry {
+    pub fn skill_md(path: &str, body: &str, blobs: &mut HashMap<String, Vec<u8>>) -> TreeEntry {
         let content = format!("---\nname: Test Skill\ndescription: A test skill.\n---\n\n{body}\n");
         blob_entry(path, content.as_bytes(), blobs)
     }
 
-    fn make_rig(entries: Vec<TreeEntry>, blobs: HashMap<String, Vec<u8>>) -> Rig {
+    pub fn make_rig(entries: Vec<TreeEntry>, blobs: HashMap<String, Vec<u8>>) -> Rig {
         rig_with_commit(entries, blobs, sha40('b'))
     }
 
-    fn rig_no_batch(entries: Vec<TreeEntry>, blobs: HashMap<String, Vec<u8>>) -> Rig {
+    pub fn rig_no_batch(entries: Vec<TreeEntry>, blobs: HashMap<String, Vec<u8>>) -> Rig {
         let mut r = make_rig(entries, blobs);
         // Rebuild snapshot with batch disabled.
         let snapshot = Arc::new(FakeSnapshot {
@@ -2670,7 +2750,7 @@ mod tests {
         r
     }
 
-    fn rig_with_commit(
+    pub fn rig_with_commit(
         entries: Vec<TreeEntry>,
         blobs: HashMap<String, Vec<u8>>,
         commit: String,
@@ -2714,6 +2794,14 @@ mod tests {
             open_inputs,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fakes::*;
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
 
     fn default_input() -> ScanInput {
         ScanInput {

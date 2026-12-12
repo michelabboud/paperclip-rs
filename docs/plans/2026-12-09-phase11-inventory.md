@@ -2419,3 +2419,11 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 |---|---|---|
 | skills-import-install — publish tx (DL-B/PUB) | 0 new | PRESENT DIVERGENT-BOUNDED (one-tx publish_skill_source_scan exact upstream step order; storage-disabled inline versions; pre-write caps; server selection/hash/key service; no package store/snapshots/wiring — DL-C/DL-D) |
 | skills-import-install — snapshotHash (HASH) | 0 new | PRESENT DIVERGENT-BOUNDED (byte-order sha256 pinned E38-9, ICU rejected, V0-V11 golden vectors; divergence recorded, never share DB with TS) |
+
+### 36. Phase 39 addendum (2026-12-09-phase39-contract)
+
+| Slice id | Routes | Phase-39 classification |
+|---|---|---|
+| skills-import-install — manual create (DL-C/MC) | 1 new op (POST existing path) | PRESENT DIVERGENT-BOUNDED (strict allowlist + wire-hash ban 422 vs upstream strip; caps InvalidData -> 422; publish actor from auth; plain scan, no package fallback; reader slot deferred loud until DL-D) |
+| skills-import-install — importFromUrl managed arm (DL-C/IU) | 0 new (arm on existing import route) | PRESENT DIVERGENT-BOUNDED (managed github.com URLs + bare 2-seg key-forms only; legacy skills.sh/3-seg/non-github/.md forms stay REMOTE_IMPORT_DEFERRED loud; longest-ref probe, visible-dedup+HEAD-match, union-prev; 201 {imported,warnings} rebuilt incl unchanged) |
+| skills-import-install — detail entries (DL-C/ER) | 1 new path (GET /{sourceId}) | PRESENT DIVERGENT-BOUNDED (async detail_json widened at all callers, entries verbatim path-ordered source-level only; projects[] stays [] per E35-6.3; pinned 404 pair no-period/period) |

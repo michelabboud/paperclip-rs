@@ -839,3 +839,239 @@ async fn adopt_private_project_masks_404_until_access_row() {
         "{body}"
     );
 }
+
+// -- Phase 39 ER: detail entries widening (E39-21..E39-23) ----
+
+fn detail_uri(company_id: Uuid, source_id: &str) -> String {
+    format!("/api/companies/{company_id}/skill-sources/{source_id}")
+}
+
+/// Seed one entries row (0055 table; `description` NULL).
+#[allow(clippy::too_many_arguments)]
+async fn seed_entry(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    source_id: Uuid,
+    path: &str,
+    name: &str,
+    selection: &str,
+    present: bool,
+    error: Option<&str>,
+    skill_id: Option<Uuid>,
+    inspection_json: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO company_skill_source_entries (id, company_id, source_id, \
+         path, name, description, inspection_json, skill_id, selection, \
+         present, error) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(company_id.to_string())
+    .bind(source_id.to_string())
+    .bind(path)
+    .bind(name)
+    .bind(inspection_json)
+    .bind(skill_id.map(|id| id.to_string()))
+    .bind(selection)
+    .bind(i64::from(present))
+    .bind(error)
+    .execute(store.pool())
+    .await
+    .expect("seed entry");
+}
+
+#[tokio::test]
+async fn detail_entries_widen_list_settings_and_get() {
+    let (router, store) = setup().await;
+    let company_id = make_company(&store, "E39ER").await;
+    let source_id = seed_source(
+        &store,
+        company_id,
+        "company",
+        "owner/repo",
+        None,
+        None,
+        Some(STAMP),
+    )
+    .await;
+    let skill_id = store
+        .insert_company_skill(company_id, "beta-skill", "Beta Skill", "# Beta\n")
+        .await
+        .expect("skill");
+    // Inserted beta-first: wire order is path ASC regardless.
+    seed_entry(
+        &store,
+        company_id,
+        source_id,
+        "beta/SKILL.md",
+        "Beta Skill",
+        "selected",
+        true,
+        None,
+        Some(skill_id),
+        Some(r#"{"commitSha":"abc","files":[]}"#),
+    )
+    .await;
+    // Present-false + error + null-skill rows are returned
+    // verbatim (source-level visibility only, E39-23).
+    seed_entry(
+        &store,
+        company_id,
+        source_id,
+        "alpha/SKILL.md",
+        "Alpha Skill",
+        "excluded",
+        false,
+        Some("scan blew up"),
+        None,
+        None,
+    )
+    .await;
+
+    let check_entries = |body: &Value| {
+        let entries = body["entries"].as_array().expect("entries array");
+        assert_eq!(entries.len(), 2, "entries: {entries:?}");
+        let alpha = &entries[0];
+        assert_eq!(alpha["path"], json!("alpha/SKILL.md"));
+        assert_eq!(alpha["companyId"], json!(company_id.to_string()));
+        assert_eq!(alpha["sourceId"], json!(source_id.to_string()));
+        assert_eq!(alpha["present"], json!(false));
+        assert_eq!(alpha["selection"], json!("excluded"));
+        assert_eq!(alpha["error"], json!("scan blew up"));
+        assert_eq!(alpha["skillId"], Value::Null);
+        assert_eq!(alpha["inspection"], Value::Null);
+        let beta = &entries[1];
+        assert_eq!(beta["path"], json!("beta/SKILL.md"));
+        assert_eq!(beta["present"], json!(true));
+        assert_eq!(beta["selection"], json!("selected"));
+        assert_eq!(beta["skillId"], json!(skill_id.to_string()));
+        assert_eq!(beta["error"], Value::Null);
+        assert_eq!(beta["inspection"]["commitSha"], json!("abc"));
+    };
+
+    // List carries the widened entries per row.
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &sources_uri(company_id), None, json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body.as_array().expect("list array");
+    assert_eq!(rows.len(), 1, "{body}");
+    check_entries(&rows[0]);
+
+    // GET detail answers the same widened projection.
+    let uri = detail_uri(company_id, &source_id.to_string());
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &uri, None, json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], json!(source_id.to_string()));
+    assert_eq!(body["projects"], json!([]));
+    check_entries(&body);
+
+    // Settings PATCH return is widened identically.
+    let (status, body) = send(
+        router.clone(),
+        request(
+            Method::PATCH,
+            &settings_uri(company_id, source_id),
+            None,
+            json!({"revision": 0, "automaticUpdates": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    check_entries(&body);
+}
+
+#[tokio::test]
+async fn get_detail_404_message_pair_and_no_board_gate() {
+    let (router, store) = setup().await;
+    let company_id = make_company(&store, "E39E4").await;
+    let other_company = make_company(&store, "E39E5").await;
+    let live_id = seed_source(
+        &store,
+        company_id,
+        "company",
+        "owner/live",
+        None,
+        None,
+        Some(STAMP),
+    )
+    .await;
+    let removed_id = seed_source(
+        &store,
+        company_id,
+        "company",
+        "owner/removed",
+        Some(STAMP),
+        None,
+        None,
+    )
+    .await;
+    let scoped_id = seed_source(
+        &store,
+        company_id,
+        "projects",
+        "owner/scoped",
+        None,
+        None,
+        None,
+    )
+    .await;
+    let foreign_id = seed_source(
+        &store,
+        other_company,
+        "company",
+        "owner/foreign",
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    // Absent / malformed / invisible / foreign ⇒ the
+    // no-period assert message (E39-22 step 2-3).
+    for id in [
+        Uuid::new_v4().to_string(),
+        "not-a-uuid".to_string(),
+        scoped_id.to_string(),
+        foreign_id.to_string(),
+    ] {
+        let uri = detail_uri(company_id, &id);
+        let (status, body) = send(
+            router.clone(),
+            request(Method::GET, &uri, None, json!(null)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+        assert_eq!(
+            body["error"],
+            json!("Skill source not found"),
+            "{id}: {body}"
+        );
+    }
+    // Removed-but-visible ⇒ the period row message (step 4).
+    let uri = detail_uri(company_id, &removed_id.to_string());
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &uri, None, json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], json!("Skill source not found."), "{body}");
+
+    // No board gate: a same-company agent reads the detail.
+    seed_agent(&store, company_id, "agent-key").await;
+    let uri = detail_uri(company_id, &live_id.to_string());
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &uri, Some("agent-key"), json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], json!(live_id.to_string()));
+}
