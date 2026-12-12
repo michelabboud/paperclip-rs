@@ -57,6 +57,7 @@ pub enum ScanError {
     /// mapping) from a provider failure (500).
     NotFound(String),
     Provider(String),
+    Deferred,
     /// Plain (non-422) upstream `Error('Invalid skill
     /// file path')` from `assertSkillSnapshotPath`.
     InvalidPath(String),
@@ -72,6 +73,9 @@ impl std::fmt::Display for ScanError {
             | ScanError::InvalidPath(m) => write!(f, "{m}"),
             ScanError::TooManyRequests { msg, .. } => write!(f, "{msg}"),
             ScanError::Cancelled => write!(f, "The operation was cancelled."),
+            ScanError::Deferred => {
+                write!(f, "GitHub skill source reading is deferred pending DL-D")
+            }
         }
     }
 }
@@ -127,6 +131,8 @@ pub struct SnapshotOptions {
 /// `GitHubRead` seam (`github-skill-source.ts:13-19`):
 /// a callable apiPath reader plus snapshot opening.
 /// `grant_id` is carried, never read by scan.
+/// Put external diagnostics in `ScanError::Provider` or `ScanError::NotFound`.
+/// Validation and package-limit errors carry messages intended for clients.
 #[async_trait]
 pub trait GitHubRead: Send + Sync {
     async fn api_path(
@@ -197,6 +203,7 @@ pub trait GitSkillSnapshot: Send + Sync {
 /// Audit seam (E37-9); DL-A ships test fakes only.
 #[async_trait]
 pub trait SkillAudit: Send + Sync {
+    /// Findings may be shown to users. Report repository paths and safe diagnostics.
     async fn audit(&self, files: &[InventoryFile], require_entrypoint: bool) -> Vec<AuditFinding>;
 }
 
@@ -226,8 +233,7 @@ pub struct SkillScanReaders {
 
 impl SkillScanReaders {
     /// Production placeholder until DL-D wires real
-    /// readers: every scan fails loudly with the pinned
-    /// deferred Provider message (500 via E39-5).
+    /// readers: every scan fails loudly with a deferred error.
     pub fn deferred() -> Self {
         SkillScanReaders {
             github: Arc::new(DeferredGitHubRead),
@@ -249,9 +255,7 @@ impl GitHubRead for DeferredGitHubRead {
         _api_path: &str,
         _cancel: &CancellationToken,
     ) -> Result<Value, ScanError> {
-        Err(ScanError::Provider(
-            "GitHub skill source reading is deferred pending DL-D".to_string(),
-        ))
+        Err(ScanError::Deferred)
     }
 
     async fn open_snapshot(
@@ -259,9 +263,7 @@ impl GitHubRead for DeferredGitHubRead {
         _input: OpenSnapshotInput,
         _opts: SnapshotOptions,
     ) -> Result<Arc<dyn GitSkillSnapshot>, ScanError> {
-        Err(ScanError::Provider(
-            "GitHub skill source reading is deferred pending DL-D".to_string(),
-        ))
+        Err(ScanError::Deferred)
     }
 }
 
@@ -831,6 +833,9 @@ pub fn decode_uri_component(value: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = value.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
             let byte = u8::from_str_radix(hex, 16).ok()?;
             out.push(byte);
             i += 3;
@@ -1346,14 +1351,19 @@ pub fn create_skill_source_scan_limiter<F: Fn() -> u64>(now: F) -> SkillSourceSc
     }
 }
 
-pub struct ScanPermit<'a, F: Fn() -> u64> {
-    limiter: &'a SkillSourceScanLimiter<F>,
+pub struct ScanPermit<F: Fn() -> u64> {
+    limiter: Arc<SkillSourceScanLimiter<F>>,
     caller_key: String,
     company_key: String,
     released: bool,
 }
 
-impl<'a, F: Fn() -> u64> ScanPermit<'a, F> {
+/// Shared owned permit (E40-13): stored on the production
+/// reader during `with_scan` so `open_snapshot` can charge
+/// the active lease (upstream `scanLease` variable).
+pub type SharedScanPermit<F> = Arc<Mutex<ScanPermit<F>>>;
+
+impl<F: Fn() -> u64> ScanPermit<F> {
     /// Checks both buckets before pushing any download.
     pub fn before_download(&self) -> Result<(), ScanError> {
         let mut buckets = self.limiter.buckets.lock().unwrap();
@@ -1395,19 +1405,22 @@ impl<'a, F: Fn() -> u64> ScanPermit<'a, F> {
     }
 }
 
-impl<F: Fn() -> u64> Drop for ScanPermit<'_, F> {
+impl<F: Fn() -> u64> Drop for ScanPermit<F> {
     fn drop(&mut self) {
         self.release();
     }
 }
 
 impl<F: Fn() -> u64> SkillSourceScanLimiter<F> {
-    /// Mirrors `(companyId, callerId) => permit`.
+    /// Mirrors `(companyId, callerId) => permit`. Owned
+    /// permit (E40-13): the caller holds the limiter in an
+    /// `Arc` so the permit can outlive the acquisition call
+    /// site (reader-stored `scanLease`).
     pub fn acquire(
-        &self,
+        self: &Arc<Self>,
         company_id: &str,
         caller_id: &str,
-    ) -> Result<ScanPermit<'_, F>, ScanError> {
+    ) -> Result<ScanPermit<F>, ScanError> {
         let current = (self.now)();
         let mut buckets = self.buckets.lock().unwrap();
         buckets.retain(|_, bucket| {
@@ -1443,7 +1456,7 @@ impl<F: Fn() -> u64> SkillSourceScanLimiter<F> {
             bucket.scans.push(current);
         }
         Ok(ScanPermit {
-            limiter: self,
+            limiter: Arc::clone(self),
             caller_key: limits[0].0.clone(),
             company_key: limits[1].0.clone(),
             released: false,
@@ -1556,7 +1569,7 @@ fn parse_repo_info(value: &Value) -> Result<RepoInfo, ScanError> {
     let default_branch = value
         .get("default_branch")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+        .filter(|s| paperclip_db::is_valid_github_skill_tracking_ref(s));
     match (id, full_name, default_branch) {
         (Some(id), Some(full_name), Some(default_branch)) => Ok(RepoInfo {
             id,
@@ -1580,6 +1593,23 @@ struct OpenScan<'a> {
     progress: Arc<Mutex<ScanProgress>>,
 }
 
+fn skill_entrypoint_error(
+    markdown: Option<&InventoryFile>,
+    multiple_entrypoints: bool,
+) -> Option<String> {
+    let message = match markdown {
+        None => "SKILL.md couldn’t be included.",
+        Some(file) if file.encoding.as_deref() == Some("base64") => {
+            "SKILL.md must contain UTF-8 text."
+        }
+        Some(_) if multiple_entrypoints => {
+            "Multiple SKILL.md entrypoints share this package directory."
+        }
+        Some(_) => return None,
+    };
+    Some(message.to_string())
+}
+
 /// `scanRepository` (`:65-306`): ref resolution + snapshot
 /// open, then inner scan; `release()` exactly once.
 async fn scan_repository(
@@ -1591,6 +1621,16 @@ async fn scan_repository(
     let progress = Arc::new(Mutex::new(ScanProgress::default()));
     report_progress(&progress, options)?;
     let parsed = parse_skill_repository(&input.repository_url)?;
+    let requested_ref = input
+        .tracking_ref
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(parsed.tracking_ref.as_deref());
+    if requested_ref.is_some_and(|value| !paperclip_db::is_valid_github_skill_tracking_ref(value)) {
+        return Err(unprocessable(
+            "Enter a valid GitHub branch, tag, or commit.",
+        ));
+    }
     let repo_value = api_read(
         read,
         &format!("/repos/{}", parsed.full_name),
@@ -1599,16 +1639,14 @@ async fn scan_repository(
     .await?;
     let repo = parse_repo_info(&repo_value)?;
     let canonical = parse_skill_repository(&format!("https://github.com/{}", repo.full_name))?;
-    let requested_ref = input
-        .tracking_ref
-        .as_ref()
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .or_else(|| parsed.tracking_ref.clone());
+    if canonical.full_name != repo.full_name {
+        return Err(unprocessable(
+            "GitHub returned invalid repository information.",
+        ));
+    }
     let tracking_ref = match requested_ref {
-        None => repo.default_branch.clone(),
-        Some(r) if r.is_empty() || r == "HEAD" => repo.default_branch.clone(),
-        Some(r) => r,
+        None | Some("HEAD") => repo.default_branch.clone(),
+        Some(reference) => reference.to_owned(),
     };
     let resolved_sha = match input.commit_sha.as_ref().filter(|s| !s.is_empty()) {
         Some(sha) => sha.clone(),
@@ -1653,7 +1691,7 @@ async fn scan_repository(
             OpenSnapshotInput {
                 repository_url: canonical.repository_url.clone(),
                 ref_: tracking_ref.clone(),
-                commit_sha: Some(resolved_sha),
+                commit_sha: Some(resolved_sha.clone()),
             },
             SnapshotOptions {
                 cancel: options.cancel.clone(),
@@ -1671,7 +1709,7 @@ async fn scan_repository(
         connection_id: read.connection_id().map(str::to_string),
         progress: progress.clone(),
     };
-    let inner = scan_with_snapshot(&ctx, snapshot.as_ref()).await;
+    let inner = scan_with_snapshot(&ctx, snapshot.as_ref(), &resolved_sha).await;
     // finally semantics: a release error replaces the result.
     match snapshot.release().await {
         Ok(()) => inner,
@@ -1880,13 +1918,20 @@ async fn skill_repository_dependencies(
 async fn scan_with_snapshot(
     ctx: &OpenScan<'_>,
     snapshot: &dyn GitSkillSnapshot,
+    resolved_sha: &str,
 ) -> Result<ScannedSkillSource, ScanError> {
     let input = ctx.input;
     let options = ctx.options;
-    if !is_valid_commit_sha(snapshot.commit_sha()) {
+    let commit_sha = snapshot.commit_sha();
+    if !is_valid_commit_sha(commit_sha) {
         return Err(unprocessable("Git did not return an immutable commit."));
     }
-    let commit_sha = snapshot.commit_sha().to_string();
+    if !commit_sha.eq_ignore_ascii_case(resolved_sha) {
+        return Err(ScanError::Provider(
+            "GitHub snapshot did not match the resolved commit.".to_string(),
+        ));
+    }
+    let commit_sha = commit_sha.to_owned();
     {
         let mut p = ctx.progress.lock().unwrap();
         p.phase = "listing".to_string();
@@ -2139,11 +2184,6 @@ async fn scan_with_snapshot(
         report_progress(&ctx.progress, options)?;
         let mut files: Vec<InventoryFile> = Vec::new();
         let mut file_warnings: Vec<String> = Vec::new();
-        let mut error: Option<String> = if roots_by_directory.get(&dir).map_or(0, Vec::len) > 1 {
-            Some("Multiple SKILL.md entrypoints share this package directory.".to_string())
-        } else {
-            None
-        };
         for entry in &inventory {
             {
                 let mut p = ctx.progress.lock().unwrap();
@@ -2199,20 +2239,17 @@ async fn scan_with_snapshot(
                 entry.mode == "100755",
             ));
         }
-        let markdown = files.iter().find(|f| f.path == "SKILL.md").cloned();
-        if markdown.is_none() {
-            error = Some("SKILL.md couldn’t be included.".to_string());
-        }
-        let frontmatter = match &markdown {
+        let markdown = files.iter().find(|f| f.path == "SKILL.md");
+        let mut error = skill_entrypoint_error(
+            markdown,
+            roots_by_directory
+                .get(&dir)
+                .is_some_and(|roots| roots.len() > 1),
+        );
+        let frontmatter = match markdown {
             Some(m) if m.encoding.as_deref() != Some("base64") => parse_frontmatter(&m.content),
             _ => HashMap::new(),
         };
-        if markdown
-            .as_ref()
-            .is_some_and(|m| m.encoding.as_deref() == Some("base64"))
-        {
-            error = Some("SKILL.md must contain UTF-8 text.".to_string());
-        }
         let name = frontmatter
             .get("name")
             .map(|s| s.trim().to_string())
@@ -2432,29 +2469,29 @@ async fn scan_with_snapshot(
                         supported.push(copy);
                     }
                 }
-                let supported_markdown = supported.iter().find(|f| f.path == "SKILL.md").cloned();
-                let frontmatter = match &supported_markdown {
+                let supported_markdown = supported.iter().find(|f| f.path == "SKILL.md");
+                let frontmatter = match supported_markdown {
                     Some(m) if m.encoding.as_deref() != Some("base64") => {
                         parse_frontmatter(&m.content)
                     }
                     _ => HashMap::new(),
                 };
                 let remaining = ctx.audit.audit(&supported, true).await;
-                skill.error = if roots_by_directory.get(&dir).map_or(0, Vec::len) > 1 {
-                    Some("Multiple SKILL.md entrypoints share this package directory.".to_string())
-                } else {
+                let entrypoint_error = skill_entrypoint_error(
+                    supported_markdown,
+                    roots_by_directory
+                        .get(&dir)
+                        .is_some_and(|roots| roots.len() > 1),
+                );
+                skill.error = entrypoint_error.or_else(|| {
                     let joined = remaining
                         .iter()
                         .filter(|f| f.severity == AuditSeverity::Error)
                         .map(|f| format!("{}: {}", f.path.as_deref().unwrap_or("null"), f.message))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    if joined.is_empty() {
-                        None
-                    } else {
-                        Some(joined)
-                    }
-                };
+                    (!joined.is_empty()).then_some(joined)
+                });
                 let retained_warnings: Vec<String> = skill
                     .inspection
                     .warnings
@@ -2529,7 +2566,7 @@ async fn scan_with_snapshot(
         repository_files,
         connection_id: ctx.connection_id.clone(),
         repository_id: ctx.repo.id.clone(),
-        repository_url: format!("https://github.com/{}", ctx.repo.full_name.to_lowercase()),
+        repository_url: ctx.canonical_url.clone(),
         full_name: ctx.repo.full_name.clone(),
         tracking_ref: ctx.tracking_ref.clone(),
         commit_sha,
@@ -2775,7 +2812,7 @@ pub mod test_fakes {
         );
         api.insert(
             "/repos/Owner/Repo/commits/main".to_string(),
-            json!({"sha": sha40('a')}),
+            json!({"sha": sha40('b')}),
         );
         Rig {
             read: FakeGitHubRead {
@@ -2862,24 +2899,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn input_commit_sha_bypasses_commits_call_and_snapshot_sha_wins() {
+    async fn input_commit_sha_bypasses_commits_call_and_matches_snapshot() {
         let mut blobs = HashMap::new();
         let entries = vec![skill_md("a/SKILL.md", "Body", &mut blobs)];
         let rig = make_rig(entries, blobs);
         let audit = FakeAudit::empty();
         let mut input = default_input();
-        input.commit_sha = Some(sha40('a'));
+        input.commit_sha = Some(sha40('B'));
         let result = scan_github_skills(&input, &rig.read, &audit, &ScanOptions::default())
             .await
             .unwrap();
-        // Snapshot sha (bbb...) wins over resolved (aaa...); no
-        // equality check upstream (pinned LOW divergence).
         assert_eq!(result.commit_sha, sha40('b'));
         assert_eq!(rig.api_calls.load(Ordering::SeqCst), 1); // repo only
         let opens = rig.open_inputs.lock().unwrap();
-        assert_eq!(opens[0].commit_sha.as_deref(), Some(sha40('a').as_str()));
+        assert_eq!(opens[0].commit_sha.as_deref(), Some(sha40('B').as_str()));
         assert_eq!(opens[0].ref_, "main");
         assert_eq!(rig.release_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn provider_commit_mismatch_releases_snapshot_before_audit() {
+        let mut blobs = HashMap::new();
+        let entries = vec![skill_md("a/SKILL.md", "Body", &mut blobs)];
+        let mut rig = make_rig(entries, blobs);
+        rig.read.api.insert(
+            "/repos/Owner/Repo/commits/main".to_string(),
+            json!({"sha": sha40('a')}),
+        );
+        let audit = FakeAudit::empty();
+        let err = scan_github_skills(&default_input(), &rig.read, &audit, &ScanOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ScanError::Provider(_)));
+        assert_eq!(rig.release_count.load(Ordering::SeqCst), 1);
+        assert_eq!(audit.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_provider_repository_or_default_branch_stops_before_next_read() {
+        for (full_name, default_branch) in [("Owner/Repo/tree/main", "main"), ("Owner/Repo", "..")]
+        {
+            let mut rig = make_rig(vec![], HashMap::new());
+            rig.read.api.insert(
+                "/repos/Owner/Repo".to_string(),
+                json!({"id": 7, "full_name": full_name, "default_branch": default_branch}),
+            );
+            let audit = FakeAudit::empty();
+            let err =
+                scan_github_skills(&default_input(), &rig.read, &audit, &ScanOptions::default())
+                    .await
+                    .unwrap_err();
+            assert!(matches!(err, ScanError::Unprocessable(_)));
+            assert_eq!(rig.api_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(rig.opens.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
@@ -2902,7 +2975,7 @@ mod tests {
         let mut rig = make_rig(entries, blobs);
         rig.read.api.insert(
             "/repos/Owner/Repo/commits/dev".to_string(),
-            json!({"sha": sha40('a')}),
+            json!({"sha": sha40('b')}),
         );
         let audit = FakeAudit::empty();
         let mut input = default_input();
@@ -3904,6 +3977,49 @@ Prose `[prose](references/prose.md)` end. Inline `scripts/run.sh` and `scripts/g
     }
 
     #[tokio::test]
+    async fn repo_mode_reinspection_rejects_missing_and_binary_entrypoints() {
+        let mut blobs = HashMap::new();
+        let entries = vec![
+            skill_md("omitted/SKILL.md", "Body", &mut blobs),
+            blob_entry("binary/SKILL.md", b"\x00", &mut blobs),
+            blob_entry("binary/support.sh", b"fixture", &mut blobs),
+            skill_md("good/SKILL.md", "Body", &mut blobs),
+        ];
+        let rig = make_rig(entries, blobs);
+        let audit = FakeAudit::new(
+            ["omitted/SKILL.md", "binary/support.sh"]
+                .into_iter()
+                .map(|path| {
+                    finding(
+                        "remote_fetch_exec",
+                        AuditSeverity::Error,
+                        "omitted",
+                        Some(path),
+                    )
+                })
+                .collect(),
+        );
+        let mut input = default_input();
+        input.package_mode = Some(PackageMode::Repository);
+        let result = scan_github_skills(&input, &rig.read, &audit, &ScanOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result
+                .candidates
+                .iter()
+                .map(|candidate| (candidate.path.as_str(), candidate.error.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("binary/SKILL.md", Some("SKILL.md must contain UTF-8 text.")),
+                ("good/SKILL.md", None),
+                ("omitted/SKILL.md", Some("SKILL.md couldn’t be included.")),
+            ],
+        );
+    }
+
+    #[tokio::test]
     async fn repo_mode_unsafe_without_path_is_422_and_other_errors_warn() {
         let build = || {
             let mut blobs = HashMap::new();
@@ -4069,7 +4185,9 @@ Prose `[prose](references/prose.md)` end. Inline `scripts/run.sh` and `scripts/g
     fn limiter_active_caps_and_idempotent_release() {
         let clock = clock_cell(0);
         let now = clock.clone();
-        let limiter = create_skill_source_scan_limiter(move || *now.lock().unwrap());
+        let limiter = Arc::new(create_skill_source_scan_limiter(move || {
+            *now.lock().unwrap()
+        }));
         let mut p1 = limiter.acquire("company-1", "caller-1").unwrap();
         // Same caller active -> retry 5.
         match limiter.acquire("company-1", "caller-1") {
@@ -4107,7 +4225,9 @@ Prose `[prose](references/prose.md)` end. Inline `scripts/run.sh` and `scripts/g
     fn limiter_scan_window_denied_not_charged_and_exact_expiry() {
         let clock = clock_cell(0);
         let now = clock.clone();
-        let limiter = create_skill_source_scan_limiter(move || *now.lock().unwrap());
+        let limiter = Arc::new(create_skill_source_scan_limiter(move || {
+            *now.lock().unwrap()
+        }));
         for _ in 0..30 {
             let mut p = limiter.acquire("company-1", "caller-1").unwrap();
             p.release();
@@ -4137,7 +4257,9 @@ Prose `[prose](references/prose.md)` end. Inline `scripts/run.sh` and `scripts/g
     fn limiter_download_caps_and_company_scan_cap() {
         let clock = clock_cell(0);
         let now = clock.clone();
-        let limiter = create_skill_source_scan_limiter(move || *now.lock().unwrap());
+        let limiter = Arc::new(create_skill_source_scan_limiter(move || {
+            *now.lock().unwrap()
+        }));
         let p = limiter.acquire("company-1", "caller-1").unwrap();
         for _ in 0..6 {
             p.before_download().unwrap();
@@ -4156,7 +4278,9 @@ Prose `[prose](references/prose.md)` end. Inline `scripts/run.sh` and `scripts/g
         // Company scans cap 60 across distinct callers.
         let clock = clock_cell(0);
         let now = clock.clone();
-        let limiter = create_skill_source_scan_limiter(move || *now.lock().unwrap());
+        let limiter = Arc::new(create_skill_source_scan_limiter(move || {
+            *now.lock().unwrap()
+        }));
         for caller in 0..3 {
             for _ in 0..20 {
                 let mut p = limiter

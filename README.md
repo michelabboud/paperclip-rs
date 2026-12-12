@@ -285,6 +285,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   importFromUrl managed arm + detail entries; caps->422,
   wire-hash ban, actor-from-auth). 1527 workspace
   tests; scenarios still 10/10.
+- **Phase 40 (done):** DL-D real adapters (HTTP GitHub
+  reader + hardened git snapshot + limiter/audit wired;
+  production readers installed from config). 1578
+  workspace tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

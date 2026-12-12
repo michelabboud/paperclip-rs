@@ -602,3 +602,23 @@
   gates; fmt/clippy clean, audit 1 allowed; smokes PASS;
   scenarios 10/10 at 0.1.41.
   See docs/reviews/2026-12-09-phase39-review.md.
+- 2026-12-11 — Phase 40 built (workflow + parallel hexe
+  subscription lanes): DL-D real adapters PASS as bounded
+  (HTTP GitHub reader w/ decode-then-encode + status/retry
+  mapping, hardened bare-fetch git snapshot uncached v1,
+  limiter wired w/ sentinel keys E40-13 BLOCKED true keys,
+  in-memory audit port, production install from
+  PAPERCLIP_GITHUB_* config). Workflow reviews: security
+  0/0/4LOW, correctness F1 MEDIUM; gap-fix mutation-proven
+  fixes. Hexe ari-sol (subscription only; API dispatch
+  stopped on owner instruction): security lane 4 fixes
+  harvested (probe validation, commit integrity, diagnostic
+  disclosure, probe bounds); correctness lane exit-9
+  finalization — worktree identified, coordinator-harvested
+  (null strictness, slug normalization, entrypoint
+  re-inspection; E39-17/18/19 + MC-optional LOWs discharged).
+  1578 tests enumerated (1564 + 1 load flake isolated-green);
+  fmt/targeted clippy clean, audit 1 allowed; smokes PASS;
+  scenarios 10/10 at 0.1.42 (2 pressure 8/10 runs first).
+  Hygiene #4 mid-phase (cargo clean 32.1GiB, bridge replies).
+  See docs/reviews/2026-12-09-phase40-review.md.

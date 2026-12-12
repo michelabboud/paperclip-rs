@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.42 — 2026-12-11
+
+- DL-D real adapters: production GitHub HTTP reader
+  (percent-encoded segments, upstream status and
+  rate-limit mapping, operator token from config),
+  hardened bare-fetch git snapshot over a subprocess
+  (RAII temp tree, caps and kill discipline, uncached),
+  limiter wired with sentinel keys (per-company keys
+  blocked on a trait channel), and a real in-memory
+  skill audit. `AppState` now installs these readers;
+  the loud deferred bundle remains for tests.
+- Parallel subscription hexe (`gpt-6.2-sol`) lanes added
+  probe validation, commit-integrity, diagnostic-leak,
+  and probe-bound fixes, plus entrypoint re-inspection
+  correctness fixes with route coverage.
+- 1578 tests enumerated (1564 passed + 1 load flake
+  isolated-green); scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase40-review.md.
+
 ## 0.1.41 — 2026-12-11
 
 - DL-C wiring: manual skill-source create (201; strict

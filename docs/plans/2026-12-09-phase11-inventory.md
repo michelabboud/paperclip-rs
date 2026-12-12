@@ -2427,3 +2427,11 @@ secrets-widening (34), issues-long-tail (29) — each still needs its own contra
 | skills-import-install — manual create (DL-C/MC) | 1 new op (POST existing path) | PRESENT DIVERGENT-BOUNDED (strict allowlist + wire-hash ban 422 vs upstream strip; caps InvalidData -> 422; publish actor from auth; plain scan, no package fallback; reader slot deferred loud until DL-D) |
 | skills-import-install — importFromUrl managed arm (DL-C/IU) | 0 new (arm on existing import route) | PRESENT DIVERGENT-BOUNDED (managed github.com URLs + bare 2-seg key-forms only; legacy skills.sh/3-seg/non-github/.md forms stay REMOTE_IMPORT_DEFERRED loud; longest-ref probe, visible-dedup+HEAD-match, union-prev; 201 {imported,warnings} rebuilt incl unchanged) |
 | skills-import-install — detail entries (DL-C/ER) | 1 new path (GET /{sourceId}) | PRESENT DIVERGENT-BOUNDED (async detail_json widened at all callers, entries verbatim path-ordered source-level only; projects[] stays [] per E35-6.3; pinned 404 pair no-period/period) |
+
+### 37. Phase 40 addendum (2026-12-09-phase40-contract)
+
+| Slice id | Routes | Phase-40 classification |
+|---|---|---|
+| skills-import-install — GitHub HTTP reader (DL-D/HC) | 0 new | PRESENT DIVERGENT-BOUNDED (reqwest reader: decode-then-encode per segment + charset/dot guards zero-request, upstream status/retry mapping, deployment token-or-anonymous; connection_id/grant_id None — per-connection grant resolution deferred) |
+| skills-import-install — git snapshot (DL-D/GS) | 0 new | PRESENT DIVERGENT-BOUNDED (bare init + shallow fetch + rev-parse + ls-tree + cat-file, hardened argv/env, RAII 0700 temp, caps/kill discipline; uncached v1 — upstream 10min/4 cache deferred whole) |
+| skills-import-install — limiter + audit (DL-D) | 0 new | PRESENT DIVERGENT-BOUNDED (limiter wired reader-internal, sentinel keys interim — per-(company,caller) keys BLOCKED on trait channel E40-13; in-memory audit port, no upstream HTTP delegate exists; hexe subscription lanes added probe/commit-integrity/diagnostic/probe-bound fixes + entrypoint re-inspection) |

@@ -30,7 +30,10 @@ use axum::routing::{get, patch, post};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use paperclip_db::{NewSkillSourceForPublish, PublishSourceTarget};
+use paperclip_db::{
+    MAX_GITHUB_SKILL_REF_CHARS, NewSkillSourceForPublish, PublishSourceTarget,
+    is_valid_github_skill_tracking_ref, parse_github_skill_repository_url,
+};
 
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
@@ -2075,6 +2078,10 @@ async fn fork_skill(
 const REMOTE_IMPORT_DEFERRED: &str =
     "Remote skill import is deferred pending the owner SSRF decision";
 
+// Allow percent-encoded GitHub URLs for repository paths up to the scan path
+// limit while bounding the work to split and decode an import URL.
+const MAX_MANAGED_GITHUB_URL_BYTES: usize = 64 * 1024;
+
 /// Reserved namespace prefix (upstream `assertImportedSkillKeyAllowed`,
 /// `company-skills.ts:329`): only bundled sources may import under it.
 const RESERVED_IMPORTED_KEY_PREFIX: &str = "paperclipai/paperclip/";
@@ -2096,16 +2103,6 @@ enum ImportArm {
     /// non-github https hosts, single-file `.md` URLs): the
     /// loud `REMOTE_IMPORT_DEFERRED` 422 stands (E39-15).
     DeferredRemote,
-}
-
-/// Strip a trailing `.git` (case-insensitive) from a repo
-/// segment (upstream `replace(/\.git$/i, "")`).
-fn strip_git_suffix(segment: &str) -> &str {
-    if segment.to_ascii_lowercase().ends_with(".git") {
-        &segment[..segment.len() - 4]
-    } else {
-        segment
-    }
 }
 
 fn is_key_segment(segment: &str) -> bool {
@@ -2208,14 +2205,12 @@ fn unwrap_npx_skills_add(trimmed: &str) -> Option<(String, Option<String>)> {
     while index < tokens.len() {
         let token = &tokens[index];
         if token == "--skill" {
-            requested = tokens
-                .get(index + 1)
-                .and_then(|text| paperclip_db::normalize_skill_slug_segment(text));
+            requested = tokens.get(index + 1).cloned();
             index += 2;
             continue;
         }
         if let Some(value) = token.strip_prefix("--skill=") {
-            requested = paperclip_db::normalize_skill_slug_segment(value);
+            requested = Some(value.to_owned());
         }
         index += 1;
     }
@@ -2226,7 +2221,7 @@ fn unwrap_npx_skills_add(trimmed: &str) -> Option<(String, Option<String>)> {
 /// 422; npx unwrap; skills.sh ⇒ deferred; non-https
 /// `scheme://` ⇒ 422 HTTPS; `https://` ⇒ credentials/query/
 /// fragment 422, then managed-GitHub (normalized: bare
-/// host, owner/repo lowercased + `.git` stripped, suffix
+/// host, owner/repo lowercased, suffix
 /// case kept) vs deferred (other hosts, `.md` single-file,
 /// <2 segments); bare 2-seg key-form ⇒ managed; 3-seg
 /// key-form ⇒ deferred; else LOCAL unchanged.
@@ -2235,7 +2230,7 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
     if trimmed.is_empty() {
         return Err(ApiError::validation("Skill source is required."));
     }
-    let (source, requested_slug) = match unwrap_npx_skills_add(trimmed) {
+    let (source, requested_skill) = match unwrap_npx_skills_add(trimmed) {
         Some((src, slug)) => (src, slug),
         None => (trimmed.to_owned(), None),
     };
@@ -2264,14 +2259,20 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
                 "Remote skill source URLs cannot include credentials, query parameters, or fragments.",
             ));
         }
-        let host = authority.split(':').next().unwrap_or("");
-        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
         let is_github_host =
             host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com");
+        if !is_github_host {
+            return Ok(ImportArm::DeferredRemote);
+        }
+        if !(port.is_empty() || port == "443") || normalized.len() > MAX_MANAGED_GITHUB_URL_BYTES {
+            return Err(ApiError::validation("Invalid remote skill source URL."));
+        }
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let is_single_file_md = segments.last().is_some_and(|s| s.ends_with(".md"));
-        if is_github_host && segments.len() >= 2 && !is_single_file_md {
+        if segments.len() >= 2 && !is_single_file_md {
             let owner = segments[0].to_ascii_lowercase();
-            let repo = strip_git_suffix(segments[1]).to_ascii_lowercase();
+            let repo = segments[1].to_ascii_lowercase();
             let mut resolved = format!("https://github.com/{owner}/{repo}");
             for segment in &segments[2..] {
                 resolved.push('/');
@@ -2279,7 +2280,7 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
             }
             return Ok(ImportArm::ManagedGitHub {
                 resolved,
-                requested_slug,
+                requested_slug: requested_skill.as_deref().and_then(normalize_agent_url_key),
             });
         }
         return Ok(ImportArm::DeferredRemote);
@@ -2290,7 +2291,7 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
         // (E39-15); resolvedSource keeps the typed case.
         return Ok(ImportArm::ManagedGitHub {
             resolved: format!("https://github.com/{normalized}"),
-            requested_slug,
+            requested_slug: requested_skill.as_deref().and_then(normalize_agent_url_key),
         });
     }
     if segments.len() == 3 && segments.iter().all(|s| is_key_segment(s)) {
@@ -2299,7 +2300,9 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
     }
     Ok(ImportArm::Local {
         resolved: normalized,
-        requested_slug,
+        requested_slug: requested_skill
+            .as_deref()
+            .and_then(paperclip_db::normalize_skill_slug_segment),
     })
 }
 
@@ -3029,23 +3032,16 @@ async fn import_managed_github(
     if parts.len() < 2 {
         return Err(ApiError::validation("Invalid remote skill source URL."));
     }
-    // Decoded owner/repo must satisfy the scan charset
-    // BEFORE probe interpolation (Phase 39 MEDIUM):
-    // `%2F`/`%2E%2E` decode to traversal that would
-    // otherwise ride the probe path into the reader.
-    let valid_segment = |segment: &str| {
-        !segment.is_empty()
-            && segment
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
-            && segment != "."
-            && segment != ".."
-    };
-    if !valid_segment(&parts[0]) || !valid_segment(&parts[1]) {
+    // Check the charset before building a URL from decoded segments. Use the
+    // scan parser to strip .git once and validate the resulting path segments.
+    if !is_key_segment(&parts[0]) || !is_key_segment(&parts[1]) {
         return Err(ApiError::validation("Invalid remote skill source URL."));
     }
-    let repo_segment = strip_git_suffix(&parts[1]).to_string();
-    let repository_url = format!("https://github.com/{}/{}", parts[0], repo_segment).to_lowercase();
+    let repository_input =
+        format!("https://github.com/{}/{}", parts[0], parts[1]).to_ascii_lowercase();
+    let repository = parse_github_skill_repository_url(&repository_input)
+        .ok_or_else(|| ApiError::validation("Invalid remote skill source URL."))?;
+    let repository_url = repository.repository_url;
     let options = ScanOptions::default();
     let mut tracking_ref: Option<String> = None;
     let mut prefix = String::new();
@@ -3057,12 +3053,24 @@ async fn import_managed_github(
         }
         let suffix = &parts[3..];
         let mut resolved_ref: Option<(String, String)> = None;
-        for count in (1..=suffix.len()).rev() {
+        // Every further segment only lengthens the candidate. Bound the
+        // number and size of probes before joining or encoding any ref.
+        let mut chars = 0;
+        let ref_candidates = suffix
+            .iter()
+            .take_while(|segment| {
+                chars += segment.chars().count() + 1;
+                chars - 1 <= MAX_GITHUB_SKILL_REF_CHARS
+            })
+            .count();
+        for count in (1..=ref_candidates).rev() {
             let candidate = suffix[..count].join("/");
+            if !is_valid_github_skill_tracking_ref(&candidate) {
+                continue;
+            }
             let probe_path = format!(
-                "/repos/{}/{}/commits/{}",
-                parts[0],
-                repo_segment,
+                "/repos/{}/commits/{}",
+                repository.full_name,
                 encode_uri_component(&candidate)
             );
             match state
@@ -3099,7 +3107,7 @@ async fn import_managed_github(
     let mut scan = scan_github_skills_with_package_fallback(
         &ScanInput {
             package_mode: None,
-            repository_url: repository_url.clone(),
+            repository_url: repository_input.clone(),
             tracking_ref,
             commit_sha: None,
             only_skill_path: None,
@@ -3155,7 +3163,7 @@ async fn import_managed_github(
         scan = scan_github_skills_with_package_fallback(
             &ScanInput {
                 package_mode: Some(PackageMode::Repository),
-                repository_url: repository_url.clone(),
+                repository_url: repository_input,
                 tracking_ref: Some(scan.tracking_ref.clone()),
                 commit_sha: Some(scan.commit_sha.clone()),
                 only_skill_path: None,

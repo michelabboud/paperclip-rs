@@ -71,7 +71,7 @@ pub const SECRETS_MASTER_KEY_PLACEHOLDER: &str =
 
 pub type ConfigResult<T> = Result<T, ConfigError>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub port: u16,
     /// Bind host from `HOST`, else `PAPERCLIP_BIND`, else `127.0.0.1`.
@@ -109,6 +109,46 @@ pub struct Config {
     /// platform-provisioned environment floor only; the values
     /// themselves are never read here.
     pub cloud_managed: bool,
+    /// `PAPERCLIP_GITHUB_API_BASE_URL`, default `https://api.github.com`
+    /// (Phase 40 E40-16): operator-configured GitHub API base for
+    /// the production skill-scan reader. Operator configuration,
+    /// never request input.
+    pub github_api_base_url: String,
+    /// `PAPERCLIP_GITHUB_TOKEN` (E40-16): single deployment token
+    /// for GitHub API reads and git fetch; unset/empty = anonymous.
+    /// Secret: never formatted or logged (the `signing_secret`
+    /// precedent).
+    pub github_token: Option<String>,
+}
+
+/// Manual `Debug` (latent-leak guard): the three secret
+/// fields render as presence booleans only, so any future
+/// `{:?}` log of a full `Config` cannot print the signing
+/// secret, the secrets master key, or the GitHub token.
+/// Mirrors `HttpGitHubRead`'s redacted `Debug`.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("port", &self.port)
+            .field("host", &self.host)
+            .field("database_url", &self.database_url)
+            .field("paperclip_home", &self.paperclip_home)
+            .field("deployment_mode", &self.deployment_mode)
+            .field("signing_secret", &self.signing_secret.is_some())
+            .field("serve_ui", &self.serve_ui)
+            .field("ui_dir", &self.ui_dir)
+            .field("plugin_dir", &self.plugin_dir)
+            .field("allowed_hostnames", &self.allowed_hostnames)
+            .field("deployment_exposure", &self.deployment_exposure)
+            .field("auth_disable_sign_up", &self.auth_disable_sign_up)
+            .field("instance_id", &self.instance_id)
+            .field("secrets_master_key", &self.secrets_master_key.is_some())
+            .field("secrets_strict_mode", &self.secrets_strict_mode)
+            .field("cloud_managed", &self.cloud_managed)
+            .field("github_api_base_url", &self.github_api_base_url)
+            .field("github_token", &self.github_token.is_some())
+            .finish()
+    }
 }
 
 impl Config {
@@ -307,6 +347,14 @@ impl Config {
             None => true,
         };
 
+        // Phase 40 E40-16: `get` already treats present-but-blank
+        // as unset, so a blank base falls back to the default and a
+        // blank token means anonymous.
+        let github_api_base_url = get("PAPERCLIP_GITHUB_API_BASE_URL")
+            .map(|raw| raw.trim().to_owned())
+            .unwrap_or_else(|| "https://api.github.com".to_owned());
+        let github_token = get("PAPERCLIP_GITHUB_TOKEN").map(|raw| raw.trim().to_owned());
+
         Ok(Self {
             port,
             host,
@@ -325,6 +373,8 @@ impl Config {
             secrets_strict_mode,
             cloud_managed: get("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN").is_some()
                 || get("PAPERCLIP_MANAGED_CONFIG").is_some(),
+            github_api_base_url,
+            github_token,
         })
     }
 
@@ -733,5 +783,44 @@ mod tests {
         assert_eq!(pglite["database"]["mode"], "embedded-postgres");
         let config = Config::from_getter_with_file(|_| None, Some(&pglite)).expect("migrated ok");
         assert_eq!(config.port, 3101);
+    }
+
+    #[test]
+    fn debug_redacts_secret_fields() {
+        let config = config_from(&[
+            AUTHENTICATED,
+            LONG_SECRET,
+            (
+                "PAPERCLIP_SECRETS_MASTER_KEY",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            ("PAPERCLIP_GITHUB_TOKEN", "github-token-value-xyz"),
+        ])
+        .expect("config with secrets");
+        let rendered = format!("{config:?}");
+        assert!(
+            !rendered.contains("test-master-key-0123456789"),
+            "signing secret leaked into Debug: {rendered}"
+        );
+        assert!(
+            !rendered.contains("0123456789abcdef0123456789abcdef"),
+            "master key leaked into Debug: {rendered}"
+        );
+        assert!(
+            !rendered.contains("github-token-value-xyz"),
+            "github token leaked into Debug: {rendered}"
+        );
+        assert!(
+            rendered.contains("signing_secret: true"),
+            "Debug must show secret presence: {rendered}"
+        );
+        assert!(
+            rendered.contains("secrets_master_key: true"),
+            "Debug must show secret presence: {rendered}"
+        );
+        assert!(
+            rendered.contains("github_token: true"),
+            "Debug must show secret presence: {rendered}"
+        );
     }
 }

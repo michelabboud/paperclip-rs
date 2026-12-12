@@ -67,9 +67,10 @@ pub struct AppState {
     pub plugins: std::sync::Arc<plugin_worker::PluginManager>,
     pub runner: std::sync::Arc<routes_runner::RunnerRegistry>,
     pub decision_signing_secret: String,
-    /// Skill-scan reader/audit injection slot (E39-1):
-    /// deferred (loud Provider) until DL-D wires real
-    /// readers; tests assign fakes after `AppState::new`.
+    /// Skill-scan reader/audit injection slot (E39-1, E40-16):
+    /// production readers installed by `AppState::new`
+    /// (`production_skill_scan_readers`, reader + audit
+    /// together); tests assign fakes after `AppState::new`.
     pub skill_scan: std::sync::Arc<services::skill_scan::SkillScanReaders>,
     ready: watch::Sender<bool>,
 }
@@ -84,13 +85,23 @@ impl AppState {
                 services::secrets::global_provider(&config).ok(),
             ));
         let decision_signing_secret = decision_secret_for_state(&config);
+        // Phase 40 E40-16: production skill-scan readers (GitHub
+        // HTTP reader + local audit together) from operator
+        // config; `SkillScanReaders::deferred()` remains for
+        // unit assertions. Client-build failure panics statically
+        // inside the factory; no boot probe for git or network.
+        let skill_scan =
+            std::sync::Arc::new(services::skill_github_http::production_skill_scan_readers(
+                &config.github_api_base_url,
+                config.github_token.as_deref(),
+            ));
         Self {
             store,
             config,
             plugins,
             runner: std::sync::Arc::new(routes_runner::RunnerRegistry::new()),
             decision_signing_secret,
-            skill_scan: std::sync::Arc::new(services::skill_scan::SkillScanReaders::deferred()),
+            skill_scan,
             ready: tx,
         }
     }
