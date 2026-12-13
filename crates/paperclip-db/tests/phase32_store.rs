@@ -42,10 +42,8 @@ const STAMP: &str = "2026-12-09T00:00:00.000Z";
 const PAST: &str = "2000-01-01T00:00:00.000Z";
 const FUTURE: &str = "2999-01-01T00:00:00.000Z";
 const WAIT: &str = "Waiting for earlier repository imports to finish.";
-/// Phase 42 claim stamps (E42-6): fixed `now` +
-/// 10-minute lease expiry + 5-minute retry next_sync.
+/// Fixed sweep and retry stamps for Phase 42 claim fixtures.
 const NOW42: &str = "2026-12-09T00:00:00.000Z";
-const LEASE_EXP42: &str = "2026-12-09T00:10:00.000Z";
 const NEXT42: &str = "2026-12-09T00:05:00.000Z";
 
 async fn make_company(store: &Store, prefix: &str) -> Uuid {
@@ -828,14 +826,14 @@ async fn publish_source_fixture(
     source_id
 }
 
-/// Claim pending bindings at the fixed Phase 42 stamps.
+/// Claim at the fixed sweep time with a lease live when the link runs.
 async fn claim_pending(
     store: &Store,
     company_id: Uuid,
     budget: usize,
 ) -> Vec<ClaimedSkillSourceBinding> {
     store
-        .claim_pending_skill_source_bindings(company_id, budget, NOW42, LEASE_EXP42)
+        .claim_pending_skill_source_bindings(company_id, budget, NOW42, FUTURE)
         .await
         .expect("claim pending")
 }

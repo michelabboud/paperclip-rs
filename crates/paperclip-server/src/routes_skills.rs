@@ -3393,8 +3393,25 @@ async fn import_managed_github(
     // dedup-preserve-first; excluded folders from the
     // stored row (tolerant parse). Lease token is never
     // fabricated — `None` CASes against a stored NULL.
+    let source_locator = existing
+        .and_then(|row| row.repository_url.as_deref())
+        .unwrap_or(&scan.repository_url);
+    let skill_visibility = visible.map_or(
+        crate::services::skill_access::SkillVisibility::Unrestricted,
+        crate::services::skill_access::SkillVisibility::VisibleIds,
+    );
+    let mut installed_by_path = HashMap::new();
     let (target, source_id, revision, selected_paths, excluded_folders) = match existing {
         Some(row) => {
+            // Like upstream importFromUrl, a re-import saves a selection.
+            assert_skill_import_authorized(
+                &state.store,
+                actor,
+                company_id,
+                "skills.edit",
+                &json!({"sourceType": "git", "sourceLocator": source_locator}),
+            )
+            .await?;
             let prev_entries = state
                 .store
                 .list_skill_source_entries(company_id, row.id)
@@ -3414,6 +3431,55 @@ async fn import_managed_github(
                 if seen.insert(path.clone()) {
                     union.push(path.clone());
                 }
+            }
+            let valid_candidates: HashSet<&str> = scan
+                .skills
+                .iter()
+                .filter(|candidate| candidate.error.is_none())
+                .map(|candidate| candidate.path.as_str())
+                .collect();
+            for entry in &prev_entries {
+                let (Some(path), Some(skill_id)) = (
+                    entry.get("path").and_then(Value::as_str),
+                    entry
+                        .get("skillId")
+                        .and_then(Value::as_str)
+                        .and_then(|id| Uuid::parse_str(id).ok()),
+                ) else {
+                    continue;
+                };
+                let was_selected =
+                    entry.get("selection").and_then(Value::as_str) == Some("selected");
+                let is_selected = seen.contains(path);
+                let will_write = is_selected && valid_candidates.contains(path);
+                if was_selected == is_selected && !will_write {
+                    continue;
+                }
+                let skill = match state.store.get_company_skill(company_id, skill_id).await {
+                    Ok(skill) => skill,
+                    Err(paperclip_db::StoreError::NotFound(_)) => continue,
+                    Err(err) => return Err(ApiError::from(err)),
+                };
+                if !crate::services::skill_access::skill_visible(&skill_visibility, &skill) {
+                    return Err(ApiError::not_found("Skill not found"));
+                }
+                let resource = json!({
+                    "sourceType": "git",
+                    "sourceLocator": source_locator,
+                    "skillId": skill_id,
+                    "skillKey": skill["key"],
+                });
+                if was_selected != is_selected {
+                    assert_skill_import_authorized(
+                        &state.store,
+                        actor,
+                        company_id,
+                        "skills.edit",
+                        &resource,
+                    )
+                    .await?;
+                }
+                installed_by_path.insert(path.to_owned(), resource);
             }
             let excluded = serde_json::from_str::<Value>(&row.excluded_folders)
                 .ok()
@@ -3473,10 +3539,24 @@ async fn import_managed_github(
             )
         }
     };
-    // (c) Per-skill authorize over minted keys, pre-publish.
-    let new_set: HashSet<&str> = new_selected.iter().map(String::as_str).collect();
-    for skill in &scan.skills {
-        if new_set.contains(skill.path.as_str()) && skill.error.is_none() {
+    // Authorize every candidate that publication can install or update,
+    // including previously selected paths outside the newly requested subset.
+    let selected_set: HashSet<&str> = selected_paths.iter().map(String::as_str).collect();
+    for skill in scan
+        .skills
+        .iter()
+        .filter(|skill| selected_set.contains(skill.path.as_str()) && skill.error.is_none())
+    {
+        if let Some(resource) = installed_by_path.get(&skill.path) {
+            assert_skill_import_authorized(
+                &state.store,
+                actor,
+                company_id,
+                "skills.update",
+                resource,
+            )
+            .await?;
+        } else {
             let skill_key = new_skill_key(
                 &scan.repository_id,
                 source_id,
@@ -3489,7 +3569,11 @@ async fn import_managed_github(
                 actor,
                 company_id,
                 "skills.import",
-                &json!({"sourceType": "git", "sourceLocator": skill_key}),
+                &json!({
+                    "sourceType": "git",
+                    "sourceLocator": source_locator,
+                    "skillKey": skill_key,
+                }),
             )
             .await?;
         }

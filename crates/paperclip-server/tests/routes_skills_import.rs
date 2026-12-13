@@ -1475,6 +1475,186 @@ async fn source_ids(store: &paperclip_db::Store, company_id: Uuid) -> Vec<Uuid> 
 }
 
 #[tokio::test]
+async fn p43_managed_reimport_import_only_leaves_existing_source_untouched() {
+    assert_managed_reimport_rejected(false).await;
+}
+
+#[tokio::test]
+async fn p43_managed_reimport_same_url_with_different_identity_is_rejected() {
+    assert_managed_reimport_rejected(true).await;
+}
+
+#[tokio::test]
+async fn p43_managed_reimport_enforces_per_skill_actions_and_resources() {
+    use paperclip_server::services::skill_publish::new_skill_key;
+
+    let repository = "https://github.com/owner/repo";
+    let alpha = json!(format!("{repository}/tree/main/alpha"));
+    let beta = json!(format!("{repository}/tree/main/beta"));
+    let mut statuses = Vec::new();
+    for action in ["skills.update", "skills.import", "skills.edit"] {
+        let (router, store) = setup_with_rig(two_skill_rig()).await;
+        let company = store
+            .create_company("Skill policy", "REPOLICY")
+            .await
+            .unwrap();
+        let (status, body) = import(router.clone(), company.id, None, beta.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let beta_id = body["imported"][0]["id"].as_str().unwrap();
+        let beta_key = body["imported"][0]["key"].as_str().unwrap();
+        let source_id = source_ids(&store, company.id).await[0];
+
+        // For an update, beta is outside the requested alpha path but stays
+        // selected and will be refreshed. For an edit, reselect installed beta.
+        let requested = if action == "skills.edit" {
+            sqlx::query(
+                "UPDATE company_skill_source_entries SET selection = 'excluded' WHERE skill_id = ?",
+            )
+            .bind(beta_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            beta.clone()
+        } else {
+            alpha.clone()
+        };
+        let resources = if action == "skills.import" {
+            json!({
+                "skillKeys": [new_skill_key("7", source_id, 1, "alpha/SKILL.md", "Test Skill")],
+                "sourceTypes": ["git"], "sourceLocators": [repository],
+            })
+        } else {
+            json!({
+                "skillIds": [beta_id], "skillKeys": [beta_key],
+                "sourceTypes": ["git"], "sourceLocators": [repository],
+            })
+        };
+        store
+            .replace_skill_policy(
+                company.id,
+                0,
+                &json!({
+                    "schemaVersion": 1, "defaultEffect": "allow", "rules": [{
+                        "id": "deny-specific-skill", "priority": 0, "effect": "deny",
+                        "subject": {"type": "roles", "roles": ["board"]},
+                        "actions": [action], "resources": resources,
+                    }]
+                }),
+            )
+            .await
+            .unwrap();
+        let (status, _) = import(router, company.id, None, requested).await;
+        statuses.push(status);
+    }
+    assert_eq!(statuses, [StatusCode::FORBIDDEN; 3], "update, import, edit");
+}
+
+async fn assert_managed_reimport_rejected(identity_changed: bool) {
+    let mut rig = two_skill_rig();
+    rig.read.connection_id = Some(Uuid::new_v4().to_string());
+    rig.read.grant_id = Some("scan-grant".to_owned());
+    let (router, store) = setup_with_rig(rig).await;
+    let company = store.create_company("Reimport", "REIMPORT").await.unwrap();
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!("https://github.com/owner/repo/tree/main/beta"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let skill_id = body["imported"][0]["id"].as_str().unwrap().parse().unwrap();
+    let source_id = source_ids(&store, company.id).await[0];
+    // Save a different unpinned connection so a mistaken publish would change it
+    // and write the scan's grant. The configured fake still reports repository 7.
+    sqlx::query(
+        "UPDATE company_skill_sources SET connection_id = ?, refresh_grant_id = NULL,
+         repository_id = ? WHERE id = ?",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(if identity_changed { "8" } else { "7" })
+    .bind(source_id.to_string())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    if !identity_changed {
+        store
+            .replace_skill_policy(
+                company.id,
+                0,
+                &json!({
+                    "schemaVersion": 1,
+                    "defaultEffect": "deny",
+                    "rules": [{
+                        "id": "import-only", "priority": 0, "effect": "allow",
+                        "subject": {"type": "roles", "roles": ["board"]},
+                        "actions": ["skills.import"], "resources": {"sourceTypes": ["git"]}
+                    }]
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let source_state = || async {
+        sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, i64)>(
+            "SELECT revision, repository_id, connection_id, refresh_grant_id,
+             (SELECT COUNT(*) FROM company_skills)
+             FROM company_skill_sources WHERE id = ?",
+        )
+        .bind(source_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+    };
+    let before = (
+        source_state().await,
+        store
+            .list_skill_source_entries(company.id, source_id)
+            .await
+            .unwrap(),
+        store.get_company_skill(company.id, skill_id).await.unwrap(),
+        store
+            .list_skill_versions(company.id, skill_id)
+            .await
+            .unwrap(),
+    );
+    let (status, body) = import(
+        router,
+        company.id,
+        None,
+        json!("https://github.com/owner/repo/tree/main/alpha"),
+    )
+    .await;
+    let (expected_status, expected_message) = if identity_changed {
+        (
+            StatusCode::CONFLICT,
+            "The repository at this URL has changed identity. Add it as a new source.",
+        )
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            "Skill action denied by company policy",
+        )
+    };
+    let after = (
+        source_state().await,
+        store
+            .list_skill_source_entries(company.id, source_id)
+            .await
+            .unwrap(),
+        store.get_company_skill(company.id, skill_id).await.unwrap(),
+        store
+            .list_skill_versions(company.id, skill_id)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(status, expected_status, "{body}");
+    assert_eq!(body["error"], expected_message);
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
 async fn managed_github_url_happy_path_and_replay_includes_unchanged() {
     let (router, store) = setup_with_rig(two_skill_rig()).await;
     let company = store.create_company("Acme", "MIU1").await.expect("company");
