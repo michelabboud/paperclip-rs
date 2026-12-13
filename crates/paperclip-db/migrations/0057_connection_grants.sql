@@ -19,7 +19,7 @@
 -- raw INSERT). PG mirror sealed deferred (standing,
 -- 0006-0056 precedent).
 CREATE TABLE IF NOT EXISTS connection_grants (
-  id TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   company_id TEXT NOT NULL REFERENCES companies (id) ON DELETE CASCADE,
   connection_id TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('organization', 'user', 'agent')),
@@ -58,7 +58,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS connection_grants_default_org_idx
   ON connection_grants (connection_id)
   WHERE is_default = 1 AND kind = 'organization';
 CREATE TABLE IF NOT EXISTS connection_grant_members (
-  id TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   company_id TEXT NOT NULL REFERENCES companies (id) ON DELETE CASCADE,
   grant_id TEXT NOT NULL,
   subject_type TEXT NOT NULL CHECK (subject_type = 'user'),

@@ -219,6 +219,49 @@ fn migration_0057_ledger_and_grant_defaults() {
 }
 
 #[test]
+fn migration_0057_requires_grant_and_member_ids() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P43IDS").await;
+        let conn_id = seed_connection(&store, company_id).await;
+        let grant_id = seed_grant(&store, company_id, conn_id, &org_grant(STAMP)).await;
+
+        let grant = sqlx::query(
+            "INSERT INTO connection_grants
+             (company_id, connection_id, kind, created_at, updated_at)
+             VALUES (?, ?, 'organization', ?, ?)",
+        )
+        .bind(company_id.to_string())
+        .bind(conn_id.to_string())
+        .bind(STAMP)
+        .bind(STAMP)
+        .execute(store.pool())
+        .await;
+        let member = sqlx::query(
+            "INSERT INTO connection_grant_members
+             (company_id, grant_id, subject_type, subject_id, created_at)
+             VALUES (?, ?, 'user', 'user-1', ?)",
+        )
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .bind(STAMP)
+        .execute(store.pool())
+        .await;
+
+        for (table, result) in [
+            ("connection_grants", &grant),
+            ("connection_grant_members", &member),
+        ] {
+            assert!(
+                matches!(result, Err(sqlx::Error::Database(error))
+                    if error.message() == format!("NOT NULL constraint failed: {table}.id")),
+                "omitting either id must fail its NOT NULL constraint: grant={grant:?}, member={member:?}"
+            );
+        }
+    });
+}
+
+#[test]
 fn composite_fk_rejects_cross_company_connection() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");

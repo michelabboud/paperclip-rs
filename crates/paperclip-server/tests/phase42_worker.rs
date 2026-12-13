@@ -572,8 +572,10 @@ async fn wired_connection(
     conn_id
 }
 
-/// Phase 43: seed a user-scope secret owned by one user
-/// (definition row seeded so access-event FKs hold).
+/// Phase 43: seed a user-scope secret owned by one user,
+/// with the definition and the declaration its connection
+/// needs to consume it.
+#[allow(clippy::too_many_arguments)]
 async fn seed_user_grant_secret(
     store: &Store,
     provider: &Arc<dyn SecretProvider>,
@@ -582,6 +584,7 @@ async fn seed_user_grant_secret(
     name: &str,
     owner_user_id: &str,
     definition_id: &str,
+    connection_id: Uuid,
 ) -> Uuid {
     let ciphertext = provider
         .encrypt(&company_id.to_string(), plaintext)
@@ -598,6 +601,20 @@ async fn seed_user_grant_secret(
     .execute(store.pool())
     .await
     .expect("seed definition");
+    sqlx::query(
+        "INSERT INTO user_secret_declarations \
+         (id, company_id, user_secret_definition_id, target_type, target_id, \
+          config_path, env_key, created_at, updated_at) \
+         VALUES (?, ?, ?, 'tool_connection', ?, 'oauth.access_token', 'GH_TOKEN', \
+          '2026-12-09T00:00:00.000Z', '2026-12-09T00:00:00.000Z')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(company_id.to_string())
+    .bind(definition_id)
+    .bind(connection_id.to_string())
+    .execute(store.pool())
+    .await
+    .expect("seed declaration");
     store
         .create_secret_wide(NewSecret {
             company_id,
@@ -1022,6 +1039,7 @@ async fn grant_pinned_binding_and_source_succeed_with_valid_grants() {
         "s-ga",
         &member_a_text,
         "def-e8a",
+        conn_a,
     )
     .await;
     seed_grant(
@@ -1056,6 +1074,7 @@ async fn grant_pinned_binding_and_source_succeed_with_valid_grants() {
         "s-gb",
         &member_b_text,
         "def-e8b",
+        conn_b,
     )
     .await;
     seed_grant(
@@ -1167,6 +1186,7 @@ async fn grant_pinned_binding_and_source_revoked_fail_closed_without_provider_hi
         "s-gra",
         &member_a_text,
         "def-e8ra",
+        conn_a,
     )
     .await;
     seed_grant(
@@ -1201,6 +1221,7 @@ async fn grant_pinned_binding_and_source_revoked_fail_closed_without_provider_hi
         "s-grb",
         &member_b_text,
         "def-e8rb",
+        conn_b,
     )
     .await;
     seed_grant(
@@ -1311,6 +1332,7 @@ async fn due_agent_setup_with_agent_kind_grant_authorize_passes_but_resolve_fail
         "s-e12",
         &member_text,
         "def-e12",
+        conn_id,
     )
     .await;
     seed_grant(

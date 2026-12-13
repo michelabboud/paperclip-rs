@@ -270,10 +270,15 @@ fn binding_projection(value: &Value) -> SelectedBinding {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        version_selector: value
-            .get("versionSelector")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        // Only an absent or null selector means `latest`
+        // (upstream `??`). Every other JSON type is kept
+        // as text, so a numeric pin is refused as a version
+        // the port cannot serve instead of reading as absent.
+        version_selector: match value.get("versionSelector") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(selector)) => Some(selector.clone()),
+            Some(other) => Some(other.to_string()),
+        },
     }
 }
 
@@ -404,12 +409,14 @@ async fn resolve_grant_reader(
     grant_id: &str,
     board: &BoardAccess,
 ) -> Result<Option<ResolvedReader>, ScanError> {
-    // Step 1: SQL `status='active'` fence (DB op 1).
+    // Step 1: SQL `status='active'` fence, with the
+    // audience read by the same statement so a grant
+    // deleted mid-resolve never looks unrestricted.
     let grant = store
-        .get_tool_connection_grant_in_company(caller.company_id, connection_id, grant_id)
+        .get_tool_connection_grant_with_audience(caller.company_id, connection_id, grant_id)
         .await
         .map_err(|_| provider_abort())?;
-    let Some(grant) = grant else {
+    let Some((grant, audience)) = grant else {
         return Ok(None);
     };
     // Step 2: GitHub gate (replaces the shared conjuncts
@@ -444,22 +451,12 @@ async fn resolve_grant_reader(
             // before audience evaluation. LocalImplicit nil
             // boards carry `active_member == true` (trusted)
             // and keep the empty-audience open.
-            if !board.active_member {
-                false
-            } else {
-                let members = store
-                    .list_connection_grant_members(
-                        caller.company_id,
-                        std::slice::from_ref(&grant.id),
-                    )
-                    .await
-                    .map_err(|_| provider_abort())?;
-                members.is_empty()
+            board.active_member
+                && (audience.is_empty()
                     || board
                         .acting_user
                         .as_ref()
-                        .is_some_and(|user| members.iter().any(|m| &m.subject_id == user))
-            }
+                        .is_some_and(|user| audience.contains(user)))
         }
         _ => false,
     };
@@ -502,6 +499,31 @@ async fn resolve_grant_reader(
         };
     if !ownership_ok {
         return Ok(None);
+    }
+    // Step 6b: a user secret resolves only through an
+    // active definition declared for this connection and
+    // path, and only while its value exists (upstream
+    // `resolveUserSecretValue`). `required: false` turns
+    // upstream's refusal into a null that
+    // `resolveConnectionGrantSecret` refuses anyway, so
+    // both skip here; neither records an access event.
+    if personal {
+        let Some(definition_id) = &secret.user_secret_definition_id else {
+            return Ok(None);
+        };
+        let declared = store
+            .is_user_secret_declared(
+                caller.company_id,
+                definition_id,
+                "tool_connection",
+                &connection_id.to_string(),
+                &binding.config_path,
+            )
+            .await
+            .map_err(|_| provider_abort())?;
+        if !declared || secret.status == "deleted" {
+            return Ok(None);
+        }
     }
     // Step 7: fence + version + decrypt (kind-conditional
     // scope; the single injected provider decrypts user
@@ -793,8 +815,8 @@ fn rotate_matching_candidate(
 }
 
 /// Upstream `tool-access.ts:721-722` requires active non-viewer
-/// membership for saved credentials. Keep Rust's instance-admin access for
-/// an identified administrator with no membership record.
+/// membership for saved credentials, instance administrators included: only
+/// the trusted local board is exempt.
 async fn load_board_access(
     store: &Store,
     caller: &SkillScanCaller,
@@ -815,11 +837,7 @@ async fn load_board_access(
             acting_user: None,
             active_member: false,
         }),
-        Actor::Board {
-            user_id,
-            instance_admin,
-            ..
-        } => {
+        Actor::Board { user_id, .. } => {
             let inputs = store
                 .load_authorization_inputs(
                     caller.company_id,
@@ -834,12 +852,9 @@ async fn load_board_access(
             let active_member = membership
                 .as_ref()
                 .is_some_and(|membership| membership.status == "active");
-            let can_use_credentials = match &membership {
-                Some(membership) => {
-                    membership.status == "active" && membership.role.as_deref() != Some("viewer")
-                }
-                None => *instance_admin,
-            };
+            let can_use_credentials = membership.as_ref().is_some_and(|membership| {
+                membership.status == "active" && membership.role.as_deref() != Some("viewer")
+            });
             Ok(BoardAccess {
                 can_use_credentials,
                 acting_user: Some(user_id.to_string()),
@@ -913,12 +928,14 @@ pub async fn resolve_candidate_descriptors(
         }
         return Ok(vec![CandidateDescriptor::Anonymous]);
     }
+    // E43-5 step 4: a grant id without its connection
+    // cannot be fenced. It fails closed for every actor,
+    // before the viewer fence could answer anonymously.
+    if pinned_grant_id.is_some() && pinned_connection_id.is_none() {
+        return Ok(Vec::new());
+    }
     let board = load_board_access(store, caller, actor).await?;
     if !board.can_use_credentials {
-        // Only a pinned CONNECTION refuses (E43-5 step 3);
-        // a grant-only pin is unpinned at this fence and
-        // yields the anonymous candidate — the resolve-time
-        // credential recheck still blocks any credential mint.
         return match pinned_connection_id {
             Some(_) => Err(ScanError::Unprocessable(
                 "GitHub access requires an active company member.".to_string(),
@@ -929,14 +946,11 @@ pub async fn resolve_candidate_descriptors(
     // Phase 43 pinned-grant arm (E43-5 step 4): emitted
     // without touching grant rows; all eligibility
     // evaluates candidate-locally at resolve time.
-    if let Some(grant_id) = pinned_grant_id {
-        return Ok(match pinned_connection_id {
-            Some(connection_id) => vec![CandidateDescriptor::Connection {
-                connection_id,
-                grant_id: Some(grant_id.to_string()),
-            }],
-            None => Vec::new(),
-        });
+    if let (Some(connection_id), Some(grant_id)) = (pinned_connection_id, pinned_grant_id) {
+        return Ok(vec![CandidateDescriptor::Connection {
+            connection_id,
+            grant_id: Some(grant_id.to_string()),
+        }]);
     }
     if let Some(connection_id) = pinned_connection_id {
         // legacyShared (upstream `tool-access.ts:739`):
@@ -1386,6 +1400,39 @@ pub(super) mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn two_candidates_use_credential_probe_winner_first_and_keep_anonymous_last() {
+        let connection_id = Uuid::new_v4();
+        let first = CandidateDescriptor::Connection {
+            connection_id,
+            grant_id: Some("first-grant".to_owned()),
+        };
+        let second = CandidateDescriptor::Connection {
+            connection_id,
+            grant_id: Some("second-grant".to_owned()),
+        };
+        let mut candidates = [first.clone(), second.clone()];
+        prefer_credential_candidate(
+            &mut candidates,
+            Some(&connection_id.to_string()),
+            second.grant_id(),
+        );
+        assert_eq!(candidates, [second, first.clone()]);
+
+        let mut candidates = [first.clone(), CandidateDescriptor::Anonymous];
+        // An anonymous probe winner supplies neither id. Upstream adds
+        // anonymous after preferring any saved credential.
+        let winner = &candidates[1];
+        let winner_connection = winner.connection_id();
+        let winner_grant = winner.grant_id().map(str::to_owned);
+        prefer_credential_candidate(
+            &mut candidates,
+            winner_connection.as_ref().map(Uuid::to_string).as_deref(),
+            winner_grant.as_deref(),
+        );
+        assert_eq!(candidates, [first, CandidateDescriptor::Anonymous]);
     }
 
     #[test]

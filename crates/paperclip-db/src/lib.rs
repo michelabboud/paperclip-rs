@@ -11707,8 +11707,7 @@ impl Store {
     /// SQL, so revoked/expired/needs-reauthorization,
     /// unknown, cross-company, and cross-connection rows
     /// are all `None` (indistinguishable — no grant
-    /// existence oracle across fences). The ONLY grant
-    /// fetch the pinned resolver arm needs.
+    /// existence oracle across fences).
     pub async fn get_tool_connection_grant_in_company(
         &self,
         company_id: Uuid,
@@ -11728,6 +11727,44 @@ impl Store {
             Some(row) => Ok(Some(connection_grant_from(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// The grant of [`Self::get_tool_connection_grant_in_company`]
+    /// plus the user ids of its audience, read by ONE
+    /// statement. An empty audience means "open to every
+    /// member", so reading the two separately would let a
+    /// grant deleted in between (its members cascade) look
+    /// open. Eligibility decisions use this read.
+    pub async fn get_tool_connection_grant_with_audience(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        grant_id: &str,
+    ) -> StoreResult<Option<(ConnectionGrantRow, Vec<String>)>> {
+        // The member table shares column names with the
+        // grant table, so its one column is aliased and the
+        // grant columns come from a fenced subquery.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT g.*, m.subject_id AS audience_user_id FROM \
+             (SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+              WHERE company_id = ? AND connection_id = ? AND id = ? AND status = 'active') g \
+             LEFT JOIN connection_grant_members m \
+               ON m.company_id = g.company_id AND m.grant_id = g.id"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(grant_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let grant = connection_grant_from(first)?;
+        let mut audience = Vec::new();
+        for row in &rows {
+            audience.extend(opt_text(row, "audience_user_id")?);
+        }
+        Ok(Some((grant, audience)))
     }
 
     /// Every `connection_grants` row of one connection
@@ -12107,6 +12144,37 @@ impl Store {
             Some(row) => Ok(Some(user_secret_declaration_from(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// Whether a user secret may be consumed at one
+    /// config path: its definition is live and `active` in
+    /// this company, and a declaration names exactly this
+    /// target and path (upstream `resolveUserSecretValue`
+    /// definition and declaration checks, secrets.ts).
+    pub async fn is_user_secret_declared(
+        &self,
+        company_id: Uuid,
+        definition_id: &str,
+        target_type: &str,
+        target_id: &str,
+        config_path: &str,
+    ) -> StoreResult<bool> {
+        let found = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM user_secret_declarations decl \
+             JOIN user_secret_definitions def \
+               ON def.id = decl.user_secret_definition_id AND def.company_id = decl.company_id \
+             WHERE decl.company_id = ? AND decl.user_secret_definition_id = ? \
+             AND decl.target_type = ? AND decl.target_id = ? AND decl.config_path = ? \
+             AND def.status = 'active' AND def.deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(definition_id)
+        .bind(target_type)
+        .bind(target_id)
+        .bind(config_path)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
     }
 
     /// Proposer-keyed declaration fallback for a source
