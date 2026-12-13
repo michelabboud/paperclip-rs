@@ -169,18 +169,16 @@ fn event_actor(actor: &Actor) -> (String, Option<String>) {
 /// A rejected binding is attributed to the connection alone.
 /// Fixed audit outcome subset (E41-7; `routes_secrets`
 /// precedents `provider_error` / `version_missing` only).
-enum AuditOutcome {
-    Success,
+enum AuditFailure {
     ProviderError,
     VersionMissing,
 }
 
-impl AuditOutcome {
-    fn parts(&self) -> (&'static str, Option<&'static str>) {
+impl AuditFailure {
+    fn code(self) -> &'static str {
         match self {
-            AuditOutcome::Success => ("success", None),
-            AuditOutcome::ProviderError => ("failure", Some("provider_error")),
-            AuditOutcome::VersionMissing => ("failure", Some("version_missing")),
+            Self::ProviderError => "provider_error",
+            Self::VersionMissing => "version_missing",
         }
     }
 }
@@ -191,9 +189,8 @@ fn access_event(
     actor: &Actor,
     connection_id: Uuid,
     config_path: &str,
-    audit: AuditOutcome,
+    failure: AuditFailure,
 ) -> NewSecretAccessEvent {
-    let (outcome, error_code) = audit.parts();
     let (actor_type, actor_id) = event_actor(actor);
     NewSecretAccessEvent {
         company_id,
@@ -216,8 +213,8 @@ fn access_event(
         issue_id: None,
         heartbeat_run_id: None,
         plugin_id: None,
-        outcome: outcome.to_string(),
-        error_code: error_code.map(str::to_string),
+        outcome: "failure".to_owned(),
+        error_code: Some(failure.code().to_owned()),
     }
 }
 
@@ -341,105 +338,57 @@ async fn resolve_connection_reader(
     let Some(binding) = select_binding(&bindings) else {
         return Ok(None);
     };
-    let Some(secret_id) = binding.secret_id else {
-        return Ok(None);
+    let secret = match binding.secret_id {
+        Some(secret_id) => store
+            .get_active_company_secret(caller.company_id, secret_id)
+            .await
+            .map_err(|_| provider_abort())?,
+        None => None,
     };
-    let secret = store
-        .get_secret(secret_id)
+    let failure = match &secret {
+        Some(_) if binding.version_selector.as_deref() != Some("latest") => {
+            AuditFailure::VersionMissing
+        }
+        _ => AuditFailure::ProviderError,
+    };
+
+    // Upstream secrets.ts records access after resolution, best-effort.
+    // Write a failure first so a cancelled request or unavailable audit store
+    // cannot produce an unaudited decrypt. Success updates this same event.
+    let event_id = store
+        .insert_secret_access_event(&access_event(
+            caller.company_id,
+            secret.as_ref(),
+            actor,
+            connection_id,
+            &binding.config_path,
+            failure,
+        ))
         .await
         .map_err(|_| provider_abort())?;
-    let Some(secret) = secret.filter(|secret| {
-        secret.company_id == caller.company_id
-            && secret.scope == "company"
-            && secret.deleted_at.is_none()
-            && secret.status == "active"
-    }) else {
-        super::secrets::record_secret_access_event(
-            store,
-            access_event(
-                caller.company_id,
-                None,
-                actor,
-                connection_id,
-                &binding.config_path,
-                AuditOutcome::ProviderError,
-            ),
-        )
-        .await;
+    let Some(secret) = secret else {
         return Ok(None);
     };
     if binding.version_selector.as_deref() != Some("latest") {
-        super::secrets::record_secret_access_event(
-            store,
-            access_event(
-                caller.company_id,
-                Some(&secret),
-                actor,
-                connection_id,
-                &binding.config_path,
-                AuditOutcome::VersionMissing,
-            ),
-        )
-        .await;
         return Ok(None);
     }
-    match provider.decrypt(&caller.company_id.to_string(), &secret.ciphertext) {
-        Err(_) => {
-            super::secrets::record_secret_access_event(
-                store,
-                access_event(
-                    caller.company_id,
-                    Some(&secret),
-                    actor,
-                    connection_id,
-                    &binding.config_path,
-                    AuditOutcome::ProviderError,
-                ),
-            )
-            .await;
-            Err(provider_abort())
-        }
-        Ok(plaintext) => {
-            // GAP-FIX audit integrity: validate the stripped
-            // value BEFORE recording success — a plaintext that
-            // strips to empty is a failed candidate and must
-            // record a provider_error failure, never Success.
-            let Some(value) = strip_credential_prefix(&plaintext) else {
-                super::secrets::record_secret_access_event(
-                    store,
-                    access_event(
-                        caller.company_id,
-                        Some(&secret),
-                        actor,
-                        connection_id,
-                        &binding.config_path,
-                        AuditOutcome::ProviderError,
-                    ),
-                )
-                .await;
-                return Ok(None);
-            };
-            super::secrets::record_secret_access_event(
-                store,
-                access_event(
-                    caller.company_id,
-                    Some(&secret),
-                    actor,
-                    connection_id,
-                    &binding.config_path,
-                    AuditOutcome::Success,
-                ),
-            )
-            .await;
-            Ok(Some(build_reader(
-                base_url,
-                Some(value),
-                Some(connection_id),
-                caller,
-                shared,
-            )))
-        }
-    }
+    let plaintext = provider
+        .decrypt(&caller.company_id.to_string(), &secret.ciphertext)
+        .map_err(|_| provider_abort())?;
+    let Some(value) = strip_credential_prefix(&plaintext) else {
+        return Ok(None);
+    };
+    store
+        .complete_tool_connection_secret_access(caller.company_id, event_id)
+        .await
+        .map_err(|_| provider_abort())?;
+    Ok(Some(build_reader(
+        base_url,
+        Some(value),
+        Some(connection_id),
+        caller,
+        shared,
+    )))
 }
 
 /// One lazy scan candidate (GAP-FIX): enough identity to
@@ -472,30 +421,45 @@ pub fn rotate_candidate_first(
     descriptors: &mut Vec<CandidateDescriptor>,
     chosen_connection_id: Option<&str>,
 ) {
-    let position = descriptors.iter().position(|descriptor| {
+    rotate_matching_candidate(descriptors, |descriptor| {
         descriptor
             .connection_id()
             .map(|id| id.to_string())
             .as_deref()
             == chosen_connection_id
     });
-    if let Some(index) = position.filter(|index| *index != 0) {
-        let chosen = descriptors.remove(index);
-        descriptors.insert(0, chosen);
+}
+
+// Upstream compares the winning connection and grant, then appends anonymous
+// (`skill-source-github-access.ts:42-54`). Only the legacy no-grant descriptor
+// can match today. The grant arm must compare both IDs here.
+pub(crate) fn prefer_credential_candidate(
+    descriptors: &mut [CandidateDescriptor],
+    connection_id: Option<&str>,
+    grant_id: Option<&str>,
+) {
+    if let (Some(connection), None) = (connection_id, grant_id)
+        && let Ok(connection) = Uuid::parse_str(connection)
+    {
+        rotate_matching_candidate(descriptors, |descriptor| {
+            *descriptor == CandidateDescriptor::Connection(connection)
+        });
     }
 }
 
-/// Upstream `gitHubReadGrantAccess` viewer fence
-/// (`tool-access.ts:721-722`): a non-local-trusted board
-/// user whose ACTIVE company membership role is `viewer`
-/// may not use saved GitHub credentials. Local-implicit
-/// (trusted) and nil board users keep the pre-existing
-/// route-fenced behaviour (the import `assert` stage owns
-/// missing-membership denial); this fence covers the
-/// explicit viewer role the resolver can observe. A store
-/// failure fails closed (`Err` provider abort) — never
-/// decrypts on uncertainty.
-async fn board_is_viewer(
+fn rotate_matching_candidate(
+    descriptors: &mut [CandidateDescriptor],
+    matches: impl FnMut(&CandidateDescriptor) -> bool,
+) {
+    if let Some(index) = descriptors.iter().position(matches) {
+        descriptors[..=index].rotate_right(1);
+    }
+}
+
+/// Upstream `tool-access.ts:721-722` requires active non-viewer
+/// membership for saved credentials. Keep Rust's instance-admin access for
+/// an identified administrator with no membership record.
+async fn board_can_use_credentials(
     store: &Store,
     caller: &SkillScanCaller,
     actor: &Actor,
@@ -504,9 +468,13 @@ async fn board_is_viewer(
         Actor::Board {
             source: crate::auth::BoardSource::LocalImplicit,
             ..
-        } => Ok(false),
+        } => Ok(true),
         Actor::Board { user_id, .. } if user_id.is_nil() => Ok(false),
-        Actor::Board { user_id, .. } => {
+        Actor::Board {
+            user_id,
+            instance_admin,
+            ..
+        } => {
             let inputs = store
                 .load_authorization_inputs(
                     caller.company_id,
@@ -517,12 +485,29 @@ async fn board_is_viewer(
                 )
                 .await
                 .map_err(|_| provider_abort())?;
-            Ok(inputs.membership.is_some_and(|membership| {
-                membership.status == "active" && membership.role.as_deref() == Some("viewer")
-            }))
+            Ok(match inputs.membership {
+                Some(membership) => {
+                    membership.status == "active" && membership.role.as_deref() != Some("viewer")
+                }
+                None => *instance_admin,
+            })
         }
         _ => Ok(false),
     }
+}
+
+fn check_caller(caller: &SkillScanCaller, actor: &Actor) -> Result<(), ScanError> {
+    let outside_scope = match actor {
+        Actor::Board { company_scope, .. } => {
+            company_scope.is_some_and(|company| company != caller.company_id)
+        }
+        Actor::Agent { company_id, .. } => *company_id != caller.company_id,
+        Actor::None => true,
+    };
+    if outside_scope || scan_caller(actor, caller.company_id) != *caller {
+        return Err(reconnect_error());
+    }
+    Ok(())
 }
 
 /// Enumerates lazy scan candidates in order
@@ -548,9 +533,7 @@ pub async fn resolve_candidate_descriptors(
     pinned_connection_id: Option<Uuid>,
     pinned_grant_id: Option<&str>,
 ) -> Result<Vec<CandidateDescriptor>, ScanError> {
-    if matches!(actor, Actor::None) {
-        return Err(reconnect_error());
-    }
+    check_caller(caller, actor)?;
     // GAP-FIX F6: agent + pinned answers the private-run
     // message even when a grant id is also pinned.
     if matches!(actor, Actor::Agent { .. }) && pinned_connection_id.is_some() {
@@ -562,7 +545,7 @@ pub async fn resolve_candidate_descriptors(
     if matches!(actor, Actor::Agent { .. }) {
         return Ok(vec![CandidateDescriptor::Anonymous]);
     }
-    if board_is_viewer(store, caller, actor).await? {
+    if !board_can_use_credentials(store, caller, actor).await? {
         return match pinned_connection_id {
             Some(_) => Err(ScanError::Unprocessable(
                 "GitHub access requires an active company member.".to_string(),
@@ -601,9 +584,17 @@ pub async fn resolve_descriptor(
     ctx: &SkillScanFallback<'_>,
     descriptor: &CandidateDescriptor,
 ) -> Result<Option<ResolvedReader>, ScanError> {
+    let (_permit, resolved) = ctx.resolve_attempt(descriptor).await?;
+    resolved
+}
+
+async fn resolve_permitted_descriptor(
+    ctx: &SkillScanFallback<'_>,
+    descriptor: &CandidateDescriptor,
+) -> Result<Option<ResolvedReader>, ScanError> {
     match descriptor {
         CandidateDescriptor::Connection(connection_id) => {
-            if !ctx.actor.is_board() || board_is_viewer(ctx.store, ctx.caller, ctx.actor).await? {
+            if !board_can_use_credentials(ctx.store, ctx.caller, ctx.actor).await? {
                 return Ok(None);
             }
             resolve_connection_reader(
@@ -616,9 +607,6 @@ pub async fn resolve_descriptor(
                 *connection_id,
             )
             .await
-        }
-        CandidateDescriptor::Anonymous if matches!(ctx.actor, Actor::None) => {
-            Err(reconnect_error())
         }
         CandidateDescriptor::Anonymous => Ok(Some(build_reader(
             ctx.base_url,
@@ -634,9 +622,7 @@ pub async fn resolve_descriptor(
 /// for direct callers/tests). GAP-FIX semantics: a
 /// candidate-local resolution failure (gate, fence,
 /// selection, corrupt/empty decrypt) omits that candidate
-/// and preserves order instead of aborting the whole
-/// resolution; only enumeration infrastructure errors
-/// abort as `Err`.
+/// and preserves order. A limiter denial aborts before decrypting.
 #[allow(clippy::too_many_arguments)] // pinned E41-11 surface (+provider)
 pub async fn resolve_github_readers(
     store: &Store,
@@ -661,7 +647,8 @@ pub async fn resolve_github_readers(
             .await?;
     let mut readers = Vec::new();
     for descriptor in &descriptors {
-        if let Ok(Some(reader)) = resolve_descriptor(&ctx, descriptor).await {
+        let (_permit, resolved) = ctx.resolve_attempt(descriptor).await?;
+        if let Ok(Some(reader)) = resolved {
             readers.push(reader);
         }
     }
@@ -681,14 +668,23 @@ pub struct SkillScanFallback<'a> {
 }
 
 impl SkillScanFallback<'_> {
-    /// Charge attempts that fail resolution as well as attempts that reach GitHub.
-    pub(crate) fn acquire_attempt(&self) -> Result<ActiveScanGuard, ScanError> {
-        ActiveScanGuard::acquire(
+    /// Reserve before credential resolution, including for API probes
+    /// (upstream applies the limiter only around scans and snapshots).
+    /// Admission errors abort the operation. Resolution errors can fall
+    /// through after the permit is released.
+    pub(crate) async fn resolve_attempt(
+        &self,
+        descriptor: &CandidateDescriptor,
+    ) -> Result<(ActiveScanGuard, Result<Option<ResolvedReader>, ScanError>), ScanError> {
+        check_caller(self.caller, self.actor)?;
+        let permit = ActiveScanGuard::acquire(
             &self.shared.limiter,
             &self.caller.company_id.to_string(),
             &self.caller.caller_id,
             true,
-        )
+        )?;
+        let resolved = resolve_permitted_descriptor(self, descriptor).await;
+        Ok((permit, resolved))
     }
 }
 
@@ -740,8 +736,8 @@ where
     for descriptor in &candidates {
         let mut refreshed = false;
         loop {
-            let attempt = ctx.acquire_attempt()?;
-            let resolved = match resolve_descriptor(ctx, descriptor).await {
+            let (attempt, resolved) = ctx.resolve_attempt(descriptor).await?;
+            let resolved = match resolved {
                 Ok(Some(reader)) => reader,
                 Ok(None) => break,
                 Err(err) => {
@@ -750,7 +746,12 @@ where
                 }
             };
             match attempt.run(op(resolved.reader)).await {
-                Ok(scan) => return Ok((scan, resolved.connection_id, resolved.grant_id)),
+                Ok(mut scan) => {
+                    // The grant is supplied separately to publish. Bind the
+                    // scan stamp to the same resolved reader as that grant.
+                    scan.connection_id.clone_from(&resolved.connection_id);
+                    return Ok((scan, resolved.connection_id, resolved.grant_id));
+                }
                 Err(err) if is_fallthrough(&err) => {
                     let retry = !refreshed && is_denied(&err) && resolved.connection_id.is_some();
                     last_error = Some(err);
@@ -764,4 +765,220 @@ where
         }
     }
     Err(last_error.unwrap_or_else(reconnect_error))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use paperclip_db::{NewToolApplication, NewToolConnection};
+
+    use super::*;
+    use crate::auth::BoardSource;
+    use crate::services::secrets::SecretResult;
+
+    #[derive(Default)]
+    struct CountingProvider(AtomicUsize);
+
+    impl SecretProvider for CountingProvider {
+        fn encrypt(&self, _company: &str, _plaintext: &str) -> SecretResult<String> {
+            unreachable!("the fixture supplies opaque stored material")
+        }
+
+        fn decrypt(&self, _company: &str, _stored: &str) -> SecretResult<String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("fixture-credential".to_owned())
+        }
+    }
+
+    pub(in crate::services) async fn seed_github_connection(
+        store: &Store,
+        company_id: Uuid,
+    ) -> Uuid {
+        let app_id = Uuid::new_v4();
+        let connection_id = Uuid::new_v4();
+        let secret_id = store
+            .create_secret(
+                company_id,
+                "github-token",
+                "company",
+                "fixture-material",
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .create_tool_connection(
+                company_id,
+                &NewToolConnection {
+                    id: connection_id,
+                    application_id: app_id,
+                    application_to_create: Some(NewToolApplication {
+                        id: app_id,
+                        application_key: Some("github".to_owned()),
+                        name: "GitHub".to_owned(),
+                        type_: "rest_api".to_owned(),
+                    }),
+                    name: "GitHub".to_owned(),
+                    uid: "github/test".to_owned(),
+                    connection_kind: "managed".to_owned(),
+                    connection_purpose: "tool".to_owned(),
+                    ownership: "customer".to_owned(),
+                    transport: "rest_api".to_owned(),
+                    auth_kind: "none".to_owned(),
+                    credential_policy: "shared".to_owned(),
+                    status: "active".to_owned(),
+                    enabled: true,
+                    agent_instructions: None,
+                    config: r#"{"sourceTemplateKey":"github"}"#.to_owned(),
+                    transport_config: "{}".to_owned(),
+                    credential_refs: "[]".to_owned(),
+                    credential_secret_refs: serde_json::json!([{
+                        "secretId": secret_id,
+                        "configPath": "oauth.access_token"
+                    }])
+                    .to_string(),
+                    created_by_agent_id: None,
+                    created_by_user_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .apply_connection_credential_bindings(company_id, connection_id, &[])
+            .await
+            .unwrap();
+        connection_id
+    }
+
+    fn local_board() -> Actor {
+        Actor::Board {
+            user_id: Uuid::nil(),
+            source: BoardSource::LocalImplicit,
+            company_scope: None,
+            instance_admin: true,
+            memberships: vec![],
+            read_only: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_resolver_waits_for_permit_and_audit_storage() {
+        let store = Store::connect_memory().await.unwrap();
+        let company = store.create_company("GitHub auth", "GHA").await.unwrap();
+        let descriptor =
+            CandidateDescriptor::Connection(seed_github_connection(&store, company.id).await);
+        let counter = Arc::new(CountingProvider::default());
+        let provider: Arc<dyn SecretProvider> = counter.clone();
+        let shared = SharedGitHubDeps::new();
+        let actor = local_board();
+        let caller = scan_caller(&actor, company.id);
+        let ctx = SkillScanFallback {
+            store: &store,
+            provider: &provider,
+            shared: &shared,
+            base_url: "invalid-api-base",
+            caller: &caller,
+            actor: &actor,
+        };
+
+        let permit = shared
+            .limiter
+            .acquire(&company.id.to_string(), &caller.caller_id)
+            .unwrap();
+        assert!(matches!(
+            resolve_descriptor(&ctx, &descriptor).await,
+            Err(ScanError::TooManyRequests { .. })
+        ));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        drop(permit);
+
+        let resolved = resolve_descriptor(&ctx, &descriptor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved.connection_id,
+            descriptor.connection_id().map(|id| id.to_string())
+        );
+        let audit: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT outcome, error_code FROM secret_access_events")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(audit, vec![("success".to_owned(), None)]);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+        sqlx::query(
+            "CREATE TRIGGER audit_unavailable BEFORE INSERT ON secret_access_events
+             BEGIN SELECT RAISE(ABORT, 'fixture audit unavailable'); END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_descriptor(&ctx, &descriptor).await,
+            Err(ScanError::Provider(_))
+        ));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn descriptors_respect_actor_company_and_live_membership() {
+        let store = Store::connect_memory().await.unwrap();
+        let company = store
+            .create_company("GitHub membership", "GHM")
+            .await
+            .unwrap();
+        let connection = seed_github_connection(&store, company.id).await;
+        let actor = Actor::Board {
+            user_id: Uuid::new_v4(),
+            source: BoardSource::BoardKey,
+            company_scope: Some(company.id),
+            instance_admin: false,
+            memberships: vec![],
+            read_only: false,
+        };
+        let caller = scan_caller(&actor, company.id);
+        assert_eq!(
+            resolve_candidate_descriptors(&store, &caller, &actor, None, None)
+                .await
+                .unwrap(),
+            vec![CandidateDescriptor::Anonymous]
+        );
+        assert!(
+            resolve_candidate_descriptors(&store, &caller, &actor, Some(connection), None)
+                .await
+                .is_err()
+        );
+
+        let wrong_scope = scan_caller(&actor, Uuid::new_v4());
+        assert!(
+            resolve_candidate_descriptors(&store, &wrong_scope, &actor, None, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn preferred_credentials_keep_anonymous_last_and_require_both_ids() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut descriptors = vec![
+            CandidateDescriptor::Connection(a),
+            CandidateDescriptor::Connection(b),
+            CandidateDescriptor::Anonymous,
+        ];
+        let original = descriptors.clone();
+        prefer_credential_candidate(&mut descriptors, None, None);
+        prefer_credential_candidate(
+            &mut descriptors,
+            Some(b.to_string().as_str()),
+            Some("grant"),
+        );
+        assert_eq!(descriptors, original);
+        prefer_credential_candidate(&mut descriptors, Some(b.to_string().as_str()), None);
+        assert_eq!(descriptors[0], CandidateDescriptor::Connection(b));
+        assert_eq!(descriptors.last(), Some(&CandidateDescriptor::Anonymous));
+    }
 }

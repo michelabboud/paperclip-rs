@@ -9500,6 +9500,25 @@ impl Store {
         }
     }
 
+    /// Load credential material only after the company, scope and lifecycle
+    /// checks pass in SQL. Grant-owned user secrets need a separate owner check.
+    pub async fn get_active_company_secret(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<SecretRow>> {
+        let row = sqlx::query(
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at \
+             FROM company_secrets WHERE company_id = ? AND id = ? AND scope = 'company' \
+             AND status = 'active' AND deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(secret_from).transpose()
+    }
+
     pub async fn get_secret_by_name(
         &self,
         company_id: Uuid,
@@ -11133,6 +11152,9 @@ impl Store {
     /// returning the normalized combined bindings as a
     /// JSON array (`{secretId, configPath, required,
     /// label, projectionClass, projectionAllowlistKey}`).
+    /// The result is a union for binding projections and has no grant
+    /// provenance. A grant-pinned credential read must use the selected
+    /// grant's own refs, as in upstream `tool-access.ts:4715-4725`.
     ///
     /// Upstream `syncConnectionCredentialBindings`
     /// (`connection-credential-bindings.ts:6-112`, opened)
@@ -15539,16 +15561,24 @@ impl Store {
     ) -> Result<(), SkillWorkReserveError> {
         let now_dt = parse_time("now", now)?;
         let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
-        let current: Option<String> = sqlx::query_scalar(
+        // Adoption can replace the setup from outside the worker advisory
+        // lock. Hold the binding row lock through the charge (upstream
+        // skill-source-import-budget.ts:8-23).
+        let binding_query = if self.sqlite {
             "SELECT id FROM project_skill_sources \
              WHERE company_id = ? AND id = ? AND lease_token = ? \
-             AND active = 1 AND source_id IS NULL",
-        )
-        .bind(company_id.to_string())
-        .bind(binding_id.to_string())
-        .bind(lease_token)
-        .fetch_optional(&mut *tx)
-        .await?;
+             AND active = 1 AND source_id IS NULL"
+        } else {
+            "SELECT id FROM project_skill_sources \
+             WHERE company_id = ? AND id = ? AND lease_token = ? \
+             AND active = 1 AND source_id IS NULL FOR NO KEY UPDATE"
+        };
+        let current: Option<String> = sqlx::query_scalar(binding_query)
+            .bind(company_id.to_string())
+            .bind(binding_id.to_string())
+            .bind(lease_token)
+            .fetch_optional(&mut *tx)
+            .await?;
         if current.is_none() {
             return Err(SkillWorkReserveError::Conflict(
                 "Repository import changed. Retry from Skills.".to_owned(),
@@ -15606,6 +15636,15 @@ impl Store {
         download: Option<u64>,
         scan: Option<u64>,
     ) -> StoreResult<()> {
+        Self::refund_initial_skill_work(&self.pool, company_id, download, scan).await
+    }
+
+    async fn refund_initial_skill_work<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+        company_id: Uuid,
+        download: Option<u64>,
+        scan: Option<u64>,
+    ) -> StoreResult<()> {
         let refund = skill_work_refund(download, scan);
         if refund == 0 {
             return Ok(());
@@ -15622,7 +15661,7 @@ impl Store {
         .bind(SKILL_WORK_CAPACITY_BYTES)
         .bind(refund)
         .bind(company_id.to_string())
-        .execute(&self.pool)
+        .execute(executor)
         .await?;
         Ok(())
     }
@@ -15839,9 +15878,8 @@ impl Store {
     /// repository are skipped BEFORE minting (row
     /// byte-identical, E32-4a stands). (c) per selected
     /// row, short worker tx with the guarded lease
-    /// UPDATE (upstream `:197-199`); only
-    /// `rows_affected == 1` rows return, snapshot
-    /// carrying the minted token. (d)
+    /// UPDATE (upstream `:197-199`); RETURNING supplies the
+    /// setup written under the minted token. (d)
     /// `AuthorizationInputs` preloaded on the pool per
     /// CLAIMED row only (landed E34-14 shape); a
     /// loader error propagates (claimed leases then
@@ -15856,25 +15894,9 @@ impl Store {
         lease_expires_at: &str,
     ) -> StoreResult<Vec<ClaimedSkillSourceBinding>> {
         self.admit_deferred_skill_imports(company_id, now).await?;
-        struct Candidate {
-            id: Uuid,
-            project_id: Uuid,
-            workspace_id: Option<Uuid>,
-            repository_url: String,
-            tracking_ref: Option<String>,
-            connection_id: Option<String>,
-            refresh_user_id: Option<String>,
-            refresh_agent_id: Option<String>,
-            refresh_local_trusted: bool,
-            refresh_grant_id: Option<String>,
-            failure_count: i64,
-        }
         let budget_limit = i64::try_from(budget).unwrap_or(i64::MAX);
         let rows = sqlx::query(
-            "SELECT id, project_id, workspace_id, repository_url, \
-             tracking_ref, connection_id, \
-             refresh_user_id, refresh_agent_id, refresh_local_trusted, \
-             refresh_grant_id, failure_count FROM project_skill_sources \
+            "SELECT id, repository_url FROM project_skill_sources \
              WHERE company_id = ? AND active = 1 AND source_id IS NULL \
              AND (next_sync_at IS NULL OR next_sync_at <= ?) \
              AND (lease_token IS NULL OR lease_expires_at IS NULL \
@@ -15888,58 +15910,60 @@ impl Store {
         .bind(budget_limit)
         .fetch_all(&self.pool)
         .await?;
-        let mut candidates: Vec<Candidate> = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let Some(raw_url) = opt_text(row, "repository_url")? else {
+        let mut minted = Vec::with_capacity(rows.len());
+        for candidate in rows {
+            if opt_text(&candidate, "repository_url")?
+                .as_deref()
+                .and_then(parse_github_skill_repository_url)
+                .is_none()
+            {
                 continue;
-            };
-            let Some(parsed) = parse_github_skill_repository_url(&raw_url) else {
-                continue;
-            };
-            candidates.push(Candidate {
-                id: parse_uuid("id", &text(row, "id")?)?,
-                project_id: parse_uuid("project_id", &text(row, "project_id")?)?,
-                workspace_id: opt_uuid(row, "workspace_id")?,
-                repository_url: parsed.repository_url,
-                tracking_ref: opt_text(row, "tracking_ref")?,
-                connection_id: opt_text(row, "connection_id")?,
-                refresh_user_id: opt_text(row, "refresh_user_id")?,
-                refresh_agent_id: opt_text(row, "refresh_agent_id")?,
-                refresh_local_trusted: int(row, "refresh_local_trusted")? != 0,
-                refresh_grant_id: opt_text(row, "refresh_grant_id")?,
-                failure_count: int(row, "failure_count")?,
-            });
-        }
-        let mut minted: Vec<(Candidate, String)> = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
+            }
             let lease_token = new_id().to_string();
             let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+            // Upstream returns the claimed row (skill-source-sync.ts:197-199).
+            // The queue read only chooses work. It can be older than an adoption
+            // that changed the setup before this lease was written.
             let claimed = sqlx::query(
                 "UPDATE project_skill_sources \
                  SET lease_token = ?, lease_expires_at = ? \
-                 WHERE id = ? AND company_id = ? AND active = 1 \
-                 AND source_id IS NULL \
-                 AND (lease_token IS NULL OR lease_expires_at IS NULL \
-                 OR lease_expires_at <= ?)",
+                 WHERE id = ? AND company_id = ? AND active = 1 AND source_id IS NULL \
+                 AND (next_sync_at IS NULL OR next_sync_at <= ?) \
+                 AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?) \
+                 RETURNING id, project_id, workspace_id, repository_url, tracking_ref, \
+                 connection_id, refresh_user_id, refresh_agent_id, refresh_local_trusted, \
+                 refresh_grant_id, failure_count",
             )
             .bind(&lease_token)
             .bind(lease_expires_at)
-            .bind(candidate.id.to_string())
+            .bind(text(&candidate, "id")?)
             .bind(company_id.to_string())
             .bind(now)
-            .execute(&mut *tx)
+            .bind(now)
+            .fetch_optional(&mut *tx)
             .await?;
+            let Some(row) = claimed else {
+                tx.commit().await?;
+                continue;
+            };
+            let Some(repository) = opt_text(&row, "repository_url")?
+                .as_deref()
+                .and_then(parse_github_skill_repository_url)
+            else {
+                tx.rollback().await?;
+                continue;
+            };
             tx.commit().await?;
-            if claimed.rows_affected() == 1 {
-                minted.push((candidate, lease_token));
-            }
+            minted.push((row, lease_token, repository.repository_url));
         }
         let mut claimed_bindings = Vec::with_capacity(minted.len());
-        for (candidate, lease_token) in minted {
-            let inputs = match &candidate.refresh_agent_id {
+        for (row, lease_token, repository_url) in minted {
+            let project_id = parse_uuid("project_id", &text(&row, "project_id")?)?;
+            let refresh_user_id = opt_text(&row, "refresh_user_id")?;
+            let refresh_agent_id = opt_text(&row, "refresh_agent_id")?;
+            let inputs = match &refresh_agent_id {
                 Some(agent_id) => {
-                    let responsible = candidate
-                        .refresh_user_id
+                    let responsible = refresh_user_id
                         .as_deref()
                         .filter(|user_id| *user_id != "local-board");
                     self.load_authorization_inputs(
@@ -15947,7 +15971,7 @@ impl Store {
                         "agent",
                         agent_id,
                         responsible,
-                        Some(candidate.project_id),
+                        Some(project_id),
                     )
                     .await?
                 }
@@ -15955,27 +15979,27 @@ impl Store {
                     self.load_authorization_inputs(
                         company_id,
                         "user",
-                        candidate.refresh_user_id.as_deref().unwrap_or_default(),
+                        refresh_user_id.as_deref().unwrap_or_default(),
                         None,
-                        Some(candidate.project_id),
+                        Some(project_id),
                     )
                     .await?
                 }
             };
             claimed_bindings.push(ClaimedSkillSourceBinding {
                 auth: WorkerBindingAuth {
-                    binding_id: candidate.id,
+                    binding_id: parse_uuid("id", &text(&row, "id")?)?,
                     company_id,
-                    project_id: candidate.project_id,
-                    workspace_id: candidate.workspace_id,
-                    repository_url: candidate.repository_url,
-                    tracking_ref: candidate.tracking_ref,
-                    connection_id: candidate.connection_id,
-                    refresh_user_id: candidate.refresh_user_id,
-                    refresh_agent_id: candidate.refresh_agent_id,
-                    refresh_local_trusted: candidate.refresh_local_trusted,
-                    refresh_grant_id: candidate.refresh_grant_id,
-                    failure_count: candidate.failure_count,
+                    project_id,
+                    workspace_id: opt_uuid(&row, "workspace_id")?,
+                    repository_url,
+                    tracking_ref: opt_text(&row, "tracking_ref")?,
+                    connection_id: opt_text(&row, "connection_id")?,
+                    refresh_user_id,
+                    refresh_agent_id,
+                    refresh_local_trusted: int(&row, "refresh_local_trusted")? != 0,
+                    refresh_grant_id: opt_text(&row, "refresh_grant_id")?,
+                    failure_count: int(&row, "failure_count")?,
                     inputs,
                 },
                 lease_token,
@@ -16001,9 +16025,9 @@ impl Store {
     /// LIMIT `budget`. Per-row guarded claim UPDATE
     /// SET `lease_token, lease_expires_at,
     /// last_attempt_at=now` WHERE `company+id+
-    /// revision={read} AND (lease_token IS NULL OR
-    /// lease_expires_at < now)`; claimed only
-    /// returned. No inputs preload (the service loads
+    /// revision={read} AND still eligible AND (lease_token IS NULL OR
+    /// lease_expires_at < now)`. RETURNING supplies the claimed state.
+    /// No inputs preload (the service loads
     /// per source after claim). `excluded_folders`
     /// parsed, malformed → `[]`. A NULL
     /// `repository_url` (0051 nullable divergence)
@@ -16017,14 +16041,7 @@ impl Store {
     ) -> StoreResult<Vec<ClaimedCompanySkillSource>> {
         let budget_limit = i64::try_from(budget).unwrap_or(i64::MAX);
         let rows = sqlx::query(
-            "SELECT s.id, s.company_id, s.repository_url, s.tracking_ref, \
-             s.connection_id, s.refresh_grant_id, s.refresh_user_id, \
-             s.refresh_agent_id, s.refresh_local_trusted, s.revision, \
-             s.failure_count, s.repository_id, s.full_name, \
-             s.last_scan_commit, s.last_scan_tree_sha, s.excluded_folders, \
-             s.access_scope, s.package_mode, s.import_new_skills, \
-             s.automatic_budget_bytes, s.automatic_budget_at, \
-             s.repository_package \
+            "SELECT s.id, s.revision \
              FROM company_skill_sources s \
              WHERE s.company_id = ? AND s.removed_at IS NULL \
              AND s.enabled = 1 AND s.automatic_updates = 1 \
@@ -16043,105 +16060,70 @@ impl Store {
         .bind(budget_limit)
         .fetch_all(&self.pool)
         .await?;
-        struct DueCandidate {
-            source_id: Uuid,
-            repository_url: String,
-            tracking_ref: Option<String>,
-            connection_id: Option<String>,
-            refresh_grant_id: Option<String>,
-            refresh_user_id: Option<String>,
-            refresh_agent_id: Option<String>,
-            refresh_local_trusted: bool,
-            revision: i64,
-            failure_count: i64,
-            repository_id: Option<String>,
-            full_name: Option<String>,
-            last_scan_commit: Option<String>,
-            last_scan_tree_sha: Option<String>,
-            excluded_folders: Vec<String>,
-            access_scope: String,
-            package_mode: String,
-            import_new_skills: bool,
-            automatic_budget_bytes: i64,
-            automatic_budget_at: Option<String>,
-            repository_package_json: Option<String>,
-        }
-        let mut candidates: Vec<DueCandidate> = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let excluded_raw = text(row, "excluded_folders")?;
-            candidates.push(DueCandidate {
-                source_id: parse_uuid("id", &text(row, "id")?)?,
-                repository_url: opt_text(row, "repository_url")?.unwrap_or_default(),
-                tracking_ref: opt_text(row, "tracking_ref")?,
-                connection_id: opt_text(row, "connection_id")?,
-                refresh_grant_id: opt_text(row, "refresh_grant_id")?,
-                refresh_user_id: opt_text(row, "refresh_user_id")?,
-                refresh_agent_id: opt_text(row, "refresh_agent_id")?,
-                refresh_local_trusted: int(row, "refresh_local_trusted")? != 0,
-                revision: int(row, "revision")?,
-                failure_count: int(row, "failure_count")?,
-                repository_id: opt_text(row, "repository_id")?,
-                full_name: opt_text(row, "full_name")?,
-                last_scan_commit: opt_text(row, "last_scan_commit")?,
-                last_scan_tree_sha: opt_text(row, "last_scan_tree_sha")?,
-                excluded_folders: serde_json::from_str::<Vec<String>>(&excluded_raw)
-                    .unwrap_or_default(),
-                access_scope: text(row, "access_scope")?,
-                package_mode: text(row, "package_mode")?,
-                import_new_skills: int(row, "import_new_skills")? != 0,
-                automatic_budget_bytes: int(row, "automatic_budget_bytes")?,
-                automatic_budget_at: opt_text(row, "automatic_budget_at")?,
-                repository_package_json: opt_text(row, "repository_package")?,
-            });
-        }
-        let mut claimed_sources = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
+        let mut claimed_sources = Vec::with_capacity(rows.len());
+        for candidate in rows {
+            let source_id = parse_uuid("id", &text(&candidate, "id")?)?;
             let lease_token = new_id().to_string();
             let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+            // The unchanged stamp can update credentials without bumping the
+            // revision. Recheck eligibility and use the newly leased row, as
+            // upstream does in skill-sources.ts:269-276.
             let claimed = sqlx::query(
                 "UPDATE company_skill_sources \
-                 SET lease_token = ?, lease_expires_at = ?, \
-                 last_attempt_at = ? \
+                 SET lease_token = ?, lease_expires_at = ?, last_attempt_at = ? \
                  WHERE company_id = ? AND id = ? AND revision = ? \
-                 AND (lease_token IS NULL OR lease_expires_at < ?)",
+                 AND removed_at IS NULL AND enabled = 1 AND automatic_updates = 1 \
+                 AND (next_sync_at IS NULL OR next_sync_at <= ?) \
+                 AND (lease_token IS NULL OR lease_expires_at < ?) \
+                 AND (access_scope = 'company' OR EXISTS \
+                 (SELECT 1 FROM project_skill_sources b \
+                 WHERE b.source_id = company_skill_sources.id \
+                 AND b.company_id = company_skill_sources.company_id AND b.active = 1)) \
+                 RETURNING repository_url, tracking_ref, connection_id, refresh_grant_id, \
+                 refresh_user_id, refresh_agent_id, refresh_local_trusted, revision, failure_count, \
+                 repository_id, full_name, last_scan_commit, last_scan_tree_sha, excluded_folders, \
+                 access_scope, package_mode, import_new_skills, automatic_budget_bytes, \
+                 automatic_budget_at, repository_package",
             )
             .bind(&lease_token)
             .bind(lease_expires_at)
             .bind(now)
             .bind(company_id.to_string())
-            .bind(candidate.source_id.to_string())
-            .bind(candidate.revision)
+            .bind(source_id.to_string())
+            .bind(int(&candidate, "revision")?)
             .bind(now)
-            .execute(&mut *tx)
+            .bind(now)
+            .fetch_optional(&mut *tx)
             .await?;
-            tx.commit().await?;
-            if claimed.rows_affected() == 1 {
+            if let Some(row) = claimed {
+                let excluded_raw = text(&row, "excluded_folders")?;
                 claimed_sources.push(ClaimedCompanySkillSource {
-                    source_id: candidate.source_id,
+                    source_id,
                     company_id,
-                    repository_url: candidate.repository_url,
-                    tracking_ref: candidate.tracking_ref,
-                    connection_id: candidate.connection_id,
-                    refresh_grant_id: candidate.refresh_grant_id,
-                    refresh_user_id: candidate.refresh_user_id,
-                    refresh_agent_id: candidate.refresh_agent_id,
-                    refresh_local_trusted: candidate.refresh_local_trusted,
-                    revision: candidate.revision,
-                    failure_count: candidate.failure_count,
-                    repository_id: candidate.repository_id,
-                    full_name: candidate.full_name,
-                    last_scan_commit: candidate.last_scan_commit,
-                    last_scan_tree_sha: candidate.last_scan_tree_sha,
-                    excluded_folders: candidate.excluded_folders,
-                    access_scope: candidate.access_scope,
-                    package_mode: candidate.package_mode,
-                    import_new_skills: candidate.import_new_skills,
-                    automatic_budget_bytes: candidate.automatic_budget_bytes,
-                    automatic_budget_at: candidate.automatic_budget_at,
-                    repository_package_json: candidate.repository_package_json,
+                    repository_url: opt_text(&row, "repository_url")?.unwrap_or_default(),
+                    tracking_ref: opt_text(&row, "tracking_ref")?,
+                    connection_id: opt_text(&row, "connection_id")?,
+                    refresh_grant_id: opt_text(&row, "refresh_grant_id")?,
+                    refresh_user_id: opt_text(&row, "refresh_user_id")?,
+                    refresh_agent_id: opt_text(&row, "refresh_agent_id")?,
+                    refresh_local_trusted: int(&row, "refresh_local_trusted")? != 0,
+                    revision: int(&row, "revision")?,
+                    failure_count: int(&row, "failure_count")?,
+                    repository_id: opt_text(&row, "repository_id")?,
+                    full_name: opt_text(&row, "full_name")?,
+                    last_scan_commit: opt_text(&row, "last_scan_commit")?,
+                    last_scan_tree_sha: opt_text(&row, "last_scan_tree_sha")?,
+                    excluded_folders: serde_json::from_str(&excluded_raw).unwrap_or_default(),
+                    access_scope: text(&row, "access_scope")?,
+                    package_mode: text(&row, "package_mode")?,
+                    import_new_skills: int(&row, "import_new_skills")? != 0,
+                    automatic_budget_bytes: int(&row, "automatic_budget_bytes")?,
+                    automatic_budget_at: opt_text(&row, "automatic_budget_at")?,
+                    repository_package_json: opt_text(&row, "repository_package")?,
                     lease_token,
                 });
             }
+            tx.commit().await?;
         }
         Ok(claimed_sources)
     }
@@ -16168,15 +16150,57 @@ impl Store {
         lease_token: &str,
         source_id: Uuid,
     ) -> StoreResult<bool> {
+        self.link_claimed_skill_source_binding_and_settle(
+            company_id,
+            binding_id,
+            lease_token,
+            source_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Link and refund within the same lease-guarded transaction, as in
+    /// upstream `skill-source-sync.ts:230-244`. Losing the link never refunds.
+    pub async fn link_claimed_skill_source_binding_and_settle(
+        &self,
+        company_id: Uuid,
+        binding_id: Uuid,
+        lease_token: &str,
+        source_id: Uuid,
+        download: Option<u64>,
+        scan: Option<u64>,
+    ) -> StoreResult<bool> {
         let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
-        let binding_url: Option<String> = sqlx::query_scalar(
+        // Follow upstream's source-before-binding lock order. The binding
+        // foreign key alone does not fence company or soft removal.
+        let source_query = if self.sqlite {
+            "SELECT access_scope FROM company_skill_sources \
+             WHERE company_id = ? AND id = ? AND removed_at IS NULL"
+        } else {
+            "SELECT access_scope FROM company_skill_sources \
+             WHERE company_id = ? AND id = ? AND removed_at IS NULL FOR UPDATE"
+        };
+        let access_scope: Option<String> = sqlx::query_scalar(source_query)
+            .bind(company_id.to_string())
+            .bind(source_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(access_scope) = access_scope else {
+            return Err(StoreError::Conflict(
+                "Source was removed during import. Retry to start independent tracking.".to_owned(),
+            ));
+        };
+        let binding_url = sqlx::query_scalar::<_, Option<String>>(
             "SELECT repository_url FROM project_skill_sources \
              WHERE id = ? AND company_id = ?",
         )
         .bind(binding_id.to_string())
         .bind(company_id.to_string())
         .fetch_optional(&mut *tx)
-        .await?;
+        .await?
+        .flatten();
         let linked = sqlx::query(
             "UPDATE project_skill_sources \
              SET source_id = ?, status = 'ready', last_error = NULL, \
@@ -16195,15 +16219,7 @@ impl Store {
             tx.rollback().await?;
             return Ok(false);
         }
-        let access_scope: Option<String> = sqlx::query_scalar(
-            "SELECT access_scope FROM company_skill_sources \
-             WHERE company_id = ? AND id = ?",
-        )
-        .bind(company_id.to_string())
-        .bind(source_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
-        if access_scope.as_deref() == Some("projects")
+        if access_scope == "projects"
             && let Some(repository_url) = binding_url
         {
             sqlx::query(
@@ -16219,6 +16235,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        Self::refund_initial_skill_work(&mut *tx, company_id, download, scan).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -16304,11 +16321,10 @@ impl Store {
     /// lease NULL, connection_id, refresh_grant_id`
     /// WHERE `company+id+revision=?+lease_token=?`
     /// (lock recheck token+revision, NO expiry).
-    /// `tree_sha`/`connection_id`/`grant_id` are the
-    /// service's EFFECTIVE values (`reader ?? snapshot`
-    /// upstream); `None` keeps the stored value
-    /// (COALESCE), so passing the snapshot value is
-    /// equivalent. Revision is UNCHANGED (no publish).
+    /// An omitted tree keeps the stored tree. Unlike upstream's independent
+    /// fallbacks, a replacement grant needs its connection, and a connection
+    /// without a grant cannot replace one half of an existing grant pin.
+    /// Revision stays unchanged.
     /// Returns `rows == 1`.
     pub async fn stamp_skill_source_scan_unchanged(
         &self,
@@ -16323,6 +16339,7 @@ impl Store {
         now: &str,
         next_sync_at: &str,
     ) -> StoreResult<bool> {
+        check_skill_source_credential_pair(connection_id, grant_id)?;
         let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
         let stamped = sqlx::query(
             "UPDATE company_skill_sources \
@@ -16330,7 +16347,8 @@ impl Store {
              last_scan_tree_sha = COALESCE(?, last_scan_tree_sha), \
              last_success_at = ?, last_error = NULL, failure_count = 0, \
              next_sync_at = ?, lease_token = NULL, lease_expires_at = NULL, \
-             connection_id = COALESCE(?, connection_id), \
+             connection_id = CASE WHEN refresh_grant_id IS NULL OR ? = 1 \
+                                  THEN COALESCE(?, connection_id) ELSE connection_id END, \
              refresh_grant_id = COALESCE(?, refresh_grant_id) \
              WHERE company_id = ? AND id = ? AND revision = ? \
              AND lease_token = ?",
@@ -16339,6 +16357,7 @@ impl Store {
         .bind(tree_sha)
         .bind(now)
         .bind(next_sync_at)
+        .bind(i64::from(grant_id.is_some()))
         .bind(connection_id)
         .bind(grant_id)
         .bind(company_id.to_string())
@@ -18403,6 +18422,21 @@ pub struct PublishSourceStamp {
     /// stamped on the Existing arm only when the stored
     /// grant is still NULL.
     pub refresh_grant_id: Option<String>,
+}
+
+fn check_skill_source_credential_pair(
+    connection_id: Option<&str>,
+    grant_id: Option<&str>,
+) -> StoreResult<()> {
+    if grant_id.is_some_and(|id| id.trim().is_empty())
+        || (grant_id.is_some() && connection_id.is_none_or(|id| id.trim().is_empty()))
+    {
+        return Err(StoreError::InvalidData(
+            "refreshGrantId".to_owned(),
+            "A GitHub authorization must include its connection.".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 pub struct PublishCandidateInput {
@@ -23275,6 +23309,9 @@ impl Store {
     /// AND target_id = ? ORDER BY created_at DESC, id DESC`.
     /// The company + target filters are in SQL so another
     /// company's (or another target's) bindings never surface.
+    /// This projection can include refs from multiple grants. GitHub reads
+    /// may use it only for a legacy shared connection with no grants
+    /// (`tool-access.ts:739, 4715-4725`); grant reads use the grant's own refs.
     pub async fn list_tool_connection_secret_bindings(
         &self,
         company_id: Uuid,
@@ -23329,6 +23366,20 @@ impl Store {
         &self,
         event: &NewSecretAccessEvent,
     ) -> StoreResult<Value> {
+        let id = self.insert_secret_access_event(event).await?;
+        let row = sqlx::query("SELECT id,company_id,secret_id,user_secret_definition_id,secret_scope,version,provider,responsible_user_id,credential_owner_user_id,credential_subject_type,credential_subject_id,actor_type,actor_id,consumer_type,consumer_id,config_path,issue_id,heartbeat_run_id,plugin_id,outcome,error_code,created_at FROM secret_access_events WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("secret access event {id}")))?;
+        secret_access_event_from(&row)
+    }
+
+    /// Insert one durable event without a follow-up projection query.
+    pub async fn insert_secret_access_event(
+        &self,
+        event: &NewSecretAccessEvent,
+    ) -> StoreResult<Uuid> {
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
@@ -23364,12 +23415,31 @@ impl Store {
         .bind(&stamp)
         .execute(&self.pool)
         .await?;
-        let row = sqlx::query("SELECT id,company_id,secret_id,user_secret_definition_id,secret_scope,version,provider,responsible_user_id,credential_owner_user_id,credential_subject_type,credential_subject_id,actor_type,actor_id,consumer_type,consumer_id,config_path,issue_id,heartbeat_run_id,plugin_id,outcome,error_code,created_at FROM secret_access_events WHERE id = ?")
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("secret access event {id}")))?;
-        secret_access_event_from(&row)
+        Ok(id)
+    }
+
+    /// Finalize the failure recorded before a connection credential was
+    /// decrypted. Cancellation or a failed update leaves that audit row intact.
+    pub async fn complete_tool_connection_secret_access(
+        &self,
+        company_id: Uuid,
+        event_id: Uuid,
+    ) -> StoreResult<()> {
+        let updated = sqlx::query(
+            "UPDATE secret_access_events SET outcome = 'success', error_code = NULL \
+             WHERE company_id = ? AND id = ? AND consumer_type = 'tool_connection' \
+             AND outcome = 'failure' AND error_code = 'provider_error'",
+        )
+        .bind(company_id.to_string())
+        .bind(event_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::NotFound(format!(
+                "secret access event {event_id}"
+            )));
+        }
+        Ok(())
     }
 
     /// List access events for one secret in one company
@@ -25187,6 +25257,16 @@ impl Store {
             audit_actor_id,
             warning_count_pre_dedup,
         } = input;
+        check_skill_source_credential_pair(
+            stamp.connection_id.as_deref(),
+            stamp.refresh_grant_id.as_deref(),
+        )?;
+        if let PublishSourceTarget::Insert(new) = &target {
+            check_skill_source_credential_pair(
+                new.connection_id.as_deref(),
+                new.refresh_grant_id.as_deref(),
+            )?;
+        }
         // Pre-write size caps (gap-fix): mirror the sibling
         // `publish_skill_file_version` caps (10000 files /
         // 100 MiB per skill inventory; upstream
@@ -25279,15 +25359,22 @@ impl Store {
                 expected_lease_token,
                 ..
             } => {
-                let row = sqlx::query(
+                // Same row lock used by upstream skill-sources.ts:336-337.
+                // The publish advisory lock alone does not serialize a new
+                // worker claim or a change to the source settings.
+                let query = if self.sqlite {
                     "SELECT revision, tracking_ref, lease_token, lease_expires_at \
-                     FROM company_skill_sources WHERE company_id = ? AND id = ?",
-                )
-                .bind(company_id.to_string())
-                .bind(source_id.to_string())
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| StoreError::NotFound("Skill source not found.".to_owned()))?;
+                     FROM company_skill_sources WHERE company_id = ? AND id = ?"
+                } else {
+                    "SELECT revision, tracking_ref, lease_token, lease_expires_at \
+                     FROM company_skill_sources WHERE company_id = ? AND id = ? FOR UPDATE"
+                };
+                let row = sqlx::query(query)
+                    .bind(company_id.to_string())
+                    .bind(source_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| StoreError::NotFound("Skill source not found.".to_owned()))?;
                 let revision = int(&row, "revision")?;
                 let tracking_ref = opt_text(&row, "tracking_ref")?.unwrap_or_default();
                 let lease_ok = match expected_lease_token {
@@ -25296,7 +25383,7 @@ impl Store {
                         let expires = opt_text(&row, "lease_expires_at")?
                             .and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
                         stored_token.as_deref() == Some(token.as_str())
-                            && matches!(expires, Some(exp) if exp > now_dt)
+                            && matches!(expires, Some(exp) if exp > now())
                     }
                     None => opt_text(&row, "lease_token")?.is_none(),
                 };
@@ -30370,6 +30457,214 @@ mod phase14_unit_tests {
                 .await
                 .expect("count relations");
             assert_eq!(relations, 0);
+        });
+    }
+}
+
+#[cfg(test)]
+mod skill_source_credential_tests {
+    use super::*;
+
+    const STAMP: &str = "2026-12-01T00:00:00.000Z";
+
+    #[test]
+    fn unchanged_stamp_preserves_pair_on_partial_input_and_checks_lease() {
+        sqlx::test_block_on(async {
+            let store = Store::connect_memory().await.unwrap();
+            let company = store
+                .create_company("Credential pins", "CPIN")
+                .await
+                .unwrap();
+            let source = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO company_skill_sources
+                 (id, company_id, created_at, connection_id, refresh_grant_id, lease_token, revision)
+                 VALUES (?, ?, ?, 'conn-a', 'grant-a', 'current', 2)",
+            )
+            .bind(source.to_string())
+            .bind(company.id.to_string())
+            .bind(STAMP)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+            let stamp = |token, revision, connection, grant| {
+                store.stamp_skill_source_scan_unchanged(
+                    company.id, source, token, revision, "head", None, connection, grant, STAMP,
+                    STAMP,
+                )
+            };
+            assert!(
+                !stamp("stale", 2, Some("conn-b"), Some("grant-b"))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !stamp("current", 1, Some("conn-b"), Some("grant-b"))
+                    .await
+                    .unwrap()
+            );
+            assert!(stamp("current", 2, None, Some("grant-b")).await.is_err());
+            assert!(stamp("current", 2, Some("conn-b"), None).await.unwrap());
+
+            let row: (String, String, Option<String>, i64) = sqlx::query_as(
+                "SELECT connection_id, refresh_grant_id, lease_token, revision
+                 FROM company_skill_sources WHERE id = ?",
+            )
+            .bind(source.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(row, ("conn-a".to_owned(), "grant-a".to_owned(), None, 2));
+        });
+    }
+
+    #[test]
+    fn both_claims_return_the_credential_pair_from_the_leased_row() {
+        sqlx::test_block_on(async {
+            let store = Store::connect_memory().await.unwrap();
+            let company = store
+                .create_company("Claim snapshot", "CSNAP")
+                .await
+                .unwrap();
+            let project = store
+                .create_project(company.id, None, "Project", None)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO project_skill_sources
+                 (id, company_id, project_id, repository_url, created_at, active, connection_id, refresh_grant_id)
+                 VALUES (?, ?, ?, 'https://github.com/owner/repo', ?, 1, 'old-connection', 'old-grant')",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(company.id.to_string())
+            .bind(project.id.to_string())
+            .bind(STAMP)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO company_skill_sources (id, company_id, created_at, connection_id, refresh_grant_id)
+                 VALUES (?, ?, ?, 'old-connection', 'old-grant')",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(company.id.to_string())
+            .bind(STAMP)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+            // Simulate a setup change after the queue read and before the
+            // lease update returns its authoritative row.
+            for table in ["company_skill_sources", "project_skill_sources"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "CREATE TRIGGER rotate_{table}_fixture BEFORE UPDATE OF lease_token ON {table}
+                     BEGIN
+                     UPDATE {table} SET connection_id = 'current-connection', refresh_grant_id = 'current-grant'
+                     WHERE id = OLD.id;
+                     END"
+                )))
+                .execute(store.pool())
+                .await
+                .unwrap();
+            }
+            const EXPIRY: &str = "2026-12-01T00:10:00.000Z";
+            let sources = store
+                .claim_due_company_skill_sources(company.id, 1, STAMP, EXPIRY)
+                .await
+                .unwrap();
+            let bindings = store
+                .claim_pending_skill_source_bindings(company.id, 1, STAMP, EXPIRY)
+                .await
+                .unwrap();
+            assert_eq!(sources.len(), 1);
+            assert_eq!(bindings.len(), 1);
+            for (connection, grant) in [
+                (&sources[0].connection_id, &sources[0].refresh_grant_id),
+                (
+                    &bindings[0].auth.connection_id,
+                    &bindings[0].auth.refresh_grant_id,
+                ),
+            ] {
+                assert_eq!(connection.as_deref(), Some("current-connection"));
+                assert_eq!(grant.as_deref(), Some("current-grant"));
+            }
+        });
+    }
+
+    #[test]
+    fn work_refund_and_live_binding_link_commit_together() {
+        sqlx::test_block_on(async {
+            let store = Store::connect_memory().await.unwrap();
+            let company = store
+                .create_company("Binding refund", "BREF")
+                .await
+                .unwrap();
+            let project = store
+                .create_project(company.id, None, "Project", None)
+                .await
+                .unwrap();
+            let source = Uuid::new_v4().to_string();
+            let binding = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO company_skill_sources (id, company_id, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(&source)
+            .bind(company.id.to_string())
+            .bind(STAMP)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO project_skill_sources (id, company_id, project_id, created_at, active, lease_token)
+                 VALUES (?, ?, ?, ?, 1, 'current')",
+            )
+            .bind(binding.to_string())
+            .bind(company.id.to_string())
+            .bind(project.id.to_string())
+            .bind(STAMP)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            store
+                .reserve_initial_skill_work(company.id, binding, "current", STAMP)
+                .await
+                .unwrap();
+            let source_id = Uuid::parse_str(&source).unwrap();
+            let link = |token, download| {
+                store.link_claimed_skill_source_binding_and_settle(
+                    company.id,
+                    binding,
+                    token,
+                    source_id,
+                    Some(download),
+                    Some(0),
+                )
+            };
+            assert!(!link("stale", 0).await.unwrap());
+
+            // A full refund fails. The binding must remain claimable by the
+            // same token, and a subsequent smaller refund can land once.
+            sqlx::query(
+                "CREATE TRIGGER fail_full_refund BEFORE UPDATE ON company_skill_import_budgets
+                 WHEN NEW.available_bytes = 536870912
+                 BEGIN SELECT RAISE(ABORT, 'fixture refund unavailable'); END",
+            )
+            .execute(store.pool())
+            .await
+            .unwrap();
+            assert!(link("current", 0).await.is_err());
+            assert!(link("current", 1024).await.unwrap());
+            assert!(!link("current", 1024).await.unwrap());
+
+            let bytes: i64 = sqlx::query_scalar(
+                "SELECT available_bytes FROM company_skill_import_budgets WHERE company_id = ?",
+            )
+            .bind(company.id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(bytes, SKILL_WORK_CAPACITY_BYTES - 1024);
         });
     }
 }

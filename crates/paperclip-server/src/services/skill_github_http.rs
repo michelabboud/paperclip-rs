@@ -635,7 +635,7 @@ pub fn production_skill_scan_readers(base_url: &str, token: Option<&str>) -> Ski
 
 #[cfg(test)]
 mod tests {
-    use super::validated_base_url;
+    use super::*;
 
     #[test]
     fn authenticated_api_base_requires_https_except_literal_loopback() {
@@ -644,5 +644,47 @@ mod tests {
         assert!(validated_base_url("http://example.invalid/api/v3", true).is_none());
         assert!(validated_base_url("http://127.0.0.1:32123", true).is_some());
         assert!(validated_base_url("http://[::1]:32123", true).is_some());
+    }
+
+    #[tokio::test]
+    async fn scoped_permit_requires_same_limiter_company_and_caller() {
+        let shared = SharedGitHubDeps::new();
+        let other = SharedGitHubDeps::new();
+        let reader = |company: &str, caller: &str, shared: &SharedGitHubDeps| {
+            HttpGitHubRead::new_with_shared(
+                "invalid-api-base".to_owned(),
+                None,
+                None,
+                None,
+                company.to_owned(),
+                caller.to_owned(),
+                shared.clone(),
+            )
+        };
+        ActiveScanGuard::acquire(&shared.limiter, "company-a", "caller-a", true)
+            .unwrap()
+            .run(async {
+                assert!(
+                    reader("company-a", "caller-a", &shared)
+                        .scoped_permit()
+                        .is_some()
+                );
+                assert!(
+                    reader("company-b", "caller-a", &shared)
+                        .scoped_permit()
+                        .is_none()
+                );
+                assert!(
+                    reader("company-a", "caller-b", &shared)
+                        .scoped_permit()
+                        .is_none()
+                );
+                assert!(
+                    reader("company-a", "caller-a", &other)
+                        .scoped_permit()
+                        .is_none()
+                );
+            })
+            .await;
     }
 }
