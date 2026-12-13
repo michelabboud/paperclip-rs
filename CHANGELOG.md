@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.45 — 2026-12-13
+
+- Connection grants: an organization or a user can give a saved
+  GitHub credential to a connection (migration 0057), and a
+  source pinned to a grant uses exactly that credential, or
+  none. Background sync now refreshes grant-pinned sources.
+- Security: saved credentials need an active, non-viewer
+  company membership, instance administrators included.
+  0.1.44 refused only viewers.
+- Security: a personal credential works only while its
+  definition is active and declared for that connection and
+  path.
+- Security: re-importing a repository needs edit and update
+  permission on what it changes, and a repository whose
+  identity changed is refused.
+- A project import that lost its claim publishes nothing;
+  publishing and linking are one transaction.
+- Sources set up by someone who left the company, or by a
+  terminated agent, stop refreshing.
+- A credential pinned to a numbered secret version is refused
+  instead of silently using the latest one.
+- Security: importing a repository into one project no longer
+  relabels skills other projects installed from the same
+  repository, which could show them to the wrong members.
+- A project import slower than its ten-minute claim now
+  finishes instead of being dropped and charged again.
+- 1725 workspace tests; scenarios 10/10.
+  Record: docs/reviews/2026-12-09-phase43-review.md.
+
 ## 0.1.44 — 2026-12-12
 
 - Source-sync worker publish swap-in: the 5s ticker now

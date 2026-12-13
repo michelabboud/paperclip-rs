@@ -653,3 +653,12 @@
   flake isolated-green; fmt/targeted clippy clean, audit
   1 allowed; smokes PASS; scenarios 10/10 at 0.1.44.
   See docs/reviews/2026-12-09-phase42-review.md.
+- 2026-12-13 — Phase 43 built and released: connection grants
+  (migration 0057), pinned-grant credential resolution,
+  grant-pinned worker rows. Two review rounds blocked it: 12
+  findings, then 9 on the fixes. Every one was checked against
+  source; those not fixed are listed with their reason.
+  PostgreSQL bind markers moved to BACKLOG.
+  1725 workspace tests; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.45.
+  See docs/reviews/2026-12-09-phase43-review.md.
