@@ -662,3 +662,13 @@
   1725 workspace tests; fmt/clippy clean, audit 1 allowed;
   smokes PASS; scenarios 10/10 at 0.1.45.
   See docs/reviews/2026-12-09-phase43-review.md.
+- 2026-12-13 — Access release built (0.1.46, migration 0058):
+  agent and board keys follow their owner's membership,
+  plugin management and company creation need an instance
+  administrator, joins issue only keys that work. Two review
+  rounds blocked it: 12 findings, then 12 on the fixes. The
+  second round found that upgrading would have disabled
+  working keys; the migration now prevents that.
+  1782 workspace tests; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.46.
+  See docs/reviews/2026-12-13-access-release-review.md.

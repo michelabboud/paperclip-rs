@@ -568,6 +568,131 @@ async fn send_raw(
     (status, headers, bytes)
 }
 
+async fn plugin_session(store: &paperclip_db::Store, name: &str) -> (uuid::Uuid, String) {
+    let user = store
+        .create_user(name, &format!("{name}@example.test"), None)
+        .await
+        .unwrap();
+    let token = uuid::Uuid::new_v4().to_string();
+    store
+        .create_session(
+            user.id,
+            &paperclip_server::auth::sha256_hex(&token),
+            paperclip_domain::now() + time::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+    (user.id, format!("pc_session={token}"))
+}
+
+fn plugin_request(method: &str, uri: &str, credential: (&str, &str)) -> Request<Body> {
+    let mut req = request(method, uri, None, false);
+    req.headers_mut().insert(
+        header::HeaderName::from_bytes(credential.0.as_bytes()).unwrap(),
+        credential.1.parse().unwrap(),
+    );
+    req
+}
+
+#[tokio::test]
+async fn plugin_ui_respects_organization_and_company_access() {
+    let dir = temp_plugins_dir("ui-access");
+    write_plugin_with_ui(&dir, "acme.ui");
+    let store = paperclip_db::Store::connect_memory().await.unwrap();
+    let company = store.create_company("Acme", "ACME").await.unwrap().id;
+    let foreign = store.create_company("Other", "OTH").await.unwrap().id;
+    let (owner, owner_cookie) = plugin_session(&store, "owner").await;
+    let (_, outsider_cookie) = plugin_session(&store, "outsider").await;
+    store
+        .ensure_membership(company, "user", &owner.to_string(), Some("owner"))
+        .await
+        .unwrap();
+    let agent = store
+        .create_agent(
+            company,
+            "Plugin client",
+            paperclip_domain::AgentRole::Engineer,
+            &paperclip_domain::AdapterType::new("process").unwrap(),
+            &json!({}),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .insert_agent_key(
+            agent.id,
+            company,
+            "plugin fixture",
+            &paperclip_server::auth::sha256_hex("plugin-client-key"),
+            &owner.to_string(),
+        )
+        .await
+        .unwrap();
+    let router = app(AppState::new(store, config_with_plugin_dir(Some(&dir))));
+    let path = "/_plugins/acme.ui/ui/index.js";
+    let scoped = format!("{path}?companyId={company}");
+    let foreign = format!("{path}?companyId={foreign}");
+    let missing = format!("{path}?companyId={}", uuid::Uuid::new_v4());
+    let owner = ("cookie", owner_cookie.as_str());
+    let agent = ("authorization", "Bearer plugin-client-key");
+
+    for credential in [owner, agent] {
+        for uri in [path, &scoped] {
+            let (status, _, bytes) =
+                send_raw(&router, plugin_request("GET", uri, credential)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert_eq!(bytes, b"console.log('hi');\n");
+        }
+        let foreign = send_raw(&router, plugin_request("GET", &foreign, credential)).await;
+        let missing = send_raw(&router, plugin_request("GET", &missing, credential)).await;
+        assert_eq!(foreign, missing);
+        assert_eq!(foreign.0, StatusCode::NOT_FOUND);
+    }
+    let (status, _, _) = send_raw(
+        &router,
+        plugin_request("GET", path, ("cookie", &outsider_cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn instance_plugin_lifecycle_requires_an_administrator() {
+    let dir = temp_plugins_dir("lifecycle-access");
+    write_plugin(&dir, "acme.fake", false);
+    let store = paperclip_db::Store::connect_memory().await.unwrap();
+    let company = store.create_company("Acme", "ACME").await.unwrap().id;
+    let (owner, cookie) = plugin_session(&store, "owner").await;
+    store
+        .ensure_membership(company, "user", &owner.to_string(), Some("owner"))
+        .await
+        .unwrap();
+    let state = AppState::new(store, config_with_plugin_dir(Some(&dir)));
+    let plugins = state.plugins.clone();
+    let router = app(state);
+    for action in ["start", "stop", "restart"] {
+        let (status, body, _) = send(
+            &router,
+            plugin_request(
+                "POST",
+                &format!("/api/plugins/acme.fake/{action}"),
+                ("cookie", &cookie),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{action}: {body}");
+        assert!(plugins.state("acme.fake").await.is_none());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn plugin_ui_serving_contains_traversal_and_symlinks() {
     let dir = temp_plugins_dir("ui");

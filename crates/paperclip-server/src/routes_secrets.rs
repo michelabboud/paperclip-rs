@@ -537,13 +537,21 @@ async fn create_secret(
         }
         None => None,
     };
-    if let Some(provider_name) = opt_str(&body, "provider")?
-        && provider_name != "local_encrypted"
-    {
+    let provider_name = opt_str(&body, "provider")?.unwrap_or("local_encrypted");
+    if provider_name != "local_encrypted" {
         return Err(ApiError::validation(format!(
             "unsupported secret provider {provider_name:?}: only local_encrypted is available"
         )));
     }
+    let provider_config_id = match opt_str(&body, "providerConfigId")? {
+        Some(id) => Some(
+            assert_selectable_provider_config(&state, cid, provider_name, id)
+                .await?
+                .id
+                .to_string(),
+        ),
+        None => None,
+    };
     let ciphertext = provider(&state)?
         .encrypt(&cid.to_string(), value)
         .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -562,10 +570,10 @@ async fn create_secret(
             scope: scope.clone(),
             ciphertext: ciphertext.clone(),
             created_by_user_id: Some(created_by.clone()),
-            provider: Some("local_encrypted".to_owned()),
+            provider: Some(provider_name.to_owned()),
             description: opt_str(&body, "description")?.map(str::to_owned),
             external_ref: opt_str(&body, "externalRef")?.map(str::to_owned),
-            provider_config_id: opt_str(&body, "providerConfigId")?.map(str::to_owned),
+            provider_config_id,
             owner_user_id: (scope == "user").then(|| created_by.clone()),
             user_secret_definition_id: None,
             owner_agent_id: None,
@@ -673,7 +681,7 @@ async fn patch_secret(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     let id = path_uuid(&id)?;
@@ -703,7 +711,8 @@ async fn patch_secret(
     if let Some(key) = opt_str(&body, "key")? {
         validate_name(key)?;
     }
-    if let Some(provider_name) = opt_str(&body, "provider")?
+    let provider_name = opt_str(&body, "provider")?;
+    if let Some(provider_name) = provider_name
         && provider_name != "local_encrypted"
     {
         return Err(ApiError::validation(format!(
@@ -712,6 +721,16 @@ async fn patch_secret(
     }
     let secret = fetch_secret_in_company(&state, cid, id).await?;
     require_user_scope_visible(&secret, &actor)?;
+    if let Some(id) = opt_str(&body, "providerConfigId")? {
+        let config = assert_selectable_provider_config(
+            &state,
+            cid,
+            provider_name.unwrap_or(&secret.provider),
+            id,
+        )
+        .await?;
+        body["providerConfigId"] = json!(config.id);
+    }
     let updated = state
         .store
         .update_secret_metadata(secret.id, &body)
@@ -1792,22 +1811,26 @@ async fn fetch_provider_config(
     raw_id: &str,
 ) -> Result<ProviderConfigRow, ApiError> {
     let id = Uuid::parse_str(raw_id).map_err(|_| not_found_provider_config())?;
-    let config = state
+    fetch_provider_config_in_company(state, company_id, id).await
+}
+
+async fn fetch_provider_config_in_company(
+    state: &AppState,
+    company_id: Uuid,
+    id: Uuid,
+) -> Result<ProviderConfigRow, ApiError> {
+    state
         .store
         .get_provider_config(id)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(not_found_provider_config)?;
-    if config.company_id != company_id {
-        return Err(not_found_provider_config());
-    }
-    Ok(config)
+        .filter(|config| config.company_id == company_id)
+        .ok_or_else(not_found_provider_config)
 }
 
 /// Selectable check (upstream `assertSelectableProviderConfig`):
-/// same company + provider, not coming_soon/disabled. Missing
-/// config is 404 (upstream `assertProviderConfigForSecret`);
-/// mismatches and locks are 422.
+/// Missing and foreign vaults return 404. Provider mismatches
+/// and locks return 422.
 async fn assert_selectable_provider_config(
     state: &AppState,
     company_id: Uuid,
@@ -1816,17 +1839,7 @@ async fn assert_selectable_provider_config(
 ) -> Result<ProviderConfigRow, ApiError> {
     let id = Uuid::parse_str(config_id)
         .map_err(|_| ApiError::validation("field providerConfigId must be a UUID"))?;
-    let config = state
-        .store
-        .get_provider_config(id)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(not_found_provider_config)?;
-    if config.company_id != company_id {
-        return Err(ApiError::validation(
-            "Provider vault must belong to same company",
-        ));
-    }
+    let config = fetch_provider_config_in_company(state, company_id, id).await?;
     if config.provider != provider {
         return Err(ApiError::validation(
             "Provider vault must match the secret provider",
@@ -2364,15 +2377,7 @@ async fn remote_import_config(
     let raw_id = required_str(body, "providerConfigId")?;
     let id = Uuid::parse_str(raw_id)
         .map_err(|_| ApiError::validation("field providerConfigId must be a UUID"))?;
-    let config = state
-        .store
-        .get_provider_config(id)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(not_found_provider_config)?;
-    if config.company_id != company_id {
-        return Err(not_found_provider_config());
-    }
+    let config = fetch_provider_config_in_company(state, company_id, id).await?;
     if config.status == "coming_soon" {
         return Err(ApiError::validation(
             "Provider vault is locked while coming soon",
@@ -4545,15 +4550,7 @@ async fn approve_secret_proposal_kind(
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let mut provider_config_id: Option<String> = None;
     if let Some(raw_config) = &overrides.provider_config_id {
-        let config_id = Uuid::parse_str(raw_config)
-            .map_err(|_| ApiError::not_found("Provider vault not found"))?;
-        let config = state
-            .store
-            .get_provider_config(config_id)
-            .await
-            .map_err(ApiError::from)?
-            .filter(|config| config.company_id == company_id)
-            .ok_or_else(|| ApiError::not_found("Provider vault not found"))?;
+        let config = fetch_provider_config(state, company_id, raw_config).await?;
         if config.provider != "local_encrypted" {
             return Err(ApiError::validation(format!(
                 "secret provider {:?} is deferred: only local_encrypted provider vaults are available on approval",

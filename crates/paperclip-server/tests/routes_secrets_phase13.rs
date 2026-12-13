@@ -288,6 +288,107 @@ async fn create_config(router: &axum::Router, cid: &str, body: Value) -> (Status
     .await
 }
 
+async fn make_local_vault(router: &axum::Router, cid: &str) -> String {
+    let (status, config) = create_config(
+        router,
+        cid,
+        serde_json::json!({ "provider": "local_encrypted", "displayName": "Local vault" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{config}");
+    config["id"].as_str().expect("vault id").to_owned()
+}
+
+#[tokio::test]
+async fn secret_create_requires_same_company_provider_vault() {
+    let (router, store) = seeded().await;
+    let cid = make_company(&router, "SCA").await;
+    let other = make_company(&router, "SCB").await;
+    let foreign_id = make_local_vault(&router, &other).await;
+    let local_id = make_local_vault(&router, &cid).await;
+    let path = format!("/api/companies/{cid}/secrets");
+    let create_with = |name, config_id| {
+        send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &path,
+                Some(serde_json::json!({
+                    "name": name,
+                    "value": "fixture",
+                    "providerConfigId": config_id,
+                })),
+            ),
+        )
+    };
+
+    let missing_id = Uuid::new_v4().to_string();
+    let missing = create_with("missing_vault", missing_id.as_str()).await;
+    let foreign = create_with("foreign_vault", foreign_id.as_str()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND, "{missing:?}");
+    assert_eq!(error_text(&missing.1), "Provider vault not found");
+    assert_eq!(foreign, missing);
+
+    let (status, created) = create_with("local_vault", local_id.as_str()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let company_id = Uuid::parse_str(&cid).expect("company id");
+    let secrets = store.list_secrets(company_id).await.expect("secrets");
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(
+        secrets[0].provider_config_id.as_deref(),
+        Some(local_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn secret_metadata_patch_requires_same_company_provider_vault() {
+    let (router, _store) = seeded().await;
+    let cid = make_company(&router, "SPA").await;
+    let other = make_company(&router, "SPB").await;
+    let foreign_id = make_local_vault(&router, &other).await;
+    let local_id = make_local_vault(&router, &cid).await;
+    let base = format!("/api/companies/{cid}/secrets");
+    let (status, created) = send(
+        router.clone(),
+        board_request(
+            Method::POST,
+            &base,
+            Some(serde_json::json!({ "name": "patch_vault", "value": "fixture" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("secret id");
+    let path = format!("{base}/{id}");
+    let patch_with = |config_id| {
+        send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                &path,
+                Some(serde_json::json!({ "providerConfigId": config_id })),
+            ),
+        )
+    };
+
+    let missing = patch_with(serde_json::json!(Uuid::new_v4())).await;
+    let foreign = patch_with(serde_json::json!(foreign_id)).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND, "{missing:?}");
+    assert_eq!(error_text(&missing.1), "Provider vault not found");
+    assert_eq!(foreign, missing);
+
+    let (status, read_back) = send(router.clone(), board_request(Method::GET, &path, None)).await;
+    assert_eq!(status, StatusCode::OK, "{read_back}");
+    assert_eq!(read_back["providerConfigId"], Value::Null);
+
+    let (status, patched) = patch_with(serde_json::json!(local_id)).await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["providerConfigId"], local_id);
+    let (status, cleared) = patch_with(Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["providerConfigId"], Value::Null);
+}
+
 #[tokio::test]
 async fn provider_config_crud_defaults_and_locks() {
     let (router, _store) = seeded().await;
@@ -1019,7 +1120,7 @@ async fn definition_crud_coverage_and_cascade() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
     // Missing provider config is 404 (upstream parity).
-    let (status, body) = create_definition(
+    let missing = create_definition(
         &router,
         &cid,
         serde_json::json!({
@@ -1028,10 +1129,10 @@ async fn definition_crud_coverage_and_cascade() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(error_text(&body), "Provider vault not found");
+    assert_eq!(missing.0, StatusCode::NOT_FOUND, "{missing:?}");
+    assert_eq!(error_text(&missing.1), "Provider vault not found");
 
-    // Mismatched and cross-company provider configs refuse 422.
+    // A provider mismatch is 422. A foreign vault is indistinguishable from a miss.
     let (status, local_cfg) = create_config(
         &router,
         &cid,
@@ -1072,7 +1173,7 @@ async fn definition_crud_coverage_and_cascade() {
         "{body}"
     );
 
-    let (status, body) = create_definition(
+    let foreign = create_definition(
         &router,
         &cid,
         serde_json::json!({
@@ -1081,8 +1182,7 @@ async fn definition_crud_coverage_and_cascade() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(error_text(&body).contains("same company"), "{body}");
+    assert_eq!(foreign, missing);
 
     // A matching aws draft definition row is allowed as metadata.
     let (status, aws_def) = create_definition(

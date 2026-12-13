@@ -577,6 +577,7 @@ async fn agent_join_approve_and_claim_flow() {
         .expect("agent key once")
         .to_owned();
     assert!(raw_key.starts_with("pc_"), "{raw_key}");
+    use_claimed_agent_key(&seed, &claimed, "local-board").await;
     let keys = seed
         .store
         .list_agent_keys(Uuid::parse_str(&agent_id).expect("agent uuid"))
@@ -1332,5 +1333,426 @@ async fn agent_approve_filters_grants_to_approver_holdings() {
     assert!(
         !null_scope_keys.contains(&"users:manage_permissions"),
         "unheld key must not mint: {grants:?}"
+    );
+}
+
+async fn join_route(
+    seed: &Seed,
+    method: &str,
+    path: &str,
+    body: Value,
+    session: Option<&str>,
+    bearer: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut req = request(method, path)
+        .body(Body::from(body.to_string()))
+        .expect("join request");
+    if let Some(session) = session {
+        req = with_session(req, session);
+    }
+    if let Some(bearer) = bearer {
+        req = with_bearer(req, bearer);
+    }
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::from([127, 0, 0, 8]),
+        49152,
+    )));
+    let response = paperclip_server::app(seed.state.clone())
+        .oneshot(req)
+        .await
+        .expect("oneshot");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn pending_agent_join(seed: &Seed, requester: Option<Uuid>) -> Uuid {
+    let raw = format!("test-agent-invite-{}", Uuid::new_v4());
+    let invite = seed
+        .store
+        .create_invite(
+            Some(seed.company_id),
+            "company_join",
+            &sha256_hex(&raw),
+            "agent",
+            Some(&json!({"agent": {"grants": [{"permissionKey": "joins:approve"}]}})),
+            paperclip_domain::now() + Duration::hours(1),
+            None,
+        )
+        .await
+        .expect("agent invite");
+    let invite_id = invite["id"].as_str().unwrap().parse().unwrap();
+    let requester = requester.map(|id| id.to_string());
+    let pending = seed
+        .store
+        .create_join_request(
+            invite_id,
+            seed.company_id,
+            "agent",
+            "127.0.0.8",
+            requester.as_deref(),
+            None,
+            Some("Incoming"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("pending agent join");
+    pending["id"].as_str().unwrap().parse().unwrap()
+}
+
+async fn approve_agent_join(
+    seed: &Seed,
+    join: Uuid,
+    session: Option<&str>,
+    bearer: Option<&str>,
+) -> (StatusCode, Value) {
+    join_route(
+        seed,
+        "POST",
+        &format!(
+            "/api/companies/{}/join-requests/{join}/approve",
+            seed.company_id
+        ),
+        json!({}),
+        session,
+        bearer,
+    )
+    .await
+}
+
+async fn claim_agent_join(seed: &Seed, join: Uuid, secret: &Value) -> (StatusCode, Value) {
+    join_route(
+        seed,
+        "POST",
+        &format!("/api/join-requests/{join}/claim-api-key"),
+        json!({ "claimSecret": secret }),
+        None,
+        None,
+    )
+    .await
+}
+
+async fn use_claimed_agent_key(seed: &Seed, claimed: &Value, responsible: &str) {
+    let token = claimed["token"].as_str().expect("claimed token");
+    let (status, agent) = join_route(
+        seed,
+        "GET",
+        &format!("/api/agents/{}", claimed["agentId"].as_str().unwrap()),
+        Value::Null,
+        None,
+        Some(token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{agent}");
+    let (_, company, stamped_user) = seed
+        .store
+        .agent_by_key_hash(&hash_agent_key(token))
+        .await
+        .expect("agent key lookup")
+        .expect("live key");
+    assert_eq!(company, seed.company_id);
+    assert_eq!(stamped_user, responsible);
+}
+
+#[tokio::test]
+async fn agent_approver_delegates_from_its_responsible_user_or_requester() {
+    let seed = seeded().await;
+    let user = make_user(&seed.store, "Member", "member@example.test").await;
+    let user_id = user.id.to_string();
+    seed.store
+        .ensure_membership(seed.company_id, "user", &user_id, Some("operator"))
+        .await
+        .unwrap();
+    let approver_id = seed.ceo_id.to_string();
+    seed.store
+        .set_principal_grants(
+            seed.company_id,
+            "agent",
+            &approver_id,
+            &[("joins:approve".to_owned(), None)],
+            None,
+        )
+        .await
+        .unwrap();
+
+    for (approval_responsible, requester) in [
+        (&*user_id, None),
+        ("", Some(user.id)),
+        ("unknown", Some(user.id)),
+    ] {
+        let token = format!("pc_test_join_{}", Uuid::new_v4().simple());
+        seed.store
+            .insert_agent_key(
+                seed.ceo_id,
+                seed.company_id,
+                "approver",
+                &hash_agent_key(&token),
+                approval_responsible,
+            )
+            .await
+            .unwrap();
+        let join = pending_agent_join(&seed, requester).await;
+        let (status, approved) = approve_agent_join(&seed, join, None, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        let (status, claimed) = claim_agent_join(&seed, join, &approved["claimSecret"]).await;
+        assert_eq!(status, StatusCode::CREATED, "{claimed}");
+        use_claimed_agent_key(&seed, &claimed, &user_id).await;
+
+        let events = seed.store.list_activity(seed.company_id, 20).await.unwrap();
+        let event = events
+            .iter()
+            .find(|event| event["entityId"] == json!(join) && event["action"] == "join.approved")
+            .expect("join approval activity");
+        assert_eq!(event["actorType"], "agent");
+        assert_eq!(event["actorId"], approver_id);
+    }
+
+    // A run token names "unknown" when its run has no responsible user.
+    let token = format!("pc_test_join_{}", Uuid::new_v4().simple());
+    seed.store
+        .insert_agent_key(
+            seed.ceo_id,
+            seed.company_id,
+            "unattributed approver",
+            &hash_agent_key(&token),
+            "unknown",
+        )
+        .await
+        .unwrap();
+    let join = pending_agent_join(&seed, None).await;
+    let (status, refused) = approve_agent_join(&seed, join, None, Some(&token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let pending = seed.store.get_join_request(join).await.unwrap().unwrap();
+    assert_eq!(pending["status"], "pending_approval");
+}
+
+#[tokio::test]
+async fn join_approval_rejects_unavailable_responsible_user_without_side_effects() {
+    let seed = seeded().await;
+    let admin = make_user(&seed.store, "Admin", "admin@example.test").await;
+    seed.store
+        .set_user_instance_admin(admin.id, true)
+        .await
+        .unwrap();
+    let session = session_for(&seed.store, admin.id).await;
+    let join = pending_agent_join(&seed, None).await;
+    let (status, body) = approve_agent_join(&seed, join, Some(&session), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"],
+        "Responsible user is unavailable for this company"
+    );
+    assert_eq!(
+        seed.store.list_agents(seed.company_id).await.unwrap().len(),
+        2
+    );
+    assert!(
+        seed.store
+            .list_company_members(seed.company_id, None, 20, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let grant_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principal_permission_grants")
+        .fetch_one(seed.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(grant_count, 0);
+    let pending = seed.store.get_join_request(join).await.unwrap().unwrap();
+    assert_eq!(pending["status"], "pending_approval");
+    assert_eq!(pending["createdAgentId"], Value::Null);
+    assert_eq!(pending["claimSecretHash"], Value::Null);
+}
+
+#[tokio::test]
+async fn join_claim_survives_a_responsible_user_membership_repair() {
+    let seed = seeded().await;
+    let user = make_user(&seed.store, "Owner", "owner@example.test").await;
+    let user_id = user.id.to_string();
+    let session = session_for(&seed.store, user.id).await;
+    let member = seed
+        .store
+        .ensure_membership(seed.company_id, "user", &user_id, Some("owner"))
+        .await
+        .unwrap();
+    let join = pending_agent_join(&seed, None).await;
+    let (status, approved) = approve_agent_join(&seed, join, Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    sqlx::query("UPDATE company_memberships SET status = 'archived' WHERE id = ?")
+        .bind(member["id"].as_str().unwrap())
+        .execute(seed.store.pool())
+        .await
+        .unwrap();
+
+    let (status, error) = claim_agent_join(&seed, join, &json!("incorrect-test-secret")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    let secret = &approved["claimSecret"];
+    let (status, error) = claim_agent_join(&seed, join, secret).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(
+        error["error"],
+        "Responsible user is unavailable for this company"
+    );
+    let approved_row = seed.store.get_join_request(join).await.unwrap().unwrap();
+    assert_eq!(approved_row["claimSecretConsumedAt"], Value::Null);
+    assert!(
+        seed.store
+            .list_agent_keys(
+                approved["createdAgentId"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    seed.store
+        .ensure_membership(seed.company_id, "user", &user_id, Some("owner"))
+        .await
+        .unwrap();
+    let (status, claimed) = claim_agent_join(&seed, join, secret).await;
+    assert_eq!(status, StatusCode::CREATED, "{claimed}");
+    use_claimed_agent_key(&seed, &claimed, &user_id).await;
+}
+
+#[tokio::test]
+async fn restricted_board_keys_cannot_approve_agent_joins() {
+    let seed = seeded().await;
+    let owner = make_user(&seed.store, "Owner", "owner@example.test").await;
+    seed.store
+        .ensure_membership(
+            seed.company_id,
+            "user",
+            &owner.id.to_string(),
+            Some("owner"),
+        )
+        .await
+        .unwrap();
+    for (profile, scopes) in [(Some("ci"), None), (None, Some(r#"["write"]"#))] {
+        let token = format!("pcp_board_test_{}", Uuid::new_v4().simple());
+        seed.store
+            .create_board_key(
+                owner.id,
+                Some(seed.company_id),
+                "restricted",
+                &sha256_hex(&token),
+                scopes,
+                profile,
+                None,
+            )
+            .await
+            .unwrap();
+        let join = pending_agent_join(&seed, None).await;
+        let (status, body) = approve_agent_join(&seed, join, None, Some(&token)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            "Scoped or profile-locked board API keys cannot manage agent API keys"
+        );
+        let pending = seed.store.get_join_request(join).await.unwrap().unwrap();
+        assert_eq!(pending["status"], "pending_approval");
+        assert_eq!(pending["createdAgentId"], Value::Null);
+        assert_eq!(pending["claimSecretHash"], Value::Null);
+    }
+
+    let token = "pcp_board_test_unrestricted";
+    seed.store
+        .create_board_key(
+            owner.id,
+            Some(seed.company_id),
+            "unrestricted",
+            &sha256_hex(token),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let join = pending_agent_join(&seed, None).await;
+    let (status, approved) = approve_agent_join(&seed, join, None, Some(token)).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let (status, claimed) = claim_agent_join(&seed, join, &approved["claimSecret"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{claimed}");
+    use_claimed_agent_key(&seed, &claimed, &owner.id.to_string()).await;
+}
+
+#[tokio::test]
+async fn restricted_board_keys_cannot_list_mint_or_revoke_agent_keys() {
+    let seed = seeded().await;
+    let owner = make_user(&seed.store, "Owner", "owner@example.test").await;
+    seed.store
+        .ensure_membership(
+            seed.company_id,
+            "user",
+            &owner.id.to_string(),
+            Some("owner"),
+        )
+        .await
+        .unwrap();
+    let existing_hash = hash_agent_key("pc_test_existing_agent_key");
+    let key = seed
+        .store
+        .insert_agent_key(
+            seed.engineer_id,
+            seed.company_id,
+            "existing",
+            &existing_hash,
+            &owner.id.to_string(),
+        )
+        .await
+        .unwrap();
+    let keys = format!("/api/agents/{}/keys", seed.engineer_id);
+    let key_path = format!("{keys}/{key}");
+    for (profile, scopes) in [(Some("ci"), None), (None, Some(r#"["write"]"#))] {
+        let token = format!("pcp_board_test_{}", Uuid::new_v4().simple());
+        seed.store
+            .create_board_key(
+                owner.id,
+                Some(seed.company_id),
+                "restricted",
+                &sha256_hex(&token),
+                scopes,
+                profile,
+                None,
+            )
+            .await
+            .unwrap();
+        for (method, path, payload) in [
+            ("GET", keys.as_str(), Value::Null),
+            ("POST", keys.as_str(), json!({"name": "another"})),
+            ("DELETE", key_path.as_str(), Value::Null),
+        ] {
+            let (status, resp) = join_route(&seed, method, path, payload, None, Some(&token)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {resp}");
+            assert_eq!(
+                resp["error"],
+                "Scoped or profile-locked board API keys cannot manage agent API keys"
+            );
+        }
+    }
+    assert!(
+        seed.store
+            .agent_by_key_hash(&existing_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        seed.store
+            .list_agent_keys(seed.engineer_id)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }

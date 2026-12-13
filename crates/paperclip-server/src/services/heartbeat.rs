@@ -35,6 +35,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::auth::UNKNOWN_RESPONSIBLE_USER;
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
 
@@ -462,10 +463,10 @@ async fn responsible_user_id(store: &Store, run_id: Uuid) -> String {
             .await;
     match stored {
         Ok(Some(Some(id))) if !id.is_empty() => id,
-        Ok(_) => "unknown".to_owned(),
+        Ok(_) => UNKNOWN_RESPONSIBLE_USER.to_owned(),
         Err(err) => {
             tracing::warn!(run_id = %run_id, error = %err, "failed to read responsible_user_id");
-            "unknown".to_owned()
+            UNKNOWN_RESPONSIBLE_USER.to_owned()
         }
     }
 }

@@ -92,7 +92,7 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::Router;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::{delete, get, post};
 use base64::Engine;
 use paperclip_db::{AgentUpdate, User};
@@ -103,7 +103,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Actor, BoardSource, sha256_hex};
+use crate::auth::{
+    Actor, BoardSource, UNKNOWN_RESPONSIBLE_USER, forbid_restricted_agent_key_manager,
+    require_agent_key_delegation, sha256_hex,
+};
 use crate::config::Config;
 use crate::error::ApiError;
 
@@ -2022,6 +2025,34 @@ async fn approve_join_request(
     let approved = if join.get("requestType").and_then(Value::as_str) == Some("human") {
         approve_human_join_from_invite(&state, &invite, &join, company_id).await?
     } else {
+        forbid_restricted_agent_key_manager(&actor)?;
+        let responsible = match &actor {
+            Actor::Agent {
+                responsible_user_id,
+                agent_id,
+                ..
+            } => {
+                let unattributed =
+                    matches!(responsible_user_id.trim(), "" | UNKNOWN_RESPONSIBLE_USER);
+                let responsible = if unattributed {
+                    join.get("requestingUserId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                } else {
+                    responsible_user_id
+                }
+                .trim();
+                if responsible.is_empty() || Uuid::parse_str(responsible).ok() == Some(*agent_id) {
+                    return Err(ApiError::forbidden(
+                        "Agent join approval requires a responsible user",
+                    ));
+                }
+                responsible.to_owned()
+            }
+            _ => actor_stamp(&actor),
+        };
+        require_agent_key_delegation(&state.store, company_id, &responsible, &Method::POST).await?;
+
         // Agent join: hire under the active CEO, membership +
         // grants, then the approve CAS mints the claim secret.
         let agents = state.store.list_agents(company_id).await?;
@@ -2114,14 +2145,15 @@ async fn approve_join_request(
         let claim_secret = create_claim_secret()?;
         let claim_hash = hash_token(&claim_secret);
         let claim_expires = paperclip_domain::now() + Duration::from_secs(7 * 24 * 60 * 60);
-        let stamp = actor_stamp(&actor);
+        // The claim reads the delegated user from the approval stamp.
+        // The activity entry below records the authenticated approver.
         let won = state
             .store
             .update_join_request_status_cas(
                 request_uuid,
                 "pending_approval",
                 "approved",
-                &stamp,
+                &responsible,
                 Some(&claim_hash),
                 Some(claim_expires),
                 Some(created.id),
@@ -2261,6 +2293,18 @@ async fn claim_join_request_api_key(
     {
         return Err(ApiError::conflict("Claim secret already used"));
     }
+    let company_id = path_uuid(
+        join.get("companyId")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )?;
+    let responsible = join
+        .get("approvedByUserId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| join.get("requestingUserId").and_then(Value::as_str))
+        .unwrap_or("");
+    require_agent_key_delegation(&state.store, company_id, responsible, &Method::POST).await?;
     if !state
         .store
         .claim_join_request_cas(request_uuid, &presented_hash)
@@ -2268,21 +2312,10 @@ async fn claim_join_request_api_key(
     {
         return Err(ApiError::conflict("Claim secret already used"));
     }
-    let company_id = path_uuid(
-        join.get("companyId")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-    )?;
     // House agent-key format (routes_core precedent); only the
     // SHA-256 hash is stored, plaintext returns exactly once.
     let raw_key = format!("pc_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let key_hash = crate::auth::hash_agent_key(&raw_key);
-    let responsible = join
-        .get("approvedByUserId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| join.get("requestingUserId").and_then(Value::as_str))
-        .unwrap_or("");
     let key_id = state
         .store
         .insert_agent_key(
@@ -4284,15 +4317,10 @@ async fn check_cli_approval_access(
         .ok_or_else(|| ApiError::forbidden("Board user required"))?;
     let needs_admin =
         row.get("requestedAccess").and_then(Value::as_str) == Some("instance_admin_required");
-    if let Some(company_id) = cli_requested_company(row) {
-        if needs_admin {
-            return Err(validation(
-                "A company-scoped key cannot provide instance administrator access",
-            ));
-        }
-        require_scoped_key_issuer(store, approver, company_id).await?;
-    } else if needs_admin {
+    if needs_admin {
         actor.require_instance_admin()?;
+    } else if let Some(company_id) = cli_requested_company(row) {
+        require_scoped_key_issuer(store, approver, company_id).await?;
     }
     Ok(approver)
 }
@@ -4446,6 +4474,9 @@ async fn approve_cli_challenge(
         .map_err(|err| match err {
             paperclip_db::StoreError::NotFound(_) => {
                 ApiError::not_found("CLI auth challenge not found")
+            }
+            paperclip_db::StoreError::Conflict(msg) if msg == "Instance admin required" => {
+                ApiError::forbidden(msg)
             }
             paperclip_db::StoreError::Conflict(msg) => ApiError::conflict(msg),
             other => ApiError::from(other),

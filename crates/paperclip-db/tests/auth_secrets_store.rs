@@ -365,15 +365,16 @@ fn run_token_set_and_get() {
             .set_run_token(run_row.id, "run-tok-hash", expires)
             .await
             .expect("set run token");
-        let (company_id, agent_id, status, hash, expires_raw) = store
+        let row = store
             .get_run_token_row(run_row.id)
             .await
             .expect("token row")
             .expect("token bound");
-        assert_eq!(company_id, company.id);
-        assert_eq!(agent_id, agent.id);
-        assert_eq!(status, "queued");
-        assert_eq!(hash, "run-tok-hash");
+        assert_eq!(row.company_id, company.id);
+        assert_eq!(row.agent_id, agent.id);
+        assert_eq!(row.status, "queued");
+        assert_eq!(row.token_hash, "run-tok-hash");
+        let expires_raw = row.expires_at;
         assert_eq!(
             expires_raw,
             time::OffsetDateTime::parse(

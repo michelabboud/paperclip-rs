@@ -1110,8 +1110,8 @@ fn collect_secret_refs(adapter_config: &Value) -> Vec<CollectedPlainSecretRef> {
 /// Validate + resolve every collected plain ref PRE-WRITE
 /// (Phase 25 section 12 E25-9): configPath + class-3 asserts
 /// for all refs first (upstream normalization order), then
-/// secret existence via `get_secret` (none/deleted ⇒ 404;
-/// cross-company / non-company scope ⇒ 422 verbatim). Wire
+/// secret existence via `get_secret` (absent/deleted/foreign ⇒ 404;
+/// non-company scope ⇒ 422). Wire
 /// is message-only `ApiError` (upstream `details.code`
 /// dropped, divergent-bounded); the store op re-asserts
 /// defensively in-tx.
@@ -1135,13 +1135,11 @@ async fn resolve_secret_refs(
             .get_secret(collected_ref.secret_id)
             .await
             .map_err(ApiError::from)?;
-        let Some(secret) = secret.filter(|row| row.status != "deleted" && row.deleted_at.is_none())
-        else {
-            return Err(ApiError::not_found("Secret not found"));
-        };
-        if secret.company_id != company_id {
-            return Err(ApiError::validation("Secret must belong to same company"));
-        }
+        let secret = secret
+            .filter(|row| {
+                row.company_id == company_id && row.status != "deleted" && row.deleted_at.is_none()
+            })
+            .ok_or_else(|| ApiError::not_found("Secret not found"))?;
         if secret.scope != "company" {
             return Err(ApiError::validation(
                 "Secret references require company-scoped secrets",
@@ -1609,18 +1607,7 @@ async fn agent_wakeup(
 
 fn require_agent_key_access(actor: &Actor) -> Result<(), ApiError> {
     actor.require_board()?;
-    if matches!(
-        actor,
-        Actor::Board {
-            restricted_key: true,
-            ..
-        }
-    ) {
-        return Err(ApiError::forbidden(
-            "Scoped or profile-locked board API keys cannot manage agent API keys",
-        ));
-    }
-    Ok(())
+    crate::auth::forbid_restricted_agent_key_manager(actor)
 }
 
 async fn list_agent_keys(
@@ -2036,8 +2023,6 @@ async fn create_approval(
             Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => return Err(requester_not_found()),
             Err(err) => return Err(ApiError::from(err)),
         }
-    } else if approval_type == ApprovalType::BudgetOverrideRequired {
-        return Err(requester_not_found());
     }
     let approval = state
         .store

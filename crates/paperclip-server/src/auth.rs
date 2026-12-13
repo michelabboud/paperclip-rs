@@ -440,6 +440,25 @@ fn no_credentials_actor(app: &AppState, parts: &Parts) -> Actor {
     }
 }
 
+/// Restricted board keys cannot dispense or manage agent keys.
+pub(crate) fn forbid_restricted_agent_key_manager(actor: &Actor) -> Result<(), ApiError> {
+    if matches!(
+        actor,
+        Actor::Board {
+            restricted_key: true,
+            ..
+        }
+    ) {
+        return Err(ApiError::forbidden(
+            "Scoped or profile-locked board API keys cannot manage agent API keys",
+        ));
+    }
+    Ok(())
+}
+
+/// What a run token carries when its run names no responsible user.
+pub(crate) const UNKNOWN_RESPONSIBLE_USER: &str = "unknown";
+
 /// The port's human principals are UUID users. Older keys may carry a
 /// free-form attribution label, including the trusted "local-board" identity.
 pub(crate) async fn require_agent_key_delegation(
@@ -451,12 +470,14 @@ pub(crate) async fn require_agent_key_delegation(
     let Ok(user_id) = Uuid::parse_str(responsible_user_id.trim()) else {
         return Ok(());
     };
-    let roles = store.list_user_company_roles(user_id).await?;
-    match roles.iter().find(|(id, _)| *id == company_id) {
+    match store
+        .get_active_user_company_role(company_id, user_id)
+        .await?
+    {
         None => Err(ApiError::forbidden(
             "Responsible user is unavailable for this company",
         )),
-        Some((_, role)) if is_mutating(method) && role.as_deref() == Some("viewer") => Err(
+        Some(role) if is_mutating(method) && role.as_deref() == Some("viewer") => Err(
             ApiError::forbidden("Responsible user is not authorized for write access"),
         ),
         Some(_) => Ok(()),
@@ -547,33 +568,44 @@ async fn run_token_actor(
     }
 
     let run_id = Uuid::parse_str(&claims.run_id).map_err(|_| invalid())?;
-    let (row_company, row_agent, row_status, row_token_hash, row_expires_at) = app
+    let row = app
         .store
         .get_run_token_row(run_id)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(invalid)?;
 
-    if row_company.to_string() != claims.company_id || row_agent.to_string() != claims.sub {
+    if row.company_id.to_string() != claims.company_id || row.agent_id.to_string() != claims.sub {
         return Err(invalid());
     }
     if !matches!(
-        row_status.as_str(),
+        row.status.as_str(),
         "queued" | "running" | "scheduled_retry"
     ) {
         return Err(invalid());
     }
     let presented_hash = sha256_hex(raw_token);
-    if !bool::from(presented_hash.as_bytes().ct_eq(row_token_hash.as_bytes())) {
+    if !bool::from(presented_hash.as_bytes().ct_eq(row.token_hash.as_bytes())) {
         return Err(invalid());
     }
     let expires_at = time::OffsetDateTime::parse(
-        &row_expires_at,
+        &row.expires_at,
         &time::format_description::well_known::Rfc3339,
     )
     .map_err(|_| invalid())?;
     if expires_at <= paperclip_domain::now() {
         return Err(invalid());
+    }
+    // Production does not yet populate heartbeat_runs.responsible_user_id.
+    // Runs without a named user retain their existing token behavior.
+    if let Some(responsible_user_id) = &row.responsible_user_id {
+        require_agent_key_delegation(
+            &app.store,
+            row.company_id,
+            responsible_user_id,
+            &parts.method,
+        )
+        .await?;
     }
 
     // A caller that names a different run in the header is signalling a
@@ -584,13 +616,13 @@ async fn run_token_actor(
             let _ = app
                 .store
                 .log_activity(
-                    row_company,
+                    row.company_id,
                     "agent",
                     &claims.sub,
                     "auth.run_header_mismatch",
                     "heartbeat_run",
                     &claims.run_id,
-                    Some(row_agent),
+                    Some(row.agent_id),
                     Some(run_id),
                     &serde_json::json!({
                         "headerRunId": header_run,
@@ -605,9 +637,10 @@ async fn run_token_actor(
     agent_actor(
         app,
         parts,
-        row_agent,
-        row_company,
-        claims.responsible_user_id.clone(),
+        row.agent_id,
+        row.company_id,
+        row.responsible_user_id
+            .unwrap_or(claims.responsible_user_id),
         Some(run_id),
     )
     .await

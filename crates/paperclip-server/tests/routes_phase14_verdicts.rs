@@ -547,18 +547,64 @@ async fn create_gates() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
 
-    // Addressee in another company: 422.
-    let mut addressed = valid_body();
-    addressed["addresseeAgentId"] = json!(seed.agent_b);
-    let (status, body) = send(seed.board.clone(), "POST", &uri, None, Some(addressed)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+async fn assert_hidden_interaction_reference(
+    router: &axum::Router,
+    uri: &str,
+    key: Option<&str>,
+    field: &str,
+    foreign_id: Uuid,
+) {
+    let create_with = |id| {
+        let mut body = json!({ "kind": "request_item_verdicts", "payload": valid_payload() });
+        body[field] = json!(id);
+        send(router.clone(), "POST", uri, key, Some(body))
+    };
+    let missing = create_with(Uuid::new_v4()).await;
+    let foreign = create_with(foreign_id).await;
+    assert_eq!(missing.0, StatusCode::UNPROCESSABLE_ENTITY, "{missing:?}");
+    assert_eq!(missing.1["error"], format!("{field} was not found"));
+    assert_eq!(foreign, missing);
+}
 
-    // Source run in another company: 422.
-    let mut sourced = valid_body();
-    sourced["sourceRunId"] = json!(seed.run_b);
-    let (status, body) = send(seed.board.clone(), "POST", &uri, None, Some(sourced)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+#[tokio::test]
+async fn foreign_addressee_agent_looks_missing() {
+    let seed = setup().await;
+    assert_hidden_interaction_reference(
+        &seed.board,
+        &interactions_uri(seed.issue_a),
+        None,
+        "addresseeAgentId",
+        seed.agent_b,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn foreign_source_run_looks_missing_for_board() {
+    let seed = setup().await;
+    assert_hidden_interaction_reference(
+        &seed.board,
+        &interactions_uri(seed.issue_a),
+        None,
+        "sourceRunId",
+        seed.run_b,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn foreign_source_run_looks_missing_for_api_key_agent() {
+    let seed = setup().await;
+    assert_hidden_interaction_reference(
+        &seed.auth,
+        &interactions_uri(seed.issue_a),
+        Some("key-a"),
+        "sourceRunId",
+        seed.run_b,
+    )
+    .await;
 }
 
 #[tokio::test]

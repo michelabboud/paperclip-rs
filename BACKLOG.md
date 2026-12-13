@@ -69,4 +69,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-13 · Phase 43 · Numbered secret versions are refused because the port keeps no `company_secret_versions` history. Source: P43-05. Status: open.
 - 2026-12-13 · Phase 44 · The signed-decision cancel effect changes issue statuses without stopping their heartbeat runs. Predates Phase 44. Source: tree-control lane. Status: open.
 - 2026-12-13 · Phase 44 · Remote agent providers that ignore a stop request keep working after a pause or cancel; the local run settles but the provider may still act. Source: Phase 44 review PC44-06. Status: open.
-- 2026-12-13 · Tests · The paperclip-server unit suite took 866 s on a loaded host because one `routes_mcp4` test runs far longer than the rest. Find it and reduce its work. Source: 0.1.45 gates. Status: open.
+- 2026-12-13 · Tests · The paperclip-server unit suite took 866 s on a loaded host because one `routes_mcp4` test runs far longer than the rest. Cause: quadratic work in the inline-code issue-reference scanner, now linear. Source: 0.1.45 gates. Status: done 2026-12-13 (checkpoint/0.1.46).
+- 2026-12-13 · Access · `heartbeat_runs.responsible_user_id` is never filled, so run tokens carry `unknown` and agents cannot vouch for a join from a heartbeat. Fill it from the wake that started the run, as upstream. Source: 0.1.46 review R-09/R-13. Status: open.
+- 2026-12-13 · Tests · No test sends a refused request to a running instance plugin. Source: 0.1.46 review. Status: open.

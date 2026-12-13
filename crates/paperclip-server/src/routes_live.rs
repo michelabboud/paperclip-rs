@@ -209,30 +209,40 @@ impl LiveCredential {
                 agent_id,
                 company_id: own,
             } => {
-                let Ok(Some((row_company, row_agent, row_status, row_hash, row_expires))) =
-                    store.get_run_token_row(*run_id).await
-                else {
+                let Ok(Some(row)) = store.get_run_token_row(*run_id).await else {
                     return false;
                 };
-                if row_company != *own || row_agent != *agent_id || *own != company_id {
+                if row.company_id != *own || row.agent_id != *agent_id || *own != company_id {
                     return false;
                 }
                 if !matches!(
-                    row_status.as_str(),
+                    row.status.as_str(),
                     "queued" | "running" | "scheduled_retry"
                 ) {
                     return false;
                 }
-                if !bool::from(token_hash.as_bytes().ct_eq(row_hash.as_bytes())) {
+                if !bool::from(token_hash.as_bytes().ct_eq(row.token_hash.as_bytes())) {
                     return false;
                 }
                 let Ok(expires) = time::OffsetDateTime::parse(
-                    &row_expires,
+                    &row.expires_at,
                     &time::format_description::well_known::Rfc3339,
                 ) else {
                     return false;
                 };
                 if expires <= paperclip_domain::now() {
+                    return false;
+                }
+                if let Some(responsible_user_id) = &row.responsible_user_id
+                    && crate::auth::require_agent_key_delegation(
+                        store,
+                        company_id,
+                        responsible_user_id,
+                        &Method::GET,
+                    )
+                    .await
+                    .is_err()
+                {
                     return false;
                 }
                 agent_still_readable(store, *agent_id, company_id).await
@@ -943,6 +953,65 @@ mod tests {
         .await
         .unwrap();
         assert!(!credential.still_valid(&store, company.id).await);
+    }
+
+    #[tokio::test]
+    async fn run_token_revalidation_reloads_responsible_user_membership() {
+        let store = paperclip_db::Store::connect_memory().await.unwrap();
+        let company = store.create_company("Runs", "RUNS").await.unwrap();
+        let user = store
+            .create_user("Owner", "owner@example.test", None)
+            .await
+            .unwrap();
+        let membership = store
+            .ensure_membership(company.id, "user", &user.id.to_string(), Some("owner"))
+            .await
+            .unwrap();
+        let agent = store
+            .create_agent(
+                company.id,
+                "Runner",
+                paperclip_domain::AgentRole::Engineer,
+                &paperclip_domain::AdapterType::new("process").unwrap(),
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO heartbeat_runs (id, company_id, agent_id, status, responsible_user_id, created_at, updated_at)
+                     VALUES (?, ?, ?, 'running', ?, ?, ?)")
+            .bind(run_id.to_string()).bind(company.id.to_string()).bind(agent.id.to_string()).bind(user.id.to_string())
+            .bind("2026-01-01T00:00:00Z").bind("2026-01-01T00:00:00Z").execute(store.pool()).await.unwrap();
+        let token_hash = sha256_hex("fixture-run-token");
+        store
+            .set_run_token(
+                run_id,
+                &token_hash,
+                paperclip_domain::now() + time::Duration::hours(1),
+            )
+            .await
+            .unwrap();
+        let credential = LiveCredential::RunToken {
+            token_hash,
+            run_id,
+            agent_id: agent.id,
+            company_id: company.id,
+        };
+        assert!(credential.still_valid(&store, company.id).await);
+        let membership_id = membership["id"].as_str().unwrap().parse().unwrap();
+        store
+            .archive_member_tx(company.id, membership_id)
+            .await
+            .unwrap();
+        assert!(!credential.still_valid(&store, company.id).await);
+        sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = NULL WHERE id = ?")
+            .bind(run_id.to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(credential.still_valid(&store, company.id).await);
     }
 
     #[test]

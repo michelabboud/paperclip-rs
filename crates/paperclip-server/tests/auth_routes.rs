@@ -141,6 +141,83 @@ async fn sign_up(
 }
 
 #[tokio::test]
+async fn run_token_requires_the_named_responsible_users_active_membership() {
+    let (state, store) = state_with(config_authenticated(&[])).await;
+    let company = store.create_company("Runs", "RUNS").await.unwrap();
+    let user = store
+        .create_user("Owner", "owner@example.test", None)
+        .await
+        .unwrap();
+    let membership = store
+        .ensure_membership(company.id, "user", &user.id.to_string(), Some("owner"))
+        .await
+        .unwrap();
+    let agent = store
+        .create_agent(
+            company.id,
+            "Runner",
+            paperclip_domain::AgentRole::Engineer,
+            &paperclip_domain::AdapterType::new("process").unwrap(),
+            &json!({}),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let run = Uuid::new_v4();
+    sqlx::query("INSERT INTO heartbeat_runs (id, company_id, agent_id, status, responsible_user_id, created_at, updated_at)
+                 VALUES (?, ?, ?, 'running', ?, ?, ?)")
+        .bind(run.to_string()).bind(company.id.to_string()).bind(agent.id.to_string()).bind(user.id.to_string())
+        .bind("2026-01-01T00:00:00Z").bind("2026-01-01T00:00:00Z").execute(store.pool()).await.unwrap();
+    let token = paperclip_server::services::run_token::mint_run_token(
+        TEST_SECRET.as_bytes(),
+        &state.config.instance_id,
+        agent.id,
+        company.id,
+        run,
+        &user.id.to_string(),
+    );
+    store
+        .set_run_token(
+            run,
+            &sha256_hex(&token),
+            paperclip_domain::now() + time::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+    let router = paperclip_server::app(state);
+    let get = || {
+        with_header(
+            request("GET", &format!("/api/agents/{}", agent.id), peer(80)),
+            "authorization",
+            &format!("Bearer {token}"),
+        )
+    };
+    let (status, body, _) = send(router.clone(), get()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let membership_id = membership["id"].as_str().unwrap().parse().unwrap();
+    store
+        .archive_member_tx(company.id, membership_id)
+        .await
+        .unwrap();
+    let (status, body, _) = send(router.clone(), get()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"],
+        "Responsible user is unavailable for this company"
+    );
+
+    sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = NULL WHERE id = ?")
+        .bind(run.to_string())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let (status, body, _) = send(router, get()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
 async fn sign_up_first_user_is_admin_and_cookie_works() {
     let (state, _store) = state_with(config_authenticated(&[])).await;
     let router = router(state);
