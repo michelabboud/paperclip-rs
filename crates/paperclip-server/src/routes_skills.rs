@@ -40,7 +40,7 @@ use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::services::authorization::assert_skill_import_authorized;
 use crate::services::skill_github_auth::{
-    RECONNECT_MESSAGE, SkillScanFallback, resolve_descriptor, rotate_candidate_first, scan_caller,
+    RECONNECT_MESSAGE, SkillScanFallback, is_denied, prefer_credential_candidate, scan_caller,
     scan_with_fallback,
 };
 use crate::services::skill_publish::{
@@ -2997,13 +2997,14 @@ fn managed_selection(
 /// resolved candidates present → the E41-8 fallback loop
 /// over a fresh copy of the SAME lazy descriptors;
 /// absent (fake-assigned slot) → today's slot scan
-/// exactly. GAP-FIX F5: `chosen_first` (the connection id
-/// that actually succeeded in the probe or the previous
-/// scan; `Some(None)` = the anonymous candidate) rotates to
-/// the front so a rescan does not re-pay denied +
-/// force-refresh attempts on earlier candidates (upstream
-/// `candidates()` chosen-first sort). Returns the scan plus
-/// the CHOSEN reader ids (E41-14 set-on-success-only).
+/// exactly. GAP-FIX F5: `chosen_first` (the credential
+/// `(connection_id, grant_id)` pair that actually succeeded
+/// in the probe or the previous scan; Phase 43 E43-10 pair-exact)
+/// rotates to the front while keeping `Anonymous` last so a
+/// rescan does not re-pay denied + force-refresh attempts on
+/// earlier credential candidates (upstream `candidates()`
+/// chosen-first sort). Returns the scan plus the CHOSEN
+/// reader ids (E41-14 set-on-success-only).
 #[allow(clippy::too_many_arguments)]
 async fn managed_scan(
     state: &AppState,
@@ -3012,7 +3013,7 @@ async fn managed_scan(
     resolved: &Option<crate::routes_skill_sources::ResolvedCandidates>,
     input: ScanInput,
     options: &ScanOptions,
-    chosen_first: Option<Option<String>>,
+    chosen_first: Option<(&str, Option<&str>)>,
 ) -> Result<(ScannedSkillSource, Option<String>, Option<String>), ApiError> {
     match resolved {
         Some((provider, stored)) => {
@@ -3026,8 +3027,8 @@ async fn managed_scan(
                 actor,
             };
             let mut candidates = stored.clone();
-            if let Some(chosen) = &chosen_first {
-                rotate_candidate_first(&mut candidates, chosen.as_deref());
+            if let Some((connection, grant)) = chosen_first {
+                prefer_credential_candidate(&mut candidates, Some(connection), grant);
             }
             let audit = std::sync::Arc::clone(&state.skill_scan.audit);
             scan_with_fallback(
@@ -3153,7 +3154,7 @@ async fn import_managed_github(
     // and any other error aborts. Each probe attempt reserves
     // quota before resolving credentials and rechecks live
     // fences. The successful candidate rotates first for the scan.
-    let mut probe_chosen: Option<Option<String>> = None;
+    let mut probe_chosen: Option<(String, Option<String>)> = None;
     let mut tracking_ref: Option<String> = None;
     let mut prefix = String::new();
     if parts.len() > 2 {
@@ -3206,38 +3207,57 @@ async fn import_managed_github(
                         if *skip {
                             continue;
                         }
-                        let attempt = ctx.acquire_attempt().map_err(scan_api_error)?;
-                        let resolved = match resolve_descriptor(&ctx, descriptor).await {
-                            Ok(Some(reader)) => reader,
-                            Ok(None) => {
-                                *skip = true;
-                                continue;
-                            }
-                            Err(err) => {
-                                *skip = true;
-                                last_error = Some(err);
-                                continue;
-                            }
-                        };
-                        match attempt
-                            .run(resolved.reader.api_path(&probe_path, &options.cancel))
-                            .await
-                        {
-                            Ok(_) => {
-                                resolved_ref = Some((candidate.clone(), suffix[count..].join("/")));
-                                probe_chosen = Some(resolved.connection_id);
-                                break 'refs;
-                            }
-                            Err(err) if matches!(err, ScanError::NotFound(_)) => {
-                                last_error = Some(err);
-                                continue;
-                            }
-                            Err(err) if matches!(&err, ScanError::Unprocessable(msg) if msg == crate::services::skill_github_http::MSG_DENIED) =>
+                        // GAP-FIX probe force-retry (upstream
+                        // `authorized()` per-candidate retry):
+                        // a denied outcome on a board
+                        // connection candidate re-resolves
+                        // fresh once and re-probes, mirroring
+                        // `scan_with_fallback`.
+                        let mut refreshed = false;
+                        'attempt: loop {
+                            let (attempt, resolved) = ctx
+                                .resolve_attempt(descriptor)
+                                .await
+                                .map_err(scan_api_error)?;
+                            let resolved = match resolved {
+                                Ok(Some(reader)) => reader,
+                                Ok(None) => {
+                                    *skip = true;
+                                    break 'attempt;
+                                }
+                                Err(err) => {
+                                    *skip = true;
+                                    last_error = Some(err);
+                                    break 'attempt;
+                                }
+                            };
+                            match attempt
+                                .run(resolved.reader.api_path(&probe_path, &options.cancel))
+                                .await
                             {
-                                last_error = Some(err);
-                                continue;
+                                Ok(_) => {
+                                    resolved_ref =
+                                        Some((candidate.clone(), suffix[count..].join("/")));
+                                    probe_chosen = resolved
+                                        .connection_id
+                                        .map(|connection| (connection, resolved.grant_id));
+                                    break 'refs;
+                                }
+                                Err(err) if matches!(err, ScanError::NotFound(_)) => {
+                                    last_error = Some(err);
+                                    break 'attempt;
+                                }
+                                Err(err) if is_denied(&err) => {
+                                    let retry = !refreshed && resolved.connection_id.is_some();
+                                    last_error = Some(err);
+                                    if retry {
+                                        refreshed = true;
+                                        continue 'attempt;
+                                    }
+                                    break 'attempt;
+                                }
+                                Err(err) => return Err(scan_api_error(err)),
                             }
-                            Err(err) => return Err(scan_api_error(err)),
                         }
                     }
                     match last_error {
@@ -3300,7 +3320,9 @@ async fn import_managed_github(
             only_skill_path: None,
         },
         &options,
-        probe_chosen.clone(),
+        probe_chosen
+            .as_ref()
+            .map(|(connection, grant)| (connection.as_str(), grant.as_deref())),
     )
     .await?;
     // E39-17 dedup pre-read over the VISIBLE sources only.
@@ -3351,7 +3373,9 @@ async fn import_managed_github(
                 only_skill_path: None,
             },
             &options,
-            Some(chosen_connection_id.clone()),
+            chosen_connection_id
+                .as_deref()
+                .map(|connection| (connection, chosen_grant_id.as_deref())),
         )
         .await?;
         scan = rescanned;

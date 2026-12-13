@@ -20,9 +20,9 @@ use paperclip_db::{NewSecret, NewToolApplication, NewToolConnection, Store};
 use paperclip_server::auth::{Actor, BoardSource, sha256_hex};
 use paperclip_server::services::secrets::{LocalEncryptedProvider, SecretProvider};
 use paperclip_server::services::skill_github_auth::{
-    CandidateDescriptor, SkillScanCaller, SkillScanFallback, resolve_candidate_descriptors,
-    resolve_descriptor, resolve_github_readers, rotate_candidate_first, scan_caller,
-    scan_with_fallback,
+    CandidateDescriptor, RECONNECT_MESSAGE, SkillScanCaller, SkillScanFallback,
+    resolve_candidate_descriptors, resolve_descriptor, resolve_github_readers,
+    rotate_candidate_first, scan_caller, scan_with_fallback,
 };
 use paperclip_server::services::skill_github_http::{
     HttpGitHubRead, SharedGitHubDeps, production_shared_github_deps,
@@ -1319,25 +1319,91 @@ async fn agent_none_and_pinned_grant_arms() {
         assert_eq!(recorded_auths(&recorded).last().cloned().flatten(), None);
     }
 
-    // Non-null pinned grant fails closed (B1): zero
-    // candidates, exhaustion is the reconnect message, and
-    // no request is ever sent.
-    let actor = board_user(Uuid::new_v4());
+    // Phase 43 flip (E43-5/E43-6): board + both pins + a
+    // VALID user grant yields exactly one grant triple, the
+    // scan succeeds with the GRANT token (never the shared
+    // binding token seeded above), and one access event.
+    let member = make_member_user(&store, company, "p43flip", "member").await;
+    let grant_secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "token_grant_flip",
+        "tok-grant-flip",
+        "user",
+        Some(member.to_string()),
+        Some("def-flip".to_owned()),
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        conn,
+        "grant-flip",
+        "user",
+        Some(member.to_string().as_str()),
+        None,
+        &grant_refs_json(grant_secret),
+        "active",
+    )
+    .await;
+    let actor = board_user(member);
     let caller = scan_caller(&actor, company);
     let hits_before = recorded.lock().unwrap().len();
+    let descriptors =
+        resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), Some("grant-flip"))
+            .await
+            .expect("grant resolve");
+    assert_eq!(
+        descriptors,
+        vec![CandidateDescriptor::Connection {
+            connection_id: conn,
+            grant_id: Some("grant-flip".to_string()),
+        }]
+    );
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    let (_scan, chosen_conn, chosen_grant) = scan_with_fallback(
+        &ctx,
+        descriptors,
+        |reader: Arc<dyn GitHubRead>| async move { probe(&reader, "/repos/o/r").await },
+    )
+    .await
+    .expect("valid pinned grant scans");
+    assert_eq!(chosen_conn.as_deref(), Some(conn.to_string().as_str()));
+    assert_eq!(chosen_grant.as_deref(), Some("grant-flip"));
+    let auths = recorded_auths(&recorded);
+    assert_eq!(
+        auths[hits_before..],
+        vec![Some(format!("Bearer {}", "token_grant_flip"))],
+        "grant token on the wire, never the shared token"
+    );
+    assert_eq!(access_event_lines(&store, company).await.len(), 1);
+
+    // Negative kept (E43-5 step 4): an UNKNOWN grant id
+    // still emits its triple (enumeration touches no grant
+    // rows), resolve skips it candidate-locally, and the
+    // scan exhausts to the reconnect message with zero new
+    // stub hits and zero new access events — never a
+    // downgrade to the shared credential.
     let descriptors =
         resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), Some("grant-1"))
             .await
             .expect("grant resolve");
-    assert!(descriptors.is_empty());
-    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    assert_eq!(
+        descriptors,
+        vec![CandidateDescriptor::Connection {
+            connection_id: conn,
+            grant_id: Some("grant-1".to_string()),
+        }]
+    );
+    let hits_before = recorded.lock().unwrap().len();
     let err = scan_with_fallback(
         &ctx,
         descriptors,
         |reader: Arc<dyn GitHubRead>| async move { probe(&reader, "/repos/o/r").await },
     )
     .await
-    .expect_err("empty candidates exhaust to reconnect");
+    .expect_err("unknown grant exhausts to reconnect");
     assert!(
         matches!(&err, ScanError::Unprocessable(m) if m == "Reconnect an active GitHub authorization to read this repository."),
         "{err:?}"
@@ -1347,6 +1413,7 @@ async fn agent_none_and_pinned_grant_arms() {
         hits_before,
         "zero stub hits"
     );
+    assert_eq!(access_event_lines(&store, company).await.len(), 1);
 
     // Actor::None never resolves, never anonymous-with-keys.
     let none_caller = scan_caller(&Actor::None, company);
@@ -1896,6 +1963,156 @@ async fn wired_conn(
     conn
 }
 
+// ---- Phase 43 grant-arm fixtures ---------------------------------------
+
+/// Creates a user + membership row (role verbatim).
+async fn make_member_user(store: &Store, company: Uuid, slug: &str, role: &str) -> Uuid {
+    let user = store
+        .create_user(
+            &format!("User {slug}"),
+            &format!("{slug}@example.test"),
+            None,
+        )
+        .await
+        .expect("create user");
+    store
+        .ensure_membership(company, "user", &user.id.to_string(), Some(role))
+        .await
+        .expect("membership");
+    user.id
+}
+
+/// Seeds a secret with explicit scope/owner/definition
+/// shape (grant-arm ownership fixtures).
+#[allow(clippy::too_many_arguments)]
+async fn seed_secret_scoped(
+    store: &Store,
+    provider: &Arc<dyn SecretProvider>,
+    company: Uuid,
+    plaintext: &str,
+    name: &str,
+    scope: &str,
+    owner_user_id: Option<String>,
+    definition_id: Option<String>,
+) -> Uuid {
+    let ciphertext = provider
+        .encrypt(&company.to_string(), plaintext)
+        .expect("encrypt fixture");
+    // The access-event FK needs a real definition row.
+    if let Some(definition) = &definition_id {
+        sqlx::query(
+            "INSERT OR IGNORE INTO user_secret_definitions \
+             (id, company_id, key, name, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+        )
+        .bind(definition)
+        .bind(company.to_string())
+        .bind(definition)
+        .bind(definition)
+        .execute(store.pool())
+        .await
+        .expect("seed user secret definition");
+    }
+    store
+        .create_secret_wide(NewSecret {
+            company_id: company,
+            name: name.to_owned(),
+            key: Some(name.to_owned()),
+            scope: scope.to_owned(),
+            ciphertext: ciphertext.clone(),
+            created_by_user_id: Some("user-1".to_owned()),
+            provider: Some("local_encrypted".to_owned()),
+            description: None,
+            external_ref: None,
+            provider_config_id: None,
+            owner_user_id,
+            user_secret_definition_id: definition_id,
+            owner_agent_id: None,
+            owner_project_id: None,
+            owner_plugin_id: None,
+            value_sha256: sha256_hex(plaintext),
+            fingerprint_sha256: sha256_hex(&ciphertext),
+        })
+        .await
+        .expect("seed scoped secret")
+        .id
+}
+
+/// `credential_secret_refs` TEXT in the upstream
+/// `ToolCredentialSecretRef` shape.
+fn grant_refs_json(secret_id: Uuid) -> String {
+    format!(
+        r#"[{{"secretId":"{secret_id}","versionSelector":"latest","configPath":"oauth.access_token"}}]"#
+    )
+}
+
+/// Raw-insert one `connection_grants` row (0057 substrate;
+/// tests seed via INSERT per contract E43-2).
+#[allow(clippy::too_many_arguments)]
+async fn seed_grant(
+    store: &Store,
+    company: Uuid,
+    connection_id: Uuid,
+    grant_id: &str,
+    kind: &str,
+    subject_user_id: Option<&str>,
+    subject_agent_id: Option<String>,
+    credential_secret_refs: &str,
+    status: &str,
+) {
+    sqlx::query(
+        "INSERT INTO connection_grants \
+         (id, company_id, connection_id, kind, subject_user_id, \
+          subject_agent_id, credential_secret_refs, status, is_default, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, \
+          '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .bind(grant_id)
+    .bind(company.to_string())
+    .bind(connection_id.to_string())
+    .bind(kind)
+    .bind(subject_user_id)
+    .bind(subject_agent_id)
+    .bind(credential_secret_refs)
+    .bind(status)
+    .execute(store.pool())
+    .await
+    .expect("seed grant");
+}
+
+async fn seed_grant_member(store: &Store, company: Uuid, grant_id: &str, subject_id: &str) {
+    sqlx::query(
+        "INSERT INTO connection_grant_members \
+         (id, company_id, grant_id, subject_type, subject_id, created_at) \
+         VALUES (?, ?, ?, 'user', ?, '2026-12-01T00:00:00.000Z')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(company.to_string())
+    .bind(grant_id)
+    .bind(subject_id)
+    .execute(store.pool())
+    .await
+    .expect("seed grant member");
+}
+
+/// `scope|responsible|subjectType|subjectId|owner|definition`
+/// per event row, insertion order (E43-6 audit pin fields).
+async fn grant_event_rows(store: &Store, company: Uuid) -> Vec<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT secret_scope || '|' || COALESCE(responsible_user_id, '<null>') || '|' || \
+         COALESCE(credential_subject_type, '<null>') || '|' || \
+         COALESCE(credential_subject_id, '<null>') || '|' || \
+         COALESCE(credential_owner_user_id, '<null>') || '|' || \
+         COALESCE(user_secret_definition_id, '<null>') \
+         FROM secret_access_events WHERE company_id = ? ORDER BY rowid ASC",
+    )
+    .bind(company.to_string())
+    .fetch_all(store.pool())
+    .await
+    .expect("list grant events")
+}
+
 #[tokio::test]
 async fn lazy_first_success_never_decrypts_later_candidates() {
     // GAP-FIX F2/MEDIUM: an unpinned scan whose first
@@ -1934,8 +2151,14 @@ async fn lazy_first_success_never_decrypts_later_candidates() {
     assert_eq!(
         descriptors,
         vec![
-            CandidateDescriptor::Connection(newest),
-            CandidateDescriptor::Connection(_older),
+            CandidateDescriptor::Connection {
+                connection_id: newest,
+                grant_id: None,
+            },
+            CandidateDescriptor::Connection {
+                connection_id: _older,
+                grant_id: None,
+            },
             CandidateDescriptor::Anonymous,
         ]
     );
@@ -2130,10 +2353,16 @@ async fn shared_connection_rejects_misbound_user_secrets_and_deleted_status() {
         .await
         .unwrap();
         assert!(
-            resolve_descriptor(&ctx, &CandidateDescriptor::Connection(conn))
-                .await
-                .unwrap()
-                .is_none(),
+            resolve_descriptor(
+                &ctx,
+                &CandidateDescriptor::Connection {
+                    connection_id: conn,
+                    grant_id: None,
+                },
+            )
+            .await
+            .unwrap()
+            .is_none(),
             "{name} secret must not be resolved"
         );
     }
@@ -2178,7 +2407,10 @@ async fn limited_scan_rejects_before_decrypting_candidate() {
 
     let result = scan_with_fallback(
         &ctx,
-        vec![CandidateDescriptor::Connection(conn)],
+        vec![CandidateDescriptor::Connection {
+            connection_id: conn,
+            grant_id: None,
+        }],
         |reader| async move {
             reader
                 .with_scan(Box::pin(async { Ok(minimal_scan(&reader)) }))
@@ -2226,7 +2458,10 @@ async fn credential_resolution_failures_consume_candidate_budget() {
     let result = scan_with_fallback(
         &ctx,
         vec![
-            CandidateDescriptor::Connection(conn),
+            CandidateDescriptor::Connection {
+                connection_id: conn,
+                grant_id: None,
+            },
             CandidateDescriptor::Anonymous,
         ],
         |reader| async move {
@@ -2335,7 +2570,13 @@ async fn successful_refresh_reuses_its_permit_and_charges_both_attempts() {
     let attempts = AtomicUsize::new(0);
     let (scan, connection, grant) = scan_with_fallback(
         &ctx,
-        vec![CandidateDescriptor::Connection(conn), CandidateDescriptor::Anonymous],
+        vec![
+            CandidateDescriptor::Connection {
+                connection_id: conn,
+                grant_id: None,
+            },
+            CandidateDescriptor::Anonymous,
+        ],
         |reader| {
             let attempts = &attempts;
             async move {
@@ -2396,7 +2637,10 @@ async fn credential_resolution_rejects_non_board_actors() {
             .await
             .unwrap();
         assert_eq!(unpinned, vec![CandidateDescriptor::Anonymous]);
-        let wrong_descriptor = CandidateDescriptor::Connection(conn);
+        let wrong_descriptor = CandidateDescriptor::Connection {
+            connection_id: conn,
+            grant_id: None,
+        };
         assert!(
             resolve_descriptor(&ctx, &wrong_descriptor)
                 .await
@@ -2470,37 +2714,59 @@ async fn viewer_role_board_never_resolves_saved_credentials() {
 
 #[test]
 fn rotate_candidate_first_moves_chosen_front() {
-    // GAP-FIX F5: the reader that actually succeeded goes
-    // first on the next scan (upstream chosen-first sort).
+    // GAP-FIX F5 + Phase 43 E43-10 pair widening: the
+    // reader that actually succeeded goes first on the next
+    // scan (upstream chosen-first sort); match requires
+    // BOTH (connection, grant) components equal.
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
+    let conn = |connection_id: Uuid, grant_id: Option<&str>| CandidateDescriptor::Connection {
+        connection_id,
+        grant_id: grant_id.map(str::to_string),
+    };
     let mut descriptors = vec![
-        CandidateDescriptor::Connection(a),
-        CandidateDescriptor::Connection(b),
+        conn(a, Some("grant-a")),
+        conn(b, Some("grant-b")),
+        conn(b, None),
         CandidateDescriptor::Anonymous,
     ];
-    rotate_candidate_first(&mut descriptors, Some(&b.to_string()));
+    rotate_candidate_first(
+        &mut descriptors,
+        Some((Some(b.to_string()), Some("grant-b".to_string()))),
+    );
     assert_eq!(
         descriptors,
         vec![
-            CandidateDescriptor::Connection(b),
-            CandidateDescriptor::Connection(a),
+            conn(b, Some("grant-b")),
+            conn(a, Some("grant-a")),
+            conn(b, None),
             CandidateDescriptor::Anonymous,
-        ]
+        ],
+        "pair-exact chosen rotates first"
     );
+    // Connection-only match must NOT rotate a grant triple
+    // (two grants may share one connection).
     let mut descriptors2 = vec![
-        CandidateDescriptor::Connection(a),
-        CandidateDescriptor::Connection(b),
+        conn(a, Some("grant-a")),
+        conn(b, Some("grant-b")),
         CandidateDescriptor::Anonymous,
     ];
-    rotate_candidate_first(&mut descriptors2, None);
+    rotate_candidate_first(&mut descriptors2, Some((Some(b.to_string()), None)));
     assert_eq!(
         descriptors2,
         vec![
+            conn(a, Some("grant-a")),
+            conn(b, Some("grant-b")),
             CandidateDescriptor::Anonymous,
-            CandidateDescriptor::Connection(a),
-            CandidateDescriptor::Connection(b),
         ],
+        "grant mismatch leaves order unchanged"
+    );
+    // Anonymous chosen = Some((None, None)).
+    let mut descriptors3 = vec![conn(a, None), conn(b, None), CandidateDescriptor::Anonymous];
+    rotate_candidate_first(&mut descriptors3, Some((None, None)));
+    assert_eq!(
+        descriptors3,
+        vec![CandidateDescriptor::Anonymous, conn(a, None), conn(b, None),],
         "anonymous chosen rotates first when it won"
     );
 }
@@ -2543,4 +2809,1397 @@ async fn standalone_probe_api_path_acquires_limiter_permit() {
         .await
         .expect("probe acquires after release");
     assert_eq!(recorded.lock().unwrap().len(), 1);
+}
+
+// ---- Phase 43 resolver matrix (contract section 9) ---------------------
+
+#[tokio::test]
+async fn pinned_org_default_grant_wins_over_shared_secret() {
+    // Matrix (a): org default grant + board member resolves
+    // with the GRANT secret, not the shared binding secret
+    // (both seeded distinct; grant wins). Audit: org grants
+    // keep responsible/subject None, scope company.
+    let (base, recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43ORG").await;
+    let member = make_member_user(&store, company, "p43org", "member").await;
+    let conn = wired_conn(
+        &store,
+        &provider,
+        company,
+        "orgwin",
+        "token_shared_org",
+        "2026-12-01T00:00:00.000Z",
+    )
+    .await;
+    let grant_secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "token_grant_org",
+        "tok-grant-org",
+        "company",
+        None,
+        None,
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        conn,
+        "grant-org",
+        "organization",
+        None,
+        None,
+        &grant_refs_json(grant_secret),
+        "active",
+    )
+    .await;
+    sqlx::query("UPDATE connection_grants SET is_default = 1 WHERE id = 'grant-org'")
+        .execute(store.pool())
+        .await
+        .expect("mark default");
+    let actor = board_user(member);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    let descriptors =
+        resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), Some("grant-org"))
+            .await
+            .expect("descriptors");
+    let (_scan, _conn, grant) = scan_with_fallback(
+        &ctx,
+        descriptors,
+        |reader: Arc<dyn GitHubRead>| async move { probe(&reader, "/repos/o/r").await },
+    )
+    .await
+    .expect("org grant scans");
+    assert_eq!(grant.as_deref(), Some("grant-org"));
+    assert_eq!(
+        recorded_auths(&recorded),
+        vec![Some(format!("Bearer {}", "token_grant_org"))]
+    );
+    assert_eq!(
+        grant_event_rows(&store, company).await,
+        vec!["company|<null>|<null>|<null>|<null>|<null>".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn pinned_user_grants_select_caller_token_only() {
+    // Matrix (c): two user grants on one connection with
+    // distinct tokens — the caller's own grant resolves
+    // with the caller's token; the other user's grant is
+    // never used for this caller.
+    let (base, recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43USR").await;
+    let alice = make_member_user(&store, company, "p43alice", "member").await;
+    let bob = make_member_user(&store, company, "p43bob", "member").await;
+    let conn = make_connection(
+        &store,
+        company,
+        "users",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    for (slug, subject, token) in [("alice", alice, "token_alice"), ("bob", bob, "token_bob")] {
+        let secret = seed_secret_scoped(
+            &store,
+            &provider,
+            company,
+            token,
+            &format!("tok-{slug}"),
+            "user",
+            Some(subject.to_string()),
+            Some(format!("def-{slug}")),
+        )
+        .await;
+        seed_grant(
+            &store,
+            company,
+            conn,
+            &format!("grant-{slug}"),
+            "user",
+            Some(subject.to_string().as_str()),
+            None,
+            &grant_refs_json(secret),
+            "active",
+        )
+        .await;
+    }
+    let actor = board_user(alice);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    let descriptors =
+        resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), Some("grant-alice"))
+            .await
+            .expect("descriptors");
+    let (_scan, _conn, grant) = scan_with_fallback(
+        &ctx,
+        descriptors,
+        |reader: Arc<dyn GitHubRead>| async move { probe(&reader, "/repos/o/r").await },
+    )
+    .await
+    .expect("caller grant scans");
+    assert_eq!(grant.as_deref(), Some("grant-alice"));
+    assert_eq!(
+        recorded_auths(&recorded),
+        vec![Some(format!("Bearer {}", "token_alice"))]
+    );
+    assert_eq!(
+        grant_event_rows(&store, company).await,
+        vec![format!("user|{alice}|user|{alice}|{alice}|def-alice")]
+    );
+    // Matrix (d): pinning BOB's grant as alice skips with
+    // zero new hits and zero new events.
+    let hits_before = recorded.lock().unwrap().len();
+    let descriptors =
+        resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), Some("grant-bob"))
+            .await
+            .expect("descriptors");
+    assert!(
+        resolve_descriptor(&ctx, &descriptors[0])
+            .await
+            .expect("resolve")
+            .is_none(),
+        "other user's grant must skip"
+    );
+    assert_eq!(recorded.lock().unwrap().len(), hits_before);
+    assert_eq!(access_event_lines(&store, company).await.len(), 1);
+}
+
+#[tokio::test]
+async fn pinned_grant_audience_matrix() {
+    // Matrix (b): org-grant audience — empty audience opens
+    // for a nil board and for members; a non-member board
+    // user (no membership row) hard-rejects; a non-empty
+    // audience requires listing.
+    let (base, recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43AUD").await;
+    let member = make_member_user(&store, company, "p43aud", "member").await;
+    let conn = make_connection(
+        &store,
+        company,
+        "aud",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    let secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "token_aud",
+        "tok-aud",
+        "company",
+        None,
+        None,
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        conn,
+        "grant-aud",
+        "organization",
+        None,
+        None,
+        &grant_refs_json(secret),
+        "active",
+    )
+    .await;
+    let descriptor = CandidateDescriptor::Connection {
+        connection_id: conn,
+        grant_id: Some("grant-aud".to_string()),
+    };
+
+    // Nil board + empty audience resolves.
+    let nil_actor = board_nil(BoardSource::LocalImplicit);
+    let nil_caller = scan_caller(&nil_actor, company);
+    let nil_ctx = fallback_ctx(&store, &provider, &shared, &base, &nil_caller, &nil_actor);
+    assert!(
+        resolve_descriptor(&nil_ctx, &descriptor)
+            .await
+            .expect("resolve")
+            .is_some(),
+        "nil board + empty audience resolves"
+    );
+    let events_after_nil = access_event_lines(&store, company).await.len();
+
+    // Non-member board user (no membership row) rejects.
+    let outsider = board_user(Uuid::new_v4());
+    let outsider_caller = scan_caller(&outsider, company);
+    let outsider_ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        &base,
+        &outsider_caller,
+        &outsider,
+    );
+    assert!(
+        resolve_descriptor(&outsider_ctx, &descriptor)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "non-member + non-null user hard-rejects"
+    );
+
+    // Non-empty audience: unlisted member rejects, listed
+    // member resolves.
+    seed_grant_member(&store, company, "grant-aud", &member.to_string()).await;
+    let other = make_member_user(&store, company, "p43aud2", "member").await;
+    let other_actor = board_user(other);
+    let other_caller = scan_caller(&other_actor, company);
+    let other_ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        &base,
+        &other_caller,
+        &other_actor,
+    );
+    assert!(
+        resolve_descriptor(&other_ctx, &descriptor)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "unlisted member rejects"
+    );
+    let member_actor = board_user(member);
+    let member_caller = scan_caller(&member_actor, company);
+    let member_ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        &base,
+        &member_caller,
+        &member_actor,
+    );
+    assert!(
+        resolve_descriptor(&member_ctx, &descriptor)
+            .await
+            .expect("resolve")
+            .is_some(),
+        "listed member resolves"
+    );
+    // Only the two successful resolves recorded events;
+    // resolve_descriptor never sends requests itself.
+    assert_eq!(
+        access_event_lines(&store, company).await.len(),
+        events_after_nil + 1
+    );
+    assert!(recorded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pinned_grant_policy_matrix() {
+    // Matrix (i): org grant under per_user skips; user grant
+    // under per_user resolves; the same per_user connection
+    // unpinned yields no candidates (B2 pin).
+    let (base, _recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43POL").await;
+    let member = make_member_user(&store, company, "p43pol", "member").await;
+    let actor = board_user(member);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+
+    let per_user_conn = make_connection(
+        &store,
+        company,
+        "peruser",
+        GITHUB_CONFIG,
+        "per_user",
+        "active",
+        true,
+    )
+    .await;
+    let org_secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "token_pol_org",
+        "tok-pol-org",
+        "company",
+        None,
+        None,
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        per_user_conn,
+        "grant-pol-org",
+        "organization",
+        None,
+        None,
+        &grant_refs_json(org_secret),
+        "active",
+    )
+    .await;
+    let user_secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "token_pol_user",
+        "tok-pol-user",
+        "user",
+        Some(member.to_string()),
+        Some("def-pol".to_owned()),
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        per_user_conn,
+        "grant-pol-user",
+        "user",
+        Some(member.to_string().as_str()),
+        None,
+        &grant_refs_json(user_secret),
+        "active",
+    )
+    .await;
+
+    let org_descriptor = CandidateDescriptor::Connection {
+        connection_id: per_user_conn,
+        grant_id: Some("grant-pol-org".to_string()),
+    };
+    assert!(
+        resolve_descriptor(&ctx, &org_descriptor)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "org grant under per_user skips"
+    );
+    let user_descriptor = CandidateDescriptor::Connection {
+        connection_id: per_user_conn,
+        grant_id: Some("grant-pol-user".to_string()),
+    };
+    assert!(
+        resolve_descriptor(&ctx, &user_descriptor)
+            .await
+            .expect("resolve")
+            .is_some(),
+        "user grant under per_user resolves"
+    );
+    let unpinned = resolve_candidate_descriptors(&store, &caller, &actor, None, None)
+        .await
+        .expect("unpinned");
+    assert!(
+        unpinned
+            .iter()
+            .all(|d| d.connection_id() != Some(per_user_conn)),
+        "per_user connection yields no unpinned candidates: {unpinned:?}"
+    );
+    assert_eq!(access_event_lines(&store, company).await.len(), 1);
+}
+
+#[tokio::test]
+async fn pinned_grant_ownership_and_ref_skips_record_nothing() {
+    // Matrix (e)(f)(g): ownership mismatches and bad refs
+    // skip candidate-locally with zero events and zero hits.
+    let (base, recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43OWN").await;
+    let member = make_member_user(&store, company, "p43own", "member").await;
+    let other = make_member_user(&store, company, "p43own2", "member").await;
+    let actor = board_user(member);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+
+    async fn conn_with_grant(
+        store: &Store,
+        company: Uuid,
+        tag: &str,
+        grant_id: &str,
+        kind: &str,
+        subject: Option<String>,
+        refs: &str,
+    ) -> CandidateDescriptor {
+        let conn =
+            make_connection(store, company, tag, GITHUB_CONFIG, "shared", "active", true).await;
+        seed_grant(
+            store,
+            company,
+            conn,
+            grant_id,
+            kind,
+            subject.as_deref(),
+            None,
+            refs,
+            "active",
+        )
+        .await;
+        CandidateDescriptor::Connection {
+            connection_id: conn,
+            grant_id: Some(grant_id.to_string()),
+        }
+    }
+
+    // (e1) user-kind grant pointing at a company-scope secret.
+    let company_secret = seed_secret_scoped(
+        &store, &provider, company, "token_e1", "tok-e1", "company", None, None,
+    )
+    .await;
+    let d = conn_with_grant(
+        &store,
+        company,
+        "e1",
+        "grant-e1",
+        "user",
+        Some(member.to_string()),
+        &grant_refs_json(company_secret),
+    )
+    .await;
+    assert!(
+        resolve_descriptor(&ctx, &d)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "e1"
+    );
+
+    // (e2) org grant pointing at a user-scope secret.
+    let user_secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "token_e2",
+        "tok-e2",
+        "user",
+        Some(member.to_string()),
+        Some("def-e2".to_owned()),
+    )
+    .await;
+    let d = conn_with_grant(
+        &store,
+        company,
+        "e2",
+        "grant-e2",
+        "organization",
+        None,
+        &grant_refs_json(user_secret),
+    )
+    .await;
+    assert!(
+        resolve_descriptor(&ctx, &d)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "e2"
+    );
+
+    // (f) user grant whose secret owner differs from subject.
+    let wrong_owner_secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "token_f",
+        "tok-f",
+        "user",
+        Some(other.to_string()),
+        Some("def-f".to_owned()),
+    )
+    .await;
+    let d = conn_with_grant(
+        &store,
+        company,
+        "f",
+        "grant-f",
+        "user",
+        Some(member.to_string()),
+        &grant_refs_json(wrong_owner_secret),
+    )
+    .await;
+    assert!(
+        resolve_descriptor(&ctx, &d)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "f"
+    );
+
+    // (g1) malformed credential_secret_refs JSON.
+    let d = conn_with_grant(
+        &store,
+        company,
+        "g1",
+        "grant-g1",
+        "organization",
+        None,
+        "not-json{[",
+    )
+    .await;
+    assert!(
+        resolve_descriptor(&ctx, &d)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "g1"
+    );
+
+    // (g2) refs with no oauth.access_token-class configPath.
+    let plain_secret = seed_secret_scoped(
+        &store, &provider, company, "token_g2", "tok-g2", "company", None, None,
+    )
+    .await;
+    let d = conn_with_grant(
+        &store,
+        company,
+        "g2",
+        "grant-g2",
+        "organization",
+        None,
+        &format!(
+            r#"[{{"secretId":"{plain_secret}","versionSelector":"latest","configPath":"unrelated.path"}}]"#
+        ),
+    )
+    .await;
+    assert!(
+        resolve_descriptor(&ctx, &d)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "g2"
+    );
+
+    // (g3) matching ref without a secretId.
+    let d = conn_with_grant(
+        &store,
+        company,
+        "g3",
+        "grant-g3",
+        "organization",
+        None,
+        r#"[{"versionSelector":"latest","configPath":"oauth.access_token"}]"#,
+    )
+    .await;
+    assert!(
+        resolve_descriptor(&ctx, &d)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "g3"
+    );
+
+    assert!(
+        access_event_lines(&store, company).await.is_empty(),
+        "pre-fence skips record nothing"
+    );
+    assert!(recorded.lock().unwrap().is_empty(), "zero stub hits");
+}
+
+#[tokio::test]
+async fn pinned_grant_gate_agentkind_viewer_and_status_pins() {
+    // Matrix (h)(j)(k) + status negatives: gate-fail skips,
+    // agent-kind grants resolve for nobody (board), the
+    // viewer fence precedes the grant arm, and
+    // revoked/expired/needs-re-auth/cross-company grants
+    // exhaust to reconnect with zero hits/events.
+    let (base, recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43PIN").await;
+    let member = make_member_user(&store, company, "p43pin", "member").await;
+    let actor = board_user(member);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    let org_secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "token_pin",
+        "tok-pin",
+        "company",
+        None,
+        None,
+    )
+    .await;
+
+    // (h) gate-fail connection (disabled) with valid grant.
+    let disabled_conn = make_connection(
+        &store,
+        company,
+        "disabled",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        false,
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        disabled_conn,
+        "grant-disabled",
+        "organization",
+        None,
+        None,
+        &grant_refs_json(org_secret),
+        "active",
+    )
+    .await;
+    let d = CandidateDescriptor::Connection {
+        connection_id: disabled_conn,
+        grant_id: Some("grant-disabled".to_string()),
+    };
+    assert!(
+        resolve_descriptor(&ctx, &d)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "h"
+    );
+
+    // (k) agent-kind grant + board actor skips (B3 pin).
+    let agent_id = {
+        use paperclip_domain::{AdapterType, AgentRole};
+        store
+            .create_agent(
+                company,
+                "P43 Agent",
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &serde_json::json!({}),
+                None,
+                false,
+            )
+            .await
+            .expect("agent")
+            .id
+    };
+    let agent_conn = make_connection(
+        &store,
+        company,
+        "agentk",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        agent_conn,
+        "grant-agent",
+        "agent",
+        None,
+        Some(agent_id.to_string()),
+        &grant_refs_json(org_secret),
+        "active",
+    )
+    .await;
+    let d = CandidateDescriptor::Connection {
+        connection_id: agent_conn,
+        grant_id: Some("grant-agent".to_string()),
+    };
+    assert!(
+        resolve_descriptor(&ctx, &d)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "k"
+    );
+
+    // (j) viewer-role member: pinned (both pins) refuses
+    // with the viewer message BEFORE the grant arm;
+    // unpinned is anonymous-only.
+    let viewer = make_member_user(&store, company, "p43viewer", "viewer").await;
+    let viewer_actor = board_user(viewer);
+    let viewer_caller = scan_caller(&viewer_actor, company);
+    let err = resolve_candidate_descriptors(
+        &store,
+        &viewer_caller,
+        &viewer_actor,
+        Some(agent_conn),
+        Some("grant-agent"),
+    )
+    .await
+    .expect_err("viewer pinned refused");
+    assert!(
+        matches!(&err, ScanError::Unprocessable(m) if m == "GitHub access requires an active company member."),
+        "{err:?}"
+    );
+    let unpinned = resolve_candidate_descriptors(&store, &viewer_caller, &viewer_actor, None, None)
+        .await
+        .expect("viewer unpinned");
+    assert_eq!(unpinned, vec![CandidateDescriptor::Anonymous]);
+
+    // Status negatives on a healthy shared connection:
+    // descriptor emitted, scan exhausts to reconnect.
+    let healthy_conn = make_connection(
+        &store,
+        company,
+        "healthy",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    for (grant_id, status) in [
+        ("grant-revoked", "revoked"),
+        ("grant-expired", "expired"),
+        ("grant-needs", "needs_reauthorization"),
+    ] {
+        seed_grant(
+            &store,
+            company,
+            healthy_conn,
+            grant_id,
+            "organization",
+            None,
+            None,
+            &grant_refs_json(org_secret),
+            status,
+        )
+        .await;
+        let descriptors = resolve_candidate_descriptors(
+            &store,
+            &caller,
+            &actor,
+            Some(healthy_conn),
+            Some(grant_id),
+        )
+        .await
+        .expect("descriptors");
+        assert_eq!(descriptors.len(), 1, "{status} still emits its triple");
+        let err = scan_with_fallback(
+            &ctx,
+            descriptors,
+            |reader: Arc<dyn GitHubRead>| async move { probe(&reader, "/repos/o/r").await },
+        )
+        .await
+        .expect_err("non-active grant exhausts");
+        assert!(
+            matches!(&err, ScanError::Unprocessable(m) if m == "Reconnect an active GitHub authorization to read this repository."),
+            "{status}: {err:?}"
+        );
+    }
+    // Cross-company grant id pinned under this company:
+    // indistinguishable skip, same exhaustion.
+    let company_b = make_company(&store, "P43PNB").await;
+    let conn_b = make_connection(
+        &store,
+        company_b,
+        "crossb",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    let secret_b = seed_secret_scoped(
+        &store,
+        &provider,
+        company_b,
+        "token_cross",
+        "tok-cross",
+        "company",
+        None,
+        None,
+    )
+    .await;
+    seed_grant(
+        &store,
+        company_b,
+        conn_b,
+        "grant-cross",
+        "organization",
+        None,
+        None,
+        &grant_refs_json(secret_b),
+        "active",
+    )
+    .await;
+    let descriptors = resolve_candidate_descriptors(
+        &store,
+        &caller,
+        &actor,
+        Some(healthy_conn),
+        Some("grant-cross"),
+    )
+    .await
+    .expect("descriptors");
+    assert!(
+        resolve_descriptor(&ctx, &descriptors[0])
+            .await
+            .expect("resolve")
+            .is_none(),
+        "cross-company grant skips"
+    );
+
+    assert!(
+        access_event_lines(&store, company).await.is_empty(),
+        "all pins skip pre-fence: zero events"
+    );
+    assert!(recorded.lock().unwrap().is_empty(), "zero stub hits");
+}
+
+#[tokio::test]
+async fn pinned_grant_stale_token_denied_retry_exhausts_without_shared_downgrade() {
+    // Matrix (l) / E43-8 BLOCKED refresh pin: an expired
+    // grant token resolves (no expiry gate), GitHub 401s,
+    // the denied-retry-once re-resolves fresh, exhaustion
+    // is the denied error — and the shared credential is
+    // NEVER tried (the pinned vec carries no shared
+    // descriptor; every recorded auth is the grant token).
+    let respond: Responder = Arc::new(move |_path, auth| {
+        if auth == Some(format!("Bearer {}", "token_stale_grant").as_str()) {
+            (401, "{}".to_string())
+        } else {
+            (200, "{}".to_string())
+        }
+    });
+    let (base, recorded) = spawn_stub(respond).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43STALE").await;
+    let member = make_member_user(&store, company, "p43stale", "member").await;
+    let conn = wired_conn(
+        &store,
+        &provider,
+        company,
+        "stale",
+        "token_shared_stale",
+        "2026-12-01T00:00:00.000Z",
+    )
+    .await;
+    let grant_secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "token_stale_grant",
+        "tok-stale-grant",
+        "user",
+        Some(member.to_string()),
+        Some("def-stale".to_owned()),
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        conn,
+        "grant-stale",
+        "user",
+        Some(member.to_string().as_str()),
+        None,
+        &grant_refs_json(grant_secret),
+        "active",
+    )
+    .await;
+    // GAP-FIX test fidelity: carry EXPIRED OAuth metadata
+    // in `provider_tenant` (the upstream expiry carrier) so
+    // a future expiry gate keyed on it would change this
+    // test's outcome — RS has none (E43-8), the stale token
+    // still resolves below.
+    sqlx::query(
+        "UPDATE connection_grants SET provider_tenant = ? WHERE id = 'grant-stale'",
+    )
+    .bind(
+        r#"{"oauth":{"accessTokenExpiresAt":"2020-01-01T00:00:00Z","refreshTokenExpiresAt":"2020-01-01T00:00:00Z"}}"#,
+    )
+    .execute(store.pool())
+    .await
+    .expect("stamp expired oauth metadata");
+    let actor = board_user(member);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    let descriptors =
+        resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), Some("grant-stale"))
+            .await
+            .expect("descriptors");
+    assert_eq!(
+        descriptors,
+        vec![CandidateDescriptor::Connection {
+            connection_id: conn,
+            grant_id: Some("grant-stale".to_string()),
+        }],
+        "no shared or anonymous descriptor in the pinned vec"
+    );
+    // No expiry gate (E43-8): the stale token still
+    // RESOLVES despite the expired `provider_tenant`
+    // metadata — GitHub's 401 is the only expiry signal.
+    assert!(
+        resolve_descriptor(&ctx, &descriptors[0])
+            .await
+            .expect("resolve stale")
+            .is_some(),
+        "expired-metadata grant still resolves (no expiry gate)"
+    );
+    let err = scan_with_fallback(
+        &ctx,
+        descriptors,
+        |reader: Arc<dyn GitHubRead>| async move { probe(&reader, "/repos/o/r").await },
+    )
+    .await
+    .expect_err("stale grant exhausts after one retry");
+    assert!(
+        matches!(&err, ScanError::Unprocessable(m) if m == "GitHub denied repository access. Reconnect GitHub or choose an authorized connection."),
+        "{err:?}"
+    );
+    assert_eq!(
+        recorded_auths(&recorded),
+        vec![
+            Some(format!("Bearer {}", "token_stale_grant")),
+            Some(format!("Bearer {}", "token_stale_grant")),
+        ],
+        "exactly one denied-retry; shared token never sent"
+    );
+    assert_eq!(
+        access_event_lines(&store, company).await.len(),
+        3,
+        "one decrypt event per attempt (pre-scan resolve + scan + denied-retry)"
+    );
+}
+
+#[tokio::test]
+async fn grant_only_pin_fails_closed_empty() {
+    // E43-5 step 4: a grant id without its connection
+    // cannot be fenced — zero candidates (agents reach the
+    // same empty arm when unpinned-connection).
+    let store = Store::connect_memory().await.expect("memory store");
+    let company = make_company(&store, "P43ONLY").await;
+    let actor = board_user(Uuid::new_v4());
+    let caller = scan_caller(&actor, company);
+    let descriptors = resolve_candidate_descriptors(&store, &caller, &actor, None, Some("grant-x"))
+        .await
+        .expect("grant-only resolve");
+    assert!(descriptors.is_empty());
+    let agent = agent_actor(company, None);
+    let agent_caller = scan_caller(&agent, company);
+    let descriptors =
+        resolve_candidate_descriptors(&store, &agent_caller, &agent, None, Some("grant-x"))
+            .await
+            .expect("agent grant-only resolve");
+    assert!(
+        descriptors.is_empty(),
+        "agents never resolve board grants (B3)"
+    );
+}
+
+#[tokio::test]
+async fn legacy_shared_suppressed_when_grant_rows_exist() {
+    // GAP-FIX HIGH/MEDIUM: upstream `legacyShared =
+    // !grants.length && policy === 'shared'`
+    // (`tool-access.ts:739`) — a shared-policy connection
+    // carrying ANY grant row never serves the shared
+    // (`grant_id: None`) credential: pinned-connection-only
+    // fails closed empty, unpinned skips the row, and a
+    // hand-built shared descriptor resolves `None` with no
+    // decrypt/event. Shared token never reaches the stub.
+    let (base, recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43LEG").await;
+    let member = make_member_user(&store, company, "p43leg", "member").await;
+    let actor = board_user(member);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    let conn = wired_conn(
+        &store,
+        &provider,
+        company,
+        "leg",
+        "tok-shared-legacy",
+        "2026-12-01T00:00:00.000Z",
+    )
+    .await;
+    let grant_secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "tok-grant-legacy",
+        "tok-grant-legacy",
+        "company",
+        None,
+        None,
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        conn,
+        "grant-leg",
+        "organization",
+        None,
+        None,
+        &grant_refs_json(grant_secret),
+        "active",
+    )
+    .await;
+
+    // Pinned connection-only: fail-closed empty (no
+    // downgrade to the shared credential, no anonymous).
+    let pinned = resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), None)
+        .await
+        .expect("pinned descriptors");
+    assert!(pinned.is_empty(), "grant-bearing conn emits no shared");
+    let err = scan_with_fallback(&ctx, pinned, |reader: Arc<dyn GitHubRead>| async move {
+        probe(&reader, "/repos/o/r").await
+    })
+    .await
+    .expect_err("exhausts to reconnect");
+    assert!(
+        matches!(&err, ScanError::Unprocessable(m) if m == RECONNECT_MESSAGE),
+        "{err:?}"
+    );
+
+    // Hand-built shared descriptor: resolve-time defense.
+    let manual = CandidateDescriptor::Connection {
+        connection_id: conn,
+        grant_id: None,
+    };
+    assert!(
+        resolve_descriptor(&ctx, &manual)
+            .await
+            .expect("resolve manual")
+            .is_none(),
+        "shared arm never mints on a grant-bearing connection"
+    );
+
+    // Unpinned: rows with grants are skipped entirely.
+    let unpinned = resolve_candidate_descriptors(&store, &caller, &actor, None, None)
+        .await
+        .expect("unpinned descriptors");
+    assert_eq!(unpinned, vec![CandidateDescriptor::Anonymous]);
+
+    assert!(
+        recorded.lock().unwrap().is_empty(),
+        "shared token never sent"
+    );
+    assert_eq!(
+        access_event_lines(&store, company).await.len(),
+        0,
+        "no decrypt attempted"
+    );
+
+    // Control: a grant-free shared connection still serves.
+    let plain = wired_conn(
+        &store,
+        &provider,
+        company,
+        "plain",
+        "tok-shared-plain",
+        "2026-12-01T00:00:00.000Z",
+    )
+    .await;
+    let pinned_plain = resolve_candidate_descriptors(&store, &caller, &actor, Some(plain), None)
+        .await
+        .expect("plain pinned");
+    assert_eq!(
+        pinned_plain,
+        vec![CandidateDescriptor::Connection {
+            connection_id: plain,
+            grant_id: None,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn absent_version_selector_defaults_to_latest() {
+    // GAP-FIX MEDIUM-latent: upstream resolves
+    // `ref.versionSelector ?? "latest"`
+    // (`connection-credentials.ts:169,174`) — an absent (or
+    // non-string) selector mints the current token; only an
+    // explicit non-`latest` selector records
+    // `version_missing` (pinned by
+    // `non_latest_selector_skips_with_version_missing_event`).
+    let (base, _recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43VER").await;
+    let member = make_member_user(&store, company, "p43ver", "member").await;
+    let actor = board_user(member);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    let secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "tok-verabs",
+        "token_verabs",
+        "user",
+        Some(member.to_string()),
+        Some("def-verabs".to_owned()),
+    )
+    .await;
+    // One connection per grant: UNIQUE(connection, subject)
+    // admits only one user grant per subject per connection.
+    for (tag, grant_id, refs) in [
+        (
+            "verabs1",
+            "grant-nover",
+            format!(r#"[{{"secretId":"{secret}","configPath":"oauth.access_token"}}]"#),
+        ),
+        (
+            "verabs2",
+            "grant-numver",
+            format!(
+                r#"[{{"secretId":"{secret}","versionSelector":3,"configPath":"oauth.access_token"}}]"#
+            ),
+        ),
+    ] {
+        let conn = make_connection(
+            &store,
+            company,
+            tag,
+            GITHUB_CONFIG,
+            "shared",
+            "active",
+            true,
+        )
+        .await;
+        seed_grant(
+            &store,
+            company,
+            conn,
+            grant_id,
+            "user",
+            Some(member.to_string().as_str()),
+            None,
+            &refs,
+            "active",
+        )
+        .await;
+        let descriptor = CandidateDescriptor::Connection {
+            connection_id: conn,
+            grant_id: Some(grant_id.to_string()),
+        };
+        assert!(
+            resolve_descriptor(&ctx, &descriptor)
+                .await
+                .expect("resolve")
+                .is_some(),
+            "{grant_id} absent/numeric selector defaults to latest"
+        );
+    }
+    let events = access_event_lines(&store, company).await;
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.contains("|success|")), "{events:?}");
+}
+
+#[tokio::test]
+async fn grant_fence_failure_event_carries_no_secret_attribution() {
+    // GAP-FIX LOW audit alignment: a grant secret failing
+    // the lifecycle fence (soft-deleted) records exactly
+    // one `provider_error` event with NO secret attribution
+    // — the shared arm's posture (only fence-passing
+    // secrets supply audit metadata).
+    let (base, recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43FENCE").await;
+    let member = make_member_user(&store, company, "p43fence", "member").await;
+    let actor = board_user(member);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    let conn = make_connection(
+        &store,
+        company,
+        "fence",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    let secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "tok-fence",
+        "token_fence",
+        "user",
+        Some(member.to_string()),
+        Some("def-fence".to_owned()),
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        conn,
+        "grant-fence",
+        "user",
+        Some(member.to_string().as_str()),
+        None,
+        &grant_refs_json(secret),
+        "active",
+    )
+    .await;
+    soft_delete_secret(&store, secret).await;
+    let descriptor = CandidateDescriptor::Connection {
+        connection_id: conn,
+        grant_id: Some("grant-fence".to_string()),
+    };
+    assert!(
+        resolve_descriptor(&ctx, &descriptor)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "deleted secret fails the fence"
+    );
+    let row: (Option<String>, String, String, Option<String>) = sqlx::query_as(
+        "SELECT secret_id, secret_scope, outcome, error_code \
+         FROM secret_access_events WHERE company_id = ?",
+    )
+    .bind(company.to_string())
+    .fetch_one(store.pool())
+    .await
+    .expect("one event");
+    assert_eq!(row.0, None, "fence-fail carries no secret id");
+    assert_eq!(row.1, "user");
+    assert_eq!(row.2, "failure");
+    assert_eq!(row.3.as_deref(), Some("provider_error"));
+    assert_eq!(access_event_lines(&store, company).await.len(), 1);
+    assert!(recorded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn viewer_grant_only_pin_yields_anonymous_not_refusal() {
+    // GAP-FIX LOW: the viewer fence refuses only a pinned
+    // CONNECTION (E43-5 step 3); a grant-only pin is
+    // unpinned at the fence and yields the anonymous
+    // candidate (resolve-time viewer recheck still blocks
+    // any credential mint).
+    let store = Store::connect_memory().await.expect("memory store");
+    let company = make_company(&store, "P43VGO").await;
+    let viewer = make_member_user(&store, company, "p43vgo", "viewer").await;
+    let actor = board_user(viewer);
+    let caller = scan_caller(&actor, company);
+    let conn = make_connection(
+        &store,
+        company,
+        "vgo",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    let grant_only = resolve_candidate_descriptors(&store, &caller, &actor, None, Some("grant-x"))
+        .await
+        .expect("viewer grant-only");
+    assert_eq!(grant_only, vec![CandidateDescriptor::Anonymous]);
+    let err = resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), Some("grant-x"))
+        .await
+        .expect_err("viewer pinned connection refused");
+    assert!(
+        matches!(&err, ScanError::Unprocessable(m) if m == "GitHub access requires an active company member."),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn nil_session_board_denied_org_grant_local_implicit_allowed() {
+    // GAP-FIX LOW latent: a nil NON-trusted (Session) board
+    // user never resolves an org grant — upstream
+    // `gitHubReadGrantAccess` throws for
+    // `!localTrusted && userId == null` before audience
+    // evaluation. A nil LocalImplicit (trusted) board keeps
+    // the empty-audience open.
+    let (base, _recorded) = spawn_stub(fixed(200)).await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43NIL").await;
+    let conn = make_connection(
+        &store,
+        company,
+        "nilorg",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    let secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "tok-nilorg",
+        "token_nilorg",
+        "company",
+        None,
+        None,
+    )
+    .await;
+    seed_grant(
+        &store,
+        company,
+        conn,
+        "grant-nilorg",
+        "organization",
+        None,
+        None,
+        &grant_refs_json(secret),
+        "active",
+    )
+    .await;
+    let descriptor = CandidateDescriptor::Connection {
+        connection_id: conn,
+        grant_id: Some("grant-nilorg".to_string()),
+    };
+
+    let session_nil = board_nil(BoardSource::Session);
+    let session_caller = scan_caller(&session_nil, company);
+    let session_ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        &base,
+        &session_caller,
+        &session_nil,
+    );
+    assert!(
+        resolve_descriptor(&session_ctx, &descriptor)
+            .await
+            .expect("resolve session nil")
+            .is_none(),
+        "nil Session board denied even with empty audience"
+    );
+    assert_eq!(access_event_lines(&store, company).await.len(), 0);
+
+    let trusted_nil = board_nil(BoardSource::LocalImplicit);
+    let trusted_caller = scan_caller(&trusted_nil, company);
+    let trusted_ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        &base,
+        &trusted_caller,
+        &trusted_nil,
+    );
+    assert!(
+        resolve_descriptor(&trusted_ctx, &descriptor)
+            .await
+            .expect("resolve trusted nil")
+            .is_some(),
+        "nil LocalImplicit (trusted) keeps empty-audience open"
+    );
+    assert_eq!(access_event_lines(&store, company).await.len(), 1);
 }

@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Router;
@@ -824,5 +825,74 @@ async fn managed_import_probe_falls_through_denied_newest_to_valid_older() {
         stamped.as_deref(),
         Some(valid.to_string().as_str()),
         "stamp follows the candidate that actually served"
+    );
+}
+
+#[tokio::test]
+async fn managed_import_probe_denied_retry_recovers_same_candidate() {
+    // GAP-FIX MEDIUM (probe force-retry): the stub 401s the
+    // FIRST wired-connection hit on the `main` probe path
+    // only — the routes probe loop re-resolves the same
+    // candidate fresh once and re-probes; the retry succeeds
+    // and the scan rides that candidate (stamp = wired
+    // connection). Without the retry the probe falls
+    // through to anonymous and the stamp would be NULL.
+    let _scan_guard = SCAN_SERIAL.lock().await;
+    let fixture = git_fixture();
+    let denied_once = Arc::new(AtomicBool::new(false));
+    let inner = github_responder(fixture.head_sha.clone());
+    let respond: Responder = Arc::new(move |path, auth| {
+        let lower = path.to_ascii_lowercase();
+        if lower == "/repos/owner/repo/commits/main"
+            && auth == Some(format!("Bearer {CONN_TOKEN}").as_str())
+            && !denied_once.swap(true, Ordering::SeqCst)
+        {
+            return (401, "{}".to_string());
+        }
+        inner(path, auth)
+    });
+    let (base, recorded) = spawn_stub(respond).await;
+    let (state, store, provider) = setup(&base).await;
+    let router = skills_routes().with_state(state);
+    let company_id = make_company(&store, "G41PR").await;
+    let conn = wired_connection(&store, &provider, company_id, "pr", CONN_TOKEN).await;
+
+    let uri = format!("/api/companies/{company_id}/skills/import");
+    let (status, body) = send(
+        router,
+        request(
+            Method::POST,
+            &uri,
+            json!({"source": "https://github.com/Owner/Repo/tree/main/alpha"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    assert_eq!(
+        body["imported"].as_array().expect("imported").len(),
+        1,
+        "body: {body}"
+    );
+    let main_probe_hits = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.path.to_ascii_lowercase().ends_with("/commits/main")
+                && r.authorization.as_deref() == Some(format!("Bearer {CONN_TOKEN}").as_str())
+        })
+        .count();
+    // Denied probe + fresh retry re-probe + scan resolve.
+    assert_eq!(main_probe_hits, 3, "denied probe + retry + scan resolve");
+    let stamped: Option<String> =
+        sqlx::query_scalar("SELECT connection_id FROM company_skill_sources WHERE company_id = ?")
+            .bind(company_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("stamp row");
+    assert_eq!(
+        stamped.as_deref(),
+        Some(conn.to_string().as_str()),
+        "retry served probe+scan, not the anonymous fallthrough"
     );
 }

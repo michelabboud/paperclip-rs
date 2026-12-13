@@ -136,6 +136,11 @@ pub(crate) async fn resolve_candidates(
     company_id: Uuid,
     pinned_connection_id: Option<Uuid>,
 ) -> Result<ResolvedCandidates, ApiError> {
+    let caller = scan_caller(actor, company_id);
+    let candidates =
+        resolve_candidate_descriptors(&state.store, &caller, actor, pinned_connection_id, None)
+            .await
+            .map_err(scan_api_error)?;
     // GAP-FIX error disclosure: the OS detail behind a
     // provider-init failure stays in the server log; the
     // client gets a static 500 message (the `ApiError`
@@ -145,11 +150,6 @@ pub(crate) async fn resolve_candidates(
         tracing::error!(error = %err, "secret provider unavailable");
         ApiError::internal("secret provider unavailable")
     })?;
-    let caller = scan_caller(actor, company_id);
-    let candidates =
-        resolve_candidate_descriptors(&state.store, &caller, actor, pinned_connection_id, None)
-            .await
-            .map_err(scan_api_error)?;
     Ok((provider, candidates))
 }
 
@@ -916,21 +916,20 @@ async fn create_skill_source(
     .await?;
     // Plain scan (no package fallback on create). Phase
     // 41 E41-12/E41-11: production slot untouched →
-    // fence the wire pin, resolve candidates, scan via
+    // authorize candidates, fence the wire pin, scan via
     // the E41-8 loop; fake-assigned slot → today's slot
     // path exactly. Stamp ids are the CHOSEN reader's
     // (E41-14), never the slot's.
-    let resolved_path = skill_scan_resolved(&state);
     let (scan, chosen_connection_id, chosen_grant_id): (
         ScannedSkillSource,
         Option<String>,
         Option<String>,
-    ) = if resolved_path {
+    ) = if skill_scan_resolved(&state) {
+        let (provider, candidates) =
+            resolve_candidates(&state, &actor, company_id, body_connection_id).await?;
         if let Some(pinned) = body_connection_id {
             fence_pinned_connection(&state, company_id, pinned).await?;
         }
-        let (provider, candidates) =
-            resolve_candidates(&state, &actor, company_id, body_connection_id).await?;
         let caller = scan_caller(&actor, company_id);
         let ctx = SkillScanFallback {
             store: &state.store,
@@ -1016,17 +1015,9 @@ async fn create_skill_source(
         full_name: scan.full_name.clone(),
         package_mode: package_mode_str.to_string(),
         tracking_ref: scan.tracking_ref.clone(),
-        // E41-14: chosen reader's connection wins; the
-        // validated wire pin is only the defensive fallback
-        // on the RESOLVED path (where the fence ran). GAP-FIX:
-        // the slot (fake-assigned) path never stamps the
-        // unverified wire id — stamp is exactly the slot
-        // scan's chosen id there (the Phase 39 LOW shape).
-        connection_id: if resolved_path {
-            chosen_connection_id.or_else(|| body_connection_id.map(|id| id.to_string()))
-        } else {
-            chosen_connection_id
-        },
+        // Stamp both IDs from the winning reader. The wire pin is only a
+        // candidate filter and cannot supply half of the persisted pair.
+        connection_id: chosen_connection_id,
         access_scope: "company".to_string(),
         import_new_skills: true,
         refresh_user_id: Some(audit_actor_id.clone()),

@@ -36,8 +36,7 @@
 //!   R3 note); due-source scan is plain (upstream
 //!   `skill-sources.ts:307`). Provenance recheck is
 //!   SVC-side read-then-link (link token guard still
-//!   atomic). Initial settle runs after link commit, not
-//!   inside its tx (a crash loses only the refund).
+//!   atomic). Linking and the initial-work refund commit together.
 //! - E42-13: `assertSource` substituted by claim
 //!   company-scope + platform decide; `recoverSetup`
 //!   activity-log repair skipped (missing setups deny at
@@ -69,8 +68,8 @@ use crate::services::authorization::{
 };
 use crate::services::secrets::SecretProvider;
 use crate::services::skill_github_auth::{
-    RECONNECT_MESSAGE, SkillScanFallback, is_fallthrough, resolve_candidate_descriptors,
-    resolve_descriptor, rotate_candidate_first, scan_caller, scan_with_fallback,
+    RECONNECT_MESSAGE, SkillScanFallback, is_denied, is_fallthrough, prefer_credential_candidate,
+    resolve_candidate_descriptors, scan_caller, scan_with_fallback,
 };
 use crate::services::skill_github_http::SharedGitHubDeps;
 use crate::services::skill_policy::{SkillPolicyPrincipal, evaluate};
@@ -79,8 +78,8 @@ use crate::services::skill_publish::{
     publish_skill_source_scan,
 };
 use crate::services::skill_scan::{
-    GitHubRead, PackageMode, ScanError, ScanInput, ScanOptions, ScannedSkillSource, SkillAudit,
-    scan_github_skills, scan_github_skills_with_package_fallback,
+    GitHubRead, PackageMode, ScanError, ScanInput, ScanOptions, SkillAudit, scan_github_skills,
+    scan_github_skills_with_package_fallback,
 };
 
 /// Claimed bindings per sweep across all companies
@@ -519,30 +518,26 @@ fn package_mode_str(mode: Option<PackageMode>) -> &'static str {
     }
 }
 
-/// Initial-bucket settle condition (E42-12 step 7,
-/// upstream sync `:243`): skipped when the scan result
-/// mode is `skills` or a repository subset; otherwise
-/// refunds `(download_bytes, Some(scan_bytes))`. Failures
-/// never settle (the charge is retained).
-async fn settle_initial_cond(store: &Store, company_id: Uuid, scan: &ScannedSkillSource) {
-    let skip =
-        scan.package_mode == Some(PackageMode::Skills) || scan.repository_subset == Some(true);
-    if skip {
-        return;
-    }
-    if let Err(err) = store
-        .settle_initial_skill_work(company_id, scan.download_bytes, Some(scan.scan_bytes))
-        .await
-    {
-        tracing::error!(error = %err, "initial skill work settle failed");
+// An unusable stored pin is a failed authorization, not an unpinned scan.
+// A grant without its connection is ambiguous even when grants are available.
+fn stored_connection_pin(
+    connection_id: Option<&str>,
+    grant_id: Option<&str>,
+) -> Result<Option<Uuid>, &'static str> {
+    match connection_id {
+        Some(value) => Uuid::parse_str(value)
+            .map(Some)
+            .map_err(|_| RECONNECT_MESSAGE),
+        None if grant_id.is_some() => Err(RECONNECT_MESSAGE),
+        None => Ok(None),
     }
 }
 
 /// Binding flow (E42-12, mirrors upstream sync `:195-253`
 /// over the DB-lane claim/link ops): authorize ->
-/// reserve -> resolve -> scan+fallback -> existing-source
+/// enumerate -> reserve -> scan+fallback -> existing-source
 /// lookup/link-only OR Insert publish (with conflict
-/// re-lookup) -> link -> conditional settle. Returns
+/// re-lookup) -> link and conditional settle. Returns
 /// true iff the binding linked (`imported++` upstream).
 /// Every failure stamps N3 and returns false; a lost
 /// link CAS (`false` from the link op) is silent.
@@ -588,7 +583,36 @@ async fn process_binding(
     ) {
         fail!(message, None);
     }
-    // 2. Charge before any reader construction (E42-2).
+    // 2. Enumerate without touching credentials. Unlike upstream sync
+    // :208-210, a row with zero candidates keeps its work credits.
+    let actor = stored_http_actor(auth.refresh_user_id.as_deref(), auth.refresh_local_trusted);
+    let caller = scan_caller(&actor, auth.company_id);
+    let pinned = match stored_connection_pin(
+        auth.connection_id.as_deref(),
+        auth.refresh_grant_id.as_deref(),
+    ) {
+        Ok(pinned) => pinned,
+        Err(message) => fail!(message, None),
+    };
+    let descriptors = match resolve_candidate_descriptors(
+        store,
+        &caller,
+        &actor,
+        pinned,
+        auth.refresh_grant_id.as_deref(),
+    )
+    .await
+    {
+        Ok(descriptors) => descriptors,
+        Err(err) => {
+            let delay = scan_delay(&err);
+            fail!(scan_stamp_message(&err, BINDING_GENERIC_MSG), delay);
+        }
+    };
+    if descriptors.is_empty() {
+        fail!(RECONNECT_MESSAGE, None);
+    }
+    // 3. Charge before any credential resolution (E42-2).
     let now_str = fmt_stamp(now);
     match store
         .reserve_initial_skill_work(auth.company_id, auth.binding_id, token, &now_str)
@@ -609,29 +633,6 @@ async fn process_binding(
             fail!(BINDING_GENERIC_MSG, None);
         }
     }
-    // 3. Stored-actor resolution (E42-10/E42-5): a pinned
-    // grant yields zero candidates -> exhaustion below.
-    let actor = stored_http_actor(auth.refresh_user_id.as_deref(), auth.refresh_local_trusted);
-    let caller = scan_caller(&actor, auth.company_id);
-    let pinned = auth
-        .connection_id
-        .as_deref()
-        .and_then(|text| Uuid::parse_str(text).ok());
-    let descriptors = match resolve_candidate_descriptors(
-        store,
-        &caller,
-        &actor,
-        pinned,
-        auth.refresh_grant_id.as_deref(),
-    )
-    .await
-    {
-        Ok(descriptors) => descriptors,
-        Err(err) => {
-            let delay = scan_delay(&err);
-            fail!(scan_stamp_message(&err, BINDING_GENERIC_MSG), delay);
-        }
-    };
     // 4. Scan + fallback (package fallback per upstream
     // sync `:210`; no ref-probe loop on this arm).
     let ctx = SkillScanFallback {
@@ -715,8 +716,7 @@ async fn process_binding(
         row.id
     } else {
         // 6. Insert publish (source id minted up front;
-        // stamp connection = chosen ?? validated pin,
-        // E41-14; grant = chosen, null until B1).
+        // the connection and grant come from the winning reader).
         let source_id = Uuid::new_v4();
         let (pub_actor, audit_actor_type, audit_actor_id) =
             match publish_actor(&actor, auth.company_id) {
@@ -779,9 +779,7 @@ async fn process_binding(
             } else {
                 scan.tracking_ref.clone()
             },
-            connection_id: chosen_connection_id
-                .clone()
-                .or_else(|| pinned.map(|id| id.to_string())),
+            connection_id: chosen_connection_id,
             access_scope: "projects".to_owned(),
             import_new_skills: true,
             refresh_user_id: auth.refresh_user_id.clone(),
@@ -845,16 +843,25 @@ async fn process_binding(
             }
         }
     };
-    // 7. Link; settle only on a landed link (sync `:243`).
+    // 7. Link and refund only for a full repository scan (sync `:243`).
+    let (download, scanned_bytes) =
+        if scan.package_mode == Some(PackageMode::Skills) || scan.repository_subset == Some(true) {
+            (None, None)
+        } else {
+            (scan.download_bytes, Some(scan.scan_bytes))
+        };
     match store
-        .link_claimed_skill_source_binding(auth.company_id, auth.binding_id, token, source_id)
+        .link_claimed_skill_source_binding_and_settle(
+            auth.company_id,
+            auth.binding_id,
+            token,
+            source_id,
+            download,
+            scanned_bytes,
+        )
         .await
     {
-        Ok(true) => {
-            settle_initial_cond(store, auth.company_id, &scan).await;
-            true
-        }
-        Ok(false) => false,
+        Ok(linked) => linked,
         Err(err) => {
             tracing::error!(error = %err, "binding link failed");
             // The lease may still be ours: stamp the
@@ -974,10 +981,13 @@ async fn process_source(
     // 2. Resolution shared by the probe loop and the scan.
     let actor = stored_http_actor(src.refresh_user_id.as_deref(), src.refresh_local_trusted);
     let caller = scan_caller(&actor, src.company_id);
-    let pinned = src
-        .connection_id
-        .as_deref()
-        .and_then(|text| Uuid::parse_str(text).ok());
+    let pinned = match stored_connection_pin(
+        src.connection_id.as_deref(),
+        src.refresh_grant_id.as_deref(),
+    ) {
+        Ok(pinned) => pinned,
+        Err(message) => fail!(message, None),
+    };
     let descriptors = match resolve_candidate_descriptors(
         store,
         &caller,
@@ -993,6 +1003,11 @@ async fn process_source(
             fail!(scan_stamp_message(&err, SOURCE_GENERIC_MSG), delay);
         }
     };
+    // Upstream reserves before scanning a changed source. A source with
+    // no credential candidates has no scan to reserve for.
+    if descriptors.is_empty() {
+        fail!(RECONNECT_MESSAGE, None);
+    }
     let ctx = SkillScanFallback {
         store,
         provider,
@@ -1024,7 +1039,7 @@ async fn process_source(
         .as_deref()
         .filter(|text| !text.is_empty())
         .or(derived_full_name.as_deref());
-    let mut probe_chosen: Option<Option<String>> = None;
+    let mut probe_chosen: Option<(Option<String>, Option<String>)> = None;
     if has_identity
         && has_last_commit
         && let Some(full_name) = full_name
@@ -1034,165 +1049,170 @@ async fn process_source(
         let cancel = CancellationToken::new();
         let mut last_error: Option<ScanError> = None;
         let mut probed = false;
-        for descriptor in &descriptors {
-            let resolved = match resolve_descriptor(&ctx, descriptor).await {
-                Ok(Some(reader)) => reader,
-                Ok(None) => continue,
-                Err(err) => {
-                    last_error = Some(err);
-                    continue;
-                }
-            };
-            let repo_path = format!("/repos/{full_name}");
-            let repo_resp = match resolved.reader.api_path(&repo_path, &cancel).await {
-                Ok(value) => value,
-                Err(err) if is_fallthrough(&err) => {
-                    last_error = Some(err);
-                    continue;
-                }
-                Err(err) => {
-                    let delay = scan_delay(&err);
-                    fail!(scan_stamp_message(&err, SOURCE_GENERIC_MSG), delay);
-                }
-            };
-            let repo_id_value = match repo_resp.get("id") {
-                Some(Value::Number(number)) => Some(number.to_string()),
-                Some(Value::String(text)) => Some(text.clone()),
-                _ => None,
-            };
-            match repo_id_value {
-                Some(id) if id == stored_repo_id => {}
-                Some(_) => {
-                    fail!(IDENTITY_MSG, None);
-                }
-                None => {
-                    // GAP-FIX C-F7 (upstream `:282`):
-                    // `String(undefined) !== stored` is an
-                    // identity conflict, not generic.
-                    fail!(IDENTITY_MSG, None);
-                }
-            }
-            let default_branch = repo_resp
-                .get("default_branch")
-                .and_then(Value::as_str)
-                .unwrap_or("HEAD")
-                .to_owned();
-            let ref_name = match src.tracking_ref.as_deref() {
-                None | Some("HEAD") => default_branch,
-                Some(other) => other.to_owned(),
-            };
-            let commit_path = format!(
-                "/repos/{full_name}/commits/{}",
-                encode_uri_component(&ref_name)
-            );
-            let head_resp = match resolved.reader.api_path(&commit_path, &cancel).await {
-                Ok(value) => value,
-                Err(err) if is_fallthrough(&err) => {
-                    last_error = Some(err);
-                    continue;
-                }
-                Err(err) => {
-                    let delay = scan_delay(&err);
-                    fail!(scan_stamp_message(&err, SOURCE_GENERIC_MSG), delay);
-                }
-            };
-            let head_sha = match head_resp.get("sha").and_then(Value::as_str) {
-                Some(text) => text.to_owned(),
-                None => {
-                    // GAP-FIX C-F7 (upstream `:291`
-                    // false): a missing head sha is a
-                    // changed result — fall through to
-                    // reserve + scan with this reader
-                    // rotated first, no stamp.
-                    probe_chosen = Some(resolved.connection_id.clone());
-                    probed = true;
-                    break;
-                }
-            };
-            let tree_sha = head_resp
-                .pointer("/commit/tree/sha")
-                .and_then(Value::as_str)
-                .filter(|text| text.len() == 40 && text.chars().all(|c| c.is_ascii_hexdigit()))
-                .map(str::to_lowercase);
-            // Legacy-dependency disable (`skill-sources.ts:
-            // 287-291`): any error-prefixed entry skips the
-            // fast path entirely.
-            let entries = match store
-                .list_skill_source_entries(src.company_id, src.source_id)
-                .await
-            {
-                Ok(entries) => entries,
-                Err(err) => {
-                    tracing::error!(error = %err, "source entries pre-read failed");
-                    fail!(SOURCE_GENERIC_MSG, None);
-                }
-            };
-            let legacy = entries.iter().any(|entry| {
-                entry
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .is_some_and(|msg| msg.starts_with(LEGACY_DEPENDENCY_PREFIX))
-            });
-            probe_chosen = Some(resolved.connection_id.clone());
-            probed = true;
-            let tree_matches =
-                tree_sha.is_some() && tree_sha.as_deref() == src.last_scan_tree_sha.as_deref();
-            let unchanged = !legacy && (head_sha == stored_commit || tree_matches);
-            if unchanged {
-                let unchanged_tree = head_sha != stored_commit;
-                let next_sync_at = fmt_stamp(now + TimeDuration::minutes(5));
-                let now_str = fmt_stamp(now);
-                match store
-                    .stamp_skill_source_scan_unchanged(
-                        src.company_id,
-                        src.source_id,
-                        token,
-                        src.revision,
-                        &head_sha,
-                        tree_sha.as_deref(),
-                        resolved.connection_id.as_deref(),
-                        resolved.grant_id.as_deref(),
-                        &now_str,
-                        &next_sync_at,
-                    )
-                    .await
-                {
-                    Ok(true) => {
-                        // Checked activity (upstream audits
-                        // in-tx; RS logs post-stamp, E42-14).
-                        let details = json!({
-                            "commit": head_sha,
-                            "unchangedTree": unchanged_tree,
-                            "refreshUserId": src.refresh_user_id,
-                        });
-                        if let Err(err) = store
-                            .log_activity(
-                                src.company_id,
-                                "system",
-                                "skill-source-sync",
-                                "company.skill_source_checked",
-                                "company_skill_source",
-                                &src.source_id.to_string(),
-                                None,
-                                None,
-                                &details,
-                            )
-                            .await
-                        {
-                            tracing::error!(error = %err, "checked activity log failed");
-                        }
-                        return true;
+        // GAP-FIX probe force-retry (upstream `authorized()`
+        // per-candidate retry, `skill-source-github-access.ts`):
+        // a denied outcome on a board connection candidate
+        // re-resolves that candidate fresh exactly once and
+        // restarts its probe, mirroring `scan_with_fallback`.
+        'candidates: for descriptor in &descriptors {
+            let mut refreshed = false;
+            'attempt: loop {
+                let (attempt, resolved) = match ctx.resolve_attempt(descriptor).await {
+                    Ok(attempt) => attempt,
+                    Err(err) => fail!(
+                        scan_stamp_message(&err, SOURCE_GENERIC_MSG),
+                        scan_delay(&err)
+                    ),
+                };
+                let resolved = match resolved {
+                    Ok(Some(reader)) => reader,
+                    Ok(None) => break 'attempt,
+                    Err(err) => {
+                        last_error = Some(err);
+                        break 'attempt;
                     }
-                    Ok(false) => {
-                        fail!(REFRESH_CHANGED_MSG, None);
+                };
+                let repo_path = format!("/repos/{full_name}");
+                let probe = attempt.run(async {
+                    let repo_resp = resolved.reader.api_path(&repo_path, &cancel).await?;
+                    let repo_id = match repo_resp.get("id") {
+                        Some(Value::Number(number)) => Some(number.to_string()),
+                        Some(Value::String(text)) => Some(text.clone()),
+                        _ => None,
+                    };
+                    if repo_id.as_deref() != Some(stored_repo_id) {
+                        return Err(ScanError::Unprocessable(IDENTITY_MSG.to_owned()));
+                    }
+                    let default_branch = repo_resp
+                        .get("default_branch")
+                        .and_then(Value::as_str)
+                        .unwrap_or("HEAD");
+                    let ref_name = match src.tracking_ref.as_deref() {
+                        None | Some("HEAD") => default_branch,
+                        Some(other) => other,
+                    };
+                    let commit_path = format!(
+                        "/repos/{full_name}/commits/{}",
+                        encode_uri_component(ref_name)
+                    );
+                    resolved.reader.api_path(&commit_path, &cancel).await
+                });
+                let head_resp = match probe.await {
+                    Ok(value) => value,
+                    Err(err) if is_fallthrough(&err) => {
+                        let retry =
+                            !refreshed && is_denied(&err) && resolved.connection_id.is_some();
+                        last_error = Some(err);
+                        if retry {
+                            refreshed = true;
+                            continue 'attempt;
+                        }
+                        break 'attempt;
                     }
                     Err(err) => {
-                        tracing::error!(error = %err, "unchanged stamp failed");
+                        let delay = scan_delay(&err);
+                        fail!(scan_stamp_message(&err, SOURCE_GENERIC_MSG), delay);
+                    }
+                };
+                let head_sha = match head_resp.get("sha").and_then(Value::as_str) {
+                    Some(text) => text.to_owned(),
+                    None => {
+                        // GAP-FIX C-F7 (upstream `:291`
+                        // false): a missing head sha is a
+                        // changed result — fall through to
+                        // reserve + scan with this reader
+                        // rotated first, no stamp.
+                        probe_chosen =
+                            Some((resolved.connection_id.clone(), resolved.grant_id.clone()));
+                        probed = true;
+                        break 'candidates;
+                    }
+                };
+                let tree_sha = head_resp
+                    .pointer("/commit/tree/sha")
+                    .and_then(Value::as_str)
+                    .filter(|text| text.len() == 40 && text.chars().all(|c| c.is_ascii_hexdigit()))
+                    .map(str::to_lowercase);
+                // Legacy-dependency disable (`skill-sources.ts:
+                // 287-291`): any error-prefixed entry skips the
+                // fast path entirely.
+                let entries = match store
+                    .list_skill_source_entries(src.company_id, src.source_id)
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(err) => {
+                        tracing::error!(error = %err, "source entries pre-read failed");
                         fail!(SOURCE_GENERIC_MSG, None);
                     }
+                };
+                let legacy = entries.iter().any(|entry| {
+                    entry
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .is_some_and(|msg| msg.starts_with(LEGACY_DEPENDENCY_PREFIX))
+                });
+                probe_chosen = Some((resolved.connection_id.clone(), resolved.grant_id.clone()));
+                probed = true;
+                let tree_matches =
+                    tree_sha.is_some() && tree_sha.as_deref() == src.last_scan_tree_sha.as_deref();
+                let unchanged = !legacy && (head_sha == stored_commit || tree_matches);
+                if unchanged {
+                    let unchanged_tree = head_sha != stored_commit;
+                    let next_sync_at = fmt_stamp(now + TimeDuration::minutes(5));
+                    let now_str = fmt_stamp(now);
+                    match store
+                        .stamp_skill_source_scan_unchanged(
+                            src.company_id,
+                            src.source_id,
+                            token,
+                            src.revision,
+                            &head_sha,
+                            tree_sha.as_deref(),
+                            resolved.connection_id.as_deref(),
+                            resolved.grant_id.as_deref(),
+                            &now_str,
+                            &next_sync_at,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            // Checked activity (upstream audits
+                            // in-tx; RS logs post-stamp, E42-14).
+                            let details = json!({
+                                "commit": head_sha,
+                                "unchangedTree": unchanged_tree,
+                                "refreshUserId": src.refresh_user_id,
+                            });
+                            if let Err(err) = store
+                                .log_activity(
+                                    src.company_id,
+                                    "system",
+                                    "skill-source-sync",
+                                    "company.skill_source_checked",
+                                    "company_skill_source",
+                                    &src.source_id.to_string(),
+                                    None,
+                                    None,
+                                    &details,
+                                )
+                                .await
+                            {
+                                tracing::error!(error = %err, "checked activity log failed");
+                            }
+                            return true;
+                        }
+                        Ok(false) => {
+                            fail!(REFRESH_CHANGED_MSG, None);
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "unchanged stamp failed");
+                            fail!(SOURCE_GENERIC_MSG, None);
+                        }
+                    }
                 }
+                break 'candidates;
             }
-            break;
         }
         if !probed {
             match &last_error {
@@ -1238,8 +1258,12 @@ async fn process_source(
         PackageMode::Skills
     };
     let mut scan_descriptors = descriptors;
-    if let Some(chosen) = &probe_chosen {
-        rotate_candidate_first(&mut scan_descriptors, chosen.as_deref());
+    if let Some((connection, grant)) = &probe_chosen {
+        prefer_credential_candidate(
+            &mut scan_descriptors,
+            connection.as_deref(),
+            grant.as_deref(),
+        );
     }
     let audit = Arc::clone(&deps.audit);
     let input = ScanInput {
@@ -2643,9 +2667,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tick_grant_pinned_binding_stamps_reconnect_without_scan() {
+    async fn tick_grant_pins_fail_closed_without_reserving_work() {
         let store = Store::connect_memory().await.unwrap();
-        let company_id = make_company(&store, "W11").await;
+        let company_id = make_company(&store, "WPIN").await;
         let project_id = make_project(&store, company_id).await;
         let binding_id = seed_binding_full(
             &store,
@@ -2658,23 +2682,109 @@ mod tests {
             None,
         )
         .await;
-        let (deps, recorded) = scan_deps().await;
+        let connection = Uuid::new_v4();
+        let source_id = seed_due_source_raw(&store, company_id, None, Some("grant-1"), false).await;
+        let _unlinked_conn = connection;
+        let deps = SkillWorkerDeps {
+            base_url: "invalid-api-base".to_owned(),
+            ..deny_deps()
+        };
 
-        // E42-5: B1 substrate deferred — a grant pin
-        // resolves zero candidates, exhausts to the
-        // reconnect message, and stamps as a normal
-        // failure with ZERO provider requests.
-        assert_eq!(tick_once(&store, &deps).await.unwrap().imported, 0);
-        let row = binding_row(&store, company_id, binding_id).await;
-        assert_eq!(row.status, "error");
+        let outcome = tick_once(&store, &deps).await.unwrap();
+        assert_eq!((outcome.imported, outcome.checked), (0, 0));
+        let binding = binding_row(&store, company_id, binding_id).await;
+        assert_eq!(binding.status, "error");
+        assert_eq!(binding.last_error.as_deref(), Some(RECONNECT_MESSAGE));
+        assert_eq!(binding.lease_token, None);
+        assert_eq!(binding.source_id, None);
+        let budgets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM company_skill_import_budgets")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(budgets, 0);
+
+        let state: (String, Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT refresh_grant_id, last_error, lease_token, automatic_budget_bytes
+             FROM company_skill_sources WHERE id = ?",
+        )
+        .bind(source_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
         assert_eq!(
-            row.last_error.as_deref(),
-            Some("Reconnect an active GitHub authorization to read this repository.")
+            state,
+            (
+                "grant-1".to_owned(),
+                Some(RECONNECT_MESSAGE.to_owned()),
+                None,
+                512 * 1024 * 1024
+            )
         );
-        assert_eq!(row.lease_token, None);
-        assert_eq!(row.source_id, None);
-        assert_eq!(source_count(&store, company_id).await, 0);
-        assert!(recorded.lock().unwrap().is_empty());
+    }
+
+    async fn seed_due_source_raw(
+        store: &Store,
+        company_id: Uuid,
+        connection: Option<Uuid>,
+        grant: Option<&str>,
+        check_commit: bool,
+    ) -> Uuid {
+        let source_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO company_skill_sources (id, company_id, repository_url, full_name,
+             repository_id, last_scan_commit, connection_id, refresh_grant_id, refresh_local_trusted,
+             created_at) VALUES (?, ?, 'https://github.com/owner/repo', 'owner/repo', ?, ?, ?, ?, 1, ?)",
+        )
+        .bind(source_id.to_string())
+        .bind(company_id.to_string())
+        .bind(check_commit.then_some("123"))
+        .bind(check_commit.then_some("last-scan"))
+        .bind(connection.map(|id| id.to_string()))
+        .bind(grant)
+        .bind(PAST)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        source_id
+    }
+
+    #[tokio::test]
+    async fn due_probe_checks_limiter_before_resolving_credentials() {
+        let store = Store::connect_memory().await.unwrap();
+        let company = make_company(&store, "WPROBE").await;
+        let connection =
+            crate::services::skill_github_auth::tests::seed_github_connection(&store, company)
+                .await;
+        let source_id = seed_due_source_raw(&store, company, Some(connection), None, true).await;
+        let deps = SkillWorkerDeps {
+            base_url: "invalid-api-base".to_owned(),
+            ..deny_deps()
+        };
+        let caller = scan_caller(&stored_http_actor(None, true), company);
+        let _permit = deps
+            .shared
+            .limiter
+            .acquire(&company.to_string(), &caller.caller_id)
+            .unwrap();
+
+        assert_eq!(tick_once(&store, &deps).await.unwrap().checked, 0);
+        let row = store
+            .get_company_skill_source_any_scope(company, source_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            row.last_error
+                .as_deref()
+                .unwrap()
+                .contains("already running")
+        );
+        assert!(row.lease_token.is_none());
+        let access_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secret_access_events")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(access_events, 0);
     }
 
     #[test]

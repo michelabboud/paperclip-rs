@@ -232,9 +232,9 @@ fn migration_0052_roundtrip_defaults_and_ledger() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        // Phase 42: 0056 is now the latest ledger row
+        // Phase 43: 0057 is now the latest ledger row
         // (0052 round-trip below unchanged).
-        assert_eq!(latest, "0056_skill_import_budgets");
+        assert_eq!(latest, "0057_connection_grants");
 
         let company_id = make_company(&store, "P32M").await;
         let id = Uuid::new_v4();

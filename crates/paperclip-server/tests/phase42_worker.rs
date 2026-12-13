@@ -3,9 +3,11 @@
 //! offline `tick_once` over bound-stub + temp-git
 //! fixtures — pinned-secret binding happy path,
 //! existing-source link-only, due changed/unchanged/
-//! identity arms, lease contention, grant-pinned
-//! fail-closed (E42-5), initial-budget drain, provider-
-//! None stamps, agent-source authorize deny.
+//! identity arms, lease contention, grant-pinned rows
+//! (Phase 43: valid grants succeed, revoked fail closed,
+//! agent-kind authorize-pass/resolve-fail-closed B3 pin),
+//! initial-budget drain, provider-None stamps,
+//! agent-source authorize deny.
 //!
 //! Fixtures are local only: a hand-rolled `127.0.0.1:0`
 //! recording stub, in-memory SQLite, secrets minted
@@ -570,6 +572,97 @@ async fn wired_connection(
     conn_id
 }
 
+/// Phase 43: seed a user-scope secret owned by one user
+/// (definition row seeded so access-event FKs hold).
+async fn seed_user_grant_secret(
+    store: &Store,
+    provider: &Arc<dyn SecretProvider>,
+    company_id: Uuid,
+    plaintext: &str,
+    name: &str,
+    owner_user_id: &str,
+    definition_id: &str,
+) -> Uuid {
+    let ciphertext = provider
+        .encrypt(&company_id.to_string(), plaintext)
+        .expect("encrypt fixture");
+    sqlx::query(
+        "INSERT OR IGNORE INTO user_secret_definitions \
+         (id, company_id, key, name, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, '2026-12-09T00:00:00.000Z', '2026-12-09T00:00:00.000Z')",
+    )
+    .bind(definition_id)
+    .bind(company_id.to_string())
+    .bind(definition_id)
+    .bind(definition_id)
+    .execute(store.pool())
+    .await
+    .expect("seed definition");
+    store
+        .create_secret_wide(NewSecret {
+            company_id,
+            name: name.to_owned(),
+            key: Some(name.to_owned()),
+            scope: "user".to_owned(),
+            ciphertext: ciphertext.clone(),
+            created_by_user_id: Some("user-1".to_owned()),
+            provider: Some("local_encrypted".to_owned()),
+            description: None,
+            external_ref: None,
+            provider_config_id: None,
+            owner_user_id: Some(owner_user_id.to_owned()),
+            user_secret_definition_id: Some(definition_id.to_owned()),
+            owner_agent_id: None,
+            owner_project_id: None,
+            owner_plugin_id: None,
+            value_sha256: sha256_hex(plaintext),
+            fingerprint_sha256: sha256_hex(&ciphertext),
+        })
+        .await
+        .expect("seed user grant secret")
+        .id
+}
+
+/// Phase 43: raw-insert one `connection_grants` row (0057).
+#[allow(clippy::too_many_arguments)]
+async fn seed_grant(
+    store: &Store,
+    company_id: Uuid,
+    connection_id: Uuid,
+    grant_id: &str,
+    kind: &str,
+    subject_user_id: Option<&str>,
+    subject_agent_id: Option<String>,
+    credential_secret_refs: &str,
+    status: &str,
+) {
+    sqlx::query(
+        "INSERT INTO connection_grants \
+         (id, company_id, connection_id, kind, subject_user_id, \
+          subject_agent_id, credential_secret_refs, status, is_default, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, \
+          '2026-12-09T00:00:00.000Z', '2026-12-09T00:00:00.000Z')",
+    )
+    .bind(grant_id)
+    .bind(company_id.to_string())
+    .bind(connection_id.to_string())
+    .bind(kind)
+    .bind(subject_user_id)
+    .bind(subject_agent_id)
+    .bind(credential_secret_refs)
+    .bind(status)
+    .execute(store.pool())
+    .await
+    .expect("seed grant");
+}
+
+fn grant_refs_json(secret_id: Uuid) -> String {
+    format!(
+        r#"[{{"secretId":"{secret_id}","versionSelector":"latest","configPath":"oauth.access_token"}}]"#
+    )
+}
+
 fn fmt_local(value: time::OffsetDateTime) -> String {
     let fmt = time::macros::format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
@@ -906,19 +999,225 @@ async fn lease_contention_skips_both_arms() {
 }
 
 #[tokio::test]
-async fn grant_pinned_binding_and_source_fail_closed_without_provider_hits() {
+async fn grant_pinned_binding_and_source_succeed_with_valid_grants() {
+    // Phase 43 flip (E43-9/E43-12): grant-pinned binding AND
+    // source rows with VALID user grants are scannable —
+    // every stub hit carries the grant Bearer (never the
+    // shared connection token), stamps carry the pinned
+    // (connection, grant) pair, one access event per arm
+    // (source arm takes the unchanged fast path: probe only).
+    let _guard = SCAN_SERIAL.lock().await;
     let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
     // Binding arm (company A).
     let company_a = make_company(&store, "E8A").await;
     let project_a = make_project(&store, company_a).await;
-    let mut binding_seed = board_binding_seed();
-    binding_seed.refresh_grant_id = Some("grant-binding");
+    let (_member_a, member_a_text) = make_member(&store, company_a, "e8a", "member").await;
+    let conn_a = wired_connection(&store, &provider, company_a, "e8a", CONN_TOKEN).await;
+    let grant_secret_a = seed_user_grant_secret(
+        &store,
+        &provider,
+        company_a,
+        "grant-token-a",
+        "s-ga",
+        &member_a_text,
+        "def-e8a",
+    )
+    .await;
+    seed_grant(
+        &store,
+        company_a,
+        conn_a,
+        "grant-binding",
+        "user",
+        Some(member_a_text.as_str()),
+        None,
+        &grant_refs_json(grant_secret_a),
+        "active",
+    )
+    .await;
+    let binding_seed = BindingSeed {
+        connection_id: Some(conn_a),
+        refresh_grant_id: Some("grant-binding"),
+        refresh_user_id: Some(member_a_text.as_str()),
+        refresh_local_trusted: false,
+        ..board_binding_seed()
+    };
+    let binding_id = seed_binding(&store, company_a, project_a, &binding_seed).await;
+    // Source arm (company B), checkCommit unchanged fast path.
+    let company_b = make_company(&store, "E8B").await;
+    let (_member_b, member_b_text) = make_member(&store, company_b, "e8b", "member").await;
+    let conn_b = wired_connection(&store, &provider, company_b, "e8b", CONN_TOKEN).await;
+    let grant_secret_b = seed_user_grant_secret(
+        &store,
+        &provider,
+        company_b,
+        "grant-token-b",
+        "s-gb",
+        &member_b_text,
+        "def-e8b",
+    )
+    .await;
+    seed_grant(
+        &store,
+        company_b,
+        conn_b,
+        "grant-source",
+        "user",
+        Some(member_b_text.as_str()),
+        None,
+        &grant_refs_json(grant_secret_b),
+        "active",
+    )
+    .await;
+    let mut source_seed = base_source_seed(member_b_text);
+    source_seed.refresh_grant_id = Some("grant-source");
+    source_seed.connection_id = Some(conn_b);
+    source_seed.last_scan_commit = Some(git_fixture().sha2.clone());
+    source_seed.last_scan_tree_sha = Some(TREE_SHA);
+    let source_id = seed_source(&store, company_b, &source_seed).await;
+    let (mut deps, recorded) = stub_deps(4242, false).await;
+    deps.provider = Some(provider);
+
+    let outcome = tick_once(&store, &deps).await.expect("tick");
+    assert_eq!(outcome.imported, 1);
+    assert_eq!(outcome.checked, 1);
+
+    // Every hit carries a grant Bearer, never the shared token.
+    let hits = recorded.lock().unwrap().clone();
+    assert!(!hits.is_empty(), "expected probe/scan hits");
+    for hit in &hits {
+        let auth = hit.authorization.as_deref().unwrap_or_default();
+        assert!(
+            auth == format!("Bearer {}", "grant-token-a")
+                || auth == format!("Bearer {}", "grant-token-b"),
+            "path {} auth must be a grant token",
+            hit.path
+        );
+    }
+    for (company, expected) in [(company_a, 1i64), (company_b, 1i64)] {
+        let events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM secret_access_events WHERE company_id = ?")
+                .bind(company.to_string())
+                .fetch_one(store.pool())
+                .await
+                .expect("events");
+        assert_eq!(events, expected, "company {company}");
+    }
+
+    // Binding linked and ready, lease cleared.
+    let (status, source_id_text, lease_token): (String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, source_id, lease_token \
+             FROM project_skill_sources WHERE id = ?",
+        )
+        .bind(binding_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .expect("binding row");
+    assert_eq!(status, "ready");
+    assert_eq!(lease_token, None);
+    // Published source stamps the pinned pair.
+    let published_id = source_id_text.expect("linked source");
+    let (stamp_conn, stamp_grant): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT connection_id, refresh_grant_id FROM company_skill_sources WHERE id = ?",
+    )
+    .bind(&published_id)
+    .fetch_one(store.pool())
+    .await
+    .expect("published row");
+    assert_eq!(stamp_conn.as_deref(), Some(conn_a.to_string().as_str()));
+    assert_eq!(stamp_grant.as_deref(), Some("grant-binding"));
+
+    // Source fast path: revision kept, stamp keeps the grant.
+    let (revision, last_error, lease_token, _commit, failure_count, _next) =
+        source_row(&store, company_b, source_id).await;
+    assert_eq!(revision, 3, "unchanged stamp keeps revision");
+    assert_eq!(last_error, None);
+    assert_eq!(lease_token, None);
+    assert_eq!(failure_count, 0);
+    let (stamp_conn, stamp_grant): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT connection_id, refresh_grant_id FROM company_skill_sources WHERE id = ?",
+    )
+    .bind(source_id.to_string())
+    .fetch_one(store.pool())
+    .await
+    .expect("source row");
+    assert_eq!(stamp_conn.as_deref(), Some(conn_b.to_string().as_str()));
+    assert_eq!(stamp_grant.as_deref(), Some("grant-source"));
+}
+
+#[tokio::test]
+async fn grant_pinned_binding_and_source_revoked_fail_closed_without_provider_hits() {
+    // Phase 43 kept twin: REVOKED grants assert the Phase 42
+    // fail-closed body byte-for-byte (reconnect stamp, lease
+    // NULL, failure+1, zero hits, no publish/link).
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    // Binding arm (company A).
+    let company_a = make_company(&store, "E8A").await;
+    let project_a = make_project(&store, company_a).await;
+    let (_member_a, member_a_text) = make_member(&store, company_a, "e8ra", "member").await;
+    let conn_a = wired_connection(&store, &provider, company_a, "e8ra", CONN_TOKEN).await;
+    let grant_secret_a = seed_user_grant_secret(
+        &store,
+        &provider,
+        company_a,
+        "grant-token-ra",
+        "s-gra",
+        &member_a_text,
+        "def-e8ra",
+    )
+    .await;
+    seed_grant(
+        &store,
+        company_a,
+        conn_a,
+        "grant-binding",
+        "user",
+        Some(member_a_text.as_str()),
+        None,
+        &grant_refs_json(grant_secret_a),
+        "revoked",
+    )
+    .await;
+    let binding_seed = BindingSeed {
+        connection_id: Some(conn_a),
+        refresh_grant_id: Some("grant-binding"),
+        refresh_user_id: Some(member_a_text.as_str()),
+        refresh_local_trusted: false,
+        ..board_binding_seed()
+    };
     let binding_id = seed_binding(&store, company_a, project_a, &binding_seed).await;
     // Source arm (company B) with the checkCommit gate armed.
     let company_b = make_company(&store, "E8B").await;
-    let (_user_id, user_id_text) = make_member(&store, company_b, "e8", "member").await;
-    let mut source_seed = base_source_seed(user_id_text);
+    let (_member_b, member_b_text) = make_member(&store, company_b, "e8rb", "member").await;
+    let conn_b = wired_connection(&store, &provider, company_b, "e8rb", CONN_TOKEN).await;
+    let grant_secret_b = seed_user_grant_secret(
+        &store,
+        &provider,
+        company_b,
+        "grant-token-rb",
+        "s-grb",
+        &member_b_text,
+        "def-e8rb",
+    )
+    .await;
+    seed_grant(
+        &store,
+        company_b,
+        conn_b,
+        "grant-source",
+        "user",
+        Some(member_b_text.as_str()),
+        None,
+        &grant_refs_json(grant_secret_b),
+        "revoked",
+    )
+    .await;
+    let mut source_seed = base_source_seed(member_b_text);
     source_seed.refresh_grant_id = Some("grant-source");
+    source_seed.connection_id = Some(conn_b);
     let source_id = seed_source(&store, company_b, &source_seed).await;
     let (deps, recorded) = stub_deps(4242, false).await;
 
@@ -967,6 +1266,88 @@ async fn grant_pinned_binding_and_source_fail_closed_without_provider_hits() {
         .await
         .expect("entries");
     assert!(entries.is_empty());
+}
+
+#[tokio::test]
+async fn due_agent_setup_with_agent_kind_grant_authorize_passes_but_resolve_fails_closed() {
+    // Phase 43 B3 pin (E43-12): an agent setup WITH a
+    // connection + agent-KIND grant passes authorize, but
+    // resolve evaluates as the board projection and
+    // agent-kind grants skip for board actors — N6 reconnect
+    // stamp, zero hits (authorize-pass != scannable until B3).
+    let store = Store::connect_memory().await.expect("memory store");
+    let provider = test_provider();
+    let company_id = make_company(&store, "E12").await;
+    let (_member, member_text) = make_member(&store, company_id, "e12", "member").await;
+    let agent_id = {
+        use paperclip_domain::{AdapterType, AgentRole};
+        store
+            .create_agent(
+                company_id,
+                "E12 Agent",
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &serde_json::json!({}),
+                None,
+                false,
+            )
+            .await
+            .expect("agent")
+            .id
+    };
+    // Active agent membership without a direct skill grant
+    // lands platform decide on the tolerated `deny_no_grant`
+    // arm, so authorize passes (E42-11 fatal-except set).
+    store
+        .ensure_membership(company_id, "agent", &agent_id.to_string(), Some("member"))
+        .await
+        .expect("agent membership");
+    let conn_id = wired_connection(&store, &provider, company_id, "e12", CONN_TOKEN).await;
+    let grant_secret = seed_user_grant_secret(
+        &store,
+        &provider,
+        company_id,
+        "grant-token-e12",
+        "s-e12",
+        &member_text,
+        "def-e12",
+    )
+    .await;
+    seed_grant(
+        &store,
+        company_id,
+        conn_id,
+        "grant-agent",
+        "agent",
+        None,
+        Some(agent_id.to_string()),
+        &grant_refs_json(grant_secret),
+        "active",
+    )
+    .await;
+    let mut seed = base_source_seed(member_text);
+    seed.refresh_agent_id = Some(agent_id.to_string());
+    seed.refresh_grant_id = Some("grant-agent");
+    seed.connection_id = Some(conn_id);
+    let source_id = seed_source(&store, company_id, &seed).await;
+    let (deps, recorded) = stub_deps(4242, false).await;
+
+    let outcome = tick_once(&store, &deps).await.expect("tick");
+    assert_eq!(outcome.checked, 0);
+    let (revision, last_error, lease_token, _commit, failure_count, _next) =
+        source_row(&store, company_id, source_id).await;
+    assert_eq!(revision, 3);
+    assert_eq!(
+        last_error.as_deref(),
+        Some("Reconnect an active GitHub authorization to read this repository."),
+        "authorize passed; resolve failed closed"
+    );
+    assert_eq!(lease_token, None);
+    assert_eq!(failure_count, 1);
+    assert!(
+        recorded.lock().unwrap().is_empty(),
+        "agent-kind grant never reaches the provider for board projections"
+    );
 }
 
 #[tokio::test]
