@@ -68,7 +68,7 @@ pub struct AppState {
     pub runner: std::sync::Arc<routes_runner::RunnerRegistry>,
     pub decision_signing_secret: String,
     /// Skill-scan reader/audit injection slot (E39-1):
-    /// deferred (loud Provider) until DL-D wires real
+    /// deferred (loud error) until DL-D wires real
     /// readers; tests assign fakes after `AppState::new`.
     pub skill_scan: std::sync::Arc<services::skill_scan::SkillScanReaders>,
     ready: watch::Sender<bool>,

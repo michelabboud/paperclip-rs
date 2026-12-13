@@ -117,7 +117,7 @@ fn sources_uri(company_id: Uuid) -> String {
 fn create_body(selected: Vec<&str>) -> Value {
     json!({
         "repositoryUrl": "https://github.com/Owner/Repo",
-        "commitSha": sha40('c'),
+        "commitSha": sha40('B'),
         "selectedPaths": selected,
     })
 }
@@ -406,5 +406,64 @@ async fn create_deferred_reader_loud_500_and_zero_rows() {
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {value}");
     assert_eq!(value["error"], json!("internal server error"));
+    assert_eq!(source_count(&store, company_id).await, 0);
+}
+
+#[tokio::test]
+async fn create_invalid_inputs_stop_before_the_reader() {
+    use std::sync::atomic::Ordering;
+
+    let rig = two_skill_rig();
+    let calls = rig.api_calls.clone();
+    let (router, store) = setup_with_rig(rig).await;
+    let company_id = make_company(&store, "MC39I").await;
+    for (field, value) in [
+        ("trackingRef", json!("-invalid")),
+        ("trackingRef", json!("main/../other")),
+        ("trackingRef", json!("main?query")),
+        ("trackingRef", json!("main\0")),
+        ("repositoryUrl", json!("http://github.com/Owner/Repo")),
+        (
+            "repositoryUrl",
+            json!("https://user:password@github.com/Owner/Repo"),
+        ),
+        (
+            "repositoryUrl",
+            json!("https://github.com/Owner/Repo?secret=fake"),
+        ),
+        ("commitSha", json!("not-a-commit")),
+        ("excludedFolders", json!(["folder/.."])),
+        ("excludedFolders", json!(vec!["folder"; 10_001])),
+    ] {
+        let mut body = create_body(vec!["alpha/SKILL.md"]);
+        body[field] = value;
+        let (status, body) = send(
+            router.clone(),
+            request(Method::POST, &sources_uri(company_id), None, body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field} {body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{field} {body}");
+    }
+    assert_eq!(source_count(&store, company_id).await, 0);
+}
+
+#[tokio::test]
+async fn create_snapshot_must_match_the_reviewed_commit() {
+    use std::sync::atomic::Ordering;
+
+    let rig = two_skill_rig();
+    let releases = rig.release_count.clone();
+    let (router, store) = setup_with_rig(rig).await;
+    let company_id = make_company(&store, "MC39J").await;
+    let mut body = create_body(vec!["alpha/SKILL.md"]);
+    body["commitSha"] = json!(sha40('c'));
+    let (status, body) = send(
+        router,
+        request(Method::POST, &sources_uri(company_id), None, body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
     assert_eq!(source_count(&store, company_id).await, 0);
 }

@@ -1412,7 +1412,7 @@ use std::sync::Arc;
 
 use paperclip_server::services::skill_scan::SkillScanReaders;
 use paperclip_server::services::skill_scan::test_fakes::{
-    FakeAudit, Rig, blob_entry, make_rig, skill_md,
+    FakeAudit, Rig, blob_entry, make_rig, sha40, skill_md,
 };
 
 /// Two-skill fake repo (`Owner/Repo` seeded by `make_rig`,
@@ -1433,7 +1433,7 @@ fn two_skill_rig() -> Rig {
     );
     rig.read.api.insert(
         "/repos/owner/repo/commits/main".to_string(),
-        json!({"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+        json!({"sha": sha40('b')}),
     );
     rig
 }
@@ -1650,6 +1650,88 @@ async fn managed_traversal_owner_422_zero_rows() {
             json!({"error": "Invalid remote skill source URL."}),
             "{url}"
         );
+    }
+    assert!(source_ids(&store, company.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn managed_invalid_urls_stop_before_the_reader() {
+    use std::sync::atomic::Ordering;
+
+    let rig = two_skill_rig();
+    let calls = rig.api_calls.clone();
+    let (router, store) = setup_with_rig(rig).await;
+    let company = store.create_company("Acme", "MIU9").await.expect("company");
+    for url in [
+        "https://github.com/owner/%2e%2e%2egit/tree/main",
+        "https://github.com/owner/%2e%2e.git/tree/main",
+        "https://github.com/owner/.git/tree",
+        "https://github.com/owner/repo/tree/%2e%2e",
+        "https://github.com/owner/repo/tree/-invalid",
+        "https://github.com/owner/repo/tree/not%3Fa-ref",
+        "https://github.com:8443/owner/repo/tree/main",
+        "https://user:password@github.com/owner/repo",
+        "http://github.com/owner/repo",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain([
+        format!("https://github.com/owner/repo/tree/{}", "x".repeat(256)),
+        format!("https://github.com/owner/repo/tree/{}", "x/".repeat(40_000)),
+    ]) {
+        let (status, body) = import(router.clone(), company.id, None, json!(url)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url} {body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{url}");
+    }
+    assert!(source_ids(&store, company.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn managed_probe_keeps_slash_and_fragment_byte_inside_ref() {
+    let mut rig = two_skill_rig();
+    let open_inputs = rig.open_inputs.clone();
+    for repo in ["owner/repo", "Owner/Repo"] {
+        rig.read.api.insert(
+            format!("/repos/{repo}/commits/Release%2FV1%23build"),
+            json!({"sha": sha40('b')}),
+        );
+    }
+    let (router, store) = setup_with_rig(rig).await;
+    let company = store
+        .create_company("Acme", "MIU10")
+        .await
+        .expect("company");
+    let (status, body) = import(
+        router,
+        company.id,
+        None,
+        json!("https://www.github.com:443/Owner/Repo.GIT/tree/Release%2FV1%23build/alpha"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["imported"].as_array().expect("imports").len(), 1);
+    assert_eq!(
+        body["imported"][0]["metadata"]["skillSourcePath"],
+        json!("alpha/SKILL.md")
+    );
+    let inputs = open_inputs.lock().expect("open inputs");
+    assert_eq!(inputs[0].ref_, "Release/V1#build");
+}
+
+#[tokio::test]
+async fn managed_deferred_reader_fails_at_fetch_and_probe() {
+    let (router, store) = setup().await;
+    let company = store
+        .create_company("Acme", "MIU11")
+        .await
+        .expect("company");
+    for url in [
+        "https://github.com/owner/repo",
+        "https://github.com/owner/repo/tree/main/alpha",
+    ] {
+        let (status, body) = import(router.clone(), company.id, None, json!(url)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body, json!({"error": "internal server error"}));
     }
     assert!(source_ids(&store, company.id).await.is_empty());
 }

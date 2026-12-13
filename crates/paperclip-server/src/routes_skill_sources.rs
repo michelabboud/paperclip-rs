@@ -775,9 +775,14 @@ async fn create_skill_source(
         Some(Value::String(text)) => {
             let trimmed = text.trim().to_string();
             let chars = trimmed.chars().count();
-            if chars == 0 || chars > 255 {
+            if chars == 0 || chars > paperclip_db::MAX_GITHUB_SKILL_REF_CHARS {
                 return Err(ApiError::validation(
                     "trackingRef must be between 1 and 255 characters",
+                ));
+            }
+            if !paperclip_db::is_valid_github_skill_tracking_ref(&trimmed) {
+                return Err(ApiError::validation(
+                    "trackingRef must be a valid GitHub branch, tag, or commit",
                 ));
             }
             Some(trimmed)
@@ -814,7 +819,7 @@ async fn create_skill_source(
     )
     .await?;
     // Plain scan (no package fallback on create), slot
-    // readers only; errors map verbatim via E39-5.
+    // readers only.
     let scan = scan_github_skills(
         &ScanInput {
             package_mode,

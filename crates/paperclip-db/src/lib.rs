@@ -7534,8 +7534,12 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn valid_tracking_ref(value: &str) -> bool {
-    if value.chars().count() > 255
+pub const MAX_GITHUB_SKILL_REF_CHARS: usize = 255;
+
+/// Validate a GitHub skill source's branch, tag, or commit before using it as a ref.
+pub fn is_valid_github_skill_tracking_ref(value: &str) -> bool {
+    if value.chars().count() > MAX_GITHUB_SKILL_REF_CHARS
+        || value.starts_with('-')
         || value
             .chars()
             .any(|ch| (ch as u32) <= 0x20 || ch as u32 == 0x7f || "~^:?*[\\".contains(ch))
@@ -7625,7 +7629,7 @@ pub fn parse_github_skill_repository_url(value: &str) -> Option<ParsedGithubSkil
                 return None;
             }
             let decoded = percent_decode(candidate)?;
-            if !valid_tracking_ref(&decoded) {
+            if !is_valid_github_skill_tracking_ref(&decoded) {
                 return None;
             }
             Some(decoded)

@@ -90,18 +90,19 @@ impl From<PublishServiceError> for ApiError {
     }
 }
 
-/// HTTP mapping for scan failures (E39-5), shared by the
-/// MC/IU route glue: client-caused scan verdicts pass
-/// through verbatim at 422; provider/path/cancel defects
-/// answer the generic 500 (detail logged by `ApiError`).
+/// HTTP mapping for scan failures shared by the create and import routes.
+/// Keep reader diagnostics out of both client responses and internal logs.
 pub fn scan_api_error(err: ScanError) -> ApiError {
     match err {
         ScanError::Unprocessable(msg) => ApiError::validation(msg),
         ScanError::RepositoryPackageExceeds(msg) => ApiError::validation(msg),
-        ScanError::TooManyRequests { msg, .. } => ApiError::too_many_requests(msg),
-        ScanError::NotFound(msg) => ApiError::validation(msg),
-        ScanError::Provider(msg) => ApiError::internal(msg),
-        ScanError::InvalidPath(msg) => ApiError::internal(msg),
+        ScanError::TooManyRequests { .. } => {
+            ApiError::too_many_requests("GitHub skill scan is rate limited. Try again later.")
+        }
+        ScanError::NotFound(_) => ApiError::validation("GitHub resource not found (404)"),
+        ScanError::Provider(_) => ApiError::internal("GitHub skill source reading failed."),
+        ScanError::InvalidPath(_) => ApiError::internal("Invalid skill file path"),
+        err @ ScanError::Deferred => ApiError::internal(err.to_string()),
         ScanError::Cancelled => ApiError::internal("The operation was cancelled."),
     }
 }
@@ -1437,6 +1438,32 @@ mod tests {
         match scan_api_error(ScanError::Unprocessable("bad repo".to_string())) {
             ApiError::Validation(msg) => assert_eq!(msg, "bad repo"),
             other => panic!("expected Validation, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_error_never_exposes_reader_details() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse;
+
+        let private = "fake provider detail /private/snapshot Bearer test-marker";
+        for err in [
+            ScanError::NotFound(private.to_owned()),
+            ScanError::Provider(private.to_owned()),
+            ScanError::InvalidPath(private.to_owned()),
+            ScanError::TooManyRequests {
+                msg: private.to_owned(),
+                code: "limited".to_owned(),
+                retry_after_seconds: 60,
+            },
+        ] {
+            let mapped = scan_api_error(err);
+            // Internal ApiError messages are logged by IntoResponse.
+            assert!(!mapped.to_string().contains(private));
+            let bytes = to_bytes(mapped.into_response().into_body(), 1024)
+                .await
+                .expect("error body");
+            assert!(!String::from_utf8_lossy(&bytes).contains(private));
         }
     }
 
