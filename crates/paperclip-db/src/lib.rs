@@ -6515,7 +6515,7 @@ pub struct User {
 /// A company secret row. Contains `ciphertext` — deliberately no
 /// `Serialize` derive, so API layers must pick safe fields explicitly
 /// and can never leak the ciphertext by serializing this struct.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SecretRow {
     pub id: Uuid,
     pub company_id: Uuid,
@@ -6543,6 +6543,18 @@ pub struct SecretRow {
     pub deleted_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for SecretRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRow")
+            .field("id", &self.id)
+            .field("company_id", &self.company_id)
+            .field("scope", &self.scope)
+            .field("version", &self.version)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parameters for `create_secret_wide` (Phase 12 S3). `key: None`
@@ -17926,7 +17938,15 @@ pub enum PublishSourceTarget {
         source_id: Uuid,
         expected_revision: i64,
         expected_lease_token: Option<String>,
+        credential_stamp: Option<PublishCredentialStamp>,
     },
+}
+
+/// The credentials of a successful scan. An established grant pin stays
+/// paired with its original connection during publish.
+pub struct PublishCredentialStamp {
+    pub connection_id: String,
+    pub grant_id: Option<String>,
 }
 
 pub struct NewSkillSourceForPublish {
@@ -24808,6 +24828,12 @@ impl Store {
             PublishSourceTarget::Insert(new) => new.id,
             PublishSourceTarget::Existing { source_id, .. } => *source_id,
         };
+        let credential_stamp = match &target {
+            PublishSourceTarget::Existing {
+                credential_stamp, ..
+            } => credential_stamp.as_ref(),
+            PublishSourceTarget::Insert(_) => None,
+        };
         let mut tx = if self.sqlite {
             self.pool.begin_with("BEGIN IMMEDIATE").await?
         } else {
@@ -25324,7 +25350,10 @@ impl Store {
              last_scan_commit = ?, last_scan_tree_sha = ?, \
              last_error = NULL, revision = ?, lease_token = NULL, \
              lease_expires_at = NULL, failure_count = 0, \
-             next_sync_at = ? \
+             next_sync_at = ?, \
+             connection_id = CASE WHEN refresh_grant_id IS NULL \
+                                  THEN COALESCE(?, connection_id) ELSE connection_id END, \
+             refresh_grant_id = COALESCE(refresh_grant_id, ?) \
              WHERE company_id = ? AND id = ?",
         )
         .bind(&stamp.repository_id)
@@ -25339,6 +25368,8 @@ impl Store {
         .bind(&stamp.tree_sha)
         .bind(stored_revision + 1)
         .bind(&next_sync_at)
+        .bind(credential_stamp.map(|stamp| stamp.connection_id.as_str()))
+        .bind(credential_stamp.and_then(|stamp| stamp.grant_id.as_deref()))
         .bind(company_id.to_string())
         .bind(source_id.to_string())
         .execute(&mut *tx)

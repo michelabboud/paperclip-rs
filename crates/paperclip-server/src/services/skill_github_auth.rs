@@ -42,7 +42,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::secrets::SecretProvider;
-use super::skill_github_http::{HttpGitHubRead, MSG_DENIED, MSG_PROVIDER_FAILED, SharedGitHubDeps};
+use super::skill_github_http::{
+    ActiveScanGuard, HttpGitHubRead, MSG_DENIED, MSG_PROVIDER_FAILED, SharedGitHubDeps,
+};
 use super::skill_scan::{GitHubRead, ScanError, ScannedSkillSource};
 use crate::auth::Actor;
 
@@ -98,9 +100,8 @@ pub fn scan_caller(actor: &Actor, company_id: Uuid) -> SkillScanCaller {
 
 /// One ready scan candidate (E41-11): a per-operation
 /// `HttpGitHubRead` plus the ids it was resolved under.
-/// `connection_id`/`grant_id` are `None` only for the
-/// anonymous candidate (grant is always `None` this phase,
-/// E41-10/B1).
+/// The anonymous candidate has no connection ID. Grant IDs
+/// are unavailable in this phase (E41-10/B1).
 pub struct ResolvedReader {
     pub reader: Arc<dyn GitHubRead>,
     pub connection_id: Option<String>,
@@ -125,10 +126,6 @@ impl std::fmt::Debug for ResolvedReader {
             .field("reader", &"<dyn GitHubRead>")
             .finish()
     }
-}
-
-fn is_board(actor: &Actor) -> bool {
-    matches!(actor, Actor::Board { .. })
 }
 
 /// E41-6 GitHub gate: enabled + active + config
@@ -167,10 +164,9 @@ fn event_actor(actor: &Actor) -> (String, Option<String>) {
 }
 
 /// Builds the one `tool_connection` access event for a
-/// selected binding (E41-7). Secret-derived columns mirror
-/// the row when present; a missing row falls back to the
-/// company/local defaults (the best-effort funnel swallows
-/// any FK refusal). No plaintext/ciphertext ever lands here.
+/// selected binding (E41-7). Only a secret that passes the
+/// ownership and lifecycle fence can supply audit metadata.
+/// A rejected binding is attributed to the connection alone.
 /// Fixed audit outcome subset (E41-7; `routes_secrets`
 /// precedents `provider_error` / `version_missing` only).
 enum AuditOutcome {
@@ -192,7 +188,6 @@ impl AuditOutcome {
 fn access_event(
     company_id: Uuid,
     secret: Option<&SecretRow>,
-    secret_id_fallback: Option<Uuid>,
     actor: &Actor,
     connection_id: Uuid,
     config_path: &str,
@@ -202,19 +197,16 @@ fn access_event(
     let (actor_type, actor_id) = event_actor(actor);
     NewSecretAccessEvent {
         company_id,
-        secret_id: secret.map(|row| row.id).or(secret_id_fallback),
-        user_secret_definition_id: secret.and_then(|row| row.user_secret_definition_id.clone()),
-        secret_scope: secret
-            .map(|row| row.scope.clone())
-            .unwrap_or_else(|| "company".to_string()),
+        secret_id: secret.map(|row| row.id),
+        user_secret_definition_id: None,
+        secret_scope: "company".to_string(),
         version: secret.map(|row| row.version),
         provider: secret
             .map(|row| row.provider.clone())
             .unwrap_or_else(|| "local_encrypted".to_string()),
         responsible_user_id: None,
-        credential_owner_user_id: secret.and_then(|row| row.owner_user_id.clone()),
-        credential_subject_type: (secret.is_some_and(|row| row.scope == "user"))
-            .then(|| "user".to_string()),
+        credential_owner_user_id: None,
+        credential_subject_type: None,
         credential_subject_id: None,
         actor_type,
         actor_id,
@@ -278,14 +270,16 @@ fn select_binding(bindings: &[Value]) -> Option<SelectedBinding> {
 /// reader token: HTTP adds `Bearer` on the wire, git
 /// receives it raw.
 fn strip_credential_prefix(plaintext: &str) -> Option<String> {
-    let trimmed = plaintext.trim();
-    let lower = trimmed.to_lowercase();
-    let stripped = if lower.starts_with("bearer ") {
-        &trimmed[7..]
-    } else if lower.starts_with("token ") {
-        &trimmed[6..]
-    } else {
-        trimmed
+    // Preserve the scheme's separating space until after splitting so
+    // a header with an empty credential cannot be mistaken for a raw token.
+    let trimmed = plaintext.trim_start();
+    let stripped = match trimmed.split_once(char::is_whitespace) {
+        Some((scheme, value))
+            if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("token") =>
+        {
+            value
+        }
+        _ => trimmed,
     };
     let value = stripped.trim();
     (!value.is_empty()).then(|| value.to_string())
@@ -317,9 +311,8 @@ fn build_reader(
 /// Resolves ONE connection to a ready reader (E41-6 gate +
 /// policy, E41-7 selection/fence/decrypt/audit). `Ok(None)`
 /// is a candidate-local resolution failure (skip / fall
-/// through); `Err` is provider/store infrastructure abort
-/// (surfaces, never skips — E41-6/E41-11). Every decrypt
-/// attempt records exactly one access event; fence and
+/// through). An `Err` supplies a sanitized error for
+/// exhaustion. Every decrypt attempt records one access event; fence and
 /// non-`latest` failures record one failure event and never
 /// decrypt.
 async fn resolve_connection_reader(
@@ -355,13 +348,17 @@ async fn resolve_connection_reader(
         .get_secret(secret_id)
         .await
         .map_err(|_| provider_abort())?;
-    let Some(secret) = secret else {
+    let Some(secret) = secret.filter(|secret| {
+        secret.company_id == caller.company_id
+            && secret.scope == "company"
+            && secret.deleted_at.is_none()
+            && secret.status == "active"
+    }) else {
         super::secrets::record_secret_access_event(
             store,
             access_event(
                 caller.company_id,
                 None,
-                Some(secret_id),
                 actor,
                 connection_id,
                 &binding.config_path,
@@ -371,34 +368,12 @@ async fn resolve_connection_reader(
         .await;
         return Ok(None);
     };
-    if secret.company_id != caller.company_id || secret.deleted_at.is_some() {
-        // GAP-FIX audit fence: record only the caller-company
-        // defaults plus the secret id fallback — never copy a
-        // foreign/deleted secret's scope/version/provider/
-        // owner metadata into this company's audit log
-        // (mirrors the missing-secret arm above).
-        super::secrets::record_secret_access_event(
-            store,
-            access_event(
-                caller.company_id,
-                None,
-                Some(secret_id),
-                actor,
-                connection_id,
-                &binding.config_path,
-                AuditOutcome::ProviderError,
-            ),
-        )
-        .await;
-        return Ok(None);
-    }
     if binding.version_selector.as_deref() != Some("latest") {
         super::secrets::record_secret_access_event(
             store,
             access_event(
                 caller.company_id,
                 Some(&secret),
-                None,
                 actor,
                 connection_id,
                 &binding.config_path,
@@ -415,7 +390,6 @@ async fn resolve_connection_reader(
                 access_event(
                     caller.company_id,
                     Some(&secret),
-                    None,
                     actor,
                     connection_id,
                     &binding.config_path,
@@ -436,7 +410,6 @@ async fn resolve_connection_reader(
                     access_event(
                         caller.company_id,
                         Some(&secret),
-                        None,
                         actor,
                         connection_id,
                         &binding.config_path,
@@ -451,7 +424,6 @@ async fn resolve_connection_reader(
                 access_event(
                     caller.company_id,
                     Some(&secret),
-                    None,
                     actor,
                     connection_id,
                     &binding.config_path,
@@ -631,6 +603,9 @@ pub async fn resolve_descriptor(
 ) -> Result<Option<ResolvedReader>, ScanError> {
     match descriptor {
         CandidateDescriptor::Connection(connection_id) => {
+            if !ctx.actor.is_board() || board_is_viewer(ctx.store, ctx.caller, ctx.actor).await? {
+                return Ok(None);
+            }
             resolve_connection_reader(
                 ctx.store,
                 ctx.provider,
@@ -641,6 +616,9 @@ pub async fn resolve_descriptor(
                 *connection_id,
             )
             .await
+        }
+        CandidateDescriptor::Anonymous if matches!(ctx.actor, Actor::None) => {
+            Err(reconnect_error())
         }
         CandidateDescriptor::Anonymous => Ok(Some(build_reader(
             ctx.base_url,
@@ -702,6 +680,18 @@ pub struct SkillScanFallback<'a> {
     pub actor: &'a Actor,
 }
 
+impl SkillScanFallback<'_> {
+    /// Charge attempts that fail resolution as well as attempts that reach GitHub.
+    pub(crate) fn acquire_attempt(&self) -> Result<ActiveScanGuard, ScanError> {
+        ActiveScanGuard::acquire(
+            &self.shared.limiter,
+            &self.caller.company_id.to_string(),
+            &self.caller.caller_id,
+            true,
+        )
+    }
+}
+
 fn is_denied(err: &ScanError) -> bool {
     matches!(err, ScanError::Unprocessable(msg) if msg == MSG_DENIED)
 }
@@ -745,78 +735,28 @@ where
 {
     let mut last_error: Option<ScanError> = None;
     for descriptor in &candidates {
-        let resolved = match resolve_descriptor(ctx, descriptor).await {
-            Ok(Some(reader)) => reader,
-            // Candidate-local resolution failure (gate,
-            // fence, selection): skip without touching
-            // `last_error`, preserving reconnect exhaustion.
-            Ok(None) => continue,
-            // Corrupt/empty decrypt or store failure for THIS
-            // candidate: remember and try the next candidate.
-            Err(err) => {
-                last_error = Some(err);
-                continue;
-            }
-        };
-        let mut reader = resolved.reader;
-        let mut connection_id = resolved.connection_id;
-        let mut grant_id = resolved.grant_id;
         let mut refreshed = false;
         loop {
-            match op(Arc::clone(&reader)).await {
-                Ok(scan) => return Ok((scan, connection_id, grant_id)),
+            let attempt = ctx.acquire_attempt()?;
+            let resolved = match resolve_descriptor(ctx, descriptor).await {
+                Ok(Some(reader)) => reader,
+                Ok(None) => break,
                 Err(err) => {
-                    if is_denied(&err)
-                        && !refreshed
-                        && is_board(ctx.actor)
-                        && connection_id.is_some()
-                    {
-                        refreshed = true;
-                        let refreshed_reader = match connection_id
-                            .as_deref()
-                            .and_then(|text| Uuid::parse_str(text).ok())
-                        {
-                            Some(connection_uuid) => {
-                                resolve_connection_reader(
-                                    ctx.store,
-                                    ctx.provider,
-                                    ctx.shared,
-                                    ctx.base_url,
-                                    ctx.caller,
-                                    ctx.actor,
-                                    connection_uuid,
-                                )
-                                .await
-                            }
-                            None => Ok(None),
-                        };
-                        match refreshed_reader {
-                            Ok(Some(fresh)) => {
-                                reader = fresh.reader;
-                                connection_id = fresh.connection_id;
-                                grant_id = fresh.grant_id;
-                                continue;
-                            }
-                            Ok(None) => {
-                                last_error = Some(err);
-                                break;
-                            }
-                            // Refresh decrypt failure is
-                            // candidate-local: fall through to
-                            // the next candidate with it as the
-                            // last error.
-                            Err(refresh_err) => {
-                                last_error = Some(refresh_err);
-                                break;
-                            }
-                        }
-                    }
-                    if is_fallthrough(&err) {
-                        last_error = Some(err);
+                    last_error = Some(err);
+                    break;
+                }
+            };
+            match attempt.run(op(resolved.reader)).await {
+                Ok(scan) => return Ok((scan, resolved.connection_id, resolved.grant_id)),
+                Err(err) if is_fallthrough(&err) => {
+                    let retry = !refreshed && is_denied(&err) && resolved.connection_id.is_some();
+                    last_error = Some(err);
+                    if !retry {
                         break;
                     }
-                    return Err(err);
+                    refreshed = true;
                 }
+                Err(err) => return Err(err),
             }
         }
     }

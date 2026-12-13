@@ -1068,6 +1068,7 @@ mod tests {
             source_id: source_id(),
             expected_revision: revision,
             expected_lease_token: None,
+            credential_stamp: None,
         }
     }
 

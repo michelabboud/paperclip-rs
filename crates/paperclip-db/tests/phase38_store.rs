@@ -109,6 +109,7 @@ fn existing(source_id: Uuid, revision: i64) -> PublishSourceTarget {
         source_id,
         expected_revision: revision,
         expected_lease_token: None,
+        credential_stamp: None,
     }
 }
 
@@ -962,6 +963,7 @@ fn rollback_on_revision_and_lease_guards() {
                     source_id,
                     expected_revision: 5,
                     expected_lease_token: Some("tok-1".to_owned()),
+                    credential_stamp: None,
                 },
                 vec![cand(source_id, "alpha/SKILL.md", "Alpha", "hash-alpha")],
             ),
@@ -1347,6 +1349,7 @@ fn stamp_details() {
                 source_id,
                 expected_revision: 7,
                 expected_lease_token: Some("tok-1".to_owned()),
+                credential_stamp: None,
             },
             vec![cand(source_id, "alpha/SKILL.md", "Alpha", "hash-alpha")],
         );

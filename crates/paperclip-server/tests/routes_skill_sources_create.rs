@@ -171,16 +171,18 @@ fn expected_hash(content: &str) -> String {
 
 #[tokio::test]
 async fn create_201_persists_source_entries_and_computed_hash() {
-    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let mut rig = two_skill_rig();
+    let connection_id = Uuid::new_v4().to_string();
+    let grant_id = Uuid::new_v4().to_string();
+    rig.read.connection_id = Some(connection_id.clone());
+    rig.read.grant_id = Some(grant_id.clone());
+    let (router, store) = setup_with_rig(rig).await;
     let company_id = make_company(&store, "MC39A").await;
+    let mut body = create_body(vec!["alpha/SKILL.md", "beta/SKILL.md"]);
+    body["connectionId"] = json!(Uuid::new_v4().to_string());
     let (status, body) = send(
         router.clone(),
-        request(
-            Method::POST,
-            &sources_uri(company_id),
-            None,
-            create_body(vec!["alpha/SKILL.md", "beta/SKILL.md"]),
-        ),
+        request(Method::POST, &sources_uri(company_id), None, body),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "body: {body}");
@@ -192,6 +194,15 @@ async fn create_201_persists_source_entries_and_computed_hash() {
     // Source detail re-read with entries rows.
     let source = &body["source"];
     assert_eq!(source["companyId"], json!(company_id.to_string()));
+    assert_eq!(source["connectionId"], json!(connection_id));
+    let stamped_grant: Option<String> = sqlx::query_scalar(
+        "SELECT refresh_grant_id FROM company_skill_sources WHERE company_id = ?",
+    )
+    .bind(company_id.to_string())
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(stamped_grant, Some(grant_id));
     // Scan canonicalizes owner/repo casing (lowercase).
     assert_eq!(
         source["repositoryUrl"],

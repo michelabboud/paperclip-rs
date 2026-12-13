@@ -2663,6 +2663,8 @@ pub mod test_fakes {
 
     pub struct FakeGitHubRead {
         pub api: HashMap<String, Value>,
+        pub connection_id: Option<String>,
+        pub grant_id: Option<String>,
         pub snapshot: Arc<FakeSnapshot>,
         pub api_calls: Arc<AtomicUsize>,
         pub opens: Arc<AtomicUsize>,
@@ -2699,7 +2701,11 @@ pub mod test_fakes {
             Ok(self.snapshot.clone())
         }
         fn connection_id(&self) -> Option<&str> {
-            Some("conn-1")
+            self.connection_id.as_deref()
+        }
+
+        fn grant_id(&self) -> Option<&str> {
+            self.grant_id.as_deref()
         }
     }
 
@@ -2832,6 +2838,8 @@ pub mod test_fakes {
         Rig {
             read: FakeGitHubRead {
                 api,
+                connection_id: Some("conn-1".to_string()),
+                grant_id: None,
                 snapshot,
                 api_calls: api_calls.clone(),
                 opens: opens.clone(),
