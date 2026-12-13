@@ -1541,7 +1541,25 @@ async fn agent_wakeup(
             return Err(ApiError::unauthorized("authentication required"));
         }
     };
-    let payload = json!({ "issueId": issue_id.map(|u| u.to_string()) });
+    let payload = if let Some(comment_id) = opt_uuid(body, "commentId")? {
+        actor.require_board()?;
+        let issue_id =
+            issue_id.ok_or_else(|| ApiError::validation("commentId requires issueId"))?;
+        let payload = json!({
+            "issueId": issue_id, "commentId": comment_id,
+            "wakeReason": "issue_commented", "source": "issue.comment",
+        });
+        if !state
+            .store
+            .verify_human_comment_wake(agent.company_id, issue_id, &payload, &actor_id)
+            .await?
+        {
+            return Err(ApiError::not_found("Comment not found"));
+        }
+        payload
+    } else {
+        json!({ "issueId": issue_id.map(|u| u.to_string()) })
+    };
     let run = state
         .store
         .enqueue_wakeup(

@@ -961,7 +961,7 @@ async fn seed_document(store: &Store, company_id: Uuid, issue_id: Uuid) -> Uuid 
 }
 
 #[test]
-fn fresh_migrate_applies_0001_through_0057() {
+fn fresh_migrate_applies_0001_through_0058() {
     run(async {
         let store = Store::connect_memory().await.expect("connect memory");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
@@ -1006,13 +1006,15 @@ fn fresh_migrate_applies_0001_through_0057() {
         // (phase42 contract E42-2 ledger).
         // Phase 43: 0057 connection grants
         // (phase43 contract E43-1 ledger).
-        assert_eq!(count, 57);
-        let latest: String =
-            sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version LIKE '0057%'")
-                .fetch_one(store.pool())
-                .await
-                .expect("0057 ledger row");
-        assert_eq!(latest, "0057_connection_grants");
+        // Phase 44: 0058 issue tree control.
+        assert_eq!(count, 58);
+        let latest: String = sqlx::query_scalar(
+            "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
+        )
+        .fetch_one(store.pool())
+        .await
+        .expect("latest ledger row");
+        assert_eq!(latest, "0058_issue_tree_control");
     });
 }
 

@@ -14,6 +14,8 @@
 // grouping them into param structs is deferred churn, not correctness.
 #![allow(clippy::too_many_arguments)]
 
+pub mod tree_control;
+
 use std::str::FromStr;
 
 use paperclip_domain::{
@@ -248,6 +250,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0057_connection_grants",
         include_str!("../migrations/0057_connection_grants.sql"),
     ),
+    (
+        "0058_issue_tree_control",
+        include_str!("../migrations/0058_issue_tree_control.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -261,6 +267,10 @@ pub enum StoreError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("{0}")]
+    IssuePaused(Box<tree_control::TreePauseGate>),
+    #[error("{0}")]
+    TreeControlInvalid(String),
     #[error("invalid stored value for {0}: {1}")]
     InvalidData(String, String),
     #[error("invalid JSON stored for {0}: {1}")]
@@ -591,6 +601,36 @@ pub struct Store {
     pool: AnyPool,
     /// True when the URL named SQLite (embedded dev mode).
     pub sqlite: bool,
+}
+
+const MAX_QUEUED_RUNS_PER_AGENT: i64 = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakeAdmission {
+    Normal,
+    Checkout,
+    TreeControl,
+}
+
+impl WakeAdmission {
+    fn initial_status(self) -> HeartbeatRunStatus {
+        match self {
+            Self::Checkout => HeartbeatRunStatus::ScheduledRetry,
+            Self::Normal | Self::TreeControl => HeartbeatRunStatus::Queued,
+        }
+    }
+}
+
+struct WakeupInput<'a> {
+    company_id: Uuid,
+    agent_id: Uuid,
+    issue_id: Option<Uuid>,
+    source: &'a str,
+    trigger_detail: Option<&'a str>,
+    payload: &'a Value,
+    idempotency_key: Option<&'a str>,
+    actor_type: Option<&'a str>,
+    actor_id: Option<&'a str>,
 }
 
 impl Store {
@@ -3507,9 +3547,16 @@ impl Store {
     }
 
     pub async fn get_issue(&self, id: Uuid) -> StoreResult<Issue> {
+        Self::get_issue_on(&self.pool, id).await
+    }
+
+    async fn get_issue_on<'e>(
+        executor: impl Executor<'e, Database = sqlx::Any>,
+        id: Uuid,
+    ) -> StoreResult<Issue> {
         let row = sqlx::query("SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(executor)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("issue {id}")))?;
         issue_from(&row)
@@ -3561,15 +3608,37 @@ impl Store {
         run_id: Uuid,
     ) -> StoreResult<Issue> {
         let issue = self.get_issue(issue_id).await?;
-        if !issue.may_checkout_by(agent_id) {
+        // Reject a request that cannot own the issue before looking up
+        // its supplied run. The in-transaction path rechecks eligibility.
+        let review_assignee = issue.status == IssueStatus::InReview
+            && issue.assignee_agent_id == Some(agent_id)
+            && issue.assignee_user_id.is_none()
+            && !issue.is_locked();
+        if !review_assignee && !issue.may_checkout_by(agent_id) {
             return Err(StoreError::Conflict(format!(
                 "issue {issue_id} cannot be checked out by agent {agent_id} now"
             )));
         }
-        let run = self.get_run(run_id).await?;
+        let mut tx = self.begin_tree_write(issue.company_id).await?;
+        let run = Self::get_run_on(&mut *tx, run_id).await?;
+        let checked_out = Self::checkout_issue_on(&mut tx, issue_id, agent_id, &run, false).await;
+        if checked_out.is_ok() || matches!(&checked_out, Err(StoreError::IssuePaused(_))) {
+            tx.commit().await?;
+        }
+        checked_out
+    }
+
+    async fn checkout_issue_on(
+        conn: &mut sqlx::AnyConnection,
+        issue_id: Uuid,
+        agent_id: Uuid,
+        run: &HeartbeatRun,
+        allow_replay: bool,
+    ) -> StoreResult<Issue> {
+        let issue = Self::get_issue_on(&mut *conn, issue_id).await?;
         if run.company_id != issue.company_id
             || run.agent_id != agent_id
-            || run.issue_id != Some(issue_id)
+            || tree_control::run_issue_id(conn, run).await? != Some(issue_id)
             || !matches!(
                 run.status,
                 HeartbeatRunStatus::Queued
@@ -3578,33 +3647,62 @@ impl Store {
             )
         {
             return Err(StoreError::Conflict(format!(
-                "run {run_id} is not a live run for agent {agent_id} and issue {issue_id} in company {}",
-                issue.company_id
+                "run {} is not a live run for agent {agent_id} and issue {issue_id} in company {}",
+                run.id, issue.company_id,
+            )));
+        }
+        if let Some(gate) = tree_control::run_pause_gate(conn, run, issue_id).await? {
+            if run.status == HeartbeatRunStatus::Running {
+                tree_control::suppress_run(conn, run, &gate).await?;
+            }
+            return Err(StoreError::IssuePaused(Box::new(gate)));
+        }
+        if allow_replay
+            && issue.checkout_run_id == Some(run.id)
+            && issue.execution_run_id == Some(run.id)
+        {
+            return Ok(issue);
+        }
+        let review_continuation = issue.status == IssueStatus::InReview
+            && issue.assignee_agent_id == Some(agent_id)
+            && issue.assignee_user_id.is_none()
+            && !issue.is_locked()
+            && tree_control::is_tree_continuation(conn, run).await?;
+        if !review_continuation && !issue.may_checkout_by(agent_id) {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} cannot be checked out by agent {agent_id} now"
             )));
         }
         let stamp = fmt_time(now());
         let result = sqlx::query(
             "UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, execution_locked_at = ?, \
              started_at = COALESCE(started_at, ?), updated_at = ? \
-             WHERE id = ? AND assignee_agent_id = ? AND assignee_user_id IS NULL \
+             WHERE id = ? AND company_id = ? AND assignee_agent_id = ? AND assignee_user_id IS NULL \
              AND checkout_run_id IS NULL AND execution_run_id IS NULL \
-             AND status IN ('backlog', 'todo', 'blocked', 'in_progress')",
+             AND (status IN ('backlog', 'todo', 'blocked', 'in_progress') OR (status = 'in_review' AND ? = 1)) \
+             AND EXISTS (SELECT 1 FROM heartbeat_runs WHERE id = ? AND company_id = ? AND agent_id = ? \
+                         AND status IN ('queued', 'running', 'scheduled_retry'))",
         )
-        .bind(run_id.to_string())
-        .bind(run_id.to_string())
+        .bind(run.id.to_string())
+        .bind(run.id.to_string())
         .bind(&stamp)
         .bind(&stamp)
         .bind(&stamp)
         .bind(issue_id.to_string())
+        .bind(issue.company_id.to_string())
         .bind(agent_id.to_string())
-        .execute(&self.pool)
+        .bind(i32::from(review_continuation))
+        .bind(run.id.to_string())
+        .bind(issue.company_id.to_string())
+        .bind(agent_id.to_string())
+        .execute(&mut *conn)
         .await?;
         if result.rows_affected() == 0 {
             return Err(StoreError::Conflict(format!(
                 "issue {issue_id} was claimed concurrently"
             )));
         }
-        self.get_issue(issue_id).await
+        Self::get_issue_on(conn, issue_id).await
     }
 
     pub async fn release_issue(&self, issue_id: Uuid, run_id: Uuid) -> StoreResult<()> {
@@ -4355,10 +4453,8 @@ impl Store {
 
     // -- wakeups, runs, events --------------------------------------------
 
-    /// Enqueue a wakeup and its queued run atomically enough for Phase 1
-    /// (two inserts, run second; a crash between leaves a queued wakeup
-    /// the dispatcher reconciles — documented, not hidden). Idempotency
-    /// key replay returns the existing wakeup's run.
+    /// Enqueue a wakeup and its run in one transaction. A refused enqueue
+    /// commits a skipped wake receipt and diagnostic activity, without a run.
     pub async fn enqueue_wakeup(
         &self,
         company_id: Uuid,
@@ -4371,7 +4467,39 @@ impl Store {
         requested_by_actor_type: Option<&str>,
         requested_by_actor_id: Option<&str>,
     ) -> StoreResult<HeartbeatRun> {
-        self.enqueue_wakeup_inner(
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let result = self
+            .enqueue_wakeup_inner(
+                &mut tx,
+                &WakeupInput {
+                    company_id,
+                    agent_id,
+                    issue_id,
+                    source,
+                    trigger_detail,
+                    payload,
+                    idempotency_key,
+                    actor_type: requested_by_actor_type,
+                    actor_id: requested_by_actor_id,
+                },
+                WakeAdmission::Normal,
+            )
+            .await;
+        if result.is_ok() || matches!(&result, Err(StoreError::IssuePaused(_))) {
+            tx.commit().await?;
+        }
+        result
+    }
+
+    /// Enqueue under the caller's tree lock. Idempotency replays a saved
+    /// run (including settled ones), but a skipped wake was never admitted.
+    async fn enqueue_wakeup_inner(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        request: &WakeupInput<'_>,
+        admission: WakeAdmission,
+    ) -> StoreResult<HeartbeatRun> {
+        let WakeupInput {
             company_id,
             agent_id,
             issue_id,
@@ -4379,79 +4507,55 @@ impl Store {
             trigger_detail,
             payload,
             idempotency_key,
-            requested_by_actor_type,
-            requested_by_actor_id,
-            "queued",
-        )
-        .await
-    }
-
-    /// Latest wakeup run for (company, idempotency_key), any status:
-    /// replay is by key alone, so a settled run replays as itself.
-    async fn wakeup_run_by_key(
-        &self,
-        company_id: Uuid,
-        key: &str,
-    ) -> StoreResult<Option<HeartbeatRun>> {
-        let existing = sqlx::query(
-            "SELECT run_id FROM agent_wakeup_requests WHERE company_id = ? AND idempotency_key = ? ORDER BY requested_at DESC, id DESC LIMIT 1",
-        )
-        .bind(company_id.to_string())
-        .bind(key)
-        .fetch_optional(&self.pool)
-        .await?;
-        match existing {
-            Some(row) => match opt_uuid(&row, "run_id")? {
-                Some(run_id) => Ok(Some(self.get_run(run_id).await?)),
-                None => Ok(None),
-            },
-            None => Ok(None),
-        }
-    }
-
-    /// Shared wakeup+run insert path. `initial_run_status` is `queued`
-    /// for a dispatchable run, or `scheduled_retry` for a run that must
-    /// not be claimed until its holder flips it (enqueue_and_checkout).
-    #[allow(clippy::too_many_arguments)]
-    async fn enqueue_wakeup_inner(
-        &self,
-        company_id: Uuid,
-        agent_id: Uuid,
-        issue_id: Option<Uuid>,
-        source: &str,
-        trigger_detail: Option<&str>,
-        payload: &Value,
-        idempotency_key: Option<&str>,
-        requested_by_actor_type: Option<&str>,
-        requested_by_actor_id: Option<&str>,
-        initial_run_status: &'static str,
-    ) -> StoreResult<HeartbeatRun> {
-        if let Some(key) = idempotency_key
-            && let Some(run) = self.wakeup_run_by_key(company_id, key).await?
-        {
-            return Ok(run);
+            actor_type,
+            actor_id,
+        } = *request;
+        if let Some(key) = idempotency_key {
+            let run = sqlx::query_scalar::<_, String>(
+                "SELECT r.id FROM agent_wakeup_requests w JOIN heartbeat_runs r ON r.id = w.run_id AND r.company_id = w.company_id \
+                 WHERE w.company_id = ? AND w.idempotency_key = ? ORDER BY w.requested_at DESC, w.id DESC LIMIT 1",
+            )
+            .bind(company_id.to_string())
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(run_id) = run {
+                return Self::get_run_on(conn, parse_uuid("run_id", &run_id)?).await;
+            }
         }
         if let Some(iid) = issue_id {
-            let issue = self.get_issue(iid).await?;
+            let issue = Self::get_issue_on(&mut *conn, iid).await?;
             if issue.company_id != company_id || issue.assignee_agent_id != Some(agent_id) {
                 return Err(StoreError::Conflict(format!(
                     "issue {iid} is not assigned to agent {agent_id} in this company"
                 )));
             }
+            if let Some(gate) = tree_control::active_pause(conn, company_id, iid).await?
+                && !tree_control::verified_interaction(
+                    conn, company_id, iid, payload, actor_type, actor_id,
+                )
+                .await?
+            {
+                tree_control::record_deferred_wake(conn, request, &gate).await?;
+                return Err(StoreError::IssuePaused(Box::new(gate)));
+            }
         }
-        // Per-agent queued-run cap: bounds a runaway enqueue loop before it
-        // can flood the dispatcher. Idempotent replays returned above do
-        // not count against the cap.
-        let queued: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM heartbeat_runs WHERE agent_id = ? AND status = 'queued'",
-        )
-        .bind(agent_id.to_string())
-        .fetch_one(&self.pool)
-        .await?;
-        if queued >= 100 {
-            return Err(StoreError::Conflict(format!(
-                "agent wakeup queue full for agent {agent_id}"
-            )));
+        // A board tree operation can legitimately resume more than one
+        // agent's ordinary queue cap. Its work is bounded by the snapshot
+        // and the per-issue/one-resume checks in the same transaction.
+        if admission != WakeAdmission::TreeControl {
+            let queued: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? AND status = 'queued'",
+            )
+            .bind(company_id.to_string())
+            .bind(agent_id.to_string())
+            .fetch_one(&mut *conn)
+            .await?;
+            if queued >= MAX_QUEUED_RUNS_PER_AGENT {
+                return Err(StoreError::Conflict(format!(
+                    "agent wakeup queue full for agent {agent_id}"
+                )));
+            }
         }
         let wakeup_id = new_id();
         let run_id = new_id();
@@ -4461,61 +4565,37 @@ impl Store {
         } else {
             "company"
         };
-        // Phase 11 S1.2 forge strip: the top-level
-        // `executionPolicy` key is server-owned. Clone the
-        // payload, drop the forged key, and bind the stripped
-        // value to BOTH inserts (wakeup payload + run snapshot);
-        // the retain writer is the only later writer of the key.
-        // Phase 16 X2 review MEDIUM-2: the top-level
-        // `paperclipSecrets` manifest key is server-owned for
-        // the same reason (the agent-me reader unions the
-        // snapshot's manifest binding ids; no manifest writer
-        // exists yet, so no legitimate enqueue caller supplies
-        // it) — strip it beside `executionPolicy`.
-        let stripped_payload = {
-            let mut cloned = payload.clone();
-            if let Value::Object(map) = &mut cloned {
-                map.remove("executionPolicy");
-                map.remove("paperclipSecrets");
-            }
-            cloned.to_string()
-        };
-        let wakeup_insert = sqlx::query(
-            "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, trigger_detail, payload, status, \
+        // These fields are owned by the server's retain writers.
+        let mut stripped_payload = payload.clone();
+        if let Value::Object(map) = &mut stripped_payload {
+            map.remove("executionPolicy");
+            map.remove("paperclipSecrets");
+            map.remove("treeHoldInteraction");
+            map.remove("activeTreeHold");
+        }
+        let reason = stripped_payload.get("wakeReason").and_then(Value::as_str);
+        let encoded = stripped_payload.to_string();
+        sqlx::query(
+            "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, trigger_detail, reason, payload, status, \
              requested_by_actor_type, requested_by_actor_id, idempotency_key, run_id, requested_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(wakeup_id.to_string())
         .bind(company_id.to_string())
         .bind(agent_id.to_string())
         .bind(source)
         .bind(trigger_detail)
-        .bind(&stripped_payload)
-        .bind(requested_by_actor_type)
-        .bind(requested_by_actor_id)
+        .bind(reason)
+        .bind(&encoded)
+        .bind(actor_type)
+        .bind(actor_id)
         .bind(idempotency_key)
         .bind(run_id.to_string())
         .bind(&stamp)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&self.pool)
-        .await;
-        match wakeup_insert {
-            Ok(_) => {}
-            Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => {
-                // Concurrent enqueue with the same key won the insert:
-                // replay its run instead of erroring.
-                if let Some(key) = idempotency_key
-                    && let Some(run) = self.wakeup_run_by_key(company_id, key).await?
-                {
-                    return Ok(run);
-                }
-                return Err(StoreError::Conflict(
-                    "concurrent enqueue with same idempotency key; retry to replay".to_owned(),
-                ));
-            }
-            Err(e) => return Err(StoreError::Database(e)),
-        }
+        .execute(&mut *conn)
+        .await?;
         sqlx::query(
             "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, invocation_source, \
              trigger_detail, status, wakeup_request_id, context_snapshot, created_at, updated_at) \
@@ -4528,25 +4608,19 @@ impl Store {
         .bind(issue_id.map(|u| u.to_string()))
         .bind(source)
         .bind(trigger_detail)
-        .bind(initial_run_status)
+        .bind(admission.initial_status().as_str())
         .bind(wakeup_id.to_string())
-        .bind(&stripped_payload)
+        .bind(&encoded)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
-        self.get_run(run_id).await
+        Self::get_run_on(conn, run_id).await
     }
 
-    /// Enqueue a run bound to `issue_id`, check the issue out for it, and
-    /// flip it live — one call for the dispatch hot path. The run starts
-    /// `scheduled_retry` (not dispatchable, so no other worker can claim
-    /// it before the checkout), then checkout locks the issue, then a
-    /// CAS flips `scheduled_retry → running`. On checkout failure the
-    /// run is settled Cancelled and the checkout error is returned, so
-    /// no live-but-unlocked run leaks. An idempotent replay of a call
-    /// that already holds the checkout returns the held (run, issue).
-    #[allow(clippy::too_many_arguments)]
+    /// Enqueue, check out, and promote under the same tree lock. Failed
+    /// checkout rolls back the new run and wakeup. An idempotent replay
+    /// still passes checkout admission, even if it already held the issue.
     pub async fn enqueue_and_checkout(
         &self,
         company_id: Uuid,
@@ -4559,108 +4633,93 @@ impl Store {
         requested_by_actor_type: Option<&str>,
         requested_by_actor_id: Option<&str>,
     ) -> StoreResult<(HeartbeatRun, Issue)> {
+        let mut tx = self.begin_tree_write(company_id).await?;
         let run = self
             .enqueue_wakeup_inner(
-                company_id,
-                agent_id,
-                Some(issue_id),
-                source,
-                trigger_detail,
-                payload,
-                idempotency_key,
-                requested_by_actor_type,
-                requested_by_actor_id,
-                "scheduled_retry",
+                &mut tx,
+                &WakeupInput {
+                    company_id,
+                    agent_id,
+                    issue_id: Some(issue_id),
+                    source,
+                    trigger_detail,
+                    payload,
+                    idempotency_key,
+                    actor_type: requested_by_actor_type,
+                    actor_id: requested_by_actor_id,
+                },
+                WakeAdmission::Checkout,
             )
-            .await?;
-        // Idempotent retry: this run already holds the checkout.
-        let current = self.get_issue(issue_id).await?;
-        if current.checkout_run_id == Some(run.id) && current.execution_run_id == Some(run.id) {
-            self.flip_run_to_running(run.id).await?;
-            return Ok((self.get_run(run.id).await?, current));
-        }
-        match self.checkout_issue(issue_id, agent_id, run.id).await {
-            Ok(issue) => {
-                self.flip_run_to_running(run.id).await?;
-                Ok((self.get_run(run.id).await?, issue))
+            .await;
+        let run = match run {
+            Ok(run) => run,
+            Err(err @ StoreError::IssuePaused(_)) => {
+                tx.commit().await?;
+                return Err(err);
             }
-            Err(e) => {
-                // Settle the never-started run so it cannot linger as a
-                // live scheduled_retry; the checkout error is the result.
-                let _ = self
-                    .settle_run(
-                        run.id,
-                        HeartbeatRunStatus::Cancelled,
-                        None,
-                        None,
-                        Some("cancelled because issue checkout failed"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await;
-                Err(e)
+            Err(err) => return Err(err),
+        };
+        let issue = match Self::checkout_issue_on(&mut tx, issue_id, agent_id, &run, true).await {
+            Ok(issue) => issue,
+            Err(err @ StoreError::IssuePaused(_)) => {
+                tx.commit().await?;
+                return Err(err);
             }
-        }
+            Err(err) => return Err(err),
+        };
+        let running = if run.status == HeartbeatRunStatus::Running {
+            run
+        } else {
+            Self::start_queued_run(&mut tx, run.id, run.status)
+                .await?
+                .ok_or_else(|| {
+                    StoreError::Conflict(format!("run {} could not be flipped to running", run.id))
+                })?
+        };
+        tx.commit().await?;
+        Ok((running, issue))
     }
 
-    /// CAS `scheduled_retry → running` (started_at = now) for a run this
-    /// caller just checked an issue out for. A replayed pre-existing
-    /// queued run flips from `queued`; an already-running run is left
-    /// as-is. Anything else is a Conflict.
-    async fn flip_run_to_running(&self, run_id: Uuid) -> StoreResult<()> {
+    async fn start_queued_run(
+        conn: &mut sqlx::AnyConnection,
+        run_id: Uuid,
+        expected_status: HeartbeatRunStatus,
+    ) -> StoreResult<Option<HeartbeatRun>> {
         let stamp = fmt_time(now());
-        let flipped = sqlx::query(
-            "UPDATE heartbeat_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = 'scheduled_retry'",
+        let updated = sqlx::query(
+            "UPDATE heartbeat_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = ?",
         )
         .bind(&stamp)
         .bind(&stamp)
         .bind(run_id.to_string())
-        .execute(&self.pool)
+        .bind(expected_status.as_str())
+        .execute(&mut *conn)
         .await?;
-        if flipped.rows_affected() == 1 {
-            sqlx::query(
-                "UPDATE agent_wakeup_requests SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE run_id = ? AND status = 'queued'",
-            )
-            .bind(&stamp)
-            .bind(&stamp)
-            .bind(run_id.to_string())
-            .execute(&self.pool)
-            .await?;
-            return Ok(());
+        if updated.rows_affected() == 0 {
+            return Ok(None);
         }
-        let cur = self.get_run(run_id).await?;
-        match cur.status {
-            HeartbeatRunStatus::Running => Ok(()),
-            HeartbeatRunStatus::Queued => {
-                let flipped = sqlx::query(
-                    "UPDATE heartbeat_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
-                )
-                .bind(&stamp)
-                .bind(&stamp)
-                .bind(run_id.to_string())
-                .execute(&self.pool)
-                .await?;
-                if flipped.rows_affected() == 1 {
-                    Ok(())
-                } else {
-                    Err(StoreError::Conflict(format!(
-                        "run {run_id} could not be flipped to running"
-                    )))
-                }
-            }
-            other => Err(StoreError::Conflict(format!(
-                "run {run_id} in status {other} cannot be flipped to running"
-            ))),
-        }
+        sqlx::query(
+            "UPDATE agent_wakeup_requests SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE run_id = ? AND status = 'queued'",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(run_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        Ok(Some(Self::get_run_on(conn, run_id).await?))
     }
 
     pub async fn get_run(&self, id: Uuid) -> StoreResult<HeartbeatRun> {
+        Self::get_run_on(&self.pool, id).await
+    }
+
+    async fn get_run_on<'e>(
+        executor: impl Executor<'e, Database = sqlx::Any>,
+        id: Uuid,
+    ) -> StoreResult<HeartbeatRun> {
         let row = sqlx::query("SELECT id,company_id,agent_id,scope_kind,issue_id,invocation_source,trigger_detail,status,responsible_user_id,started_at,finished_at,error,wakeup_request_id,exit_code,signal,cost_accounted_at,usage_json,result_json,session_id_before,session_id_after,stdout_excerpt,stderr_excerpt,error_code,external_run_id,retry_of_run_id,scheduled_retry_at,scheduled_retry_attempt,scheduled_retry_reason,context_snapshot,cost_accounting_pending,next_event_seq,created_at,updated_at,run_token_hash,run_token_expires_at FROM heartbeat_runs WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(executor)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {id}")))?;
         run_from(&row)
@@ -4677,42 +4736,51 @@ impl Store {
         rows.iter().map(run_from).collect()
     }
 
-    /// Claim the oldest queued run for an agent (CAS queued→running).
-    /// Losing a CAS race tries the next candidate instead of giving up.
+    /// Claim the oldest eligible queued run. A pause refusal is terminal
+    /// for that run, and its durable obligation is processed on release.
     pub async fn claim_next_run(&self, agent_id: Uuid) -> StoreResult<Option<HeartbeatRun>> {
-        for _ in 0..5 {
-            let candidate = sqlx::query(
-                "SELECT id FROM heartbeat_runs WHERE agent_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1",
-            )
+        let company = sqlx::query_scalar::<_, String>("SELECT company_id FROM agents WHERE id = ?")
             .bind(agent_id.to_string())
             .fetch_optional(&self.pool)
             .await?;
-            let Some(row) = candidate else {
+        let Some(company) = company else {
+            return Ok(None);
+        };
+        let company_id = parse_uuid("company_id", &company)?;
+        let mut tx = self.begin_tree_write(company_id).await?;
+        loop {
+            let candidate = sqlx::query_scalar::<_, String>(
+                "SELECT q.id FROM heartbeat_runs q WHERE q.company_id = ? AND q.agent_id = ? AND q.status = 'queued' \
+                 AND NOT EXISTS (SELECT 1 FROM issues i JOIN heartbeat_runs stopping \
+                   ON stopping.company_id = i.company_id AND (stopping.id = i.checkout_run_id OR stopping.id = i.execution_run_id) \
+                   WHERE i.company_id = q.company_id AND i.id = q.issue_id \
+                     AND stopping.status = 'cancelled' AND stopping.tree_executor_active = 1) \
+                 ORDER BY q.created_at, q.id LIMIT 1",
+            )
+            .bind(&company)
+            .bind(agent_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(id) = candidate else {
+                tx.commit().await?;
                 return Ok(None);
             };
-            let run_id = parse_uuid("id", &text(&row, "id")?)?;
-            let stamp = fmt_time(now());
-            let claimed = sqlx::query(
-                "UPDATE heartbeat_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
-            )
-            .bind(&stamp)
-            .bind(&stamp)
-            .bind(run_id.to_string())
-            .execute(&self.pool)
-            .await?;
-            if claimed.rows_affected() == 1 {
-                sqlx::query(
-                    "UPDATE agent_wakeup_requests SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE run_id = ? AND status = 'queued'",
-                )
-                .bind(&stamp)
-                .bind(&stamp)
-                .bind(run_id.to_string())
-                .execute(&self.pool)
-                .await?;
-                return Ok(Some(self.get_run(run_id).await?));
+            let run = Self::get_run_on(&mut *tx, parse_uuid("id", &id)?).await?;
+            let issue_id = tree_control::run_issue_id(&mut tx, &run).await?;
+            if let Some(issue_id) = issue_id
+                && let Some(gate) = tree_control::run_pause_gate(&mut tx, &run, issue_id).await?
+            {
+                tree_control::suppress_run(&mut tx, &run, &gate).await?;
+                continue;
+            }
+            if let Some(mut claimed) =
+                Self::start_queued_run(&mut tx, run.id, HeartbeatRunStatus::Queued).await?
+            {
+                claimed.issue_id = issue_id;
+                tx.commit().await?;
+                return Ok(Some(claimed));
             }
         }
-        Ok(None)
     }
 
     pub async fn settle_run(
@@ -12631,7 +12699,7 @@ impl Store {
             }));
         }
         let activity = sqlx::query(
-            "SELECT id, action, created_at FROM activity_log \
+            "SELECT id, action, created_at, details FROM activity_log \
              WHERE company_id = ? AND entity_type = 'issue' AND entity_id = ? \
                AND created_at >= ? \
              ORDER BY created_at DESC, id DESC LIMIT 200",
@@ -12642,6 +12710,12 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         for row in &activity {
+            let action = text(row, "action")?;
+            let details = if action == "issue.tree_hold_wakeup_deferred" {
+                opt_json(row, "details")?
+            } else {
+                None
+            };
             wakes.push(serde_json::json!({
                 "kind": "activity",
                 "id": text(row, "id")?,
@@ -12650,7 +12724,8 @@ impl Store {
                 "source": Value::Null,
                 "agentId": Value::Null,
                 "runId": Value::Null,
-                "action": text(row, "action")?,
+                "action": action,
+                "details": details,
             }));
         }
         wakes.sort_by(|a, b| {

@@ -1,0 +1,735 @@
+//! Board tree control through the production router. No listeners or vendor processes.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
+use paperclip_adapters::{
+    Adapter, AdapterError, AdapterEvent, ExecCtx, ExecResult, ProbeOk, Registry,
+};
+use paperclip_db::tree_control::{HoldOptions, TreeMode};
+use paperclip_db::{NewIssue, Store, StoreError};
+use paperclip_domain::{AdapterType, AgentRole, HeartbeatRunStatus, IssuePriority, IssueStatus};
+use paperclip_server::auth::hash_agent_key;
+use paperclip_server::config::Config;
+use paperclip_server::services::heartbeat::{self, RunOutcome};
+use paperclip_server::{AppState, app};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const AGENT_KEY: &str = "phase44-agent-fixture";
+const BOARD_KEY: &str = "phase44-board-fixture";
+const TEST_TIMEOUT: Duration = Duration::from_secs(6);
+
+struct Fixture {
+    store: Store,
+    router: Router,
+    company: Uuid,
+    agent: Uuid,
+}
+
+impl Fixture {
+    async fn new(authenticated: bool) -> Self {
+        let store = Store::connect_memory().await.unwrap();
+        let company = store
+            .create_company("Tree control", "TREE")
+            .await
+            .unwrap()
+            .id;
+        let agent = store
+            .create_agent(
+                company,
+                "Worker",
+                AgentRole::Engineer,
+                &AdapterType::new("process").unwrap(),
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap()
+            .id;
+        store
+            .insert_agent_key(
+                agent,
+                company,
+                "tree test",
+                &hash_agent_key(AGENT_KEY),
+                "test-user",
+            )
+            .await
+            .unwrap();
+        let config = Config::from_getter(|key| match key {
+            "PAPERCLIP_DEPLOYMENT_MODE" if authenticated => Some("authenticated".into()),
+            "PAPERCLIP_SIGNING_SECRET" if authenticated => {
+                Some("phase44-test-signing-secret-0123456789".into())
+            }
+            // Neither the router nor its providers should inspect a real application's home.
+            "PAPERCLIP_HOME" => Some(
+                std::env::temp_dir()
+                    .join(format!("phase44-home-{}", Uuid::new_v4()))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            _ => None,
+        })
+        .unwrap();
+        let router = app(AppState::new(store.clone(), config));
+        Self {
+            store,
+            router,
+            company,
+            agent,
+        }
+    }
+
+    async fn issue(&self, parent: Option<Uuid>, status: IssueStatus, assigned: bool) -> Uuid {
+        seed_issue(
+            &self.store,
+            self.company,
+            parent,
+            status,
+            assigned.then_some(self.agent),
+        )
+        .await
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        key: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost");
+        if let Some(key) = key {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        let payload = if let Some(body) = body {
+            request = request.header("content-type", "application/json");
+            Body::from(body.to_string())
+        } else {
+            Body::empty()
+        };
+        let mut request = request.body(payload).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        self.send("POST", path, None, Some(body)).await
+    }
+
+    async fn hold(&self, issue: Uuid, mode: &str, expected: StatusCode) -> Value {
+        let (status, result) = self
+            .post(
+                &format!("/api/issues/{issue}/tree-holds"),
+                json!({"mode": mode}),
+            )
+            .await;
+        assert_eq!(status, expected, "{result}");
+        result
+    }
+
+    async fn move_issue(&self, issue: Uuid, parent: Uuid) {
+        sqlx::query("UPDATE issues SET parent_id = ? WHERE id = ?")
+            .bind(parent.to_string())
+            .bind(issue.to_string())
+            .execute(self.store.pool())
+            .await
+            .unwrap();
+    }
+}
+
+async fn seed_issue(
+    store: &Store,
+    company: Uuid,
+    parent: Option<Uuid>,
+    status: IssueStatus,
+    agent: Option<Uuid>,
+) -> Uuid {
+    let issue = store
+        .create_issue(
+            company,
+            NewIssue {
+                project_id: None,
+                goal_id: None,
+                parent_id: parent,
+                title: "Issue tree route fixture".into(),
+                description: None,
+                priority: IssuePriority::Medium,
+                assignee_agent_id: agent,
+                assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .set_issue_status(issue.id, status, None)
+        .await
+        .unwrap();
+    issue.id
+}
+
+#[tokio::test]
+async fn every_route_requires_board_and_conceals_foreign_or_private_roots() {
+    let f = Fixture::new(true).await;
+    let local = f.issue(None, IssueStatus::Todo, true).await;
+    let private = f.issue(None, IssueStatus::Todo, true).await;
+    sqlx::query("UPDATE issues SET visibility = 'private' WHERE id = ?")
+        .bind(private.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    let foreign_company = f
+        .store
+        .create_company("Other company", "OTHR")
+        .await
+        .unwrap()
+        .id;
+    let foreign = seed_issue(&f.store, foreign_company, None, IssueStatus::Todo, None).await;
+    let user = f
+        .store
+        .create_user("Board user", "phase44@example.test", None)
+        .await
+        .unwrap();
+    f.store
+        .create_board_key(
+            user.id,
+            Some(f.company),
+            "board test",
+            &hash_agent_key(BOARD_KEY),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let missing_hold = Uuid::new_v4();
+    for (method, suffix, body) in [
+        (
+            "POST",
+            "tree-control/preview".to_owned(),
+            Some(json!({"mode": "pause"})),
+        ),
+        (
+            "POST",
+            "tree-holds".to_owned(),
+            Some(json!({"mode": "pause"})),
+        ),
+        ("GET", "tree-control/state".to_owned(), None),
+        ("GET", "tree-holds".to_owned(), None),
+        ("GET", format!("tree-holds/{missing_hold}"), None),
+        (
+            "POST",
+            format!("tree-holds/{missing_hold}/release"),
+            Some(json!({})),
+        ),
+    ] {
+        let path = format!("/api/issues/{local}/{suffix}");
+        assert_eq!(
+            f.send(method, &path, None, body.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            f.send(method, &path, Some(AGENT_KEY), body.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        for hidden in [private, foreign, Uuid::new_v4()] {
+            let path = format!("/api/issues/{hidden}/{suffix}");
+            let (status, value) = f.send(method, &path, Some(BOARD_KEY), body.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+            assert_eq!(value["error"], "Root issue not found");
+        }
+    }
+    let (status, preview) = f
+        .send(
+            "POST",
+            &format!("/api/issues/{local}/tree-control/preview"),
+            Some(BOARD_KEY),
+            Some(json!({"mode": "pause"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+}
+
+#[tokio::test]
+async fn preview_pause_list_detail_and_release_expose_the_snapshot() {
+    let f = Fixture::new(false).await;
+    let root = f.issue(None, IssueStatus::Todo, false).await;
+    let child = f.issue(Some(root), IssueStatus::Todo, true).await;
+    let terminal = f.issue(Some(root), IssueStatus::Done, true).await;
+    let other = f.issue(None, IssueStatus::Todo, false).await;
+    let base = format!("/api/issues/{root}");
+    let reference = f
+        .store
+        .get_issue(root)
+        .await
+        .unwrap()
+        .identifier
+        .unwrap()
+        .to_lowercase();
+    let (status, preview) = f
+        .post(
+            &format!("/api/issues/{reference}/tree-control/preview"),
+            json!({"mode": "pause"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["totals"]["totalIssues"], 3);
+    assert_eq!(preview["totals"]["affectedIssues"], 2);
+    assert_eq!(preview["skippedIssues"][0]["id"], json!(terminal));
+    assert_eq!(preview["releasePolicy"], json!({"strategy": "manual"}));
+    assert!(
+        f.store
+            .active_issue_tree_pause(f.company, child)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let (status, created) = f.post(
+        &format!("{base}/tree-holds"),
+        json!({"mode": "pause", "reason": "  board review  ", "releasePolicy": {"note": "  review  "}}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["hold"]["id"].as_str().unwrap();
+    assert_eq!(created["hold"]["reason"], "board review");
+    assert_eq!(created["hold"]["releasePolicy"]["note"], "review");
+    assert_eq!(created["hold"]["createdByUserId"], "local-board");
+    assert_eq!(created["hold"]["members"].as_array().unwrap().len(), 3);
+    let (_, state) = f
+        .send(
+            "GET",
+            &format!("/api/issues/{child}/tree-control/state"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(state["activePauseHold"]["holdId"], id);
+    assert_eq!(state["activePauseHold"]["rootIssueId"], json!(root));
+    assert_eq!(state["activePauseHold"]["isRoot"], false);
+
+    let holds = format!("{base}/tree-holds");
+    let (_, list) = f
+        .send(
+            "GET",
+            &format!("{holds}?status=active&mode=pause"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(list[0]["id"], id);
+    assert!(list[0].get("members").is_none());
+    let (_, list) = f
+        .send("GET", &format!("{holds}?includeMembers=true"), None, None)
+        .await;
+    assert_eq!(list[0]["members"].as_array().unwrap().len(), 3);
+    let (_, detail) = f.send("GET", &format!("{holds}/{id}"), None, None).await;
+    assert_eq!(detail, created["hold"]);
+
+    let (status, _) = f
+        .send(
+            "GET",
+            &format!("/api/issues/{other}/tree-holds/{id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = f
+        .post(
+            &format!("/api/issues/{other}/tree-holds/{id}/release"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, active) = f.send("GET", &format!("{holds}/{id}"), None, None).await;
+    assert_eq!(active["status"], "active");
+
+    let release = format!("{holds}/{id}/release");
+    let (status, released) = f
+        .post(&release, json!({"metadata": {"wakeAgents": true}}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(released["status"], "released");
+    assert_eq!(released["releasePolicy"]["note"], "review");
+    assert_eq!(released["releaseMetadata"]["wakeAgents"], true);
+    assert_eq!(
+        f.store
+            .claim_next_run(f.agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .issue_id,
+        Some(child)
+    );
+    assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+    let (status, _) = f.post(&release, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, state) = f
+        .send("GET", &format!("{base}/tree-control/state"), None, None)
+        .await;
+    assert_eq!(state, json!({"activePauseHold": null}));
+}
+
+#[tokio::test]
+async fn invalid_input_is_explicit_and_has_no_hold_side_effect() {
+    let f = Fixture::new(false).await;
+    let root = f.issue(None, IssueStatus::Todo, true).await;
+    let holds = format!("/api/issues/{root}/tree-holds");
+    for input in [
+        json!({"mode": "bogus"}),
+        json!({"mode": "pause", "reason": " "}),
+        json!({"mode": "pause", "reason": "x".repeat(1001)}),
+        json!({"mode": "pause", "extra": true}),
+        json!({"mode": "pause", "metadata": []}),
+        json!({"mode": "pause", "releasePolicy": {"note": "x".repeat(501)}}),
+        json!({"mode": "pause", "releasePolicy": {"strategy": "after_active_runs_finish"}}),
+    ] {
+        let (status, response) = f.post(&holds, input).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+    }
+    assert_eq!(
+        f.send("GET", &format!("{holds}/bad-uuid"), None, None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST,
+    );
+    assert_eq!(
+        f.post(&format!("{holds}/bad-uuid/release"), json!({}))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, holds) = f.send("GET", &holds, None, None).await;
+    assert_eq!(holds, json!([]));
+}
+
+#[tokio::test]
+async fn resume_cancel_and_restore_apply_current_state_and_record_operations() {
+    let f = Fixture::new(false).await;
+    let root = f.issue(None, IssueStatus::InProgress, true).await;
+    let child = f.issue(Some(root), IssueStatus::Todo, true).await;
+    let pause = f.hold(child, "pause", StatusCode::CREATED).await;
+    let resume = f.hold(root, "resume", StatusCode::OK).await;
+    assert_eq!(resume["hold"]["status"], "released");
+    assert_eq!(resume["resumedPauseHoldIds"], json!([pause["hold"]["id"]]));
+
+    let cancel = f.hold(root, "cancel", StatusCode::CREATED).await;
+    assert_eq!(cancel["hold"]["status"], "active");
+    assert_eq!(
+        f.store.get_issue(root).await.unwrap().status,
+        IssueStatus::Cancelled
+    );
+    assert_eq!(
+        f.store.get_issue(child).await.unwrap().status,
+        IssueStatus::Cancelled
+    );
+    f.store
+        .set_issue_status(child, IssueStatus::Blocked, None)
+        .await
+        .unwrap();
+    let (status, restore) = f
+        .post(
+            &format!("/api/issues/{root}/tree-holds"),
+            json!({"mode": "restore", "metadata": {"wakeAgents": true}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{restore}");
+    assert_eq!(restore["hold"]["status"], "released");
+    assert_eq!(
+        restore["hold"]["releaseMetadata"]["releasedCancelHoldIds"],
+        json!([cancel["hold"]["id"]])
+    );
+    assert_eq!(
+        f.store.get_issue(root).await.unwrap().status,
+        IssueStatus::Todo
+    );
+    assert_eq!(
+        f.store.get_issue(child).await.unwrap().status,
+        IssueStatus::Blocked
+    );
+    assert_eq!(
+        f.store
+            .claim_next_run(f.agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .issue_id,
+        Some(root)
+    );
+    assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn manual_wakeup_and_both_checkout_routes_observe_the_hold() {
+    let f = Fixture::new(false).await;
+    let root = f.issue(None, IssueStatus::Todo, true).await;
+    let child = f.issue(None, IssueStatus::Todo, true).await;
+    let manual = format!("/api/agents/{}/wakeup", f.agent);
+    let (status, queued) = f.post(&manual, json!({"issueId": child})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let pause = f.hold(root, "pause", StatusCode::CREATED).await;
+    f.move_issue(child, root).await;
+    let checkout = format!("/api/issues/{child}/checkout");
+    for (path, input) in [
+        (
+            &manual,
+            json!({"issueId": child, "source": "issue.comment"}),
+        ),
+        (&checkout, json!({})),
+        (&checkout, json!({"runId": queued["id"]})),
+    ] {
+        let (status, conflict) = f.post(path, input).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["code"], "issue_paused");
+        assert_eq!(conflict["details"]["holdId"], pause["hold"]["id"]);
+    }
+    assert!(!f.store.get_issue(child).await.unwrap().is_locked());
+
+    let wrapped = heartbeat::wake(
+        &f.store,
+        f.company,
+        f.agent,
+        Some(child),
+        "assignment",
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(wrapped, Err(StoreError::IssuePaused(_))),
+        "{wrapped:?}"
+    );
+    let (status, diagnostics) = f
+        .send(
+            "GET",
+            &format!("/api/issues/{child}/diagnostics/wakes"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{diagnostics}");
+    assert!(
+        diagnostics["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event["action"] == "issue.tree_hold_wakeup_deferred"
+                    && event["holdId"] == pause["hold"]["id"]
+            })
+    );
+    assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn verified_board_comment_can_run_during_a_pause() {
+    let f = Fixture::new(false).await;
+    let root = f.issue(None, IssueStatus::Todo, true).await;
+    let child = f.issue(Some(root), IssueStatus::Todo, true).await;
+    f.hold(root, "pause", StatusCode::CREATED).await;
+    let (status, comment) = f
+        .post(
+            &format!("/api/issues/{child}/comments"),
+            json!({"body": "Follow up on this"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{comment}");
+    let path = format!("/api/agents/{}/wakeup", f.agent);
+    assert_eq!(
+        f.post(&path, json!({"issueId": root, "commentId": comment["id"]}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND,
+    );
+    assert_eq!(
+        f.send(
+            "POST",
+            &path,
+            Some(AGENT_KEY),
+            Some(json!({"issueId": child, "commentId": comment["id"]}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+    );
+    let (status, queued) = f
+        .post(&path, json!({"issueId": child, "commentId": comment["id"]}))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let claimed = f.store.claim_next_run(f.agent).await.unwrap().unwrap();
+    assert_eq!(json!(claimed.id), queued["id"]);
+    assert_eq!(
+        f.post(
+            &format!("/api/issues/{child}/checkout"),
+            json!({"runId": claimed.id})
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert!(
+        f.store
+            .active_issue_tree_pause(f.company, child)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+struct WaitingAdapter {
+    started: Mutex<Option<oneshot::Sender<(Uuid, CancellationToken)>>>,
+}
+
+#[async_trait::async_trait]
+impl Adapter for WaitingAdapter {
+    fn type_id(&self) -> &str {
+        "process"
+    }
+
+    async fn probe(&self, _ctx: &ExecCtx) -> Result<ProbeOk, AdapterError> {
+        panic!("tree-control tests never probe an adapter")
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ExecCtx,
+        _events: mpsc::Sender<AdapterEvent>,
+    ) -> Result<ExecResult, AdapterError> {
+        self.started
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send((ctx.run_id, ctx.cancellation.clone()))
+            .unwrap();
+        ctx.cancellation.cancelled().await;
+        Err(AdapterError::Cancelled)
+    }
+}
+
+async fn start_waiting_adapter(
+    f: &Fixture,
+    issue: Uuid,
+) -> (Uuid, CancellationToken, tokio::task::JoinHandle<RunOutcome>) {
+    let queued = heartbeat::wake(
+        &f.store,
+        f.company,
+        f.agent,
+        Some(issue),
+        "assignment",
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (started, receive) = oneshot::channel();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(WaitingAdapter {
+        started: Mutex::new(Some(started)),
+    }));
+    let store = f.store.clone();
+    let agent_id = f.agent;
+    let runner = tokio::spawn(async move {
+        heartbeat::run_once(&store, &registry, agent_id, None, None)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let (run, token) = tokio::time::timeout(TEST_TIMEOUT, receive)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run, queued.id);
+    (run, token, runner)
+}
+
+#[tokio::test]
+async fn pause_route_interrupts_the_live_adapter_and_release_resumes_once() {
+    let f = Fixture::new(false).await;
+    let root = f.issue(None, IssueStatus::Todo, false).await;
+    let child = f.issue(Some(root), IssueStatus::InProgress, true).await;
+    let (run_id, token, runner) = start_waiting_adapter(&f, child).await;
+    let hold = f.hold(root, "pause", StatusCode::CREATED).await;
+    assert!(
+        token.is_cancelled(),
+        "route must signal the registered executor"
+    );
+    let result = tokio::time::timeout(TEST_TIMEOUT, runner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.run.id, run_id);
+    assert_eq!(result.run.status, HeartbeatRunStatus::Cancelled);
+    assert_eq!(
+        f.store.get_issue(child).await.unwrap().status,
+        IssueStatus::InProgress
+    );
+    let id = hold["hold"]["id"].as_str().unwrap();
+    let (status, released) = f
+        .post(
+            &format!("/api/issues/{root}/tree-holds/{id}/release"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    let resumed = f.store.claim_next_run(f.agent).await.unwrap().unwrap();
+    assert_eq!(resumed.issue_id, Some(child));
+    assert_ne!(resumed.id, run_id);
+    assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn durable_cancel_stops_a_live_adapter_without_a_process_local_signal() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let (run_id, token, runner) = start_waiting_adapter(&f, issue).await;
+    // Invoke the store directly to simulate another server committing the
+    // cancellation. Only the executor's durable status watch can see it.
+    f.store
+        .create_issue_tree_hold(
+            f.company,
+            issue,
+            TreeMode::Cancel,
+            HoldOptions::default(),
+            "operator",
+        )
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(TEST_TIMEOUT, runner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(token.is_cancelled());
+    assert_eq!(result.run.id, run_id);
+    assert_eq!(result.run.status, HeartbeatRunStatus::Cancelled);
+    assert_eq!(
+        f.store.get_issue(issue).await.unwrap().status,
+        IssueStatus::Cancelled
+    );
+}

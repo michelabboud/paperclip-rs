@@ -39,6 +39,7 @@ pub mod routes_skill_policy;
 pub mod routes_skill_sources;
 pub mod routes_skills;
 pub mod routes_tool_connections;
+pub mod routes_tree_control;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
 pub mod services;
@@ -194,6 +195,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/openapi.json", get(openapi_json))
         .merge(routes_core::routes())
         .merge(routes_issues::routes())
+        .merge(routes_tree_control::routes())
         .merge(routes_live::routes())
         .merge(routes_runner::routes())
         .merge(routes_routines::routes())
@@ -1955,6 +1957,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{ref}/diagnostics/wakes",
         &["get"],
         "Wake diagnostics for an issue",
+    ),
+    (
+        "/api/issues/{id}/tree-control/preview",
+        &["post"],
+        "Preview issue subtree control (board-only)",
+    ),
+    (
+        "/api/issues/{id}/tree-control/state",
+        &["get"],
+        "Get the effective subtree pause (board-only)",
+    ),
+    (
+        "/api/issues/{id}/tree-holds",
+        &["get", "post"],
+        "List or create issue tree holds (board-only)",
+    ),
+    (
+        "/api/issues/{id}/tree-holds/{holdId}",
+        &["get"],
+        "Get an issue tree hold and its snapshot (board-only)",
+    ),
+    (
+        "/api/issues/{id}/tree-holds/{holdId}/release",
+        &["post"],
+        "Release an issue tree hold (board-only)",
     ),
     (
         "/api/issues/{ref}/diagnostics/subtree",

@@ -15,6 +15,8 @@ pub enum ApiError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("{0}")]
+    IssuePaused(Box<paperclip_db::tree_control::TreePauseGate>),
     #[error("unauthorized")]
     Unauthorized(String),
     #[error("forbidden: {0}")]
@@ -69,7 +71,7 @@ impl ApiError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::IssuePaused(_) => StatusCode::CONFLICT,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -85,6 +87,8 @@ impl From<paperclip_db::StoreError> for ApiError {
         match err {
             paperclip_db::StoreError::NotFound(msg) => Self::NotFound(msg),
             paperclip_db::StoreError::Conflict(msg) => Self::Conflict(msg),
+            paperclip_db::StoreError::IssuePaused(gate) => Self::IssuePaused(gate),
+            paperclip_db::StoreError::TreeControlInvalid(msg) => Self::Validation(msg),
             // Database, InvalidData and InvalidJson are operator-visible
             // defects, not client errors: generic 500, detail in logs.
             other => Self::Internal(other.to_string()),
@@ -99,6 +103,22 @@ impl IntoResponse for ApiError {
             Self::Internal(detail) => {
                 tracing::error!(error = %detail, "internal api error");
                 "internal server error".to_owned()
+            }
+            Self::IssuePaused(gate) => {
+                return (
+                    status,
+                    Json(json!({
+                        "error": gate.to_string(),
+                        "code": paperclip_db::tree_control::ISSUE_PAUSED,
+                        "details": {
+                            "holdId": gate.hold_id,
+                            "rootIssueId": gate.root_issue_id,
+                            "issueId": gate.issue_id,
+                            "mode": gate.mode,
+                        },
+                    })),
+                )
+                    .into_response();
             }
             Self::NotFound(msg)
             | Self::Conflict(msg)

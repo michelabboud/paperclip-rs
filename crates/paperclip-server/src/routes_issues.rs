@@ -178,7 +178,7 @@ fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
 }
 
-fn board_user_id(actor: &Actor) -> String {
+pub(crate) fn board_user_id(actor: &Actor) -> String {
     match actor {
         Actor::Board { user_id, .. } if !user_id.is_nil() => user_id.to_string(),
         _ => "local-board".to_owned(),
@@ -2424,18 +2424,19 @@ fn p13_map_wakes(
                 if wake.get("action").and_then(Value::as_str)
                     == Some("issue.tree_hold_wakeup_deferred") =>
             {
+                let details = &wake["details"];
                 activity_events.push(json!({
                     "kind": "activity",
                     "action": "issue.tree_hold_wakeup_deferred",
                     "entityType": "issue",
-                    "agentId": Value::Null,
+                    "agentId": if include_internal_ids { details["agentId"].clone() } else { Value::Null },
                     "runId": Value::Null,
                     "createdAt": wake.get("createdAt").cloned().unwrap_or(Value::Null),
-                    "source": Value::Null,
-                    "requestedReason": Value::Null,
-                    "previousReason": Value::Null,
-                    "rootIssueId": issue_id,
-                    "holdId": Value::Null,
+                    "source": details["source"],
+                    "requestedReason": details["requestedReason"],
+                    "previousReason": details["previousReason"],
+                    "rootIssueId": if include_internal_ids { details["rootIssueId"].as_str().unwrap_or(issue_id) } else { issue_id },
+                    "holdId": if include_internal_ids { details["holdId"].clone() } else { Value::Null },
                     "summary": "Wake was deferred because an active issue-tree hold was present.",
                 }));
             }
