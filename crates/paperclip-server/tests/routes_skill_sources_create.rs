@@ -569,3 +569,45 @@ async fn create_slot_path_never_stamps_unverified_wire_connection_id() {
     );
     assert_eq!(source_count(&store, company_id).await, 1);
 }
+
+/// The per-skill import check names the repository and the generated skill
+/// separately (upstream `skill-sources.ts:239`), so a repository rule governs
+/// both the request check and each skill check.
+#[tokio::test]
+async fn create_per_skill_policy_matches_the_repository_rule() {
+    for (locator, expected) in [
+        ("https://github.com/owner/repo", StatusCode::CREATED),
+        ("https://github.com/owner/other", StatusCode::FORBIDDEN),
+    ] {
+        let (router, store) = setup_with_rig(two_skill_rig()).await;
+        let company_id = make_company(&store, "MC43P").await;
+        store
+            .replace_skill_policy(
+                company_id,
+                0,
+                &json!({
+                    "schemaVersion": 1, "defaultEffect": "deny", "rules": [{
+                        "id": "one-repository", "priority": 0, "effect": "allow",
+                        "subject": {"type": "roles", "roles": ["board"]},
+                        "actions": ["skills.import"],
+                        "resources": {"sourceTypes": ["git"], "sourceLocators": [locator]},
+                    }]
+                }),
+            )
+            .await
+            .expect("policy");
+        let (status, body) = send(
+            router,
+            request(
+                Method::POST,
+                &sources_uri(company_id),
+                None,
+                create_body(vec!["alpha/SKILL.md"]),
+            ),
+        )
+        .await;
+        assert_eq!(status, expected, "{locator}: {body}");
+        let sources = usize::from(expected == StatusCode::CREATED);
+        assert_eq!(source_count(&store, company_id).await, sources);
+    }
+}

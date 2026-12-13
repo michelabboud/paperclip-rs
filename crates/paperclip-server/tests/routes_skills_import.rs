@@ -1584,11 +1584,11 @@ async fn assert_managed_reimport_rejected(identity_changed: bool) {
                 0,
                 &json!({
                     "schemaVersion": 1,
-                    "defaultEffect": "deny",
+                    "defaultEffect": "allow",
                     "rules": [{
-                        "id": "import-only", "priority": 0, "effect": "allow",
+                        "id": "no-source-edit", "priority": 0, "effect": "deny",
                         "subject": {"type": "roles", "roles": ["board"]},
-                        "actions": ["skills.import"], "resources": {"sourceTypes": ["git"]}
+                        "actions": ["skills.edit"], "resources": {"sourceTypes": ["git"]}
                     }]
                 }),
             )

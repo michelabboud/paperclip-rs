@@ -11,8 +11,8 @@ use std::future::Future;
 
 use paperclip_db::{
     AdoptProjectAuth, AuthorizationInputs, ProjectSkillSourceSetup, SKILL_WORK_CAPACITY_BYTES,
-    SKILL_WORK_RESERVATION_BYTES, SkillWorkReserveError, Store, skill_work_available,
-    skill_work_refund,
+    SKILL_WORK_RESERVATION_BYTES, SkillSourceProvenance, SkillWorkReserveError, Store, StoreError,
+    skill_work_available, skill_work_refund,
 };
 use uuid::Uuid;
 
@@ -894,7 +894,7 @@ async fn seed_skill(store: &Store, company_id: Uuid, key: &str) -> Uuid {
 }
 
 #[test]
-fn link_token_guard_projects_stamp_scope_guard_and_failure_reset() {
+fn link_token_guard_failure_reset_and_no_skill_relabel() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P42N").await;
@@ -943,16 +943,17 @@ fn link_token_guard_projects_stamp_scope_guard_and_failure_reset() {
         assert_eq!(row.0, None);
         assert_eq!(row.2, "ready");
         assert_eq!(row.3, 0);
-        // Projects scope stamps the exact-locator skill.
+        // Linking never relabels installed skills: one sharing the
+        // repository URL may belong to another project or the company.
         let stamp: Option<String> =
             sqlx::query_scalar("SELECT access_source_id FROM company_skills WHERE id = ?")
                 .bind(skill_id.to_string())
                 .fetch_one(store.pool())
                 .await
                 .expect("skill stamp");
-        assert_eq!(stamp.as_deref(), Some(projects_src.to_string().as_str()));
+        assert_eq!(stamp, None);
 
-        // Company-scope source links WITHOUT stamping.
+        // A company-scope source links the same way.
         let binding2 = seed_binding(
             &store,
             company_id,
@@ -1585,5 +1586,87 @@ fn repend_clears_lease_stale_token_dead_gapfix_f1() {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].auth.binding_id, binding_id);
         assert_ne!(claimed[0].lease_token, "tok-stale");
+    });
+}
+
+/// Upstream `skill-source-sync.ts:235-238`: the source is compared with the
+/// scan under its lock, so a change after the worker's lookup never links.
+#[test]
+fn link_rechecks_source_provenance_under_lock() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = make_company(&store, "P43P").await;
+        let project_id = make_project(&store, company_id, "Proj").await;
+        let url = "https://github.com/owner/repo";
+        let binding_id =
+            seed_binding(&store, company_id, project_id, Some(url), Some("HEAD")).await;
+        let source_id = seed_source(&store, company_id, &due_company_source()).await;
+        sqlx::query(
+            "UPDATE company_skill_sources \
+             SET repository_url = ?, tracking_ref = 'HEAD', repository_id = NULL WHERE id = ?",
+        )
+        .bind(url)
+        .bind(source_id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("legacy source");
+        let token = store
+            .claim_pending_skill_source_bindings(company_id, 10, NOW, FUTURE)
+            .await
+            .expect("claim")[0]
+            .lease_token
+            .clone();
+        let link = async || {
+            let expected = SkillSourceProvenance {
+                repository_url: "https://github.com/Owner/Repo",
+                tracking_ref: Some("HEAD"),
+                repository_id: "7",
+            };
+            store
+                .link_claimed_skill_source_binding_and_settle(
+                    company_id,
+                    binding_id,
+                    &token,
+                    source_id,
+                    Some(&expected),
+                    None,
+                    None,
+                )
+                .await
+        };
+        for (change, undo) in [
+            ("repository_id = '8'", "repository_id = NULL"),
+            ("tracking_ref = 'dev'", "tracking_ref = 'HEAD'"),
+            (
+                "repository_url = 'https://github.com/owner/other'",
+                "repository_url = 'https://github.com/owner/repo'",
+            ),
+        ] {
+            let set = async |assignment: &str| {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE company_skill_sources SET {assignment} WHERE id = ?"
+                )))
+                .bind(source_id.to_string())
+                .execute(store.pool())
+                .await
+                .expect("change source");
+            };
+            set(change).await;
+            match link().await {
+                Err(StoreError::Conflict(message)) => assert_eq!(
+                    message,
+                    "Source repository or branch changed during import. Retry from Skills.",
+                    "{change}"
+                ),
+                other => panic!("{change}: expected a conflict, got {other:?}"),
+            }
+            assert_eq!(
+                binding_lease(&store, binding_id).await.0.as_deref(),
+                Some(token.as_str()),
+                "{change}: the claim stays with its holder"
+            );
+            set(undo).await;
+        }
+        assert!(link().await.expect("unchanged source links"));
     });
 }
