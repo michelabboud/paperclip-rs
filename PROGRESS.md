@@ -689,3 +689,7 @@
   there. Developed by `gpt-6.2-sol` via hexe, reviewed by the
   coordinator against source and upstream; no separate review
   session. 1890 workspace tests; scenarios 10/10.
+- 2026-12-13 — 0.1.50: test that a refused request never reaches
+  a running instance plugin. The lane also examined recording the
+  responsible person on runs and stopped: it needs new tables and
+  changes who can do what. Draft plan written instead.

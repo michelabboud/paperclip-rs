@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.50 — 2026-12-13
+
+- Tests: a refused request never reaches a running instance
+  plugin.
+- Docs: draft plan for recording which person each agent run
+  works for. No behavior change in this version.
+- 1891 workspace tests.
+
 ## 0.1.49 — 2026-12-13
 
 - Fixed: cancelling a task tree through a signed decision now

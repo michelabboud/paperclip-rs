@@ -30,6 +30,7 @@ import json, os, sys
 seen_config = None
 seen_log = None
 pending_init = None
+api_calls = 0
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -55,7 +56,8 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
             os._exit(0)
         elif method == "handleApiRequest":
-            send({"jsonrpc": "2.0", "id": mid, "result": {"status": 200, "headers": {"x-fake": "1"}, "body": {"echo": msg.get("params"), "seenConfig": seen_config, "seenLog": seen_log}}})
+            api_calls += 1
+            send({"jsonrpc": "2.0", "id": mid, "result": {"status": 200, "headers": {"x-fake": "1"}, "body": {"echo": msg.get("params"), "seenConfig": seen_config, "seenLog": seen_log, "apiCalls": api_calls}}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32004, "message": "no such method"}})
     else:
@@ -691,6 +693,76 @@ async fn instance_plugin_lifecycle_requires_an_administrator() {
         assert!(plugins.state("acme.fake").await.is_none());
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn refused_instance_plugin_request_never_reaches_running_worker() {
+    let dir = temp_plugins_dir("instance-proxy-access");
+    write_plugin(&dir, "acme.fake", true);
+    let store = paperclip_db::Store::connect_memory().await.unwrap();
+    let company = store.create_company("Acme", "ACME").await.unwrap().id;
+    let (owner, owner_cookie) = plugin_session(&store, "owner").await;
+    store
+        .ensure_membership(company, "user", &owner.to_string(), Some("owner"))
+        .await
+        .unwrap();
+    let (admin, admin_cookie) = plugin_session(&store, "admin").await;
+    store.set_user_instance_admin(admin, true).await.unwrap();
+    let router = app(AppState::new(store, config_with_plugin_dir(Some(&dir))));
+
+    let (status, started, _) = send(
+        &router,
+        plugin_request(
+            "POST",
+            "/api/plugins/acme.fake/start",
+            ("cookie", &admin_cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "start body: {started}");
+    assert_eq!(started["state"], "running");
+
+    let (refused_status, refused, _) = send(
+        &router,
+        plugin_request(
+            "GET",
+            "/api/plugins/acme.fake/api/refused",
+            ("cookie", &owner_cookie),
+        ),
+    )
+    .await;
+    let (allowed_status, allowed, _) = send(
+        &router,
+        plugin_request(
+            "GET",
+            "/api/plugins/acme.fake/api/probe",
+            ("cookie", &admin_cookie),
+        ),
+    )
+    .await;
+    let (stop_status, stopped, _) = send(
+        &router,
+        plugin_request(
+            "POST",
+            "/api/plugins/acme.fake/stop",
+            ("cookie", &admin_cookie),
+        ),
+    )
+    .await;
+    assert_eq!(stop_status, StatusCode::OK, "stop body: {stopped}");
+    std::fs::remove_dir_all(dir).unwrap();
+
+    assert_eq!(allowed_status, StatusCode::OK, "probe body: {allowed}");
+    assert_eq!(allowed["echo"]["path"], "probe");
+    assert_eq!(
+        allowed["apiCalls"], 1,
+        "the worker received the refused request"
+    );
+    assert_eq!(
+        refused_status,
+        StatusCode::FORBIDDEN,
+        "refusal body: {refused}"
+    );
 }
 
 #[tokio::test]
