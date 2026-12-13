@@ -70,6 +70,8 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 /// Fallback for durable tree cancellation committed by another server.
 const DURABLE_CANCEL_INTERVAL: Duration = Duration::from_secs(1);
 const EXECUTION_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+const INITIAL_SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(50);
+const MAX_SETTLEMENT_RETRY_DELAY: Duration = Duration::from_secs(2);
 const LAUNCH_RECORD_FAILURE_GRACE: Duration = Duration::from_millis(250);
 const SERVER_SHUTDOWN_ERROR: &str = "interrupted by server shutdown";
 
@@ -98,13 +100,10 @@ fn unregister_cancellation(run_id: Uuid) {
 }
 
 /// Run IDs with locally registered cancellation tokens, for shutdown diagnostics.
-pub fn registered_run_ids() -> Vec<Uuid> {
-    cancellation_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .keys()
-        .copied()
-        .collect()
+pub fn try_registered_run_ids() -> Option<Vec<Uuid>> {
+    let registry = CANCELLATION_REGISTRY.get()?;
+    let tokens = registry.try_lock().ok()?;
+    Some(tokens.keys().copied().collect())
 }
 
 /// Cancel the in-flight execution of `run_id`, if one is registered.
@@ -304,7 +303,7 @@ struct HeartbeatSpawnGuard {
     prepared_comment: Option<paperclip_db::tree_control::VerifiedComment>,
     cancellation: CancellationToken,
     launched: Arc<Notify>,
-    panic_children: mpsc::UnboundedSender<tokio::process::Child>,
+    panic_children: mpsc::UnboundedSender<LocalChild>,
 }
 
 impl std::fmt::Debug for HeartbeatSpawnGuard {
@@ -334,7 +333,7 @@ impl LocalSpawnGuard for HeartbeatSpawnGuard {
         })
         .await
         .map_err(|err| AdapterError::Spawn(format!("local spawn task failed: {err}")))??;
-        let mut child = LocalChild::from(spawned).recover_on_unwind(self.panic_children.clone());
+        let mut child = spawned.recover_on_unwind(self.panic_children.clone());
 
         if let Some(pid) = child.id() {
             let recorded = tokio::select! {
@@ -417,20 +416,35 @@ async fn settle_execution(
     result: &RunSettlement<'_>,
     lease_lost: &CancellationToken,
 ) -> Result<HeartbeatRun, ServiceError> {
-    let mut delay = Duration::from_millis(50);
-    loop {
+    let settled = retry_execution_settlement(run.id, || async {
         if lease_lost.is_cancelled() {
-            return Err(
-                StoreError::Conflict(format!("execution lease lost for run {}", run.id)).into(),
-            );
+            return Err(StoreError::Conflict(format!(
+                "execution lease lost for run {}",
+                run.id
+            )));
         }
-        match store.settle_heartbeat_execution(run, status, result).await {
+        store.settle_heartbeat_execution(run, status, result).await
+    })
+    .await?;
+    Ok(settled)
+}
+
+async fn retry_execution_settlement<T, F>(
+    run_id: Uuid,
+    mut settle: impl FnMut() -> F,
+) -> Result<T, StoreError>
+where
+    F: std::future::Future<Output = Result<T, StoreError>>,
+{
+    let mut delay = INITIAL_SETTLEMENT_RETRY_DELAY;
+    loop {
+        match settle().await {
             Err(StoreError::Database(err)) => {
-                tracing::warn!(run_id = %run.id, %err, ?delay, "retrying execution settlement");
+                tracing::warn!(%run_id, %err, ?delay, "retrying execution settlement");
                 tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(2));
+                delay = (delay * 2).min(MAX_SETTLEMENT_RETRY_DELAY);
             }
-            outcome => return Ok(outcome?),
+            outcome => return outcome,
         }
     }
 }
@@ -1396,24 +1410,22 @@ pub async fn run_once_with_shutdown(
         Err(err) => {
             unregister_cancellation(run.id);
             let message = format!("execution admission failed: {err}");
-            let settled = store
-                .settle_run(
-                    run.id,
-                    HeartbeatRunStatus::Failed,
-                    None,
-                    None,
-                    Some(&message),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .await;
-            // If admission committed before its error reached us, the
-            // lease still owns the checkout until the watchdog recovers it.
-            if let Err(settlement_error) = accept_durable_cancel(store, run.id, settled).await {
-                tracing::error!(run_id = %run.id, %settlement_error, "could not settle failed execution admission");
+            // Unadmitted runs have no lease watcher to end the retries.
+            let settlement = tokio::time::timeout(
+                EXECUTION_LEASE_DURATION,
+                retry_execution_settlement(run.id, || {
+                    store.fail_unadmitted_heartbeat_execution(&run, &message)
+                }),
+            )
+            .await;
+            match settlement {
+                Ok(Ok(())) => {}
+                Ok(Err(settlement_error)) => {
+                    tracing::error!(run_id = %run.id, %settlement_error, "could not settle failed execution admission");
+                }
+                Err(_) => {
+                    tracing::error!(run_id = %run.id, "timed out settling failed execution admission");
+                }
             }
             return Err(err.into());
         }

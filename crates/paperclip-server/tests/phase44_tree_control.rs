@@ -1094,6 +1094,23 @@ async fn shutdown_before_the_first_adapter_poll_settles_the_run() {
 
 #[tokio::test]
 async fn failed_admission_settles_and_frees_the_checkout_without_another_dispatch_tick() {
+    use tracing::instrument::WithSubscriber;
+
+    struct SettlementLog(Arc<tokio::sync::Notify>);
+
+    impl std::io::Write for SettlementLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(bytes).contains("first fixture settlement failed") {
+                self.0.notify_one();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     let f = Fixture::new(false).await;
     let issue = f.issue(None, IssueStatus::Todo, true).await;
     let run = wake_issue(&f, issue).await;
@@ -1105,14 +1122,38 @@ async fn failed_admission_settles_and_frees_the_checkout_without_another_dispatc
     .execute(f.store.pool())
     .await
     .unwrap();
-    let (registry, mut started, _finish) = gated_adapter(false);
-    let failure = tokio::time::timeout(
-        TEST_TIMEOUT,
-        heartbeat::run_once(&f.store, &registry, f.agent, None, None),
+    sqlx::query(
+        "CREATE TRIGGER refuse_settlement BEFORE UPDATE OF status ON heartbeat_runs
+         WHEN OLD.status = 'running' AND NEW.status = 'failed'
+         BEGIN SELECT RAISE(ABORT, 'first fixture settlement failed'); END",
     )
+    .execute(f.store.pool())
     .await
-    .expect("failed admission must return without starting the adapter")
-    .unwrap_err();
+    .unwrap();
+    let first_failure = Arc::new(tokio::sync::Notify::new());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let first_failure = first_failure.clone();
+            move || SettlementLog(first_failure.clone())
+        })
+        .finish();
+    let (registry, mut started, _finish) = gated_adapter(false);
+    let (outcome, ()) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(
+            heartbeat::run_once(&f.store, &registry, f.agent, None, None)
+                .with_subscriber(subscriber),
+            async {
+                first_failure.notified().await;
+                sqlx::query("DROP TRIGGER refuse_settlement")
+                    .execute(f.store.pool())
+                    .await
+                    .unwrap();
+            },
+        )
+    })
+    .await
+    .expect("failed admission and first settlement failure must both be observed");
+    let failure = outcome.unwrap_err();
     assert!(
         failure
             .to_string()
@@ -1168,7 +1209,7 @@ async fn failed_admission_with_a_committed_lease_keeps_the_fence_until_recovery(
     ));
     assert_eq!(
         f.store.get_run(run).await.unwrap().status,
-        HeartbeatRunStatus::Failed
+        HeartbeatRunStatus::Running
     );
     assert_eq!(
         f.store.get_issue(issue).await.unwrap().checkout_run_id,
@@ -2872,9 +2913,8 @@ async fn verify_descendant_stopped_after_launch_failure(panic_after_record: bool
             let mut cmd = tokio::process::Command::new("/bin/sh");
             cmd.args(["-c", "sleep 8 & echo \"$!\" > \"$1\"; wait", "fixture"])
                 .arg(&child_marker)
-                .process_group(0)
                 .kill_on_drop(true);
-            let child = cmd.spawn().unwrap();
+            let child = paperclip_adapters::LocalChild::spawn(cmd).unwrap();
             let deadline = std::time::Instant::now() + TEST_TIMEOUT;
             while std::fs::read_to_string(&child_marker).map_or(true, |text| text.trim().is_empty())
             {

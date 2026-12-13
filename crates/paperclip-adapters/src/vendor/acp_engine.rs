@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin};
+use tokio::process::ChildStdin;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{
@@ -285,7 +285,7 @@ async fn gemini_version(
     };
     let probe_pid = child.id();
     let capture = async {
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let (Some(stdout), Some(stderr)) = (child.take_stdout(), child.take_stderr()) else {
             return Err(std::io::Error::other(
                 "Gemini version probe pipes unavailable",
             ));
@@ -582,7 +582,7 @@ impl Session {
     async fn exchange(
         &mut self,
         ctx: &ExecCtx,
-        child: &mut Child,
+        child: &mut crate::LocalChild,
         (method, params): (&str, Value),
         handshake_deadline: Option<Instant>,
         overall_deadline: Option<Instant>,
@@ -674,7 +674,7 @@ impl Session {
 /// Cooperative grace, then terminate the child's process group
 /// (TERM, grace, KILL via [`terminate_group`]). Callers that hold
 /// a session send `session/cancel` first.
-async fn terminate_and_wait(child: &mut Child, grace: Duration) {
+async fn terminate_and_wait(child: &mut crate::LocalChild, grace: Duration) {
     cooperative_shutdown_grace(child.id(), grace).await;
     let _ = terminate_group(child, Duration::from_secs(2)).await;
 }
@@ -778,7 +778,7 @@ pub(crate) async fn execute_with_options(
     let mut child = ctx
         .spawn_local(cmd, &format!("{:?} for {}", spec.program, spec.vendor))
         .await?;
-    let Some(stdin) = child.stdin.take() else {
+    let Some(stdin) = child.take_stdin() else {
         let _ = terminate_group(&mut child, ACP_FAILURE_GRACE).await;
         return Err(AdapterError::Spawn(format!(
             "failed to spawn {:?} for {}: no stdin pipe",
@@ -792,7 +792,7 @@ pub(crate) async fn execute_with_options(
     let stdout_tail = Arc::new(Mutex::new(String::new()));
     let stderr_tail = Arc::new(Mutex::new(String::new()));
     let (line_tx, line_rx) = mpsc::unbounded_channel::<String>();
-    let stdout_reader = child.stdout.take().map(|stdout| {
+    let stdout_reader = child.take_stdout().map(|stdout| {
         let tail = Arc::clone(&stdout_tail);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -805,7 +805,7 @@ pub(crate) async fn execute_with_options(
             }
         })
     });
-    let stderr_reader = child.stderr.take().map(|stderr| {
+    let stderr_reader = child.take_stderr().map(|stderr| {
         tokio::spawn(stream_reader(
             stderr,
             "stderr",

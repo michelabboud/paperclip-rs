@@ -866,23 +866,24 @@ fn self_release_keeps_a_live_execution_fenced_until_settlement() {
         let f = Fixture::memory().await;
         let (issue, running) = admitted_issue(&f).await;
         f.store.release_issue(issue, running.id).await.unwrap();
-        // The executor that gave the issue back may take it again.
-        f.store
-            .checkout_issue(issue, running.agent_id, running.id)
-            .await
-            .unwrap();
-        f.store.release_issue(issue, running.id).await.unwrap();
         assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
         assert!(!f.store.check_heartbeat_spawn(&running, None).await.unwrap());
         let next = f.enqueue(issue, Some("after-release")).await.unwrap();
         assert_ne!(next.id, running.id);
         assert!(f.claim().await.is_none());
+        let conflict = f.store.checkout_issue(issue, f.agent, next.id).await;
         assert!(
-            f.store
-                .checkout_issue(issue, f.agent, next.id)
-                .await
-                .is_err()
+            matches!(&conflict, Err(StoreError::Conflict(message))
+                if message.contains("released by a run that is still finishing")),
+            "{conflict:?}"
         );
+        let checked_out = f
+            .store
+            .checkout_issue(issue, running.agent_id, running.id)
+            .await
+            .unwrap();
+        assert_eq!(checked_out.checkout_run_id, Some(running.id));
+        f.store.release_issue(issue, running.id).await.unwrap();
         let outcome = f
             .store
             .settle_heartbeat_execution(

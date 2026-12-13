@@ -2,7 +2,7 @@
 //! graceful shutdown on Ctrl-C and SIGTERM.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use paperclip_server::config::Config;
@@ -14,6 +14,9 @@ use tracing_subscriber::EnvFilter;
 // ACP can allow up to 120 seconds for cooperative cancellation. Leave
 // additional time for process termination, output draining and settlement.
 const HEARTBEAT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(135);
+// Terminals and service managers can signal the CLI and server together,
+// with the CLI forwarding its copy to the server.
+const SHUTDOWN_SIGNAL_REPEAT_WINDOW: Duration = Duration::from_secs(2);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -155,16 +158,7 @@ async fn main() -> Result<()> {
             }
         }
         // Each adapter keeps its lease through shutdown and settlement.
-        if !drain_heartbeat_runs(&mut runs, HEARTBEAT_SHUTDOWN_DRAIN_TIMEOUT).await {
-            let run_ids = paperclip_server::services::heartbeat::registered_run_ids();
-            tracing::error!(
-                remaining_tasks = runs.len(),
-                ?run_ids,
-                "heartbeat shutdown drain timed out. Execution leases will recover unfinished runs"
-            );
-            // Runtime teardown can itself wait for a stuck blocking task.
-            std::process::exit(1);
-        }
+        finish_heartbeat_shutdown(&mut runs, HEARTBEAT_SHUTDOWN_DRAIN_TIMEOUT).await;
     });
 
     let ticker = paperclip_server::services::routines::spawn_ticker(
@@ -228,6 +222,24 @@ async fn drain_heartbeat_runs(runs: &mut JoinSet<()>, timeout: Duration) -> bool
         .is_ok()
 }
 
+async fn finish_heartbeat_shutdown(runs: &mut JoinSet<()>, timeout: Duration) {
+    if !drain_heartbeat_runs(runs, timeout).await {
+        let run_ids = paperclip_server::services::heartbeat::try_registered_run_ids();
+        tracing::error!(
+            remaining_tasks = runs.len(),
+            ?run_ids,
+            "heartbeat shutdown drain timed out. Execution leases will recover unfinished runs"
+        );
+        // Runtime teardown can itself wait for a stuck blocking task.
+        force_shutdown(1);
+    }
+}
+
+fn force_shutdown(exit_code: i32) -> ! {
+    paperclip_adapters::kill_local_groups_for_exit();
+    std::process::exit(exit_code);
+}
+
 /// Mask the password in a database URL for logging: everything between
 /// the first `:` after the scheme/`user` and the final `@` becomes `***`.
 /// URLs without credentials pass through unchanged.
@@ -260,6 +272,7 @@ async fn handle_shutdown_signals(shutdown: CancellationToken) {
     #[cfg(windows)]
     let mut interrupt = tokio::signal::windows::ctrl_c().expect("install Ctrl-C handler");
 
+    let mut first_signal_at = None;
     loop {
         #[cfg(unix)]
         let (signal, exit_code) = tokio::select! {
@@ -278,17 +291,31 @@ async fn handle_shutdown_signals(shutdown: CancellationToken) {
                 .expect("install Ctrl-C handler");
             ("Ctrl-C", 130)
         };
-
-        if shutdown.is_cancelled() {
-            tracing::warn!(
-                signal,
-                "received another shutdown signal. Exiting immediately"
-            );
-            std::process::exit(exit_code);
-        }
-        tracing::info!(signal, "received shutdown signal. Shutting down");
-        shutdown.cancel();
+        handle_shutdown_request(&shutdown, &mut first_signal_at, signal, exit_code);
     }
+}
+
+fn handle_shutdown_request(
+    shutdown: &CancellationToken,
+    first_signal_at: &mut Option<Instant>,
+    signal: &str,
+    exit_code: i32,
+) {
+    let received_at = Instant::now();
+    if let Some(first) = *first_signal_at {
+        if received_at.duration_since(first) < SHUTDOWN_SIGNAL_REPEAT_WINDOW {
+            tracing::debug!(signal, "ignoring duplicate shutdown signal");
+            return;
+        }
+        tracing::warn!(
+            signal,
+            "received another shutdown signal. Exiting immediately"
+        );
+        force_shutdown(exit_code);
+    }
+    *first_signal_at = Some(received_at);
+    tracing::info!(signal, "received shutdown signal. Shutting down");
+    shutdown.cancel();
 }
 
 #[cfg(test)]
@@ -310,77 +337,325 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    #[ignore = "subprocess fixture for the second-signal test"]
-    async fn shutdown_signal_child() {
-        use std::io::Write;
-
-        let shutdown = CancellationToken::new();
-        let signals = handle_shutdown_signals(shutdown.clone());
-        tokio::pin!(signals);
-        assert!(futures::poll!(&mut signals).is_pending());
-        println!("signal listeners ready");
-        std::io::stdout().flush().unwrap();
-        let driving_shutdown = async move {
-            shutdown.cancelled().await;
-            println!("graceful shutdown started");
-            std::io::stdout().flush().unwrap();
-        };
-        tokio::join!(signals, driving_shutdown);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_second_interrupt_or_terminate_exits_without_waiting() {
+    mod subprocess {
+        use super::*;
         use nix::sys::signal::{Signal, kill};
         use nix::unistd::Pid;
+        use std::io::Write;
         use std::process::Stdio;
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        #[cfg(target_os = "linux")]
+        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+        use tokio::process::{Child, ChildStdout};
+        use tokio::time::Instant;
 
-        const LIMIT: Duration = Duration::from_secs(3);
-        for (first, second) in [
-            (Signal::SIGINT, Signal::SIGTERM),
-            (Signal::SIGTERM, Signal::SIGINT),
-        ] {
-            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        const LIMIT: Duration = Duration::from_secs(8);
+        const DELIBERATE_REPEAT: Duration = Duration::from_millis(2100);
+
+        fn announce(message: &str) {
+            println!("{message}");
+            std::io::stdout().flush().unwrap();
+        }
+
+        #[tokio::test]
+        #[ignore = "subprocess fixture for the shutdown tests"]
+        async fn shutdown_child() {
+            let shutdown = CancellationToken::new();
+            let mode = std::env::var("PAPERCLIP_SHUTDOWN_FIXTURE").unwrap_or_default();
+            #[cfg(target_os = "linux")]
+            if mode == "deadline" || mode == "requests" {
+                let mut runs = JoinSet::new();
+                start_fixture_agents(&mut runs, &shutdown).await;
+                // Let the parent verify the processes are alive before
+                // starting the deadline or feeding shutdown requests.
+                tokio::task::spawn_blocking(|| {
+                    let mut ready = String::new();
+                    assert_ne!(std::io::stdin().read_line(&mut ready).unwrap(), 0);
+                })
+                .await
+                .unwrap();
+                if mode == "deadline" {
+                    shutdown.cancel();
+                    finish_heartbeat_shutdown(&mut runs, Duration::from_millis(100)).await;
+                } else {
+                    simulated_requests(shutdown, false).await;
+                }
+                return;
+            }
+            if mode == "duplicates" {
+                simulated_requests(shutdown, true).await;
+                return;
+            }
+            let signals = handle_shutdown_signals(shutdown.clone());
+            tokio::pin!(signals);
+            assert!(futures::poll!(&mut signals).is_pending());
+            let driving_shutdown = async move {
+                #[cfg(target_os = "linux")]
+                if mode == "signal" {
+                    let mut runs = JoinSet::new();
+                    start_fixture_agents(&mut runs, &shutdown).await;
+                    announce("signal listeners ready");
+                    shutdown.cancelled().await;
+                    announce("graceful shutdown started");
+                    let _ = runs.join_next().await;
+                    return;
+                }
+                announce("signal listeners ready");
+                shutdown.cancelled().await;
+                announce("graceful shutdown started");
+            };
+            tokio::join!(signals, driving_shutdown);
+        }
+
+        async fn simulated_requests(shutdown: CancellationToken, duplicate: bool) {
+            let started = Instant::now();
+            let interrupt_exit = 128 + Signal::SIGINT as i32;
+            let mut first_signal_at = None;
+            handle_shutdown_request(&shutdown, &mut first_signal_at, "SIGINT", interrupt_exit);
+            if duplicate {
+                tokio::time::sleep_until(started + Duration::from_millis(250)).await;
+                handle_shutdown_request(&shutdown, &mut first_signal_at, "SIGINT", interrupt_exit);
+            }
+            tokio::time::sleep_until(started + DELIBERATE_REPEAT).await;
+            handle_shutdown_request(
+                &shutdown,
+                &mut first_signal_at,
+                "SIGTERM",
+                128 + Signal::SIGTERM as i32,
+            );
+        }
+
+        #[tokio::test]
+        async fn duplicate_request_does_not_preempt_a_later_deliberate_request() {
+            let (mut child, _, _stdout) = start_fixture("duplicates");
+            assert_eq!(
+                wait_for_exit(&mut child).await.code(),
+                Some(128 + Signal::SIGTERM as i32)
+            );
+        }
+
+        fn start_fixture(mode: &str) -> (Child, Pid, Lines<BufReader<ChildStdout>>) {
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
                 .args([
                     "--exact",
-                    "tests::shutdown_signal_child",
+                    "tests::subprocess::shutdown_child",
                     "--ignored",
                     "--nocapture",
                 ])
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
-            let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-            for (line, signal) in [
-                ("signal listeners ready", first),
-                ("graceful shutdown started", second),
-            ] {
-                tokio::time::timeout(LIMIT, async {
-                    while !output
-                        .next_line()
-                        .await
-                        .unwrap()
-                        .is_some_and(|output| output.ends_with(line))
-                    {
-                        assert!(
-                            child.try_wait().unwrap().is_none(),
-                            "signal fixture exited before {line}"
-                        );
-                    }
-                })
-                .await
-                .unwrap_or_else(|_| panic!("signal fixture did not report {line}"));
-                kill(pid, signal).unwrap();
+                .kill_on_drop(true);
+            if mode.is_empty() {
+                command.env_remove("PAPERCLIP_SHUTDOWN_FIXTURE");
+            } else {
+                command.env("PAPERCLIP_SHUTDOWN_FIXTURE", mode);
             }
-            let exit = tokio::time::timeout(LIMIT, child.wait())
+            let mut child = command.spawn().unwrap();
+            let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+            let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            (child, pid, lines)
+        }
+
+        async fn read_fixture_line(
+            lines: &mut Lines<BufReader<ChildStdout>>,
+            marker: &str,
+        ) -> String {
+            tokio::time::timeout(LIMIT, async {
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if let Some((_, suffix)) = line.split_once(marker) {
+                        return suffix.to_owned();
+                    }
+                }
+                panic!("signal fixture exited before {marker}");
+            })
+            .await
+            .unwrap_or_else(|_| panic!("signal fixture did not report {marker}"))
+        }
+
+        async fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {
+            tokio::time::timeout(LIMIT, child.wait())
                 .await
-                .expect("second signal did not finish shutdown")
+                .expect("signal fixture did not exit")
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn immediate_repeat_keeps_draining_and_later_signal_forces_exit() {
+            for (first, second) in [
+                (Signal::SIGINT, Signal::SIGTERM),
+                (Signal::SIGTERM, Signal::SIGINT),
+            ] {
+                let (mut child, pid, mut lines) = start_fixture("");
+                read_fixture_line(&mut lines, "signal listeners ready").await;
+                kill(pid, first).unwrap();
+                read_fixture_line(&mut lines, "graceful shutdown started").await;
+                let deliberate_repeat = Instant::now() + DELIBERATE_REPEAT;
+                // The first signal was consumed before either repeat is sent.
+                kill(pid, first).unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(250), child.wait())
+                        .await
+                        .is_err(),
+                    "an immediate repeat forced shutdown"
+                );
+                tokio::time::sleep_until(deliberate_repeat).await;
+                kill(pid, second).unwrap();
+                assert_eq!(
+                    wait_for_exit(&mut child).await.code(),
+                    Some(128 + second as i32)
+                );
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn start_fixture_agents(runs: &mut JoinSet<()>, shutdown: &CancellationToken) {
+            use paperclip_adapters::{Adapter, AdapterEvent, ExecCtx, ProcessAdapter};
+            use serde_json::json;
+            use tokio::sync::mpsc;
+            use uuid::Uuid;
+
+            // The first command reaps normally while its detached output-free
+            // helper survives. The second command and its member ignore TERM.
+            for (marker, script) in [
+                (
+                    "natural-helper",
+                    r#"sleep 40 </dev/null >/dev/null 2>&1 & echo "$!""#,
+                ),
+                (
+                    "live-agent",
+                    r#"trap '' TERM; sleep 40 >/dev/null & echo "$$ $!"; exec >/dev/null; wait"#,
+                ),
+            ] {
+                let ctx = ExecCtx::new(
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    json!({}),
+                    std::env::current_dir().unwrap(),
+                );
+                let adapter = ProcessAdapter::new(json!({
+                    "command": "/bin/sh", "args": ["-c", script], "graceSec": 30,
+                }))
                 .unwrap();
-            assert_eq!(exit.code(), Some(128 + second as i32));
+                let (sender, mut events) = mpsc::channel(8);
+                let mut ctx = ctx;
+                ctx.cancellation = shutdown.clone();
+                runs.spawn(async move {
+                    adapter.execute(&ctx, sender).await.unwrap();
+                });
+                while let Some(event) = events.recv().await {
+                    if let AdapterEvent::Log { stream, chunk } = event
+                        && stream == "stdout"
+                    {
+                        if marker == "natural-helper" {
+                            runs.join_next().await.unwrap().unwrap();
+                        }
+                        announce(&format!("{marker} {}", chunk.trim()));
+                        break;
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        struct FixturePids(Vec<Pid>);
+
+        #[cfg(target_os = "linux")]
+        impl FixturePids {
+            fn from_line(line: &str) -> Self {
+                Self(
+                    line.split_whitespace()
+                        .map(|pid| Pid::from_raw(pid.parse().unwrap()))
+                        .collect(),
+                )
+            }
+
+            fn alive(pid: Pid) -> bool {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(')')
+                            .map(|(_, fields)| !fields.trim_start().starts_with(['Z', 'X']))
+                    })
+                    .unwrap_or(false)
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        impl Drop for FixturePids {
+            fn drop(&mut self) {
+                for &pid in &self.0 {
+                    if Self::alive(pid) {
+                        let _ = kill(pid, Signal::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn check_forced_shutdown(mode: &str, exit_code: i32) {
+            let (mut child, pid, mut lines) = start_fixture(mode);
+            let natural =
+                FixturePids::from_line(&read_fixture_line(&mut lines, "natural-helper ").await);
+            let active =
+                FixturePids::from_line(&read_fixture_line(&mut lines, "live-agent ").await);
+            assert_eq!(natural.0.len(), 1);
+            assert_eq!(active.0.len(), 2);
+            assert!(
+                natural
+                    .0
+                    .iter()
+                    .chain(&active.0)
+                    .copied()
+                    .all(FixturePids::alive)
+            );
+
+            if mode == "signal" {
+                read_fixture_line(&mut lines, "signal listeners ready").await;
+                kill(pid, Signal::SIGINT).unwrap();
+                read_fixture_line(&mut lines, "graceful shutdown started").await;
+                tokio::time::sleep(DELIBERATE_REPEAT).await;
+                kill(pid, Signal::SIGTERM).unwrap();
+            } else {
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(b"start\n")
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(wait_for_exit(&mut child).await.code(), Some(exit_code));
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while active.0.iter().copied().any(FixturePids::alive) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("an agent group member survived forced shutdown");
+            assert!(
+                FixturePids::alive(natural.0[0]),
+                "natural helper was killed"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn later_signal_kills_live_agent_group_and_preserves_natural_helper() {
+            check_forced_shutdown("signal", 128 + Signal::SIGTERM as i32).await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn drain_deadline_kills_live_agent_group_and_preserves_natural_helper() {
+            check_forced_shutdown("deadline", 1).await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn deliberate_request_kills_live_agent_group_and_preserves_natural_helper() {
+            check_forced_shutdown("requests", 128 + Signal::SIGTERM as i32).await;
         }
     }
 }

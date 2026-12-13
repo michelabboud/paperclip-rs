@@ -201,7 +201,7 @@ fn signal_pids(pids: &[u32], sig: nix::sys::signal::Signal) {
 /// group, then KILL both after the grace period. Descendants are
 /// collected before any signal so reparenting cannot hide them.
 async fn terminate_tree(
-    child: &mut tokio::process::Child,
+    child: &mut crate::LocalChild,
     grace: Duration,
 ) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(unix)]
@@ -283,7 +283,7 @@ where
 
     let parser = Arc::new(std::sync::Mutex::new(parser));
     let stop_stdout = CancellationToken::new();
-    let stdout_reader = child.stdout.take().map(|stdout| {
+    let stdout_reader = child.take_stdout().map(|stdout| {
         tokio::spawn(stdout_line_reader(
             stdout,
             events.clone(),
@@ -293,7 +293,7 @@ where
             stop_stdout.clone(),
         ))
     });
-    let stderr_reader = child.stderr.take().map(|stderr| {
+    let stderr_reader = child.take_stderr().map(|stderr| {
         tokio::spawn(stream_reader(
             stderr,
             "stderr",
@@ -306,7 +306,7 @@ where
     // Stdin is always piped and closed: bytes are written when present,
     // and dropping the handle closes the pipe either way so a vendor CLI
     // never waits on an inherited terminal.
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = child.take_stdin() {
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
             if let Some(bytes) = &stdin_bytes

@@ -24,7 +24,10 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod local_child;
 pub mod vendor;
+
+pub use local_child::{LocalChild, kill_local_groups_for_exit};
 
 pub use vendor::{
     AcpxLocalAdapter, ClaudeAdapter, CodexAdapter, CursorAdapter, CursorCloudAdapter,
@@ -76,63 +79,7 @@ impl ProbeOk {
 }
 
 /// A synchronous local launch, prepared by the adapter.
-pub type LocalChildSpawn = Box<dyn FnOnce() -> Result<tokio::process::Child, AdapterError> + Send>;
-
-/// A local child whose unreaped handle can return to the dispatcher during unwinding.
-pub struct LocalChild {
-    child: Option<tokio::process::Child>,
-    on_unwind: Option<mpsc::UnboundedSender<tokio::process::Child>>,
-}
-
-impl LocalChild {
-    pub fn recover_on_unwind(
-        mut self,
-        sender: mpsc::UnboundedSender<tokio::process::Child>,
-    ) -> Self {
-        self.on_unwind = Some(sender);
-        self
-    }
-}
-
-impl From<tokio::process::Child> for LocalChild {
-    fn from(child: tokio::process::Child) -> Self {
-        Self {
-            child: Some(child),
-            on_unwind: None,
-        }
-    }
-}
-
-impl std::ops::Deref for LocalChild {
-    type Target = tokio::process::Child;
-
-    fn deref(&self) -> &Self::Target {
-        self.child
-            .as_ref()
-            .expect("local child is present until drop")
-    }
-}
-
-impl std::ops::DerefMut for LocalChild {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.child
-            .as_mut()
-            .expect("local child is present until drop")
-    }
-}
-
-impl Drop for LocalChild {
-    fn drop(&mut self) {
-        if std::thread::panicking()
-            && let Some(sender) = &self.on_unwind
-            && let Some(child) = self.child.take()
-        {
-            // Keep the leader unreaped so the dispatcher can safely signal
-            // its process group before releasing execution ownership.
-            let _ = sender.send(child);
-        }
-    }
-}
+pub type LocalChildSpawn = Box<dyn FnOnce() -> Result<LocalChild, AdapterError> + Send>;
 
 /// Optional dispatcher admission and recording for a local launch.
 #[async_trait]
@@ -184,35 +131,22 @@ impl ExecCtx {
 
     pub(crate) async fn spawn_local(
         &self,
-        mut command: tokio::process::Command,
+        command: tokio::process::Command,
         label: &str,
     ) -> Result<LocalChild, AdapterError> {
-        // A private session gives this run a process group that unrelated
-        // commands cannot join. Its group ID is the PID returned by spawn.
-        #[cfg(unix)]
-        // SAFETY: setsid is async-signal-safe. This hook makes no allocation
-        // and accesses no state shared with another thread after fork.
-        unsafe {
-            command.pre_exec(|| {
-                nix::unistd::setsid()
-                    .map(|_| ())
-                    .map_err(std::io::Error::from)
-            });
-        }
         let label = label.to_owned();
         let cancellation = self.cancellation.clone();
-        let mut spawn = move || {
+        let spawn = move || {
             if cancellation.is_cancelled() {
                 return Err(AdapterError::Cancelled);
             }
-            command
-                .spawn()
+            LocalChild::spawn(command)
                 .map_err(|err| AdapterError::Spawn(format!("failed to spawn {label}: {err}")))
         };
         if let Some(guard) = &self.local_spawn_guard {
             guard.spawn(Box::new(spawn)).await
         } else {
-            spawn().map(LocalChild::from)
+            spawn()
         }
     }
 
@@ -858,7 +792,7 @@ pub(crate) async fn cooperative_shutdown_grace(pid: Option<u32>, grace: Duration
 /// TERM ends its grace period, after which KILL also reaches survivors.
 /// The leader remains owned until it is reaped.
 pub async fn terminate_group(
-    child: &mut tokio::process::Child,
+    child: &mut LocalChild,
     grace: Duration,
 ) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(unix)]
@@ -1003,7 +937,7 @@ impl Adapter for ProcessAdapter {
         secrets.extend(secrets_from_args(&cfg.args));
         sort_secrets(&mut secrets);
         let mut readers = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = child.take_stdout() {
             readers.push(tokio::spawn(stream_reader(
                 stdout,
                 "stdout",
@@ -1012,7 +946,7 @@ impl Adapter for ProcessAdapter {
                 secrets.clone(),
             )));
         }
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = child.take_stderr() {
             readers.push(tokio::spawn(stream_reader(
                 stderr,
                 "stderr",
@@ -1022,7 +956,7 @@ impl Adapter for ProcessAdapter {
             )));
         }
         if !ctx.prompt.is_empty()
-            && let Some(mut stdin) = child.stdin.take()
+            && let Some(mut stdin) = child.take_stdin()
         {
             let prompt = ctx.prompt.clone();
             tokio::spawn(async move {

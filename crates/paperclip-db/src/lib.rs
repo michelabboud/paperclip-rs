@@ -3894,6 +3894,21 @@ impl Store {
         .execute(&mut *conn)
         .await?;
         if result.rows_affected() == 0 {
+            let released_by_other_run = sqlx::query(
+                "SELECT 1 FROM issues WHERE id = ? AND company_id = ? \
+                 AND tree_released_execution_run_id <> ?",
+            )
+            .bind(issue_id.to_string())
+            .bind(issue.company_id.to_string())
+            .bind(run.id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .is_some();
+            if released_by_other_run {
+                return Err(StoreError::Conflict(format!(
+                    "issue {issue_id} was released by a run that is still finishing"
+                )));
+            }
             return Err(StoreError::Conflict(format!(
                 "issue {issue_id} was claimed concurrently"
             )));

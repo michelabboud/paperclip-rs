@@ -2608,6 +2608,41 @@ impl Store {
         Ok((current, interaction_comment))
     }
 
+    /// Settle a failed admission only while the claim remains unleased.
+    /// A commit can have succeeded even when the caller received an error.
+    pub async fn fail_unadmitted_heartbeat_execution(
+        &self,
+        run: &HeartbeatRun,
+        message: &str,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_tree_write(run.company_id).await?;
+        let unadmitted = sqlx::query(
+            "SELECT 1 FROM heartbeat_runs WHERE company_id = ? AND id = ? \
+             AND status = 'running' AND tree_executor_boot_id IS NULL",
+        )
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        if unadmitted {
+            Self::settle_run_on(
+                &mut tx,
+                run.id,
+                run.company_id,
+                HeartbeatRunStatus::Failed,
+                &RunSettlement {
+                    error: Some(message),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
     /// Authorize a local launch against a single snapshot under the tree lock.
     /// The transaction ends before the adapter calls the operating system.
     pub async fn check_heartbeat_spawn(
