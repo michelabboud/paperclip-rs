@@ -11775,8 +11775,7 @@ impl Store {
     /// SQL, so revoked/expired/needs-reauthorization,
     /// unknown, cross-company, and cross-connection rows
     /// are all `None` (indistinguishable — no grant
-    /// existence oracle across fences). The ONLY grant
-    /// fetch the pinned resolver arm needs.
+    /// existence oracle across fences).
     pub async fn get_tool_connection_grant_in_company(
         &self,
         company_id: Uuid,
@@ -11796,6 +11795,44 @@ impl Store {
             Some(row) => Ok(Some(connection_grant_from(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// The grant of [`Self::get_tool_connection_grant_in_company`]
+    /// plus the user ids of its audience, read by ONE
+    /// statement. An empty audience means "open to every
+    /// member", so reading the two separately would let a
+    /// grant deleted in between (its members cascade) look
+    /// open. Eligibility decisions use this read.
+    pub async fn get_tool_connection_grant_with_audience(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        grant_id: &str,
+    ) -> StoreResult<Option<(ConnectionGrantRow, Vec<String>)>> {
+        // The member table shares column names with the
+        // grant table, so its one column is aliased and the
+        // grant columns come from a fenced subquery.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT g.*, m.subject_id AS audience_user_id FROM \
+             (SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+              WHERE company_id = ? AND connection_id = ? AND id = ? AND status = 'active') g \
+             LEFT JOIN connection_grant_members m \
+               ON m.company_id = g.company_id AND m.grant_id = g.id"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(grant_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let grant = connection_grant_from(first)?;
+        let mut audience = Vec::new();
+        for row in &rows {
+            audience.extend(opt_text(row, "audience_user_id")?);
+        }
+        Ok(Some((grant, audience)))
     }
 
     /// Every `connection_grants` row of one connection
@@ -12175,6 +12212,37 @@ impl Store {
             Some(row) => Ok(Some(user_secret_declaration_from(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// Whether a user secret may be consumed at one
+    /// config path: its definition is live and `active` in
+    /// this company, and a declaration names exactly this
+    /// target and path (upstream `resolveUserSecretValue`
+    /// definition and declaration checks, secrets.ts).
+    pub async fn is_user_secret_declared(
+        &self,
+        company_id: Uuid,
+        definition_id: &str,
+        target_type: &str,
+        target_id: &str,
+        config_path: &str,
+    ) -> StoreResult<bool> {
+        let found = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM user_secret_declarations decl \
+             JOIN user_secret_definitions def \
+               ON def.id = decl.user_secret_definition_id AND def.company_id = decl.company_id \
+             WHERE decl.company_id = ? AND decl.user_secret_definition_id = ? \
+             AND decl.target_type = ? AND decl.target_id = ? AND decl.config_path = ? \
+             AND def.status = 'active' AND def.deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(definition_id)
+        .bind(target_type)
+        .bind(target_id)
+        .bind(config_path)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
     }
 
     /// Proposer-keyed declaration fallback for a source
@@ -16415,21 +16483,7 @@ impl Store {
         Ok(claimed_sources)
     }
 
-    /// Link a claimed binding to its published source
-    /// (Phase 42 E42-7 op 1, upstream
-    /// `skill-source-sync.ts:240-244` verbatim): worker
-    /// tx; UPDATE SET `source_id, status='ready',
-    /// last_error=NULL, failure_count=0, lease NULL`
-    /// WHERE `id+company+active=1+source_id IS NULL+
-    /// lease_token=?` (PINNED: NO expiry conjunct —
-    /// token ownership is the guard; publish already
-    /// landed). Zero rows ⇒ rollback, `false`, SILENT
-    /// (concurrent owner won). Else iff the source's
-    /// `access_scope='projects'`, stamp `company_skills`
-    /// (landed E32-4c query verbatim, locator = the
-    /// binding `repository_url` verbatim; company-scope
-    /// sources link WITHOUT stamping, landed E33-5).
-    /// The stamp `updated_at` is the house `now()`.
+    /// Link a live claimed binding to an existing source.
     pub async fn link_claimed_skill_source_binding(
         &self,
         company_id: Uuid,
@@ -16479,51 +16533,95 @@ impl Store {
                 "Source was removed during import. Retry to start independent tracking.".to_owned(),
             ));
         };
-        let binding_url = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT repository_url FROM project_skill_sources \
+        let claim = SkillSourceBindingSettlement {
+            binding_id,
+            lease_token: lease_token.to_owned(),
+            download_bytes: download,
+            scan_bytes: scan,
+        };
+        let linked = self
+            .link_and_settle_skill_source_binding_on(
+                &mut tx,
+                company_id,
+                &claim,
+                source_id,
+                &access_scope,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(linked)
+    }
+
+    /// The source row must be locked or newly inserted before locking the binding.
+    /// The binding remains locked through linking, refunding and publication.
+    async fn link_and_settle_skill_source_binding_on(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        company_id: Uuid,
+        claim: &SkillSourceBindingSettlement,
+        source_id: Uuid,
+        access_scope: &str,
+    ) -> StoreResult<bool> {
+        let binding_query = if self.sqlite {
+            "SELECT repository_url, lease_expires_at FROM project_skill_sources
+             WHERE id = ? AND company_id = ? AND active = 1
+             AND source_id IS NULL AND lease_token = ?"
+        } else {
+            "SELECT repository_url, lease_expires_at FROM project_skill_sources
+             WHERE id = ? AND company_id = ? AND active = 1
+             AND source_id IS NULL AND lease_token = ? FOR NO KEY UPDATE"
+        };
+        let binding = sqlx::query(binding_query)
+            .bind(claim.binding_id.to_string())
+            .bind(company_id.to_string())
+            .bind(&claim.lease_token)
+            .fetch_optional(&mut **tx)
+            .await?;
+        let Some(binding) = binding else {
+            return Ok(false);
+        };
+        let expiry = opt_text(&binding, "lease_expires_at")?
+            .and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
+        if expiry.is_none_or(|expiry| expiry <= now()) {
+            return Ok(false);
+        }
+        let linked = sqlx::query(
+            "UPDATE project_skill_sources
+             SET source_id = ?, status = 'ready', last_error = NULL,
+             failure_count = 0, lease_token = NULL, lease_expires_at = NULL
              WHERE id = ? AND company_id = ?",
         )
-        .bind(binding_id.to_string())
-        .bind(company_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?
-        .flatten();
-        let linked = sqlx::query(
-            "UPDATE project_skill_sources \
-             SET source_id = ?, status = 'ready', last_error = NULL, \
-             failure_count = 0, lease_token = NULL, \
-             lease_expires_at = NULL \
-             WHERE id = ? AND company_id = ? AND active = 1 \
-             AND source_id IS NULL AND lease_token = ?",
-        )
         .bind(source_id.to_string())
-        .bind(binding_id.to_string())
+        .bind(claim.binding_id.to_string())
         .bind(company_id.to_string())
-        .bind(lease_token)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         if linked.rows_affected() == 0 {
-            tx.rollback().await?;
             return Ok(false);
         }
         if access_scope == "projects"
-            && let Some(repository_url) = binding_url
+            && let Some(repository_url) = opt_text(&binding, "repository_url")?
         {
             sqlx::query(
-                "UPDATE company_skills \
-                 SET access_source_id = ?, updated_at = ? \
-                 WHERE company_id = ? AND source_type = 'github' \
+                "UPDATE company_skills
+                 SET access_source_id = ?, updated_at = ?
+                 WHERE company_id = ? AND source_type = 'github'
                  AND source_locator = ?",
             )
             .bind(source_id.to_string())
             .bind(fmt_time(now()))
             .bind(company_id.to_string())
             .bind(repository_url)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-        Self::refund_initial_skill_work(&mut *tx, company_id, download, scan).await?;
-        tx.commit().await?;
+        Self::refund_initial_skill_work(
+            &mut **tx,
+            company_id,
+            claim.download_bytes,
+            claim.scan_bytes,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -18668,11 +18766,24 @@ pub struct NewSkillSourceEntry {
 #[allow(clippy::large_enum_variant)]
 pub enum PublishSourceTarget {
     Insert(NewSkillSourceForPublish),
+    InsertForBinding {
+        source: NewSkillSourceForPublish,
+        settlement: SkillSourceBindingSettlement,
+    },
     Existing {
         source_id: Uuid,
         expected_revision: i64,
         expected_lease_token: Option<String>,
     },
+}
+
+pub const SKILL_SOURCE_BINDING_CHANGED: &str = "Project repository changed during import.";
+
+pub struct SkillSourceBindingSettlement {
+    pub binding_id: Uuid,
+    pub lease_token: String,
+    pub download_bytes: Option<u64>,
+    pub scan_bytes: Option<u64>,
 }
 
 pub struct NewSkillSourceForPublish {
@@ -25551,7 +25662,9 @@ impl Store {
             stamp.connection_id.as_deref(),
             stamp.refresh_grant_id.as_deref(),
         )?;
-        if let PublishSourceTarget::Insert(new) = &target {
+        if let PublishSourceTarget::Insert(new)
+        | PublishSourceTarget::InsertForBinding { source: new, .. } = &target
+        {
             check_skill_source_credential_pair(
                 new.connection_id.as_deref(),
                 new.refresh_grant_id.as_deref(),
@@ -25622,7 +25735,8 @@ impl Store {
             }
         }
         let source_id = match &target {
-            PublishSourceTarget::Insert(new) => new.id,
+            PublishSourceTarget::Insert(new)
+            | PublishSourceTarget::InsertForBinding { source: new, .. } => new.id,
             PublishSourceTarget::Existing { source_id, .. } => *source_id,
         };
         let mut tx = if self.sqlite {
@@ -25653,10 +25767,10 @@ impl Store {
                 // (hexe Phase 43 harvest). The publish advisory lock alone
                 // does not serialize a new worker claim or settings change.
                 let guard_query = if self.sqlite {
-                    "SELECT revision, tracking_ref, lease_token, lease_expires_at \
+                    "SELECT revision, tracking_ref, lease_token, lease_expires_at, repository_id \
                      FROM company_skill_sources WHERE company_id = ? AND id = ?"
                 } else {
-                    "SELECT revision, tracking_ref, lease_token, lease_expires_at \
+                    "SELECT revision, tracking_ref, lease_token, lease_expires_at, repository_id \
                      FROM company_skill_sources WHERE company_id = ? AND id = ? FOR UPDATE"
                 };
                 let row = sqlx::query(guard_query)
@@ -25682,9 +25796,18 @@ impl Store {
                         "Source refresh expired or changed. Try again.".to_owned(),
                     ));
                 }
+                if opt_text(&row, "repository_id")?
+                    .is_some_and(|id| !id.is_empty() && id != stamp.repository_id)
+                {
+                    return Err(StoreError::Conflict(
+                        "The repository at this URL has changed identity. Add it as a new source."
+                            .to_owned(),
+                    ));
+                }
                 (revision, tracking_ref)
             }
-            PublishSourceTarget::Insert(new) => {
+            PublishSourceTarget::Insert(new)
+            | PublishSourceTarget::InsertForBinding { source: new, .. } => {
                 let inserted = sqlx::query(
                     "INSERT INTO company_skill_sources \
                      (id, company_id, repository_id, repository_url, full_name, \
@@ -25721,6 +25844,22 @@ impl Store {
                         ));
                     }
                     return Err(StoreError::Database(e));
+                }
+                if let PublishSourceTarget::InsertForBinding { settlement, .. } = &target
+                    && !self
+                        .link_and_settle_skill_source_binding_on(
+                            &mut tx,
+                            company_id,
+                            settlement,
+                            source_id,
+                            &new.access_scope,
+                        )
+                        .await?
+                {
+                    tx.rollback().await?;
+                    return Err(StoreError::Conflict(
+                        SKILL_SOURCE_BINDING_CHANGED.to_owned(),
+                    ));
                 }
                 (0, new.tracking_ref.clone())
             }
@@ -30906,13 +31045,14 @@ mod skill_source_credential_tests {
             .await
             .unwrap();
             sqlx::query(
-                "INSERT INTO project_skill_sources (id, company_id, project_id, created_at, active, lease_token)
-                 VALUES (?, ?, ?, ?, 1, 'current')",
+                "INSERT INTO project_skill_sources (id, company_id, project_id, created_at, active, lease_token, lease_expires_at)
+                 VALUES (?, ?, ?, ?, 1, 'current', ?)",
             )
             .bind(binding.to_string())
             .bind(company.id.to_string())
             .bind(project.id.to_string())
             .bind(STAMP)
+            .bind(fmt_time(now() + time::Duration::minutes(10)))
             .execute(store.pool())
             .await
             .unwrap();

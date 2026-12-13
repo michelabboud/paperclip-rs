@@ -1,6 +1,6 @@
 # Phase 43 contract — B1 connection-grants substrate: migration 0057 (connection_grants + connection_grant_members) → grant-arm resolution (pinned triples, ownership-validated per-grant minting) → worker grant-pinned rows scannable (DB → SVC; no WIRE lane)
 
-Status: PINNED for implementation. Blocked pins: OAuth refresh DEFERRED BLOCKED (E43-8, three named carriers);
+Status: LANDED in checkpoint/0.1.45; corrections in §11. Blocked pins: OAuth refresh DEFERRED BLOCKED (E43-8, three named carriers);
 B2 per_user/per_agent auto-selection BLOCKED; B3 agent run credentials BLOCKED (E43-12). Inputs opened here
 (bodies, not summaries): upstream `tool-access.ts:716-742` (`gitHubReadGrantAccess`), `:4692-4727`
 (`githubReadConnectionIds`/`githubReadGrantIds`/`githubReadHeaders`), `:4729-4880` (`listGitHubRepositories`),
@@ -201,9 +201,8 @@ signature (`skill_github_auth.rs:544-550`). Arm order PINNED (each step cites it
    population (worker bindings/sources, the rows Phase 42 stamps fail-closed) is the blocked set this phase
    unblocks. `legacyShared` in RS terms is EXACTLY today's unpinned-shared yield: `!grants.length &&
    credentialPolicy==='shared'` (upstream access-fn definition, `tool-access.ts:739`) — a shared connection
-   with zero grant rows (op 2 empty) serves `grant_id: None` descriptors; a shared connection WITH grant rows
-   but no pin still serves `grant_id: None` this phase (divergence above — the shared credential is NOT
-   downgraded away, it is simply the only unpinned credential). The second upstream `legacyShared` definition
+   with zero grant rows (op 2 empty) serves `grant_id: None` descriptors; a shared connection WITH any grant row
+   serves no shared descriptor, pinned or not (corrected in §11; the first text of this pin said otherwise). The second upstream `legacyShared` definition
    (`listGitHubRepositories`, `tool-access.ts:4801-4804`, with the membership conjunct + viewer-counts-as-member
    divergence) governs only the repository-listing path, which has no RS counterpart (no catalog enumeration
    route) — recorded, not ported.
@@ -261,8 +260,9 @@ board-only + viewer recheck (`:606-608`, `Ok(None)` skip) is unchanged and prece
      `user_secret_definitions` (`0039`) — no new secret tables.
   7. Fence + version + decrypt IDENTICAL to the shared path (`:351-433`): company match; scope match per kind
      (user secrets `scope='user'` — the shared path's `scope=='company'` conjunct is kind-conditional in this
-     arm); `deleted_at IS NULL`; `status='active'`; `version_selector == 'latest'` (ref's `versionSelector`,
-     absent ⇒ failure event + skip, today's posture); ONE access event per attempt (see audit pin below);
+     arm); `deleted_at IS NULL`; `status='active'`; `version_selector == 'latest'` (an absent or null
+     `versionSelector` means `latest`, as upstream's `?? "latest"`; any other explicit value ⇒ one
+     `version_missing` event + skip, corrected in §11); ONE access event per attempt (see audit pin below);
      `provider.decrypt(company, ciphertext)` — user secrets decrypt through the same injected provider (the
      RS provider is the company master-key substrate; upstream dispatches to `resolveUserSecretValue` by
      definition — SVC verifies the landed RS user-secret decrypt helper at landing and uses it if present,
@@ -548,25 +548,50 @@ column exists for it).
   paperclip-server -p paperclip-db --all-targets -- -D warnings` + `cargo fmt --check`; targeted `-p` tests
   only. Enumeration/catalog unchanged (no route added).
 
-## 10. Close-out (coordinator fills at landing)
+## 10. Close-out (landed in checkpoint/0.1.45)
 
-Outcomes per lane: DB landed (migration 0057 as reserved — or recorded next-free deviation; ops
-`get_tool_connection_grant_in_company`, `list_tool_connection_grants`, `list_connection_grant_members`;
-phase43_store N tests). SVC landed (descriptor triples, pinned-grant arm replacing zero arm, ownership +
-audience minting, pair rotation, worker grant-pinned rows scannable, flipped arms + revoked twin + B2/B3 pins;
-phase43_grant_e2e N tests). WIRE: none (pinned verdict held — or deviation recorded). Reviews: security +
-correctness verdicts, findings fixed at root cause with mutation-proven tests. Carried from reviews:
-<fill>. Deviations confirmed as landed: <fill — expected entries: unpinned grant enumeration deferred
-(E43-5 step 7), access-time silent-skip vs header-time 422 equivalence (E43-6 step 5), ownership-throw →
-exclusion mapping (E43-6 step 6), user-secret decrypt helper pick (E43-6 step 7), audit field generalization
-(E43-6), single inputs-load shape (E43-11), worker probe permit divergence pinned as-is (E43-10), second
-`legacyShared` definition not ported (E43-5 step 7)>. BLOCKED carried: OAuth refresh carriers (1)–(3)
-(E43-8), B2 auto-selection, B3 run credentials, E41-8 faithful status (ScanError carrier), E42-11
-403-deactivation (denial carrier). Confirmations: migrations through <N>, catalog <N>/<N>, enumeration <N>,
-fmt clean, clippy `-p paperclip-server -p paperclip-db` clean, audit <N> vulns, smokes PASS, scenarios <N>/<N>
-at <VERSION>, zero external network.
+- **DB:** migration 0057 as reserved. Operations: `get_tool_connection_grant_in_company`,
+  `get_tool_connection_grant_with_audience`, `list_tool_connection_grants`, `list_connection_grant_members`,
+  `is_user_secret_declared`.
+- **SVC:** descriptor triples, the pinned-grant arm, ownership and audience checks, pair rotation, and
+  grant-pinned worker rows that scan. No new route; the catalog is unchanged.
+- **Reviews, gates and numbers:** `docs/reviews/2026-12-09-phase43-review.md`.
+- **Deviations as landed:** unpinned grant enumeration deferred (E43-5 step 7); access-time skip instead of the
+  header-time 422 (E43-6 step 5); ownership failure excludes instead of throwing (E43-6 step 6); user secrets
+  decrypt through the one injected provider after the definition and declaration checks (E43-6 step 7); audit
+  fields generalized (E43-6); one inputs load per resolve (E43-11); worker probe permit (E43-10); second
+  `legacyShared` definition not ported (E43-5 step 7). Numbered secret versions are refused even when the number
+  is the current version, because this port keeps no version history.
+- **Still blocked:** OAuth refresh carriers (1) to (3) (E43-8), B2 auto-selection, B3 run credentials, the E41-8
+  status carrier, E42-11 403-deactivation.
 
-Phase 44 head = OAuth grant refresh on this substrate: (1) open the PaperclipCloudConnector HTTP contract
+## 11. Corrections from the Phase 43 reviews
+
+These replace the pins above where they differ.
+
+1. **User grants need a declared, active definition.** Upstream resolves a personal grant through
+   `resolveUserSecretValue`. The port now requires a live `active` definition and a declaration for exactly
+   (company, definition, `tool_connection`, connection, config path), and a value that is not deleted. A refusal
+   happens before decryption and records no access event. `required: false` changes nothing: upstream returns null
+   and `resolveConnectionGrantSecret` then refuses.
+2. **Membership has no administrator exception.** Upstream `gitHubReadGrantAccess` (`tool-access.ts:721-722`)
+   requires an active, non-viewer membership for everyone except the trusted local board. An instance
+   administrator who is not a member gets anonymous reads when unpinned and a refusal when pinned.
+3. **Explicit version selectors fail closed.** Only absent or null means `latest`. A number, a string other than
+   `latest`, or any other JSON type records one `version_missing` event and never decrypts.
+4. **The grant and its audience are one read.** No audience rows means "open to every member", so a grant deleted
+   between two reads could look open. One statement returns both.
+5. **A grant id without a connection id is refused first**, for every actor, before the viewer check.
+6. **Publishing and linking a project import are one transaction.** The binding's lease token, `active` flag and
+   expiry are checked in the transaction that inserts the source, so a replaced, expired or deactivated claim
+   publishes nothing.
+7. **Re-import uses upstream's permissions.** Saving the selection on an existing source needs `skills.edit`,
+   rewriting an installed skill needs `skills.update`, and a new skill needs `skills.import`. A source whose stored
+   repository id differs from the scanned one is refused inside the publish transaction.
+8. **Company sources re-check who set them up.** A refresh stops when the stored user is missing or no longer an
+   active member, or the stored agent is missing, terminated or from another company.
+
+Next on this substrate, after Phase 44 (issue tree control): OAuth grant refresh. (1) open the PaperclipCloudConnector HTTP contract
 (`refresh({subject, companyId, profile, refreshToken})` endpoint/auth/payload) and port the managed arm incl.
 the `github.code` pre-refresh gate (`tool-access.ts:4720-4722`); (2) SQLite lease/singleFlight substrate
 (120s `provider_tenant.oauth.refreshLease` CAS + 30s poll, `BEGIN IMMEDIATE` precedent `0056`) + grant

@@ -403,6 +403,18 @@ async fn seed_user_grant(
     .execute(store.pool())
     .await
     .expect("seed definition");
+    sqlx::query(
+        "INSERT OR IGNORE INTO user_secret_declarations \
+         (id, company_id, user_secret_definition_id, target_type, target_id, \
+          config_path, env_key, created_at, updated_at) \
+         VALUES ('decl-43', ?, 'def-43', 'tool_connection', ?, 'oauth.access_token', \
+          'GH_TOKEN', '2026-12-09T00:00:00.000Z', '2026-12-09T00:00:00.000Z')",
+    )
+    .bind(company_id.to_string())
+    .bind(conn_id.to_string())
+    .execute(store.pool())
+    .await
+    .expect("seed declaration");
     let secret_id = store
         .create_secret_wide(NewSecret {
             company_id,
