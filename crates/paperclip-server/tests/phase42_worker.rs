@@ -1576,6 +1576,7 @@ async fn p43_due_source_checks_setup_liveness_before_credentials() {
         "liveness-secret",
         &member,
         "liveness",
+        connection_id,
     )
     .await;
     seed_grant(
