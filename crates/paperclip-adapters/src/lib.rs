@@ -75,6 +75,15 @@ impl ProbeOk {
     }
 }
 
+/// Optional dispatcher admission for the synchronous local spawn operation.
+#[async_trait]
+pub trait LocalSpawnGuard: std::fmt::Debug + Send + Sync {
+    async fn spawn(
+        &self,
+        spawn: &mut (dyn FnMut() -> Result<tokio::process::Child, AdapterError> + Send),
+    ) -> Result<tokio::process::Child, AdapterError>;
+}
+
 /// Everything an adapter needs for one execution.
 #[derive(Debug, Clone)]
 pub struct ExecCtx {
@@ -91,6 +100,7 @@ pub struct ExecCtx {
     pub timeout: Duration,
     pub prompt: String,
     pub cancellation: CancellationToken,
+    pub local_spawn_guard: Option<Arc<dyn LocalSpawnGuard>>,
 }
 
 impl ExecCtx {
@@ -111,6 +121,27 @@ impl ExecCtx {
             timeout: Duration::ZERO,
             prompt: String::new(),
             cancellation: CancellationToken::new(),
+            local_spawn_guard: None,
+        }
+    }
+
+    pub(crate) async fn spawn_local(
+        &self,
+        command: &mut tokio::process::Command,
+        label: &str,
+    ) -> Result<tokio::process::Child, AdapterError> {
+        let mut spawn = || {
+            if self.cancellation.is_cancelled() {
+                return Err(AdapterError::Cancelled);
+            }
+            command
+                .spawn()
+                .map_err(|err| AdapterError::Spawn(format!("failed to spawn {label}: {err}")))
+        };
+        if let Some(guard) = &self.local_spawn_guard {
+            guard.spawn(&mut spawn).await
+        } else {
+            spawn()
         }
     }
 
@@ -802,9 +833,9 @@ impl Adapter for ProcessAdapter {
             .env("PAPERCLIP_AGENT_ID", ctx.agent_id.to_string())
             .env("PAPERCLIP_COMPANY_ID", ctx.company_id.to_string());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AdapterError::Spawn(format!("failed to spawn {:?}: {e}", cfg.command)))?;
+        let mut child = ctx
+            .spawn_local(&mut cmd, &format!("{:?}", cfg.command))
+            .await?;
 
         if let Some(pid) = child.id() {
             let _ = events.send(AdapterEvent::Spawn { pid }).await;

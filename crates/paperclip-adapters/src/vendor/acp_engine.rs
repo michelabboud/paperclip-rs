@@ -731,12 +731,9 @@ pub(crate) async fn execute_with_options(
         .env("PAPERCLIP_AGENT_ID", ctx.agent_id.to_string())
         .env("PAPERCLIP_COMPANY_ID", ctx.company_id.to_string());
 
-    let mut child = cmd.spawn().map_err(|e| {
-        AdapterError::Spawn(format!(
-            "failed to spawn {:?} for {}: {e}",
-            spec.program, spec.vendor
-        ))
-    })?;
+    let mut child = ctx
+        .spawn_local(&mut cmd, &format!("{:?} for {}", spec.program, spec.vendor))
+        .await?;
     if let Some(pid) = child.id() {
         let _ = events.send(AdapterEvent::Spawn { pid }).await;
     }

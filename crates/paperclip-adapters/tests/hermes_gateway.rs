@@ -154,6 +154,7 @@ fn ctx_for(prompt: &str) -> ExecCtx {
         timeout: Duration::from_secs(30),
         prompt: prompt.to_owned(),
         cancellation: CancellationToken::new(),
+        local_spawn_guard: None,
     }
 }
 

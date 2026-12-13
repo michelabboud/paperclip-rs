@@ -3,8 +3,10 @@
 use std::future::Future;
 use std::sync::Barrier;
 
-use paperclip_db::tree_control::{HoldOptions, HoldStatus, TreeHoldCreated, TreeMode};
-use paperclip_db::{NewIssue, Store, StoreError, StoreResult};
+use paperclip_db::tree_control::{
+    HoldOptions, HoldStatus, TreeControlActor, TreeHoldCreated, TreeMode,
+};
+use paperclip_db::{NewIssue, RunSettlement, Store, StoreError, StoreResult};
 use paperclip_domain::{
     AdapterType, AgentRole, HeartbeatRun, HeartbeatRunStatus, IssuePriority, IssueStatus,
 };
@@ -13,6 +15,14 @@ use uuid::Uuid;
 
 const ACTOR: &str = "test-board";
 const STAMP: &str = "2026-12-13T00:00:00.000Z";
+const OLD_STAMP: &str = "2000-01-01T00:00:00.000Z";
+
+fn board() -> TreeControlActor {
+    TreeControlActor {
+        user_id: ACTOR.into(),
+        instance_admin: true,
+    }
+}
 
 fn run<F: Future>(future: F) -> F::Output {
     sqlx::test_block_on(future)
@@ -98,14 +108,14 @@ impl Fixture {
 
     async fn hold(&self, issue: Uuid, mode: TreeMode) -> TreeHoldCreated {
         self.store
-            .create_issue_tree_hold(self.company, issue, mode, HoldOptions::default(), ACTOR)
+            .create_issue_tree_hold(self.company, issue, mode, HoldOptions::default(), &board())
             .await
             .unwrap()
     }
 
     async fn release(&self, root: Uuid, hold: Uuid) {
         self.store
-            .release_issue_tree_hold(self.company, root, hold, HoldOptions::default(), ACTOR)
+            .release_issue_tree_hold(self.company, root, hold, HoldOptions::default(), &board())
             .await
             .unwrap();
     }
@@ -163,7 +173,7 @@ fn migration_0058_and_company_scoping() {
         ));
         assert!(matches!(
             a.store
-                .preview_issue_tree_control(b.company, root, TreeMode::Pause, None, ACTOR)
+                .preview_issue_tree_control(b.company, root, TreeMode::Pause, None, &board())
                 .await,
             Err(StoreError::NotFound(_))
         ));
@@ -360,7 +370,14 @@ fn resume_claim_waits_for_the_interrupted_executor_to_exit() {
             "the cancelled executor still owns checkout"
         );
 
-        f.store.finish_heartbeat_execution(&running).await.unwrap();
+        f.store
+            .settle_heartbeat_execution(
+                &running,
+                HeartbeatRunStatus::Cancelled,
+                &RunSettlement::default(),
+            )
+            .await
+            .unwrap();
         assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
         assert_eq!(f.claim().await.unwrap().issue_id, Some(issue));
     });
@@ -558,7 +575,7 @@ fn duplicate_and_overlapping_holds_resume_only_after_the_final_release() {
                     root,
                     duplicate.hold.id,
                     HoldOptions::default(),
-                    ACTOR
+                    &board()
                 )
                 .await,
             Err(StoreError::Conflict(_))
@@ -725,7 +742,7 @@ fn depth_over_one_hundred_and_an_ancestry_cycle_do_not_escape_a_hold() {
                     metadata: json!({"wakeAgents": true}).as_object().cloned(),
                     ..Default::default()
                 },
-                ACTOR,
+                &board(),
             )
             .await
             .unwrap();
@@ -806,4 +823,504 @@ fn create_hold_and_claim_serialize_across_independent_sqlite_pools() {
     }
     run(dispatcher.pool().close());
     run(fixture.store.pool().close());
+}
+
+async fn admitted_issue(f: &Fixture) -> (Uuid, HeartbeatRun) {
+    let issue = f.issue(None, IssueStatus::Todo).await;
+    let run = f.enqueue(issue, None).await.unwrap();
+    let claimed = f.claim().await.unwrap();
+    assert_eq!(claimed.id, run.id);
+    f.store
+        .checkout_issue(issue, f.agent, run.id)
+        .await
+        .unwrap();
+    let (running, _) = f.store.admit_heartbeat_execution(&claimed).await.unwrap();
+    assert_eq!(running.status, HeartbeatRunStatus::Running);
+    (issue, running)
+}
+
+#[test]
+fn ordinary_release_preserves_a_stopping_executor_checkout() {
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, running) = admitted_issue(&f).await;
+        let hold = f.hold(issue, TreeMode::Pause).await;
+        f.release(issue, hold.hold.id).await;
+        let _ = f.store.release_issue(issue, running.id).await;
+        assert_eq!(
+            f.store.get_issue(issue).await.unwrap().checkout_run_id,
+            Some(running.id)
+        );
+        assert!(f.claim().await.is_none());
+        f.store.force_release_issue(issue).await.unwrap();
+        assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+    });
+}
+
+#[test]
+fn direct_cancel_preserves_checkout_until_the_executor_acknowledges() {
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, running) = admitted_issue(&f).await;
+        f.store.cancel_run(running.id).await.unwrap();
+        assert_eq!(
+            f.store.get_issue(issue).await.unwrap().execution_run_id,
+            Some(running.id)
+        );
+        f.store
+            .settle_heartbeat_execution(
+                &running,
+                HeartbeatRunStatus::Cancelled,
+                &RunSettlement::default(),
+            )
+            .await
+            .unwrap();
+        assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+    });
+}
+
+#[test]
+fn watchdog_keeps_a_live_executor_even_past_the_stale_cutoff() {
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, running) = admitted_issue(&f).await;
+        sqlx::query("UPDATE heartbeat_runs SET started_at = ? WHERE id = ?")
+            .bind(OLD_STAMP)
+            .bind(running.id.to_string())
+            .execute(f.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(f.store.reap_stuck_runs(1).await.unwrap(), 0);
+        assert_eq!(
+            f.store.get_run(running.id).await.unwrap().status,
+            HeartbeatRunStatus::Running
+        );
+        assert_eq!(
+            f.store.get_issue(issue).await.unwrap().checkout_run_id,
+            Some(running.id)
+        );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchdog_recovers_cancelled_checkout_after_executor_process_exits() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    if let Ok(url) = std::env::var("PAPERCLIP_PHASE44_WATCHDOG_FIXTURE") {
+        run(async {
+            let f = Fixture::new(Store::connect(&url).await.unwrap(), "ORPH").await;
+            let (issue, _) = admitted_issue(&f).await;
+            let hold = f.hold(issue, TreeMode::Pause).await;
+            f.release(issue, hold.hold.id).await;
+            sqlx::query("UPDATE heartbeat_runs SET finished_at = ? WHERE status = 'cancelled'")
+                .bind(OLD_STAMP)
+                .execute(f.store.pool())
+                .await
+                .unwrap();
+            assert!(
+                f.claim().await.is_none(),
+                "live executor still owns checkout"
+            );
+        });
+        writeln!(std::io::stdout(), "watchdog fixture ready").unwrap();
+        std::io::stdout().flush().unwrap();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut String::new())
+            .unwrap();
+        return;
+    }
+    let scratch =
+        ScratchDb(std::env::temp_dir().join(format!("paperclip-phase44-{}", Uuid::new_v4())));
+    std::fs::create_dir(&scratch.0).unwrap();
+    let url = format!("sqlite://{}?mode=rwc", scratch.0.join("race.db").display());
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "watchdog_recovers_cancelled_checkout_after_executor_process_exits",
+            "--nocapture",
+        ])
+        .env("PAPERCLIP_PHASE44_WATCHDOG_FIXTURE", &url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(
+            output.read_line(&mut line).unwrap() != 0,
+            "worker exited before admission"
+        );
+        if line.trim() == "watchdog fixture ready" {
+            break;
+        }
+    }
+    run(async {
+        let store = Store::connect(&url).await.unwrap();
+        assert_eq!(
+            store.reap_stuck_runs(1).await.unwrap(),
+            0,
+            "another server owns the active checkout"
+        );
+        let agent_id: String = sqlx::query_scalar("SELECT id FROM agents")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let agent_id = agent_id.parse().unwrap();
+        assert!(store.claim_next_run(agent_id).await.unwrap().is_none());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            store.reap_stuck_runs(1).await.unwrap(),
+            1,
+            "orphaned cancelled executor must be acknowledged"
+        );
+        let claim = store.claim_next_run(agent_id).await.unwrap();
+        assert!(claim.is_some(), "replacement wake was stranded");
+        assert_eq!(store.reap_stuck_runs(1).await.unwrap(), 0);
+        store.pool().close().await;
+    });
+}
+
+#[test]
+fn cancel_expires_and_scrubs_linked_secret_proposal() {
+    run(async {
+        let f = Fixture::memory().await;
+        let issue = f.issue(None, IssueStatus::Todo).await;
+        let origin = f.enqueue(issue, None).await.unwrap();
+        let interaction = Uuid::new_v4();
+        let proposal = Uuid::new_v4();
+        let unrelated = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, payload, created_at, updated_at) \
+             VALUES (?, ?, ?, 'request_confirmation', ?, ?, ?)",
+        )
+        .bind(interaction.to_string()).bind(f.company.to_string()).bind(issue.to_string())
+        .bind(json!({"secretProposal": {"proposalId": proposal}}).to_string())
+        .bind(STAMP).bind(STAMP).execute(f.store.pool()).await.unwrap();
+        for (id, link) in [(proposal, Some(interaction.to_string())), (unrelated, None)] {
+            sqlx::query(
+                "INSERT INTO company_secret_proposals (id, company_id, kind, proposed_name, proposed_key, \
+                 justification, value_ciphertext, proposed_by_agent_id, origin_run_id, interaction_id, \
+                 expires_at, created_at, updated_at) \
+                 VALUES (?, ?, 'secret', 'fixture/name', 'fixture/key', 'fixture', 'sealed test fixture', ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id.to_string()).bind(f.company.to_string()).bind(f.agent.to_string()).bind(origin.id.to_string())
+            .bind(link).bind(STAMP).bind(STAMP).bind(STAMP).execute(f.store.pool()).await.unwrap();
+        }
+        f.hold(issue, TreeMode::Cancel).await;
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM issue_thread_interactions WHERE id = ?")
+                .bind(interaction.to_string())
+                .fetch_one(f.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "expired");
+        let linked = f
+            .store
+            .get_secret_proposal(f.company, proposal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.status, "expired");
+        assert!(linked.value_ciphertext.is_none());
+        assert!(linked.ciphertext_scrubbed_at.is_some());
+        let (agent_id, run_id, detail): (String, String, String) = sqlx::query_as(
+            "SELECT agent_id, run_id, details FROM activity_log \
+             WHERE company_id = ? AND entity_id = ? AND action = 'secret.proposal.expired'",
+        )
+        .bind(f.company.to_string())
+        .bind(proposal.to_string())
+        .fetch_optional(f.store.pool())
+        .await
+        .unwrap()
+        .expect("linked proposal expiry must be audited within tree cancel");
+        assert_eq!(agent_id, f.agent.to_string());
+        assert_eq!(run_id, origin.id.to_string());
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["ciphertextScrubbed"], true);
+        assert_eq!(detail["interactionId"], json!(interaction));
+        assert_eq!(
+            f.store
+                .get_secret_proposal(f.company, unrelated)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+    });
+}
+
+#[test]
+fn owed_resume_follows_the_blocking_hold_after_two_moves() {
+    run(async {
+        let f = Fixture::memory().await;
+        let a = f.issue(None, IssueStatus::Backlog).await;
+        let b = f.issue(None, IssueStatus::Backlog).await;
+        let outside = f.issue(None, IssueStatus::Backlog).await;
+        let issue = f.issue(Some(a), IssueStatus::Todo).await;
+        let interrupted = f.enqueue(issue, None).await.unwrap();
+        let first = f.hold(a, TreeMode::Pause).await;
+        let second = f.hold(b, TreeMode::Pause).await;
+        f.move_issue(issue, b).await;
+        f.release(a, first.hold.id).await;
+        assert_eq!(f.queue_count(issue).await, 0);
+        f.move_issue(issue, outside).await;
+        f.release(b, second.hold.id).await;
+        assert_eq!(
+            f.queue_count(issue).await,
+            1,
+            "resume owed under the first hold must survive"
+        );
+        let paid: Option<String> =
+            sqlx::query_scalar("SELECT tree_pause_resumed_at FROM heartbeat_runs WHERE id = ?")
+                .bind(interrupted.id.to_string())
+                .fetch_one(f.store.pool())
+                .await
+                .unwrap();
+        assert!(paid.is_some());
+        assert_eq!(f.claim().await.unwrap().issue_id, Some(issue));
+        assert!(f.claim().await.is_none());
+    });
+}
+
+#[test]
+fn preview_lists_live_pause_ancestry_for_a_new_descendant() {
+    run(async {
+        let f = Fixture::memory().await;
+        let root = f.issue(None, IssueStatus::Backlog).await;
+        let hold = f.hold(root, TreeMode::Pause).await;
+        let new = f.issue(Some(root), IssueStatus::Todo).await;
+        let preview = f
+            .store
+            .preview_issue_tree_control(f.company, root, TreeMode::Pause, None, &board())
+            .await
+            .unwrap();
+        let child = preview.issues.iter().find(|issue| issue.id == new).unwrap();
+        assert_eq!(child.active_hold_ids, vec![hold.hold.id]);
+        assert_eq!(child.skip_reason, Some("already_held"));
+        assert_eq!(
+            f.store
+                .active_issue_tree_pause(f.company, new)
+                .await
+                .unwrap()
+                .unwrap()
+                .hold_id,
+            hold.hold.id
+        );
+    });
+}
+
+#[test]
+fn preview_ignores_snapshot_pause_for_a_member_that_moved_out() {
+    run(async {
+        let f = Fixture::memory().await;
+        let old = f.issue(None, IssueStatus::Backlog).await;
+        let outside = f.issue(None, IssueStatus::Backlog).await;
+        let member = f.issue(Some(old), IssueStatus::Todo).await;
+        f.hold(old, TreeMode::Pause).await;
+        f.move_issue(member, outside).await;
+        assert!(
+            f.store
+                .active_issue_tree_pause(f.company, member)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let preview = f
+            .store
+            .preview_issue_tree_control(f.company, member, TreeMode::Pause, None, &board())
+            .await
+            .unwrap();
+        assert!(preview.issues[0].active_hold_ids.is_empty());
+        assert!(!preview.issues[0].skipped);
+        assert!(!f.hold(member, TreeMode::Pause).await.preview.issues[0].skipped);
+    });
+}
+
+#[test]
+fn preview_resume_only_counts_pauses_rooted_in_the_requested_subtree() {
+    run(async {
+        let f = Fixture::memory().await;
+        let ancestor = f.issue(None, IssueStatus::Backlog).await;
+        let root = f.issue(Some(ancestor), IssueStatus::Todo).await;
+        let outside = f.hold(ancestor, TreeMode::Pause).await;
+        let preview = f
+            .store
+            .preview_issue_tree_control(f.company, root, TreeMode::Resume, None, &board())
+            .await
+            .unwrap();
+        assert_eq!(preview.issues[0].active_hold_ids, vec![outside.hold.id]);
+        assert_eq!(preview.issues[0].skip_reason, Some("not_held"));
+        let resumed = f.hold(root, TreeMode::Resume).await;
+        assert_eq!(resumed.resumed_pause_hold_ids, Some(vec![]));
+        assert_eq!(
+            resumed.preview.issues[0].skip_reason,
+            preview.issues[0].skip_reason
+        );
+        assert_eq!(
+            f.store
+                .active_issue_tree_pause(f.company, root)
+                .await
+                .unwrap()
+                .unwrap()
+                .hold_id,
+            outside.hold.id
+        );
+    });
+}
+
+#[test]
+fn replay_and_run_owner_queries_use_scoped_indexes() {
+    use sqlx::Row;
+    run(async {
+        let f = Fixture::memory().await;
+        let plans = [
+            (
+                "SELECT id FROM heartbeat_runs WHERE company_id = 'company' AND issue_id = 'issue' ORDER BY created_at DESC, id DESC LIMIT 1",
+                &["heartbeat_runs_tree_issue_latest_idx"][..],
+            ),
+            (
+                "SELECT id FROM heartbeat_runs WHERE company_id = 'company' AND issue_id IS NULL AND scope_kind = 'issue' AND created_at >= '2026' ORDER BY created_at DESC, id DESC",
+                &["heartbeat_runs_tree_legacy_latest_idx"],
+            ),
+            (
+                "SELECT id, created_at FROM issues WHERE company_id = 'company' AND execution_run_id = 'run' \
+              UNION ALL SELECT id, created_at FROM issues WHERE company_id = 'company' AND checkout_run_id = 'run' \
+              ORDER BY created_at ASC, id ASC LIMIT 1",
+                &[
+                    "issues_tree_checkout_owner_idx",
+                    "issues_tree_execution_owner_idx",
+                ],
+            ),
+            (
+                "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, execution_locked_at = NULL, updated_at = '2026' \
+              WHERE id IN (SELECT id FROM issues WHERE company_id = 'company' AND checkout_run_id = 'run' \
+                           UNION ALL SELECT id FROM issues WHERE company_id = 'company' AND execution_run_id = 'run') \
+              AND EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.id = 'run' AND r.company_id = 'company' \
+                          AND r.status NOT IN ('queued', 'running', 'scheduled_retry') AND r.tree_executor_active = 0)",
+                &[
+                    "issues_tree_checkout_owner_idx",
+                    "issues_tree_execution_owner_idx",
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (query, indexes) in plans {
+            let plan: Vec<String> =
+                sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
+                    .fetch_all(f.store.pool())
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get("detail"))
+                    .collect();
+            println!("{plan:?}");
+            if !indexes
+                .iter()
+                .all(|index| plan.iter().any(|step| step.contains(index)))
+                || plan.iter().any(|step| step.contains("TEMP B-TREE"))
+            {
+                failures.push(plan);
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "unindexed writer-lock work: {failures:?}"
+        );
+    });
+}
+
+#[test]
+fn migration_0058_primary_keys_reject_null_ids() {
+    run(async {
+        let f = Fixture::memory().await;
+        for pragma in [
+            "PRAGMA table_info(issue_tree_holds)",
+            "PRAGMA table_info(issue_tree_hold_members)",
+        ] {
+            use sqlx::Row;
+            let rows = sqlx::query(pragma).fetch_all(f.store.pool()).await.unwrap();
+            let id = rows
+                .iter()
+                .find(|row| row.get::<String, _>("name") == "id")
+                .unwrap();
+            assert_eq!(
+                (id.get::<i64, _>("notnull"), id.get::<i64, _>("pk")),
+                (1, 1),
+                "{pragma}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_terminal_run_cannot_reacquire_a_token() {
+    run(async {
+        let f = Fixture::memory().await;
+        let issue = f.issue(None, IssueStatus::Todo).await;
+        let queued = f.enqueue(issue, None).await.unwrap();
+        f.hold(issue, TreeMode::Pause).await;
+        let write = f
+            .store
+            .set_run_token(
+                queued.id,
+                "test-token-hash",
+                time::OffsetDateTime::now_utc(),
+            )
+            .await;
+        assert!(
+            write.is_err(),
+            "a paused run cannot receive a newly minted token"
+        );
+        assert!(
+            f.store
+                .get_run_token_row(queued.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn cancelling_unclaimed_wake_does_not_diagnose_an_active_pause() {
+    run(async {
+        let f = Fixture::memory().await;
+        let issue = f.issue(None, IssueStatus::Todo).await;
+        let wake = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, status, payload, requested_at, created_at, updated_at) \
+             VALUES (?, ?, ?, 'assignment', 'deferred_issue_execution', ?, ?, ?, ?)",
+        )
+        .bind(wake.to_string()).bind(f.company.to_string()).bind(f.agent.to_string())
+        .bind(json!({"issueId": issue}).to_string()).bind(STAMP).bind(STAMP).bind(STAMP)
+        .execute(f.store.pool()).await.unwrap();
+        f.hold(issue, TreeMode::Cancel).await;
+        let diagnostics = f
+            .store
+            .get_wake_diagnostics(f.company, issue, OLD_STAMP)
+            .await
+            .unwrap();
+        assert!(
+            !diagnostics["wakes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|wake| wake["action"] == "issue.tree_hold_wakeup_deferred"),
+            "{diagnostics}"
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM agent_wakeup_requests WHERE id = ?")
+                .bind(wake.to_string())
+                .fetch_one(f.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "cancelled");
+    });
 }

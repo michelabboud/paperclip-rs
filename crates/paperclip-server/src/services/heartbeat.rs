@@ -19,8 +19,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
-use paperclip_adapters::{AdapterError, AdapterEvent, ExecCtx, Registry};
-use paperclip_db::{NewSecretAccessEvent, Store, StoreError};
+use paperclip_adapters::{AdapterError, AdapterEvent, ExecCtx, LocalSpawnGuard, Registry};
+use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
 use paperclip_domain::{
     AgentStatus, ApprovalStatus, ApprovalType, CostEvent, CostStatus, HeartbeatRun,
     HeartbeatRunStatus, Issue, budget_exceeded, new_id, now,
@@ -230,23 +230,87 @@ async fn accept_durable_cancel(
     Ok(outcome?)
 }
 
-async fn watch_durable_cancel(store: &Store, run_id: Uuid, cancellation: &CancellationToken) {
-    let mut poll = tokio::time::interval_at(
-        tokio::time::Instant::now() + DURABLE_CANCEL_INTERVAL,
-        DURABLE_CANCEL_INTERVAL,
-    );
+async fn check_durable_cancel(store: &Store, run_id: Uuid, cancellation: &CancellationToken) {
+    match store.get_run(run_id).await {
+        Ok(run) if run.status == HeartbeatRunStatus::Running => return,
+        Ok(_) => {}
+        Err(err) => tracing::warn!(%run_id, %err, "could not verify continued run admission"),
+    }
+    cancellation.cancel();
+}
+
+async fn watch_durable_cancel(
+    store: &Store,
+    run_id: Uuid,
+    cancellation: &CancellationToken,
+    execution_done: &CancellationToken,
+) {
+    let mut poll = tokio::time::interval(DURABLE_CANCEL_INTERVAL);
     loop {
         tokio::select! {
             _ = cancellation.cancelled() => return,
+            _ = execution_done.cancelled() => return,
             _ = poll.tick() => {}
         }
-        match store.get_run(run_id).await {
-            Ok(run) if run.status == HeartbeatRunStatus::Running => continue,
-            Ok(_) => {}
-            Err(err) => tracing::warn!(%run_id, %err, "could not verify continued run admission"),
+        check_durable_cancel(store, run_id, cancellation).await;
+        if cancellation.is_cancelled() {
+            return;
         }
-        cancellation.cancel();
-        return;
+    }
+}
+
+struct HeartbeatSpawnGuard {
+    store: Store,
+    run: HeartbeatRun,
+}
+
+impl std::fmt::Debug for HeartbeatSpawnGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeartbeatSpawnGuard")
+            .field("run_id", &self.run.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalSpawnGuard for HeartbeatSpawnGuard {
+    async fn spawn(
+        &self,
+        spawn: &mut (dyn FnMut() -> Result<tokio::process::Child, AdapterError> + Send),
+    ) -> Result<tokio::process::Child, AdapterError> {
+        match self
+            .store
+            .with_heartbeat_spawn_admission(&self.run, spawn)
+            .await
+        {
+            Ok(Some(child)) => child,
+            Ok(None) => Err(AdapterError::Cancelled),
+            Err(err) => {
+                tracing::warn!(run_id = %self.run.id, %err, "could not verify local spawn admission");
+                Err(AdapterError::Spawn(
+                    "could not verify local spawn admission".into(),
+                ))
+            }
+        }
+    }
+}
+
+async fn settle_execution(
+    store: &Store,
+    run: &HeartbeatRun,
+    status: HeartbeatRunStatus,
+    result: &RunSettlement<'_>,
+) -> Result<HeartbeatRun, ServiceError> {
+    let mut delay = Duration::from_millis(50);
+    loop {
+        match store.settle_heartbeat_execution(run, status, result).await {
+            Err(StoreError::Database(err)) if run.issue_id.is_some() => {
+                tracing::warn!(run_id = %run.id, %err, ?delay, "retrying executor settlement and acknowledgment");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+            outcome => return Ok(outcome?),
+        }
     }
 }
 
@@ -1175,24 +1239,14 @@ pub async fn run_once(
     // Register first. A cancellation committed before registration is visible
     // in the admission check; a later commit can reach the token.
     let admission = store.admit_heartbeat_execution(&run).await;
-    let interaction_hold = match admission {
-        Ok((current, interaction_hold))
-            if current.status == HeartbeatRunStatus::Running && !cancellation.is_cancelled() =>
-        {
-            interaction_hold
+    let interaction_comment = match admission {
+        Ok((current, interaction_comment)) if current.status == HeartbeatRunStatus::Running => {
+            interaction_comment
         }
         Ok((current, _)) => {
             unregister_cancellation(run.id);
-            if run.issue_id.is_some() {
-                store.finish_heartbeat_execution(&run).await?;
-            }
-            let stopped = if current.status == HeartbeatRunStatus::Running {
-                settle_cancelled(store, run.id, "cancelled before adapter execution").await?
-            } else {
-                current
-            };
             return Ok(Some(RunOutcome {
-                run: stopped,
+                run: current,
                 budget_blocked: false,
             }));
         }
@@ -1202,22 +1256,34 @@ pub async fn run_once(
         }
     };
 
-    let mut snapshot = snapshot;
-    if let Some(hold) = interaction_hold {
-        if !snapshot.as_ref().is_some_and(Value::is_object) {
-            snapshot = Some(json!({}));
-        }
-        if let Some(snapshot) = &mut snapshot {
-            snapshot["treeHoldInteraction"] = json!(true);
-            snapshot["activeTreeHold"] = json!(hold);
-            snapshot["activeTreeHold"]["interaction"] = json!(true);
-        }
+    if let Some(comment) = interaction_comment {
+        let issue_context = issue.as_ref().map_or_else(
+            || {
+                run.issue_id
+                    .map_or_else(String::new, |id| format!("Issue {id}"))
+            },
+            |issue| {
+                let label = issue
+                    .identifier
+                    .clone()
+                    .unwrap_or_else(|| issue.id.to_string());
+                format!("Issue {label}: {}", issue.title)
+            },
+        );
         ctx.prompt = format!(
-            "The issue is paused. Respond only to the verified human interaction and leave the paused work stopped.\n\n{}",
-            build_prompt(snapshot.as_ref(), issue.as_ref()),
+            "The issue is paused. Respond only to the verified human comment and leave the paused work stopped.\n\n{issue_context}\n\nVerified human comment:\n{comment}"
         );
     } else {
         ctx.prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
+    }
+    if run.issue_id.is_some() {
+        ctx.local_spawn_guard = Some(Arc::new(HeartbeatSpawnGuard {
+            store: store.clone(),
+            run: run.clone(),
+        }));
+        // Complete a durable check before polling any adapter. The spawn
+        // guard closes the remaining cross-process race for local commands.
+        check_durable_cancel(store, run.id, &cancellation).await;
     }
 
     // Event pump: stream adapter events into heartbeat_run_events and
@@ -1265,10 +1331,21 @@ pub async fn run_once(
             adapter.execute(&ctx, tx),
         ));
         tokio::pin!(execute);
-        let outcome = if run.issue_id.is_some() {
+        let outcome = if cancellation.is_cancelled() {
+            Ok(Err(AdapterError::Cancelled))
+        } else if run.issue_id.is_some() {
+            let execution_done = CancellationToken::new();
+            let watch = watch_durable_cancel(store, run_id, &cancellation, &execution_done);
+            tokio::pin!(watch);
             tokio::select! {
-                result = &mut execute => result,
-                () = watch_durable_cancel(store, run_id, &cancellation) => execute.await,
+                result = &mut execute => {
+                    // Let the current database check finish. Dropping an
+                    // in-flight acquisition can discard the pool connection.
+                    execution_done.cancel();
+                    watch.await;
+                    result
+                }
+                () = &mut watch => execute.await,
             }
         } else {
             execute.await
@@ -1285,10 +1362,6 @@ pub async fn run_once(
     // events (and the captured usage) land before settle.
     let _ = pump.await;
     unregister_cancellation(run_id);
-    if run.issue_id.is_some() {
-        store.finish_heartbeat_execution(&run).await?;
-    }
-
     let usage = last_usage.lock().ok().and_then(|slot| slot.clone());
     let (stdout_excerpt, stderr_excerpt) = match &executed {
         Ok(result) => (
@@ -1318,24 +1391,30 @@ pub async fn run_once(
                 };
                 (status, result.exit_code, result.signal, result.error)
             }
+            Err(e @ AdapterError::Cancelled) => (
+                HeartbeatRunStatus::Cancelled,
+                None,
+                None,
+                Some(e.to_string()),
+            ),
             Err(e) => (HeartbeatRunStatus::Failed, None, None, Some(e.to_string())),
         }
     };
-    let settled = store
-        .settle_run(
-            run.id,
-            status,
+    let settled = settle_execution(
+        store,
+        &run,
+        status,
+        &RunSettlement {
             exit_code,
-            signal.as_deref(),
-            error.as_deref(),
-            usage.as_ref(),
-            None,
-            stdout_excerpt.as_deref(),
-            stderr_excerpt.as_deref(),
-            None,
-        )
-        .await;
-    let settled = accept_durable_cancel(store, run.id, settled).await?;
+            signal: signal.as_deref(),
+            error: error.as_deref(),
+            usage: usage.as_ref(),
+            stdout_excerpt: stdout_excerpt.as_deref(),
+            stderr_excerpt: stderr_excerpt.as_deref(),
+            ..Default::default()
+        },
+    )
+    .await?;
     record_run_cost(store, &run, usage.as_ref()).await;
     Ok(Some(RunOutcome {
         run: settled,
@@ -1389,6 +1468,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn durable_cancel_watch_checks_before_the_first_interval() {
+        let (store, company_id, agent_id) = seeded(json!({})).await;
+        let run = wake(
+            &store,
+            company_id,
+            agent_id,
+            None,
+            "test",
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        store.cancel_run(run.id).await.unwrap();
+        let token = CancellationToken::new();
+        tokio::time::timeout(
+            DURABLE_CANCEL_INTERVAL / 2,
+            watch_durable_cancel(&store, run.id, &token, &CancellationToken::new()),
+        )
+        .await
+        .expect("durable cancellation must be checked without waiting a full poll interval");
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn echo_run_succeeds_and_releases_issue() {
         let (store, company_id, agent_id) =
             seeded(json!({ "command": "printf", "args": ["hello"] })).await;
@@ -1412,10 +1518,14 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = run_once(&store, &Registry::new(), agent_id, None, None)
-            .await
-            .unwrap()
-            .expect("one queued run");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(12),
+            run_once(&store, &Registry::new(), agent_id, None, None),
+        )
+        .await
+        .expect("a completed subprocess must finish settlement")
+        .unwrap()
+        .expect("one queued run");
         assert!(!outcome.budget_blocked);
         assert_eq!(
             outcome.run.status,
@@ -2560,7 +2670,7 @@ mod tests {
 
     #[tokio::test]
     async fn guard_t9_run_level_required_fails_closed_optional_executes() {
-        let marker = Path::new("/tmp").join(format!(
+        let marker = std::env::temp_dir().join(format!(
             "pl23-hb-guard-{}-{}",
             std::process::id(),
             Uuid::now_v7()

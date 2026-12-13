@@ -271,6 +271,8 @@ pub enum StoreError {
     IssuePaused(Box<tree_control::TreePauseGate>),
     #[error("{0}")]
     TreeControlInvalid(String),
+    #[error("The issue tree contains an issue you cannot read")]
+    TreeControlForbidden,
     #[error("invalid stored value for {0}: {1}")]
     InvalidData(String, String),
     #[error("invalid JSON stored for {0}: {1}")]
@@ -596,6 +598,19 @@ fn rewrite_frontmatter_name(markdown: &str, new_name: &str) -> String {
 }
 
 /// The Phase-1 store. Clone-cheap (pool handle inside).
+/// Terminal result fields written together with heartbeat and wake state.
+#[derive(Default)]
+pub struct RunSettlement<'a> {
+    pub exit_code: Option<i32>,
+    pub signal: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub usage: Option<&'a Value>,
+    pub result: Option<&'a Value>,
+    pub stdout_excerpt: Option<&'a str>,
+    pub stderr_excerpt: Option<&'a str>,
+    pub session_after: Option<&'a str>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pool: AnyPool,
@@ -3706,22 +3721,38 @@ impl Store {
     }
 
     pub async fn release_issue(&self, issue_id: Uuid, run_id: Uuid) -> StoreResult<()> {
+        let not_owner = || {
+            StoreError::Conflict(format!(
+                "issue {issue_id} cannot be released by run {run_id}"
+            ))
+        };
+        let company_id: String = sqlx::query_scalar("SELECT company_id FROM issues WHERE id = ?")
+            .bind(issue_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(not_owner)?;
+        let mut tx = self
+            .begin_tree_write(parse_uuid("company_id", &company_id)?)
+            .await?;
         let result = sqlx::query(
             "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
              execution_locked_at = NULL, updated_at = ? \
-             WHERE id = ? AND (checkout_run_id = ? OR execution_run_id = ?)",
+             WHERE company_id = ? AND id = ? AND (checkout_run_id = ? OR execution_run_id = ?) \
+             AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = issues.company_id \
+                             AND r.id = ? AND r.tree_executor_active = 1)",
         )
         .bind(fmt_time(now()))
+        .bind(company_id)
         .bind(issue_id.to_string())
         .bind(run_id.to_string())
         .bind(run_id.to_string())
-        .execute(&self.pool)
+        .bind(run_id.to_string())
+        .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
-            return Err(StoreError::Conflict(format!(
-                "issue {issue_id} not locked by this run {run_id}"
-            )));
+            return Err(not_owner());
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -4754,7 +4785,7 @@ impl Store {
                  AND NOT EXISTS (SELECT 1 FROM issues i JOIN heartbeat_runs stopping \
                    ON stopping.company_id = i.company_id AND (stopping.id = i.checkout_run_id OR stopping.id = i.execution_run_id) \
                    WHERE i.company_id = q.company_id AND i.id = q.issue_id \
-                     AND stopping.status = 'cancelled' AND stopping.tree_executor_active = 1) \
+                     AND stopping.tree_executor_active = 1) \
                  ORDER BY q.created_at, q.id LIMIT 1",
             )
             .bind(&company)
@@ -4796,104 +4827,124 @@ impl Store {
         stderr_excerpt: Option<&str>,
         session_after: Option<&str>,
     ) -> StoreResult<HeartbeatRun> {
+        let company_id: String =
+            sqlx::query_scalar("SELECT company_id FROM heartbeat_runs WHERE id = ?")
+                .bind(run_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {run_id}")))?;
+        let company_id = parse_uuid("company_id", &company_id)?;
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let settled = Self::settle_run_on(
+            &mut tx,
+            run_id,
+            company_id,
+            status,
+            &RunSettlement {
+                exit_code,
+                signal,
+                error,
+                usage,
+                result,
+                stdout_excerpt,
+                stderr_excerpt,
+                session_after,
+            },
+            false,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(settled)
+    }
+
+    /// Commit the adapter result, its wake and its checkout acknowledgment
+    /// together. A competing cancellation that won the tree lock remains
+    /// the result, and this call only acknowledges that executor's exit.
+    pub async fn settle_heartbeat_execution(
+        &self,
+        run: &HeartbeatRun,
+        status: HeartbeatRunStatus,
+        result: &RunSettlement<'_>,
+    ) -> StoreResult<HeartbeatRun> {
+        let mut tx = self.begin_tree_write(run.company_id).await?;
+        let settled =
+            Self::settle_run_on(&mut tx, run.id, run.company_id, status, result, true).await?;
+        tx.commit().await?;
+        Ok(settled)
+    }
+
+    async fn settle_run_on(
+        conn: &mut sqlx::AnyConnection,
+        run_id: Uuid,
+        company_id: Uuid,
+        status: HeartbeatRunStatus,
+        result: &RunSettlement<'_>,
+        executor_exited: bool,
+    ) -> StoreResult<HeartbeatRun> {
         let stamp = fmt_time(now());
         let settled = sqlx::query(
             "UPDATE heartbeat_runs SET status = ?, exit_code = COALESCE(?, exit_code), signal = COALESCE(?, signal), error = COALESCE(?, error), \
              usage_json = COALESCE(?, usage_json), result_json = COALESCE(?, result_json), \
              stdout_excerpt = COALESCE(?, stdout_excerpt), stderr_excerpt = COALESCE(?, stderr_excerpt), \
              session_id_after = COALESCE(?, session_id_after), run_token_hash = NULL, run_token_expires_at = NULL, \
-             finished_at = ?, updated_at = ? \
-             WHERE id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
+             finished_at = ?, updated_at = ?, \
+             tree_executor_active = CASE WHEN ? = 1 THEN 0 ELSE tree_executor_active END, \
+             tree_executor_owner = CASE WHEN ? = 1 THEN NULL ELSE tree_executor_owner END \
+             WHERE id = ? AND company_id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
         )
         .bind(status.as_str())
-        .bind(exit_code)
-        .bind(signal)
-        .bind(error)
-        .bind(usage.map(|v| v.to_string()))
-        .bind(result.map(|v| v.to_string()))
-        .bind(stdout_excerpt)
-        .bind(stderr_excerpt)
-        .bind(session_after)
+        .bind(result.exit_code)
+        .bind(result.signal)
+        .bind(result.error)
+        .bind(result.usage.map(Value::to_string))
+        .bind(result.result.map(Value::to_string))
+        .bind(result.stdout_excerpt)
+        .bind(result.stderr_excerpt)
+        .bind(result.session_after)
         .bind(&stamp)
         .bind(&stamp)
+        .bind(i32::from(executor_exited))
+        .bind(i32::from(executor_exited))
         .bind(run_id.to_string())
-        .execute(&self.pool)
+        .bind(company_id.to_string())
+        .execute(&mut *conn)
         .await?;
         if settled.rows_affected() == 0 {
-            // Already terminal (or missing): never resurrect a settled run.
-            return match self.get_run(run_id).await {
+            if executor_exited {
+                tree_control::acknowledge_terminal_executor(conn, company_id, run_id, &stamp)
+                    .await?;
+                return Self::get_run_on(conn, run_id).await;
+            }
+            return match Self::get_run_on(conn, run_id).await {
                 Ok(_) => Err(StoreError::Conflict(format!(
                     "run {run_id} is already settled"
                 ))),
-                Err(e) => Err(e),
+                Err(err) => Err(err),
             };
         }
-        // Terminal settle releases the issue locks this run held.
-        sqlx::query(
-            "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, execution_locked_at = NULL, updated_at = ? \
-             WHERE checkout_run_id = ? OR execution_run_id = ?",
-        )
-        .bind(&stamp)
-        .bind(run_id.to_string())
-        .bind(run_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        // Wakeup bookkeeping follows the run terminal state.
+
+        tree_control::clear_stopped_run_locks(conn, company_id, run_id, &stamp).await?;
         let wake_status = match status {
             HeartbeatRunStatus::Succeeded => "completed",
             HeartbeatRunStatus::Cancelled => "cancelled",
             _ => "failed",
         };
         sqlx::query(
-            "UPDATE agent_wakeup_requests SET status = ?, finished_at = ?, error = COALESCE(?, error), updated_at = ? WHERE run_id = ?",
+            "UPDATE agent_wakeup_requests SET status = ?, finished_at = ?, error = COALESCE(?, error), updated_at = ? \
+             WHERE company_id = ? AND (run_id = ? OR id IN \
+                 (SELECT wakeup_request_id FROM heartbeat_runs WHERE company_id = ? AND id = ?))",
         )
         .bind(wake_status)
         .bind(&stamp)
-        .bind(error)
+        .bind(result.error)
         .bind(&stamp)
+        .bind(company_id.to_string())
         .bind(run_id.to_string())
-        .execute(&self.pool)
+        .bind(company_id.to_string())
+        .bind(run_id.to_string())
+        .execute(&mut *conn)
         .await?;
-        self.get_run(run_id).await
-    }
-
-    /// Reap runs stuck in `running` since before the cutoff — the
-    /// server-restart orphan case, where no live process will ever settle
-    /// them. Each is settled as Failed; a run settled concurrently since
-    /// the scan (Conflict from `settle_run`) is skipped, not an error.
-    /// Returns how many runs were reaped.
-    pub async fn reap_stuck_runs(&self, older_than_seconds: i64) -> StoreResult<u64> {
-        let cutoff = fmt_time(now() - time::Duration::seconds(older_than_seconds));
-        let rows = sqlx::query(
-            "SELECT id FROM heartbeat_runs WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ? ORDER BY started_at, id",
-        )
-        .bind(&cutoff)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut reaped: u64 = 0;
-        for row in &rows {
-            let run_id = parse_uuid("id", &text(row, "id")?)?;
-            match self
-                .settle_run(
-                    run_id,
-                    HeartbeatRunStatus::Failed,
-                    None,
-                    None,
-                    Some("orphaned: server restarted during run"),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .await
-            {
-                Ok(_) => reaped += 1,
-                Err(StoreError::Conflict(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(reaped)
+        Self::get_run_on(conn, run_id).await
     }
 
     /// Append a run event; seq is per-run monotonic via MAX(seq)+1 inside
@@ -14593,7 +14644,7 @@ impl Store {
     ) -> StoreResult<()> {
         let res = sqlx::query(
             "UPDATE heartbeat_runs SET run_token_hash = ?, run_token_expires_at = ?, updated_at = ? \
-             WHERE id = ?",
+             WHERE id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
         )
         .bind(token_hash)
         .bind(fmt_time(expires_at))
@@ -14602,7 +14653,10 @@ impl Store {
         .execute(&self.pool)
         .await?;
         if res.rows_affected() == 0 {
-            return Err(StoreError::NotFound(format!("heartbeat run {run_id}")));
+            self.get_run(run_id).await?;
+            return Err(StoreError::Conflict(format!(
+                "run {run_id} is already settled"
+            )));
         }
         Ok(())
     }
@@ -24330,12 +24384,13 @@ impl Store {
         run_id: Uuid,
     ) -> StoreResult<Option<Uuid>> {
         let row = sqlx::query(
-            "SELECT id FROM issues \
-             WHERE company_id = ? AND (execution_run_id = ? OR checkout_run_id = ?) \
+            "SELECT id, created_at FROM issues WHERE company_id = ? AND execution_run_id = ? \
+             UNION ALL SELECT id, created_at FROM issues WHERE company_id = ? AND checkout_run_id = ? \
              ORDER BY created_at ASC, id ASC LIMIT 1",
         )
         .bind(company_id.to_string())
         .bind(run_id.to_string())
+        .bind(company_id.to_string())
         .bind(run_id.to_string())
         .fetch_optional(&self.pool)
         .await?;
@@ -24378,13 +24433,41 @@ impl Store {
             ));
         }
         let mut tx = self.pool.begin().await?;
-        let conn = &mut *tx;
+        Self::transition_secret_proposal_on(
+            &mut tx,
+            company_id,
+            proposal_id,
+            None,
+            status,
+            resolved_by,
+            reason,
+            &fmt_time(now()),
+        )
+        .await?;
+        tx.commit().await?;
+        self.get_secret_proposal(company_id, proposal_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))
+    }
+
+    async fn transition_secret_proposal_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        proposal_id: Uuid,
+        interaction_id: Option<Uuid>,
+        status: &str,
+        resolved_by: Option<&str>,
+        reason: Option<&str>,
+        stamp: &str,
+    ) -> StoreResult<()> {
         let existing = sqlx::query(
             "SELECT kind, status FROM company_secret_proposals \
-             WHERE company_id = ? AND id = ?",
+             WHERE company_id = ? AND id = ? AND (CAST(? AS TEXT) IS NULL OR interaction_id = ?)",
         )
         .bind(company_id.to_string())
         .bind(proposal_id.to_string())
+        .bind(interaction_id.map(|id| id.to_string()))
+        .bind(interaction_id.map(|id| id.to_string()))
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))?;
@@ -24394,22 +24477,24 @@ impl Store {
             ));
         }
         let kind = text(&existing, "kind")?;
-        let stamp = fmt_time(now());
         let updated = sqlx::query(
             "UPDATE company_secret_proposals \
              SET status = ?, resolved_by_user_id = ?, resolved_at = ?, \
              resolution_reason = ?, value_ciphertext = NULL, \
              ciphertext_scrubbed_at = ?, updated_at = ? \
-             WHERE company_id = ? AND id = ? AND status = 'pending'",
+             WHERE company_id = ? AND id = ? AND status = 'pending' \
+             AND (CAST(? AS TEXT) IS NULL OR interaction_id = ?)",
         )
         .bind(status)
         .bind(resolved_by)
-        .bind(&stamp)
+        .bind(stamp)
         .bind(reason)
-        .bind(&stamp)
-        .bind(&stamp)
+        .bind(stamp)
+        .bind(stamp)
         .bind(company_id.to_string())
         .bind(proposal_id.to_string())
+        .bind(interaction_id.map(|id| id.to_string()))
+        .bind(interaction_id.map(|id| id.to_string()))
         .execute(&mut *conn)
         .await?;
         if updated.rows_affected() != 1 {
@@ -24428,21 +24513,18 @@ impl Store {
                  AND secret_proposal_id = ?",
             )
             .bind(resolved_by)
-            .bind(&stamp)
+            .bind(stamp)
             .bind(format!(
                 "Dependent secret proposal {proposal_id} was {status}"
             ))
-            .bind(&stamp)
-            .bind(&stamp)
+            .bind(stamp)
+            .bind(stamp)
             .bind(company_id.to_string())
             .bind(proposal_id.to_string())
             .execute(&mut *conn)
             .await?;
         }
-        tx.commit().await?;
-        self.get_secret_proposal(company_id, proposal_id)
-            .await?
-            .ok_or_else(|| StoreError::NotFound("Secret proposal not found".to_owned()))
+        Ok(())
     }
 
     /// Mark a pending proposal approved (upstream

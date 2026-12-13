@@ -2227,9 +2227,7 @@ async fn cancel_heartbeat_run(
     let run_id = path_uuid(&run_id)?;
     let run = state.store.get_run(run_id).await?;
     require_company_board(&actor, run.company_id)?;
-    // A: signal any in-process executor first (false when no live
-    // executor is registered here; the durable cancel below still runs).
-    let _signalled = crate::services::heartbeat::signal_cancel(&run_id);
     let cancelled = state.store.cancel_run(run_id).await?;
+    crate::services::heartbeat::signal_cancel(&run_id);
     ok(to_json(&cancelled)?)
 }

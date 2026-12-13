@@ -4,7 +4,7 @@ Single implementation lane, using production authorization and portable SQL. Con
 
 ## Threat sketch
 
-- Require a board actor and scope every load, recursive edge, snapshot, and mutation to the issue's company. Conceal inaccessible roots.
+- Require a board actor and scope every load, recursive edge, snapshot, and mutation to the issue's company. Conceal inaccessible roots and authorize every current or snapshotted member affected by a tree operation.
 - A hold and a runnable claim must serialize in the database. Process-local synchronization alone misses other server instances.
 - A caller can choose a wake source and supply data. A waiver requires the canonical issue, exact reason/source pairing, a live persisted human comment, and attested authorship.
 - Traverse cycle-safely and apply pauses through current ancestry, including descendants created after the snapshot.
@@ -16,7 +16,7 @@ Exact portable DDL (IDs and timestamps follow the store's TEXT convention).
 
 ```sql
 CREATE TABLE IF NOT EXISTS issue_tree_holds (
-  id TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   company_id TEXT NOT NULL REFERENCES companies (id),
   root_issue_id TEXT NOT NULL,
   mode TEXT NOT NULL CHECK (mode IN ('pause', 'resume', 'cancel', 'restore')),
@@ -40,12 +40,12 @@ CREATE TABLE IF NOT EXISTS issue_tree_holds (
   FOREIGN KEY (company_id, root_issue_id) REFERENCES issues (company_id, id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS issue_tree_holds_company_root_status_idx
-  ON issue_tree_holds (company_id, root_issue_id, status);
+  ON issue_tree_holds (company_id, root_issue_id, status, mode);
 CREATE INDEX IF NOT EXISTS issue_tree_holds_company_status_mode_idx
   ON issue_tree_holds (company_id, status, mode);
 
 CREATE TABLE IF NOT EXISTS issue_tree_hold_members (
-  id TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   company_id TEXT NOT NULL REFERENCES companies (id),
   hold_id TEXT NOT NULL,
   issue_id TEXT NOT NULL,
@@ -75,55 +75,72 @@ ALTER TABLE heartbeat_runs ADD COLUMN tree_pause_hold_id TEXT
 ALTER TABLE heartbeat_runs ADD COLUMN tree_pause_resumed_at TEXT;
 ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_active INTEGER NOT NULL DEFAULT 0
   CHECK (tree_executor_active IN (0, 1));
+ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_owner TEXT;
 CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_pause_idx
-  ON heartbeat_runs (company_id, tree_pause_hold_id) WHERE tree_pause_hold_id IS NOT NULL;
+  ON heartbeat_runs (company_id, tree_pause_hold_id)
+  WHERE tree_pause_hold_id IS NOT NULL AND tree_pause_resumed_at IS NULL;
+CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_issue_latest_idx
+  ON heartbeat_runs (company_id, issue_id, created_at DESC, id DESC) WHERE issue_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_legacy_latest_idx
+  ON heartbeat_runs (company_id, created_at DESC, id DESC)
+  WHERE issue_id IS NULL AND scope_kind = 'issue';
+CREATE INDEX IF NOT EXISTS heartbeat_runs_watchdog_running_idx
+  ON heartbeat_runs (started_at) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_terminal_executor_idx
+  ON heartbeat_runs (finished_at)
+  WHERE tree_executor_active = 1 AND status NOT IN ('queued', 'running', 'scheduled_retry');
+CREATE INDEX IF NOT EXISTS issues_tree_checkout_owner_idx
+  ON issues (company_id, checkout_run_id, created_at, id) WHERE checkout_run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS issues_tree_execution_owner_idx
+  ON issues (company_id, execution_run_id, created_at, id) WHERE execution_run_id IS NOT NULL;
 ```
 
 ## Store and dispatch
 
-- Preview returns ordered issues and depth, counts by status, skip reasons, active runs and holds, affected agents and upstream warning codes. It counts scheduled retries with queued work because Rust has a pre-checkout retry state. It audits the preview without changing issues or runs.
-- Create snapshots every member. Pause leaves issue statuses alone and interrupts current runs and unclaimed wakes. Cancel also changes nonterminal issues to cancelled and expires pending interactions. Duplicate and nested pauses remain independent. Resume releases pauses rooted within the requested subtree. Restore takes the newest eligible same-root cancel snapshot for each still-cancelled member, releases those cancel holds, and records a released restore operation. Members changed by the board after cancel are skipped.
-- Release and resume use current assignment, `todo/in_progress/in_review`, dependencies, latest run and remaining hold checks. They revisit snapshot members, current descendants and work suppressed for the released hold even if it moved. Automatic resumes are owed only for actual interrupted or claim-refused runs, never arbitrary skipped enqueue attempts. A durable marker and the replacement wake commit together. Explicit `metadata.wakeAgents` refreshes eligible snapshot members on pause release and updated members on restore.
-- SQLite uses `BEGIN IMMEDIATE` and Postgres uses the same per-company advisory transaction lock for hold mutations and dispatch admission. Queue/run inserts and the running transition are atomic with admission. A denied enqueue records a skipped request and `issue.tree_hold_wakeup_deferred` on the issue so the existing diagnostics can show it. Denied queued claims settle and record the covering hold. Active executor cancellation uses the heartbeat token and the durable cancelled status. Keep the checkout of a stopping executor until it acknowledges exit. A release can save the replacement wake immediately. The dispatcher leaves it queued during shutdown.
-- The verified wake reason/source pairs are `issue_commented / issue.comment`, `issue_reopened_via_comment / issue.comment.reopen`, and `issue_comment_mentioned / comment.mention`. The persisted wake must attest the comment author and match the run's company, agent and issue. A new manual wake may explicitly reference the board user's own comment by `commentId` and the server derives the reason/source. The existing comment route does not enqueue by default.
+- Preview lists depth, status counts, skip reasons, active runs and holds, affected agents and warning codes. The run counts include scheduled retries as queued work. The store audits each authorized preview in the same transaction that reads its scope.
+- Pause coverage follows current ancestry. A new descendant inherits pause IDs from its current ancestors. A moved-out member loses pause coverage and remains in the original snapshot. Cancel holds still use snapshot membership in the preview. Resume releases pauses whose roots are in the requested subtree, as upstream does. A pause rooted outside that subtree appears in the live coverage and remains active after the operation. An issue covered only by such a pause has the resume skip reason `not_held`.
+- Create snapshots the current subtree. Pause interrupts live runs and unclaimed wakes while preserving issue statuses. Cancel also changes nonterminal statuses to cancelled and expires pending interactions. A pending confirmation with a linked secret proposal expires the proposal in the same transaction, scoped by company, interaction and proposal ID. The shared proposal transition scrubs ciphertext and rejects pending dependents. The cancel transaction records the linked proposal expiry audit. Linked bindings in the cancellation expire before their prerequisite secrets. A cancel has its own wake audit action. Only a pause produces the active-hold deferral diagnostic.
+- Duplicate and nested pauses remain independent. Restore releases the active same-root cancel snapshots and restores still-cancelled current members from their newest eligible snapshot. It records a released restore operation and skips members changed by the board. A snapshotted `in_progress` issue returns to `todo`, as upstream does. A snapshotted issue reopened and then cancelled again is still eligible for restoration, matching upstream's status-based check.
+- Release and resume use current assignment, `todo/in_progress/in_review`, dependencies, latest run and remaining pause coverage. They revisit snapshot members, current descendants and runs suppressed under the released hold, including work that moved away. If a second pause blocks an owed resume, that hold takes responsibility for revisiting the unpaid run. The replacement wake and paid marker commit together. Explicit `metadata.wakeAgents` refreshes eligible snapshot members on pause release and eligible updated members on restore.
+- SQLite uses `BEGIN IMMEDIATE` and Postgres uses the per-company advisory transaction lock for hold mutations and dispatch admission. The transaction reads the current tree and relevant snapshots and checks restricted board users' readability before audit or mutation. Enqueue, promotion, checkout, claim, executor admission, local spawn and result settlement use the same lock. For the nearest effective pause, SQL walks the current ancestry cycle-safely and returns the closest root's newest active pause. SQLite looks up holds by company and the ancestor's root ID. Migration 0058 indexes canonical and legacy wake replay, outstanding pause obligations, run-owner lookups and stale executor scans.
+- Denied enqueue records a skipped wake and issue activity. A denied queued claim settles the run and records the covering hold. Minted token hashes can be written only to live runs. A pause or direct cancellation commits its durable stop before signaling any in-process executor. The durable watcher checks immediately and lets any in-flight database read finish before settlement. Each local process spawn also checks the durable running checkout under the tree lock, then checks the local token immediately before spawning. A pause that wins the lock after spawn interrupts the existing execution.
+- Ordinary release and external settlement keep the checkout while an admitted executor remains active. Force-release is an operator override. Executor exit commits the result, wake status and acknowledgment together under the tree lock. If cancellation settled the run first, exit acknowledges it while preserving the cancelled result. The executor retries database errors with bounded backoff until its acknowledgment commits. Replacement wakes can be queued during shutdown and claim waits for the stopping checkout.
+- The stale-run watchdog can fail stale claims that lack an active executor. An active executor records its Linux boot ID, PID and user namespaces, effective user ID, PID and process start time. Beyond the stale horizon, the watchdog may acknowledge a terminal run or fail an orphaned running run when it can inspect the same boot and namespaces and prove the recorded process exited or its PID was reused. Unknown ownership, a different boot or namespace, restricted process visibility and other platforms require operator confirmation and force-release. Age alone cannot clear an admitted checkout.
+- The verified wake reason/source pairs are `issue_commented / issue.comment`, `issue_reopened_via_comment / issue.comment.reopen`, and `issue_comment_mentioned / comment.mention`. The persisted wake attests the human author and matches the run's company, agent and issue. The adapter receives the verified comment body and the issue identifier and title in a prompt limited to that comment. Manual wake can reference the board user's own comment by `commentId`, and the server derives the reason and source. The comment route does not enqueue by default.
 
 | Dispatch path | Enforcement |
 | --- | --- |
-| `crates/paperclip-db/src/lib.rs:4496` `enqueue_wakeup_inner` | Issue-bound enqueue and skipped wake audit in one transaction |
-| `crates/paperclip-db/src/lib.rs:4624` `enqueue_and_checkout` and promotion at `:4683` | Enqueue or replay, checkout and promotion share the hold transaction |
-| `crates/paperclip-db/src/lib.rs:3604` `checkout_issue` | Existing-run checkout re-verifies the persisted interaction |
-| `crates/paperclip-db/src/lib.rs:4741` `claim_next_run` | Candidate, stop acknowledgment, gate, durable refusal or claim, and wake bookkeeping share the hold transaction |
-| `crates/paperclip-db/src/tree_control.rs:2003,2072,2120` | Release and restore enqueue through shared admission. Adapter launch and stop acknowledgment share the hold transaction |
-| `crates/paperclip-server/src/services/heartbeat.rs:181,890,989,1177,1271` | Wake enqueue, claim, checkout, pre-execution check, and durable cancellation watch |
-| `crates/paperclip-server/src/routes_issues.rs:848,910` | Both checkout arms use the corresponding store gate |
-| `crates/paperclip-server/src/routes_core.rs:1565` | Manual wake uses shared admission |
-| `crates/paperclip-server/src/routes_mcp4.rs:4321,4966` and `crates/paperclip-server/src/routes_decisions.rs:2213` | Interaction, verdict and decision wakes use shared admission |
-| `crates/paperclip-server/src/services/routines.rs:476` | Routine wakes use shared admission |
-| `crates/paperclip-server/src/routes_tree_control.rs:228` | Committed cancellation signals the local executor |
-| `crates/paperclip-server/src/main.rs:110` | Dispatcher calls the gated heartbeat path |
+| `enqueue_wakeup_inner` and `enqueue_and_checkout` in `paperclip-db` | Issue-bound enqueue, idempotent replay, checkout and promotion share the hold transaction |
+| `checkout_issue` and `claim_next_run` in `paperclip-db` | Recheck current ancestry and persisted interactions. Claims wait for the preceding executor's checkout |
+| `tree_control::Store` operations and `settle_heartbeat_execution` | Hold authorizations, release/restore wakes, adapter admission, spawn and acknowledgment use the tree transaction |
+| `services::heartbeat` in `paperclip-server` | Immediate durable stop check, local spawn admission, comment-only prompt and acknowledgment retries |
+| `routes_issues`, `routes_core`, `routes_mcp4`, `routes_decisions` and `services::routines` in `paperclip-server` | Checkout and wakes enter through the shared store gates |
+| `routes_tree_control` and `routes_core::cancel_heartbeat_run` | Local executor signals follow the durable stop commit |
+| `main` in `paperclip-server` | Dispatcher calls the gated heartbeat path and the stale-run watchdog |
 
 ## HTTP
 
-All routes are board-only. A root may use a UUID or issue identifier. Hold IDs are UUIDs. Anonymous 401, agent 403, absent or inaccessible root 404, malformed hold UUID 400, invalid body or wrong-root release 422, missing hold 404, duplicate release 409, storage failure 500. A held dispatch reports 409 `issue_paused` with hold details.
+All routes are board-only. A root may use a UUID or issue identifier. Hold IDs are UUIDs. Anonymous requests receive 401, agents receive 403, absent or inaccessible roots receive 404, malformed hold UUIDs receive 400, invalid bodies receive 422, duplicate releases receive 409, and storage failures receive 500. Missing holds and wrong-root hold IDs have the same 404 response. A held dispatch reports 409 `issue_paused`.
+
+For a board user without instance-administrator access, preview, create and release require bulk readability of the operation's current tree and any snapshot or pending resume target it affects. An unreadable member yields a generic 403. List and detail omit unreadable members and references to unreadable parents. State on a readable issue with a pause rooted at an unreadable ancestor returns `{"activePauseHold":{"mode":"pause"}}`.
 
 | Method and suffix below `/api/issues/{id}` | Request and response |
 | --- | --- |
 | POST `/tree-control/preview` | `{mode, releasePolicy?}` → 200 preview |
 | POST `/tree-holds` | `{mode, reason?, releasePolicy?, metadata?}` → 201 for pause/cancel or 200 for resume/restore, `{hold,preview,resumedPauseHoldIds?}` |
-| GET `/tree-control/state` | 200 `{activePauseHold}`, nullable |
+| GET `/tree-control/state` | 200 `{activePauseHold}`, nullable, with details where the pause root is readable |
 | GET `/tree-holds` | `status`, `mode`, `includeMembers=true` filters → 200 hold array |
 | GET `/tree-holds/{holdId}` | 200 hold with members, 404 also for wrong root |
 | POST `/tree-holds/{holdId}/release` | `{reason?,releasePolicy?,metadata?}` → 200 released hold with members |
 
-Bodies reject unknown keys. Malformed JSON returns 400 and schema validation returns 422, following Rust's API error conventions. Optional strings may be null. Reason trims to 1–1,000 characters and policy note to 1–500. Metadata is an object or null. Policy defaults to manual. an omitted release policy preserves the current policy.
+Bodies reject unknown keys. Malformed JSON returns 400 and schema validation returns 422, following Rust's API error conventions. Optional strings may be null. Reason trims to 1–1,000 characters and policy note to 1–500. Metadata is an object or null. Policy defaults to manual. An omitted release policy preserves the current policy.
 
 ## Differences and verification
 
-- No PostgreSQL notification or native runtime reconciliation, managed headless dispatch, or provider-action recovery subsystem exists in this port. The native runner spike has no production issue queue. Automatic after-active-runs policy returns an explicit 422 on mutation. Preview can describe it. Local heartbeat cancellation and dependency checks use this port's execution substrate. A worker that disappears before acknowledging cancellation leaves its checkout for operator confirmation and the existing force-release endpoint.
-- Restore returns a snapshotted `in_progress` issue to `todo`, as upstream does, because its run was cancelled with the tree. Independently changed and terminal rows are skipped.
-- The Rust authorization layer has project privacy and implicit private-issue principals. Upstream's per-issue grants and inherited privacy roots are absent. Inaccessible private roots return 404.
-- Existing Rust checkout leaves ordinary `in_review` work alone. A persisted tree resume or restore wake can check out that status. Verified paused runs receive interaction-only prompt context.
-- Current ancestry has no fixed 100-edge cutoff. This prevents deep descendants silently escaping a hold. Pause waivers require human authorship. Upstream also accepts trusted system and matching agent requests. Preview uses current pause ancestry as well as snapshot membership so new descendants show their effective pause.
+- The port uses heartbeat and dependency checks on its local execution substrate. Automatic after-active-runs policy can be previewed and returns 422 on mutation. Native reconciliation, managed headless dispatch, PostgreSQL notifications and provider-action recovery remain outside this phase.
+- The Rust authorization layer uses project privacy and implicit private-issue principals. Upstream uses per-issue grants and inherited privacy roots. Rust also deliberately checks operation members in bulk and redacts unreadable ancestor pause details. Upstream checks only the root.
+- Existing Rust checkout leaves ordinary `in_review` work alone. A persisted tree resume or restore wake can check out that status.
+- Current ancestry has no fixed 100-edge cutoff. Rust preview uses live ancestry for pause coverage, where upstream preview uses snapshot membership. Pause waivers require human authorship. Upstream also accepts trusted system and matching agent requests.
 - Store wake methods return a typed pause conflict because existing Rust callers return a concrete run. Skipped wakes and issue diagnostics provide the durable evidence. A release that cannot save its wakes due to a store error rolls back and can be retried. This replaces upstream's separate asynchronous claim and sweep. Board tree wakes can exceed the ordinary per-agent queue cap because one transaction bounds them to a single live wake per eligible issue.
 - Tests use in-memory or isolated SQLite and Axum oneshot. Exercise the claim/create race, live cancellation, duplicate and overlapping holds, restoration conflicts, deep/cyclic trees, tenant access, wake receipts, and negative controls at each dispatch boundary. Catalog and migration ledger counts are pinned by targeted tests.
 

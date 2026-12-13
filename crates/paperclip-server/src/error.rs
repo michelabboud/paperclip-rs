@@ -89,6 +89,7 @@ impl From<paperclip_db::StoreError> for ApiError {
             paperclip_db::StoreError::Conflict(msg) => Self::Conflict(msg),
             paperclip_db::StoreError::IssuePaused(gate) => Self::IssuePaused(gate),
             paperclip_db::StoreError::TreeControlInvalid(msg) => Self::Validation(msg),
+            paperclip_db::StoreError::TreeControlForbidden => Self::Forbidden(err.to_string()),
             // Database, InvalidData and InvalidJson are operator-visible
             // defects, not client errors: generic 500, detail in logs.
             other => Self::Internal(other.to_string()),

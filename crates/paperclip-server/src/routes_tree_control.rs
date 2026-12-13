@@ -1,12 +1,16 @@
 //! Board operations for previewing and controlling an issue subtree.
 
+use std::collections::BTreeSet;
+
 use axum::Json;
 use axum::extract::{Path, Query, State, rejection::JsonRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::StoreError;
-use paperclip_db::tree_control::{HoldOptions, HoldStatus, ReleasePolicy, TreeMode};
+use paperclip_db::tree_control::{
+    HoldOptions, HoldStatus, ReleasePolicy, TreeControlActor, TreeHold, TreeMode,
+};
 use paperclip_domain::Issue;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -16,7 +20,6 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::{ApiError, ApiResult};
 use crate::routes_issues::board_user_id;
-use crate::services::authorization::{DecideAction, DecideResource, decide, http_actor};
 use crate::services::heartbeat::signal_cancel;
 
 const REASON_LIMIT: usize = 1000;
@@ -109,7 +112,11 @@ fn body<T>(body: Result<Json<T>, JsonRejection>) -> ApiResult<T> {
     }
 }
 
-async fn root_issue(state: &AppState, actor: &Actor, id: &str) -> ApiResult<Issue> {
+async fn root_issue(
+    state: &AppState,
+    actor: &Actor,
+    id: &str,
+) -> ApiResult<(Issue, TreeControlActor)> {
     fn concealed() -> ApiError {
         ApiError::not_found("Root issue not found")
     }
@@ -130,54 +137,48 @@ async fn root_issue(state: &AppState, actor: &Actor, id: &str) -> ApiResult<Issu
     let Actor::Board { instance_admin, .. } = actor else {
         return Err(ApiError::forbidden("board access required"));
     };
-    if !*instance_admin {
-        let user_id = board_user_id(actor);
-        // This port has the issue visibility column and implicit principals.
-        // The upstream private-issue grant/inheritance substrate is absent.
-        let readable = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM issues WHERE company_id = ? AND id = ? AND \
-             (visibility = 'open' OR created_by_user_id = ? OR assignee_user_id = ? OR responsible_user_id = ?)",
-        )
-        .bind(root.company_id.to_string())
-        .bind(root.id.to_string())
-        .bind(&user_id)
-        .bind(&user_id)
-        .bind(&user_id)
-        .fetch_optional(state.store.pool())
-        .await
-        .map_err(StoreError::from)?
-        .is_some();
-        if !readable {
-            return Err(concealed());
-        }
-        if let Some(project_id) = root.project_id {
-            let inputs = state
-                .store
-                .load_authorization_inputs(
-                    root.company_id,
-                    "user",
-                    &user_id,
-                    None,
-                    Some(project_id),
-                )
-                .await?;
-            if inputs.project_visibility.as_deref() == Some("private")
-                && !decide(
-                    &http_actor(actor),
-                    DecideAction::ProjectRead,
-                    &DecideResource::Project {
-                        company_id: root.company_id,
-                        project_id: Some(project_id),
-                    },
-                    &inputs,
-                )
-                .allowed
-            {
-                return Err(concealed());
-            }
+    let board = TreeControlActor {
+        user_id: board_user_id(actor),
+        instance_admin: *instance_admin,
+    };
+    if !state
+        .store
+        .readable_tree_issues(root.company_id, &board, &BTreeSet::from([root.id]))
+        .await?
+        .contains(&root.id)
+    {
+        return Err(concealed());
+    }
+    Ok((root, board))
+}
+
+async fn filter_hold_members(
+    state: &AppState,
+    company_id: Uuid,
+    board: &TreeControlActor,
+    holds: &mut [TreeHold],
+) -> ApiResult<()> {
+    if board.instance_admin {
+        return Ok(());
+    }
+    let ids = holds
+        .iter()
+        .filter_map(|hold| hold.members.as_ref())
+        .flatten()
+        .flat_map(|member| [Some(member.issue_id), member.parent_issue_id])
+        .flatten()
+        .collect();
+    let readable = state
+        .store
+        .readable_tree_issues(company_id, board, &ids)
+        .await?;
+    for members in holds.iter_mut().filter_map(|hold| hold.members.as_mut()) {
+        members.retain(|member| readable.contains(&member.issue_id));
+        for member in members {
+            member.parent_issue_id = member.parent_issue_id.filter(|id| readable.contains(id));
         }
     }
-    Ok(root)
+    Ok(())
 }
 
 fn hold_uuid(raw: &str) -> ApiResult<Uuid> {
@@ -190,7 +191,7 @@ async fn preview(
     Path(id): Path<String>,
     request: Result<Json<PreviewRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let root = root_issue(&state, &actor, &id).await?;
+    let (root, board) = root_issue(&state, &actor, &id).await?;
     let request = body(request)?;
     let result = state
         .store
@@ -199,7 +200,7 @@ async fn preview(
             root.id,
             request.mode,
             validate_policy(request.release_policy)?,
-            &board_user_id(&actor),
+            &board,
         )
         .await?;
     Ok(Json(result).into_response())
@@ -211,18 +212,12 @@ async fn create(
     Path(id): Path<String>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let root = root_issue(&state, &actor, &id).await?;
+    let (root, board) = root_issue(&state, &actor, &id).await?;
     let request = body(request)?;
     let options = options(request.reason, request.release_policy, request.metadata)?;
     let result = state
         .store
-        .create_issue_tree_hold(
-            root.company_id,
-            root.id,
-            request.mode,
-            options,
-            &board_user_id(&actor),
-        )
+        .create_issue_tree_hold(root.company_id, root.id, request.mode, options, &board)
         .await?;
     for run_id in &result.interrupted_run_ids {
         signal_cancel(run_id);
@@ -239,12 +234,27 @@ async fn state(
     actor: Actor,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let issue = root_issue(&state, &actor, &id).await?;
+    let (issue, board) = root_issue(&state, &actor, &id).await?;
     let gate = state
         .store
         .active_issue_tree_pause(issue.company_id, issue.id)
         .await?;
-    Ok(Json(json!({"activePauseHold": gate})).into_response())
+    let value = if let Some(gate) = gate {
+        let root = BTreeSet::from([gate.root_issue_id]);
+        if state
+            .store
+            .readable_tree_issues(issue.company_id, &board, &root)
+            .await?
+            .contains(&gate.root_issue_id)
+        {
+            json!(gate)
+        } else {
+            json!({"mode": "pause"})
+        }
+    } else {
+        Value::Null
+    };
+    Ok(Json(json!({"activePauseHold": value})).into_response())
 }
 
 async fn list(
@@ -253,7 +263,7 @@ async fn list(
     Path(id): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Response> {
-    let root = root_issue(&state, &actor, &id).await?;
+    let (root, board) = root_issue(&state, &actor, &id).await?;
     let status = query
         .status
         .as_deref()
@@ -262,7 +272,7 @@ async fn list(
         .mode
         .as_deref()
         .and_then(|raw| raw.parse::<TreeMode>().ok());
-    let holds = state
+    let mut holds = state
         .store
         .list_issue_tree_holds(
             root.company_id,
@@ -272,6 +282,7 @@ async fn list(
             query.include_members.as_deref() == Some("true"),
         )
         .await?;
+    filter_hold_members(&state, root.company_id, &board, &mut holds).await?;
     Ok(Json(holds).into_response())
 }
 
@@ -280,11 +291,18 @@ async fn detail(
     actor: Actor,
     Path((id, hold_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    let root = root_issue(&state, &actor, &id).await?;
-    let hold = state
+    let (root, board) = root_issue(&state, &actor, &id).await?;
+    let mut hold = state
         .store
         .get_issue_tree_hold(root.company_id, root.id, hold_uuid(&hold_id)?)
         .await?;
+    filter_hold_members(
+        &state,
+        root.company_id,
+        &board,
+        std::slice::from_mut(&mut hold),
+    )
+    .await?;
     Ok(Json(hold).into_response())
 }
 
@@ -294,19 +312,13 @@ async fn release(
     Path((id, hold_id)): Path<(String, String)>,
     request: Result<Json<ReleaseRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let root = root_issue(&state, &actor, &id).await?;
+    let (root, board) = root_issue(&state, &actor, &id).await?;
     let hold_id = hold_uuid(&hold_id)?;
     let request = body(request)?;
     let options = options(request.reason, request.release_policy, request.metadata)?;
     let hold = state
         .store
-        .release_issue_tree_hold(
-            root.company_id,
-            root.id,
-            hold_id,
-            options,
-            &board_user_id(&actor),
-        )
+        .release_issue_tree_hold(root.company_id, root.id, hold_id, options, &board)
         .await?;
     Ok(Json(hold).into_response())
 }

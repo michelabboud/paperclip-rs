@@ -268,9 +268,7 @@ where
         .env("PAPERCLIP_AGENT_ID", ctx.agent_id.to_string())
         .env("PAPERCLIP_COMPANY_ID", ctx.company_id.to_string());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AdapterError::Spawn(format!("failed to spawn {command:?}: {e}")))?;
+    let mut child = ctx.spawn_local(&mut cmd, &format!("{command:?}")).await?;
 
     let spawn_pid = child.id();
     if let Some(pid) = spawn_pid {

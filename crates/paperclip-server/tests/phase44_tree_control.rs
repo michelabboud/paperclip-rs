@@ -11,7 +11,7 @@ use axum::http::{Request, StatusCode};
 use paperclip_adapters::{
     Adapter, AdapterError, AdapterEvent, ExecCtx, ExecResult, ProbeOk, Registry,
 };
-use paperclip_db::tree_control::{HoldOptions, TreeMode};
+use paperclip_db::tree_control::{HoldOptions, TreeControlActor, TreeMode};
 use paperclip_db::{NewIssue, Store, StoreError};
 use paperclip_domain::{AdapterType, AgentRole, HeartbeatRunStatus, IssuePriority, IssueStatus};
 use paperclip_server::auth::hash_agent_key;
@@ -356,13 +356,20 @@ async fn preview_pause_list_detail_and_release_expose_the_snapshot() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = f
+    let wrong_root = f
         .post(
             &format!("/api/issues/{other}/tree-holds/{id}/release"),
             json!({}),
         )
         .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let absent = f
+        .post(
+            &format!("/api/issues/{other}/tree-holds/{}/release", Uuid::new_v4()),
+            json!({}),
+        )
+        .await;
+    assert_eq!(absent.0, StatusCode::NOT_FOUND);
+    assert_eq!(wrong_root, absent);
     let (_, active) = f.send("GET", &format!("{holds}/{id}"), None, None).await;
     assert_eq!(active["status"], "active");
 
@@ -717,7 +724,10 @@ async fn durable_cancel_stops_a_live_adapter_without_a_process_local_signal() {
             issue,
             TreeMode::Cancel,
             HoldOptions::default(),
-            "operator",
+            &TreeControlActor {
+                user_id: "operator".into(),
+                instance_admin: true,
+            },
         )
         .await
         .unwrap();
@@ -731,5 +741,520 @@ async fn durable_cancel_stops_a_live_adapter_without_a_process_local_signal() {
     assert_eq!(
         f.store.get_issue(issue).await.unwrap().status,
         IssueStatus::Cancelled
+    );
+}
+
+async fn non_admin_board(f: &Fixture) -> Uuid {
+    let user = f
+        .store
+        .create_user("Board user", "phase44-board@example.test", None)
+        .await
+        .unwrap();
+    f.store
+        .create_board_key(
+            user.id,
+            Some(f.company),
+            "phase44 fixture",
+            &hash_agent_key(BOARD_KEY),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    user.id
+}
+
+async fn mark_private(f: &Fixture, issue: Uuid) {
+    sqlx::query("UPDATE issues SET visibility = 'private' WHERE id = ?")
+        .bind(issue.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn private_current_member_refuses_preview_and_mutation_without_side_effects() {
+    let f = Fixture::new(false).await;
+    non_admin_board(&f).await;
+    let root = f.issue(None, IssueStatus::Todo, true).await;
+    let hidden = f.issue(Some(root), IssueStatus::Todo, true).await;
+    mark_private(&f, hidden).await;
+    let existing = f.hold(root, "pause", StatusCode::CREATED).await;
+    let existing_id = existing["hold"]["id"].as_str().unwrap();
+    for (suffix, body) in [
+        ("tree-control/preview".to_owned(), json!({"mode": "pause"})),
+        ("tree-holds".to_owned(), json!({"mode": "cancel"})),
+        (format!("tree-holds/{existing_id}/release"), json!({})),
+    ] {
+        let (status, error) = f
+            .send(
+                "POST",
+                &format!("/api/issues/{root}/{suffix}"),
+                Some(BOARD_KEY),
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{suffix} returned {error}");
+        let message = error.to_string();
+        assert!(!message.contains(&hidden.to_string()));
+        assert!(!message.contains("Issue tree route fixture"));
+    }
+    assert_eq!(
+        f.store.get_issue(hidden).await.unwrap().status,
+        IssueStatus::Todo
+    );
+    assert_eq!(
+        f.store
+            .list_issue_tree_holds(f.company, root, None, None, true)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        f.store
+            .active_issue_tree_pause(f.company, root)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activity_log WHERE action = 'issue.tree_control_previewed'",
+    )
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(audits, 0);
+}
+
+#[tokio::test]
+async fn private_moved_out_snapshot_member_is_filtered_and_blocks_release_and_resume() {
+    let f = Fixture::new(false).await;
+    non_admin_board(&f).await;
+    let root = f.issue(None, IssueStatus::Todo, true).await;
+    let hidden = f.issue(Some(root), IssueStatus::Todo, false).await;
+    let other = f.issue(None, IssueStatus::Todo, false).await;
+    let existing = f.hold(root, "pause", StatusCode::CREATED).await;
+    let existing_id = existing["hold"]["id"].as_str().unwrap();
+    f.move_issue(hidden, other).await;
+    mark_private(&f, hidden).await;
+    let base = format!("/api/issues/{root}/tree-holds");
+    for suffix in [
+        format!("{base}?includeMembers=true"),
+        format!("{base}/{existing_id}"),
+    ] {
+        let (status, value) = f.send("GET", &suffix, Some(BOARD_KEY), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let hold = if value.is_array() { &value[0] } else { &value };
+        let members = hold["members"].as_array().unwrap();
+        assert_eq!(members.len(), 1, "{value}");
+        assert_eq!(members[0]["issueId"], json!(root));
+    }
+    for (path, body) in [
+        (format!("{base}/{existing_id}/release"), json!({})),
+        (base, json!({"mode": "resume"})),
+        (
+            format!("/api/issues/{root}/tree-control/preview"),
+            json!({"mode": "resume"}),
+        ),
+    ] {
+        let (status, value) = f.send("POST", &path, Some(BOARD_KEY), Some(body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    }
+    assert!(
+        f.store
+            .active_issue_tree_pause(f.company, root)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn state_does_not_expose_a_pause_rooted_at_an_unreadable_ancestor() {
+    let f = Fixture::new(false).await;
+    non_admin_board(&f).await;
+    let root = f.issue(None, IssueStatus::Todo, false).await;
+    let child = f.issue(Some(root), IssueStatus::Todo, false).await;
+    mark_private(&f, root).await;
+    f.post(
+        &format!("/api/issues/{root}/tree-holds"),
+        json!({"mode": "pause", "reason": "private fixture reason"}),
+    )
+    .await;
+    let (status, value) = f
+        .send(
+            "GET",
+            &format!("/api/issues/{child}/tree-control/state"),
+            Some(BOARD_KEY),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value, json!({"activePauseHold": {"mode": "pause"}}));
+}
+
+#[tokio::test]
+async fn private_project_and_issue_principals_use_the_root_readability_rule() {
+    let f = Fixture::new(false).await;
+    let user = non_admin_board(&f).await;
+    let root = f.issue(None, IssueStatus::Todo, false).await;
+    let child = f.issue(Some(root), IssueStatus::Todo, false).await;
+    let project = f
+        .store
+        .create_project(f.company, None, "Private fixture", None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE projects SET visibility = 'private' WHERE id = ?")
+        .bind(project.id.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE issues SET project_id = ?, visibility = 'private', created_by_user_id = ? WHERE id = ?")
+        .bind(project.id.to_string()).bind(user.to_string()).bind(child.to_string())
+        .execute(f.store.pool()).await.unwrap();
+    let child_path = format!("/api/issues/{child}/tree-control/preview");
+    let root_path = format!("/api/issues/{root}/tree-control/preview");
+    let body = json!({"mode": "pause"});
+    assert_eq!(
+        f.send("POST", &child_path, Some(BOARD_KEY), Some(body.clone()))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        f.send("POST", &root_path, Some(BOARD_KEY), Some(body.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    f.store
+        .insert_project_access_member(f.company, project.id, "user", &user.to_string())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO company_memberships (id, company_id, principal_type, principal_id, status, membership_role, created_at, updated_at) \
+         VALUES (?, ?, 'user', ?, 'active', 'member', '2026-12-13T00:00:00Z', '2026-12-13T00:00:00Z')",
+    ).bind(Uuid::new_v4().to_string()).bind(f.company.to_string()).bind(user.to_string())
+    .execute(f.store.pool()).await.unwrap();
+    for path in [&child_path, &root_path] {
+        let (status, value) = f
+            .send("POST", path, Some(BOARD_KEY), Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+}
+
+struct PromptAdapter(Mutex<Option<oneshot::Sender<String>>>);
+
+#[async_trait::async_trait]
+impl Adapter for PromptAdapter {
+    fn type_id(&self) -> &str {
+        "process"
+    }
+
+    async fn probe(&self, _ctx: &ExecCtx) -> Result<ProbeOk, AdapterError> {
+        panic!("tree control does not probe the adapter")
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ExecCtx,
+        _events: mpsc::Sender<AdapterEvent>,
+    ) -> Result<ExecResult, AdapterError> {
+        if let Some(sender) = self.0.lock().unwrap().take() {
+            sender.send(ctx.prompt.clone()).unwrap();
+        }
+        Ok(ExecResult {
+            exit_code: Some(0),
+            ..ExecResult::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn paused_adapter_receives_verified_comment_without_task_description() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    sqlx::query(
+        "UPDATE issues SET description = 'Full unpaused task instructions fixture' WHERE id = ?",
+    )
+    .bind(issue.to_string())
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    f.hold(issue, "pause", StatusCode::CREATED).await;
+    let (_, comment) = f
+        .post(
+            &format!("/api/issues/{issue}/comments"),
+            json!({"body": "Verified comment text fixture"}),
+        )
+        .await;
+    let (status, queued) = f
+        .post(
+            &format!("/api/agents/{}/wakeup", f.agent),
+            json!({"issueId": issue, "commentId": comment["id"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let (prompt_tx, prompt_rx) = oneshot::channel();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(PromptAdapter(Mutex::new(Some(prompt_tx)))));
+    let outcome = heartbeat::run_once(&f.store, &registry, f.agent, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.run.status, HeartbeatRunStatus::Succeeded);
+    let prompt = prompt_rx.await.unwrap();
+    assert!(prompt.contains("Verified comment text fixture"), "{prompt}");
+    assert!(
+        !prompt.contains("Full unpaused task instructions fixture"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Issue tree route fixture"), "{prompt}");
+}
+
+#[tokio::test]
+async fn heartbeat_settles_the_result_before_acknowledging_exit() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let queued = heartbeat::wake(
+        &f.store,
+        f.company,
+        f.agent,
+        Some(issue),
+        "assignment",
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER phase44_no_ack_before_result BEFORE UPDATE OF tree_executor_active ON heartbeat_runs \
+         WHEN OLD.tree_executor_active = 1 AND NEW.tree_executor_active = 0 AND NEW.status = 'running' \
+         BEGIN SELECT RAISE(ABORT, 'result must settle with executor exit'); END",
+    ).execute(f.store.pool()).await.unwrap();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(PromptAdapter(Mutex::new(None))));
+    let outcome = heartbeat::run_once(&f.store, &registry, f.agent, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.run.status, HeartbeatRunStatus::Succeeded);
+    let status: (i64, String) = sqlx::query_as(
+        "SELECT r.tree_executor_active, w.status FROM heartbeat_runs r JOIN agent_wakeup_requests w ON r.wakeup_request_id = w.id WHERE r.id = ?",
+    ).bind(queued.id.to_string()).fetch_one(f.store.pool()).await.unwrap();
+    assert_eq!(status, (0, "completed".into()));
+    let pause = f.hold(issue, "pause", StatusCode::CREATED).await;
+    let hold_id = pause["hold"]["id"].as_str().unwrap();
+    assert_eq!(
+        f.post(
+            &format!("/api/issues/{issue}/tree-holds/{hold_id}/release"),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn heartbeat_retries_a_failed_acknowledgment_without_releasing_checkout() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let (run, _, mut runner) = start_waiting_adapter(&f, issue).await;
+    sqlx::query("CREATE TABLE phase44_ack_gate (allowed INTEGER NOT NULL)")
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO phase44_ack_gate VALUES (0)")
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER phase44_fail_ack BEFORE UPDATE OF tree_executor_active ON heartbeat_runs \
+         WHEN OLD.tree_executor_active = 1 AND NEW.tree_executor_active = 0 \
+         AND (SELECT allowed FROM phase44_ack_gate) = 0 \
+         BEGIN SELECT RAISE(ABORT, 'acknowledgment temporarily unavailable'); END",
+    )
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    let hold = f.hold(issue, "pause", StatusCode::CREATED).await;
+    let hold_id = hold["hold"]["id"].as_str().unwrap();
+    assert_eq!(
+        f.post(
+            &format!("/api/issues/{issue}/tree-holds/{hold_id}/release"),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), &mut runner)
+            .await
+            .is_err(),
+        "acknowledgment failure must be retried"
+    );
+    assert_eq!(
+        f.store.get_issue(issue).await.unwrap().checkout_run_id,
+        Some(run)
+    );
+    assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+    sqlx::query("UPDATE phase44_ack_gate SET allowed = 1")
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, runner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.run.status, HeartbeatRunStatus::Cancelled);
+    assert_eq!(
+        f.store
+            .claim_next_run(f.agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .issue_id,
+        Some(issue)
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_process_adapter_does_not_attempt_spawn() {
+    let adapter = paperclip_adapters::ProcessAdapter::new(
+        json!({"command": "phase44-nonexistent-executable-fixture"}),
+    )
+    .unwrap();
+    assert_cancelled_before_spawn(&adapter).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_vendor_cli_does_not_attempt_spawn() {
+    let adapter = Registry::new()
+        .from_config(
+            "claude_local",
+            json!({"command": "phase44-nonexistent-executable-fixture"}),
+        )
+        .unwrap();
+    assert_cancelled_before_spawn(adapter.as_ref()).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_acp_adapter_does_not_attempt_spawn() {
+    let adapter = Registry::new()
+        .from_config(
+            "claude_local",
+            json!({"engine": "acp", "acpCommand": "phase44-nonexistent-executable-fixture"}),
+        )
+        .unwrap();
+    assert_cancelled_before_spawn(adapter.as_ref()).await;
+}
+
+async fn assert_cancelled_before_spawn(adapter: &dyn Adapter) {
+    let ctx = ExecCtx::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        json!({}),
+        Default::default(),
+    );
+    let (events, mut observed) = mpsc::channel(4);
+    ctx.cancellation.cancel();
+    let result = adapter.execute(&ctx, events).await;
+    assert!(matches!(result, Err(AdapterError::Cancelled)), "{result:?}");
+    assert!(observed.recv().await.is_none());
+}
+
+struct PauseBeforeSpawnAdapter {
+    store: Store,
+    issue: Uuid,
+    result: Mutex<Option<oneshot::Sender<bool>>>,
+}
+
+#[async_trait::async_trait]
+impl Adapter for PauseBeforeSpawnAdapter {
+    fn type_id(&self) -> &str {
+        "process"
+    }
+
+    async fn probe(&self, _ctx: &ExecCtx) -> Result<ProbeOk, AdapterError> {
+        panic!("tree control does not probe the adapter")
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ExecCtx,
+        events: mpsc::Sender<AdapterEvent>,
+    ) -> Result<ExecResult, AdapterError> {
+        // Store-only mutation intentionally bypasses the local token registry,
+        // like a pause accepted by a different server.
+        self.store
+            .create_issue_tree_hold(
+                ctx.company_id,
+                self.issue,
+                TreeMode::Pause,
+                HoldOptions::default(),
+                &TreeControlActor {
+                    user_id: "remote-board".into(),
+                    instance_admin: true,
+                },
+            )
+            .await
+            .unwrap();
+        let adapter = paperclip_adapters::ProcessAdapter::new(
+            json!({"command": "phase44-nonexistent-executable-fixture"}),
+        )
+        .unwrap();
+        let result = adapter.execute(ctx, events).await;
+        self.result
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(matches!(result, Err(AdapterError::Cancelled)))
+            .unwrap();
+        result
+    }
+}
+
+#[tokio::test]
+async fn a_durable_pause_after_admission_prevents_local_spawn() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    heartbeat::wake(
+        &f.store,
+        f.company,
+        f.agent,
+        Some(issue),
+        "assignment",
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (tx, rx) = oneshot::channel();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(PauseBeforeSpawnAdapter {
+        store: f.store.clone(),
+        issue,
+        result: Mutex::new(Some(tx)),
+    }));
+    let outcome = heartbeat::run_once(&f.store, &registry, f.agent, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.run.status, HeartbeatRunStatus::Cancelled);
+    assert!(
+        rx.await.unwrap(),
+        "adapter attempted to spawn after a durable pause won"
     );
 }

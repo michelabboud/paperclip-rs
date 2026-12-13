@@ -23,6 +23,13 @@ const WAKE_DEFERRED_ACTION: &str = "issue.tree_hold_wakeup_deferred";
 const RESUME_REASON: &str = "issue_tree_resumed";
 const RESTORE_REASON: &str = "issue_tree_restored";
 
+/// Tree routes supply the authenticated board identity. Instance
+/// administrators can read every issue in the authorized company.
+pub struct TreeControlActor {
+    pub user_id: String,
+    pub instance_admin: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TreeMode {
@@ -484,59 +491,66 @@ async fn tree_issues(
     Ok(ordered)
 }
 
+// Paths are slash-delimited UUIDs. Stop at the first repeat even if
+// the cycle does not include the starting issue. The CROSS JOIN keeps
+// the chain on the outside of SQLite's indexed hold lookup.
+macro_rules! pause_ancestry_sql {
+    ($tail:literal) => {
+        concat!("WITH RECURSIVE chain(id, parent_id, depth, path) AS ( \
+       SELECT id, parent_id, 0, '/' || id || '/' FROM issues WHERE company_id = ? AND id = ? \
+         AND EXISTS (SELECT 1 FROM issue_tree_holds WHERE company_id = ? AND mode = 'pause' AND status = 'active') \
+       UNION ALL SELECT i.id, i.parent_id, c.depth + 1, c.path || i.id || '/' \
+       FROM issues i JOIN chain c ON i.id = c.parent_id \
+       WHERE i.company_id = ? AND c.path NOT LIKE '%/' || i.id || '/%' \
+     ) \
+     SELECT h.root_issue_id, h.id AS hold_id, h.reason, h.release_policy \
+     FROM chain c CROSS JOIN issue_tree_holds h \
+     WHERE h.company_id = ? AND h.root_issue_id = c.id \
+     AND h.mode = 'pause' AND h.status = 'active' \
+     ORDER BY c.depth, h.created_at DESC, h.id DESC", $tail)
+    };
+}
+
+fn pause_ancestry(
+    company_id: Uuid,
+    issue_id: Uuid,
+    limit: bool,
+) -> sqlx::query::Query<'static, Any, sqlx::any::AnyArguments> {
+    let query = if limit {
+        // Only the nearest root and newest duplicate are needed for admission.
+        pause_ancestry_sql!(" LIMIT 1")
+    } else {
+        pause_ancestry_sql!("")
+    };
+    sqlx::query(query)
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+}
+
 pub(super) async fn active_pause(
     conn: &mut AnyConnection,
     company_id: Uuid,
     issue_id: Uuid,
 ) -> StoreResult<Option<TreePauseGate>> {
-    let rows = sqlx::query(
-        "WITH RECURSIVE chain(id, parent_id) AS ( \
-         SELECT id, parent_id FROM issues WHERE company_id = ? AND id = ? \
-         AND EXISTS (SELECT 1 FROM issue_tree_holds WHERE company_id = ? AND mode = 'pause' AND status = 'active') \
-         UNION SELECT i.id, i.parent_id FROM issues i JOIN chain c ON i.id = c.parent_id WHERE i.company_id = ? \
-         ) \
-         SELECT c.id, c.parent_id, h.id AS hold_id, h.reason, h.release_policy \
-         FROM chain c LEFT JOIN issue_tree_holds h ON h.company_id = ? AND h.root_issue_id = c.id \
-         AND h.mode = 'pause' AND h.status = 'active' \
-         ORDER BY h.created_at, h.id",
-    )
-    .bind(company_id.to_string())
-    .bind(issue_id.to_string())
-    .bind(company_id.to_string())
-    .bind(company_id.to_string())
-    .bind(company_id.to_string())
-    .fetch_all(conn)
-    .await?;
-    let mut chain = HashMap::with_capacity(rows.len());
-    for row in rows {
-        let id = parse_uuid("id", &text(&row, "id")?)?;
-        // Rows are oldest first; the most recent duplicate owns suppression.
-        let hold = if let Some(hold_id) = opt_uuid(&row, "hold_id")? {
-            Some(TreePauseGate {
-                hold_id,
-                root_issue_id: id,
+    pause_ancestry(company_id, issue_id, true)
+        .fetch_optional(conn)
+        .await?
+        .map(|row| {
+            let root_issue_id = parse_uuid("root_issue_id", &text(&row, "root_issue_id")?)?;
+            Ok(TreePauseGate {
+                hold_id: parse_uuid("hold_id", &text(&row, "hold_id")?)?,
+                root_issue_id,
                 issue_id,
-                is_root: id == issue_id,
+                is_root: root_issue_id == issue_id,
                 mode: TreeMode::Pause,
                 reason: opt_text(&row, "reason")?,
                 release_policy: read_policy(&row)?,
             })
-        } else {
-            None
-        };
-        chain.insert(id, (opt_uuid(&row, "parent_id")?, hold));
-    }
-    let mut current = Some(issue_id);
-    while let Some(id) = current {
-        let Some((parent, hold)) = chain.remove(&id) else {
-            break;
-        };
-        if hold.is_some() {
-            return Ok(hold);
-        }
-        current = parent;
-    }
-    Ok(None)
+        })
+        .transpose()
 }
 
 fn interaction_comment(payload: &Value, issue_id: Uuid) -> Option<Uuid> {
@@ -583,13 +597,28 @@ pub(super) async fn verified_interaction(
     actor_type: Option<&str>,
     actor_id: Option<&str>,
 ) -> StoreResult<bool> {
+    Ok(
+        verified_comment_body(conn, company_id, issue_id, payload, actor_type, actor_id)
+            .await?
+            .is_some(),
+    )
+}
+
+async fn verified_comment_body(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    issue_id: Uuid,
+    payload: &Value,
+    actor_type: Option<&str>,
+    actor_id: Option<&str>,
+) -> StoreResult<Option<String>> {
     let (Some("user" | "board"), Some(actor_id), Some(comment_id)) =
         (actor_type, actor_id, interaction_comment(payload, issue_id))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     Ok(sqlx::query_scalar::<_, String>(
-        "SELECT id FROM issue_comments WHERE company_id = ? AND issue_id = ? AND id = ? \
+        "SELECT body FROM issue_comments WHERE company_id = ? AND issue_id = ? AND id = ? \
          AND author_user_id = ? AND author_agent_id IS NULL AND deleted_at IS NULL",
     )
     .bind(company_id.to_string())
@@ -597,8 +626,7 @@ pub(super) async fn verified_interaction(
     .bind(comment_id.to_string())
     .bind(actor_id)
     .fetch_optional(conn)
-    .await?
-    .is_some())
+    .await?)
 }
 
 pub(super) async fn run_issue_id(
@@ -652,7 +680,10 @@ pub(super) async fn run_pause_gate(
     let Some(gate) = active_pause(conn, run.company_id, issue_id).await? else {
         return Ok(None);
     };
-    if verified_run_interaction(conn, run, issue_id).await? {
+    if verified_run_interaction(conn, run, issue_id)
+        .await?
+        .is_some()
+    {
         Ok(None)
     } else {
         Ok(Some(gate))
@@ -663,7 +694,7 @@ async fn verified_run_interaction(
     conn: &mut AnyConnection,
     run: &HeartbeatRun,
     issue_id: Uuid,
-) -> StoreResult<bool> {
+) -> StoreResult<Option<String>> {
     // Never trust the mutable run snapshot to identify who requested a wake.
     // Only the exact, same-company wake receipt linked in both directions can waive.
     if let Some(receipt) = sqlx::query(
@@ -678,7 +709,8 @@ async fn verified_run_interaction(
     .fetch_optional(&mut *conn)
     .await?
         && let Some(payload) = opt_json(&receipt, "payload")?
-        && verified_interaction(
+    {
+        return verified_comment_body(
             conn,
             run.company_id,
             issue_id,
@@ -686,11 +718,9 @@ async fn verified_run_interaction(
             opt_text(&receipt, "requested_by_actor_type")?.as_deref(),
             opt_text(&receipt, "requested_by_actor_id")?.as_deref(),
         )
-        .await?
-    {
-        return Ok(true);
+        .await;
     }
-    Ok(false)
+    Ok(None)
 }
 
 async fn audit(
@@ -829,7 +859,7 @@ async fn interrupt_run(
     Ok(true)
 }
 
-async fn clear_stopped_run_locks(
+pub(super) async fn clear_stopped_run_locks(
     conn: &mut AnyConnection,
     company_id: Uuid,
     run_id: Uuid,
@@ -837,19 +867,162 @@ async fn clear_stopped_run_locks(
 ) -> StoreResult<()> {
     sqlx::query(
         "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, execution_locked_at = NULL, updated_at = ? \
-         WHERE company_id = ? AND (checkout_run_id = ? OR execution_run_id = ?) \
+         WHERE id IN (SELECT id FROM issues WHERE company_id = ? AND checkout_run_id = ? \
+                      UNION ALL SELECT id FROM issues WHERE company_id = ? AND execution_run_id = ?) \
            AND EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.id = ? AND r.company_id = ? \
-                       AND r.status = 'cancelled' AND r.tree_executor_active = 0)",
+                       AND r.status NOT IN ('queued', 'running', 'scheduled_retry') AND r.tree_executor_active = 0)",
     )
     .bind(stamp)
     .bind(company_id.to_string())
     .bind(run_id.to_string())
+    .bind(company_id.to_string())
     .bind(run_id.to_string())
     .bind(run_id.to_string())
     .bind(company_id.to_string())
     .execute(conn)
     .await?;
     Ok(())
+}
+
+pub(super) async fn acknowledge_terminal_executor(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    run_id: Uuid,
+    stamp: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE heartbeat_runs SET tree_executor_active = 0, tree_executor_owner = NULL \
+         WHERE company_id = ? AND id = ? AND tree_executor_active = 1 \
+           AND status NOT IN ('queued', 'running', 'scheduled_retry')",
+    )
+    .bind(company_id.to_string())
+    .bind(run_id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    clear_stopped_run_locks(conn, company_id, run_id, stamp).await
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_scope() -> Option<String> {
+    use std::fs::{read_link, read_to_string};
+
+    // Check that this procfs mount uses our PID numbering. Reading a procfs
+    // mounted in an ancestor namespace can otherwise misidentify the owner.
+    let pid = std::process::id().to_string();
+    if read_link("/proc/self").ok()?.to_str()? != pid {
+        return None;
+    }
+    let boot = read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let boot: Uuid = boot.trim().parse().ok()?;
+    let pid_namespace = read_link("/proc/self/ns/pid").ok()?;
+    let user_namespace = read_link("/proc/self/ns/user").ok()?;
+    let status = read_to_string("/proc/self/status").ok()?;
+    let uid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u32>()
+        .ok()?;
+    Some(format!(
+        "{boot}/{}/{}/{uid}",
+        pid_namespace.to_str()?,
+        user_namespace.to_str()?
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_start(stat: &str) -> Option<u64> {
+    // comm is parenthesized and can itself contain whitespace and ')'.
+    // Start time is field 22, after the state and the following 18 fields.
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+fn execution_owner() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let scope = linux_process_scope()?;
+        let pid = std::process::id();
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let start = linux_process_start(&stat)?;
+        Some(format!("{scope}/{pid}/{start}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn procfs_shows_pid(mounts: &str, pid: u32) -> bool {
+    let process_dir = format!("/proc/{pid}");
+    let mut found_procfs = false;
+    for line in mounts.lines() {
+        let Some((mount, fs)) = line.split_once(" - ") else {
+            return false;
+        };
+        let Some(path) = mount.split_whitespace().nth(4) else {
+            return false;
+        };
+        if path == process_dir
+            || path
+                .strip_prefix(&process_dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return false;
+        }
+        if path != "/proc" {
+            continue;
+        }
+        let mut fields = fs.split_whitespace();
+        if fields.next() != Some("proc")
+            || !fields.nth(1).is_some_and(|options| {
+                options.split(',').all(|option| {
+                    !option.starts_with("hidepid=") || matches!(option, "hidepid=0" | "hidepid=off")
+                })
+            })
+        {
+            return false;
+        }
+        found_procfs = true;
+    }
+    found_procfs
+}
+
+fn execution_owner_exited(owner: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut parts = owner.rsplitn(3, '/');
+        let Some((start, pid, scope)) = (|| {
+            Some((
+                parts.next()?.parse::<u64>().ok()?,
+                parts.next()?.parse::<u32>().ok()?,
+                parts.next()?,
+            ))
+        })() else {
+            return false;
+        };
+        if pid == 0 || linux_process_scope().as_deref() != Some(scope) {
+            return false;
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => linux_process_start(&stat).is_some_and(|actual| actual != start),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // A restricted procfs can return ENOENT for live processes.
+                std::fs::read_to_string("/proc/self/mountinfo")
+                    .is_ok_and(|mounts| procfs_shows_pid(&mounts, pid))
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = owner;
+        false
+    }
 }
 
 async fn load_members(
@@ -970,16 +1143,23 @@ fn legacy_issue_id(row: &AnyRow, canonical: Option<Uuid>) -> StoreResult<Option<
         .and_then(json_issue_id))
 }
 
-async fn active_member_holds(
+#[derive(Clone, Copy)]
+struct HoldScope {
+    id: Uuid,
+    root_issue_id: Uuid,
+}
+
+async fn active_snapshot_holds(
     conn: &mut AnyConnection,
     company_id: Uuid,
     root_id: Uuid,
-) -> StoreResult<HashMap<Uuid, Vec<(Uuid, TreeMode)>>> {
+) -> StoreResult<HashMap<Uuid, Vec<HoldScope>>> {
     let query = subtree_query!(
-        "SELECT m.issue_id, h.id, h.mode FROM issue_tree_hold_members m \
+        "SELECT m.issue_id, h.id, h.root_issue_id FROM issue_tree_hold_members m \
          JOIN subtree s ON m.issue_id = s.id \
          JOIN issue_tree_holds h ON h.company_id = m.company_id AND h.id = m.hold_id \
-         WHERE m.company_id = ? AND h.status = 'active' ORDER BY h.created_at, h.id"
+         WHERE m.company_id = ? AND h.status = 'active' AND h.mode <> 'pause' \
+         ORDER BY h.created_at, h.id"
     );
     let rows = sqlx::query(query)
         .bind(company_id.to_string())
@@ -991,19 +1171,26 @@ async fn active_member_holds(
     let mut holds: HashMap<_, Vec<_>> = HashMap::new();
     for row in rows {
         let issue_id = parse_uuid("issue_id", &text(&row, "issue_id")?)?;
-        holds.entry(issue_id).or_default().push((
-            parse_uuid("id", &text(&row, "id")?)?,
-            text(&row, "mode")?.parse()?,
-        ));
+        holds.entry(issue_id).or_default().push(HoldScope {
+            id: parse_uuid("id", &text(&row, "id")?)?,
+            root_issue_id: parse_uuid("root_issue_id", &text(&row, "root_issue_id")?)?,
+        });
     }
     Ok(holds)
+}
+
+#[derive(Default)]
+struct CancelSnapshots {
+    hold_ids: Vec<Uuid>,
+    statuses: HashMap<Uuid, IssueStatus>,
+    member_ids: BTreeSet<Uuid>,
 }
 
 async fn cancel_snapshots(
     conn: &mut AnyConnection,
     company_id: Uuid,
     root_id: Uuid,
-) -> StoreResult<(Vec<Uuid>, HashMap<Uuid, IssueStatus>)> {
+) -> StoreResult<CancelSnapshots> {
     let holds = list_holds_on(
         conn,
         company_id,
@@ -1012,15 +1199,126 @@ async fn cancel_snapshots(
         Some(TreeMode::Cancel),
     )
     .await?;
-    let mut snapshots = HashMap::new();
-    for hold in &holds {
+    let mut snapshots = CancelSnapshots::default();
+    for hold in holds {
+        snapshots.hold_ids.push(hold.id);
         for member in load_members(conn, company_id, hold.id).await? {
+            snapshots.member_ids.insert(member.issue_id);
             if !member.skipped {
-                snapshots.insert(member.issue_id, member.issue_status);
+                snapshots
+                    .statuses
+                    .insert(member.issue_id, member.issue_status);
             }
         }
     }
-    Ok((holds.into_iter().map(|hold| hold.id).collect(), snapshots))
+    Ok(snapshots)
+}
+
+async fn readable_tree_issues_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    actor: &TreeControlActor,
+    issue_ids: &BTreeSet<Uuid>,
+) -> StoreResult<BTreeSet<Uuid>> {
+    if actor.instance_admin {
+        return Ok(issue_ids.clone());
+    }
+
+    tree_issue_ids_on(conn, company_id, issue_ids, Some(&actor.user_id)).await
+}
+
+async fn tree_issue_ids_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    issue_ids: &BTreeSet<Uuid>,
+    reader: Option<&str>,
+) -> StoreResult<BTreeSet<Uuid>> {
+    // Same inputs as board ProjectRead for a private project: a stored user
+    // with active company membership and an explicit user access row. The
+    // stored instance-admin flag also bypasses project privacy. Issue
+    // privacy still requires one of this port's implicit principals.
+    let requested: Vec<_> = issue_ids.iter().map(Uuid::to_string).collect();
+    let mut readable = BTreeSet::new();
+    for chunk in requested.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let query = format!(
+            "WITH reader AS (SELECT ? AS company_id, CAST(? AS TEXT) AS user_id) \
+             SELECT i.id FROM reader r JOIN issues i ON i.company_id = r.company_id \
+             LEFT JOIN projects p ON p.company_id = i.company_id AND p.id = i.project_id \
+             WHERE i.id IN ({placeholders}) AND (r.user_id IS NULL OR ( \
+                   (i.visibility = 'open' OR i.created_by_user_id = r.user_id \
+                    OR i.assignee_user_id = r.user_id OR i.responsible_user_id = r.user_id) \
+               AND (COALESCE(p.visibility, 'open') <> 'private' OR EXISTS ( \
+                 SELECT 1 FROM \"user\" u WHERE u.id = r.user_id AND (u.is_instance_admin = 1 OR ( \
+                   EXISTS (SELECT 1 FROM company_memberships m \
+                     WHERE m.company_id = r.company_id AND m.principal_type = 'user' \
+                       AND m.principal_id = r.user_id AND m.status = 'active') \
+                   AND EXISTS (SELECT 1 FROM project_access_members a \
+                     WHERE a.company_id = r.company_id AND a.project_id = p.id \
+                       AND a.subject_type = 'user' AND a.subject_id = r.user_id) \
+                 )) \
+               ))))"
+        );
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(query))
+            .bind(company_id.to_string())
+            .bind(reader);
+        for id in chunk {
+            query = query.bind(id);
+        }
+        for id in query.fetch_all(&mut *conn).await? {
+            readable.insert(parse_uuid("id", &id)?);
+        }
+    }
+    Ok(readable)
+}
+
+fn require_readable_scope(
+    required: &BTreeSet<Uuid>,
+    readable: &BTreeSet<Uuid>,
+    root_id: Uuid,
+) -> StoreResult<()> {
+    if !readable.contains(&root_id) {
+        return Err(StoreError::NotFound("Root issue not found".into()));
+    }
+    if !required.is_subset(readable) {
+        return Err(StoreError::TreeControlForbidden);
+    }
+    Ok(())
+}
+
+struct TreeOperation {
+    tree: Vec<TreeIssue>,
+    pause_holds: Vec<TreeHold>,
+    cancel_snapshots: CancelSnapshots,
+    resume_candidates: BTreeSet<Uuid>,
+}
+
+async fn load_tree_operation(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    root_id: Uuid,
+    mode: TreeMode,
+) -> StoreResult<TreeOperation> {
+    let tree = tree_issues(conn, company_id, root_id).await?;
+    let pause_holds = pause_holds_in_tree(conn, company_id, root_id).await?;
+    let cancel_snapshots = if mode == TreeMode::Restore {
+        cancel_snapshots(conn, company_id, root_id).await?
+    } else {
+        CancelSnapshots::default()
+    };
+    let mut resume_candidates = BTreeSet::new();
+    if mode == TreeMode::Resume {
+        for hold in &pause_holds {
+            let members = load_members(conn, company_id, hold.id).await?;
+            resume_candidates.extend(collect_resume_candidates(conn, hold, &members).await?);
+        }
+    }
+    Ok(TreeOperation {
+        tree,
+        pause_holds,
+        cancel_snapshots,
+        resume_candidates,
+    })
 }
 
 fn skip_reason(
@@ -1168,10 +1466,40 @@ async fn preview_on(
     root_id: Uuid,
     mode: TreeMode,
     policy: ReleasePolicy,
-    tree: &[TreeIssue],
-    cancel_snapshots: &HashMap<Uuid, IssueStatus>,
+    operation: &TreeOperation,
+    actor: &TreeControlActor,
 ) -> StoreResult<TreePreview> {
-    let mut active_runs = active_runs(conn, company_id, root_id, tree).await?;
+    let mut snapshot_holds = active_snapshot_holds(conn, company_id, root_id).await?;
+    let ancestor_pauses: Vec<_> = pause_ancestry(company_id, root_id, false)
+        .fetch_all(&mut *conn)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(HoldScope {
+                id: parse_uuid("hold_id", &text(row, "hold_id")?)?,
+                root_issue_id: parse_uuid("root_issue_id", &text(row, "root_issue_id")?)?,
+            })
+        })
+        .collect::<StoreResult<_>>()?;
+    let required: BTreeSet<_> = operation
+        .tree
+        .iter()
+        .map(|issue| issue.id)
+        .chain(operation.cancel_snapshots.member_ids.iter().copied())
+        .chain(operation.resume_candidates.iter().copied())
+        .collect();
+    let mut referenced = required.clone();
+    referenced.extend(
+        ancestor_pauses
+            .iter()
+            .chain(snapshot_holds.values().flatten())
+            .map(|hold| hold.root_issue_id),
+    );
+    referenced.extend(operation.tree.iter().filter_map(|issue| issue.parent_id));
+    let readable = readable_tree_issues_on(conn, company_id, actor, &referenced).await?;
+    require_readable_scope(&required, &readable, root_id)?;
+
+    let mut active_runs = active_runs(conn, company_id, root_id, &operation.tree).await?;
     let mut first_run_by_issue = HashMap::new();
     for run in &active_runs {
         first_run_by_issue
@@ -1179,52 +1507,70 @@ async fn preview_on(
             .or_insert_with(|| run.clone());
     }
     active_runs.sort_by_key(|run| (run.issue_id, run.id));
-    let mut holds = active_member_holds(conn, company_id, root_id).await?;
-    let mut pause_roots = HashSet::new();
-    if matches!(mode, TreeMode::Pause | TreeMode::Resume) {
-        pause_roots.extend(
-            pause_holds_in_tree(conn, company_id, root_id)
-                .await?
-                .into_iter()
-                .map(|hold| hold.root_issue_id),
-        );
-        if active_pause(conn, company_id, root_id).await?.is_some() {
-            pause_roots.insert(root_id);
-        }
+
+    let local_pause_ids: HashSet<_> = operation.pause_holds.iter().map(|hold| hold.id).collect();
+    let ancestor_pause_ids: HashSet<_> = ancestor_pauses.iter().map(|hold| hold.id).collect();
+    let mut pauses_by_root: HashMap<Uuid, Vec<HoldScope>> = HashMap::new();
+    for hold in operation
+        .pause_holds
+        .iter()
+        .filter(|hold| !ancestor_pause_ids.contains(&hold.id))
+    {
+        pauses_by_root
+            .entry(hold.root_issue_id)
+            .or_default()
+            .push(HoldScope {
+                id: hold.id,
+                root_issue_id: hold.root_issue_id,
+            });
     }
-    let mut covered = HashSet::new();
+    let mut coverage: HashMap<Uuid, Vec<HoldScope>> = HashMap::new();
     let mut counts_by_status = BTreeMap::new();
-    let mut issues = Vec::with_capacity(tree.len());
-    // The breadth-first walk lets each child inherit its parent's coverage
-    // without probing every ancestor again for every member.
-    for issue in tree {
-        let scoped = holds.remove(&issue.id).unwrap_or_default();
-        let currently_held = pause_roots.contains(&issue.id)
-            || issue
-                .parent_id
-                .is_some_and(|parent| covered.contains(&parent));
-        if currently_held {
-            covered.insert(issue.id);
+    let mut issues = Vec::with_capacity(operation.tree.len());
+    // The breadth-first walk inherits current coverage without querying the
+    // ancestor chain for each member. A resume can only release roots inside
+    // the requested subtree. External ancestors still determine state.
+    for issue in &operation.tree {
+        let mut pauses = issue
+            .parent_id
+            .and_then(|parent| coverage.get(&parent))
+            .cloned()
+            .unwrap_or_default();
+        if issue.id == root_id {
+            pauses.extend(ancestor_pauses.iter().copied());
         }
-        let pause_held = currently_held || scoped.iter().any(|(_, mode)| *mode == TreeMode::Pause);
+        pauses.extend(pauses_by_root.remove(&issue.id).unwrap_or_default());
+        let pause_held = if mode == TreeMode::Resume {
+            pauses.iter().any(|hold| local_pause_ids.contains(&hold.id))
+        } else {
+            !pauses.is_empty()
+        };
         let skip_reason = skip_reason(
             mode,
             issue.status,
             pause_held,
-            cancel_snapshots.get(&issue.id).copied(),
+            operation.cancel_snapshots.statuses.get(&issue.id).copied(),
         );
+        let active_hold_ids = pauses
+            .iter()
+            .copied()
+            .chain(snapshot_holds.remove(&issue.id).unwrap_or_default())
+            .filter(|hold| readable.contains(&hold.root_issue_id))
+            .map(|hold| hold.id)
+            .collect();
+        coverage.insert(issue.id, pauses);
         *counts_by_status.entry(issue.status.as_str()).or_insert(0) += 1;
         issues.push(PreviewIssue {
             id: issue.id,
             identifier: issue.identifier.clone(),
             title: issue.title.clone(),
             status: issue.status,
-            parent_id: issue.parent_id,
+            parent_id: issue.parent_id.filter(|parent| readable.contains(parent)),
             depth: issue.depth,
             assignee_agent_id: issue.assignee_agent_id,
             assignee_user_id: issue.assignee_user_id.clone(),
             active_run: first_run_by_issue.remove(&issue.id),
-            active_hold_ids: scoped.into_iter().map(|(id, _)| id).collect(),
+            active_hold_ids,
             action: mode,
             skipped: skip_reason.is_some(),
             skip_reason,
@@ -1268,6 +1614,7 @@ async fn insert_snapshot(
     conn: &mut AnyConnection,
     hold_id: Uuid,
     preview: &TreePreview,
+    tree: &[TreeIssue],
     reason: Option<&str>,
     user_id: &str,
     stamp: &str,
@@ -1287,7 +1634,7 @@ async fn insert_snapshot(
     .bind(stamp)
     .execute(&mut *conn)
     .await?;
-    for issue in &preview.issues {
+    for (issue, current) in preview.issues.iter().zip(tree) {
         sqlx::query(
             "INSERT INTO issue_tree_hold_members (id, company_id, hold_id, issue_id, parent_issue_id, \
              depth, issue_identifier, issue_title, issue_status, assignee_agent_id, assignee_user_id, \
@@ -1298,7 +1645,7 @@ async fn insert_snapshot(
         .bind(preview.company_id.to_string())
         .bind(hold_id.to_string())
         .bind(issue.id.to_string())
-        .bind(issue.parent_id.map(|id| id.to_string()))
+        .bind(current.parent_id.map(|id| id.to_string()))
         .bind(issue.depth)
         .bind(issue.identifier.as_deref())
         .bind(&issue.title)
@@ -1361,7 +1708,11 @@ async fn cancel_unclaimed_wakes(
                 issue_id,
                 "system",
                 "system",
-                WAKE_DEFERRED_ACTION,
+                if reason == PAUSE_CANCEL_REASON {
+                    WAKE_DEFERRED_ACTION
+                } else {
+                    "issue.tree_cancel_wakeup_cancelled"
+                },
                 &json!({
                     "holdId": hold_id, "rootIssueId": root_id, "wakeupRequestId": wake_id,
                     "agentId": text(&row, "agent_id")?, "previousReason": opt_text(&row, "reason")?,
@@ -1377,9 +1728,13 @@ async fn cancel_unclaimed_wakes(
 async fn cancel_statuses(
     conn: &mut AnyConnection,
     preview: &TreePreview,
+    user_id: &str,
     stamp: &str,
 ) -> StoreResult<Vec<Uuid>> {
+    const PROPOSAL_EXPIRY_REASON: &str = "Issue closed before the secret proposal was resolved";
+
     let mut cancelled = Vec::new();
+    let mut linked_proposals = Vec::new();
     for issue in preview.issues.iter().filter(|issue| !issue.skipped) {
         let status = sqlx::query(
             "UPDATE issues SET status = 'cancelled', cancelled_at = ?, completed_at = NULL, updated_at = ? \
@@ -1393,16 +1748,92 @@ async fn cancel_statuses(
         .await?;
         if status.rows_affected() != 0 {
             cancelled.push(issue.id);
-            sqlx::query(
-                "UPDATE issue_thread_interactions SET status = 'expired', updated_at = ? \
-                 WHERE company_id = ? AND issue_id = ? AND status = 'pending'",
+            let interactions = sqlx::query(
+                "SELECT id, payload FROM issue_thread_interactions \
+                 WHERE company_id = ? AND issue_id = ? AND status = 'pending' AND kind = 'request_confirmation'",
             )
-            .bind(stamp)
             .bind(preview.company_id.to_string())
             .bind(issue.id.to_string())
-            .execute(&mut *conn)
+            .fetch_all(&mut *conn)
             .await?;
+            for interaction in interactions {
+                let Some(proposal_id) = opt_json(&interaction, "payload")?
+                    .as_ref()
+                    .and_then(|payload| json_id(&payload["secretProposal"], "proposalId"))
+                else {
+                    continue;
+                };
+                let interaction_id = parse_uuid("id", &text(&interaction, "id")?)?;
+                let proposal = sqlx::query(
+                    "SELECT kind, origin_issue_id FROM company_secret_proposals \
+                     WHERE company_id = ? AND id = ? AND interaction_id = ? AND status = 'pending'",
+                )
+                .bind(preview.company_id.to_string())
+                .bind(proposal_id.to_string())
+                .bind(interaction_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| {
+                    StoreError::Conflict("Linked secret proposal is no longer pending".into())
+                })?;
+                linked_proposals.push((
+                    text(&proposal, "kind")? == "secret",
+                    proposal_id,
+                    interaction_id,
+                    opt_uuid(&proposal, "origin_issue_id")?,
+                ));
+            }
         }
+    }
+    // Resolve linked bindings first. The ordinary secret transition rejects
+    // pending dependent bindings, including any outside this cancellation.
+    linked_proposals.sort_unstable();
+    for (_, proposal_id, interaction_id, origin_issue_id) in linked_proposals {
+        Store::transition_secret_proposal_on(
+            conn,
+            preview.company_id,
+            proposal_id,
+            Some(interaction_id),
+            "expired",
+            Some(user_id),
+            Some(PROPOSAL_EXPIRY_REASON),
+            stamp,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO activity_log (id, company_id, actor_type, actor_id, action, entity_type, \
+             entity_id, agent_id, run_id, details, created_at) \
+             SELECT ?, company_id, 'user', ?, 'secret.proposal.expired', 'company_secret_proposal', \
+                    id, proposed_by_agent_id, origin_run_id, ?, ? \
+             FROM company_secret_proposals WHERE company_id = ? AND id = ?",
+        )
+        .bind(new_id().to_string())
+        .bind(user_id)
+        .bind(json!({
+            "ciphertextScrubbed": true,
+            "issueId": origin_issue_id,
+            "interactionId": interaction_id,
+            "reason": PROPOSAL_EXPIRY_REASON,
+        }).to_string())
+        .bind(stamp)
+        .bind(preview.company_id.to_string())
+        .bind(proposal_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+    }
+    for issue_id in &cancelled {
+        sqlx::query(
+            "UPDATE issue_thread_interactions SET status = 'expired', resolved_at = ?, \
+             resolved_by_user_id = ?, updated_at = ? \
+             WHERE company_id = ? AND issue_id = ? AND status = 'pending'",
+        )
+        .bind(stamp)
+        .bind(user_id)
+        .bind(stamp)
+        .bind(preview.company_id.to_string())
+        .bind(issue_id.to_string())
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(cancelled)
 }
@@ -1441,7 +1872,7 @@ async fn restore_statuses(
                 "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, execution_locked_at = NULL \
                  WHERE company_id = ? AND id = ? AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r \
                    WHERE r.company_id = issues.company_id AND (r.id = issues.checkout_run_id OR r.id = issues.execution_run_id) \
-                     AND r.status = 'cancelled' AND r.tree_executor_active = 1)",
+                     AND r.tree_executor_active = 1)",
             )
             .bind(preview.company_id.to_string())
             .bind(issue.id.to_string())
@@ -1507,12 +1938,9 @@ async fn pause_holds_in_tree(
 async fn collect_resume_candidates(
     conn: &mut AnyConnection,
     hold: &TreeHold,
+    members: &[HoldMember],
 ) -> StoreResult<BTreeSet<Uuid>> {
-    let mut issues: BTreeSet<Uuid> = load_members(conn, hold.company_id, hold.id)
-        .await?
-        .into_iter()
-        .map(|member| member.issue_id)
-        .collect();
+    let mut issues: BTreeSet<Uuid> = members.iter().map(|member| member.issue_id).collect();
     issues.extend(
         tree_issues(conn, hold.company_id, hold.root_issue_id)
             .await?
@@ -1525,11 +1953,16 @@ async fn collect_resume_candidates(
     )
     .bind(hold.company_id.to_string())
     .bind(hold.id.to_string())
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
+    let mut legacy = BTreeSet::new();
     for row in rows {
         let canonical = opt_uuid(&row, "issue_id")?;
-        issues.extend(canonical.or(legacy_issue_id(&row, canonical)?));
+        issues.extend(canonical);
+        legacy.extend(legacy_issue_id(&row, canonical)?);
+    }
+    if !legacy.is_empty() {
+        issues.extend(tree_issue_ids_on(conn, hold.company_id, &legacy, None).await?);
     }
     Ok(issues)
 }
@@ -1537,13 +1970,13 @@ async fn collect_resume_candidates(
 struct ResumeRun {
     id: Uuid,
     hold_id: Uuid,
+    agent_id: Uuid,
 }
 
 async fn owed_resume(
     conn: &mut AnyConnection,
     company_id: Uuid,
     issue_id: Uuid,
-    agent_id: Uuid,
 ) -> StoreResult<Option<ResumeRun>> {
     // Canonical Rust runs carry issue_id. Keep the fallback for migrated or
     // older issue-scoped runs which carry the issue only in their snapshot.
@@ -1562,11 +1995,10 @@ async fn owed_resume(
     let legacy = sqlx::query(
         "SELECT id, agent_id, status, context_snapshot, scope_kind, tree_pause_hold_id, tree_pause_resumed_at, created_at \
          FROM heartbeat_runs WHERE company_id = ? AND issue_id IS NULL AND scope_kind = 'issue' \
-           AND (CAST(? AS TEXT) IS NULL OR created_at >= ?) ORDER BY created_at DESC, id DESC",
+           AND created_at >= ? ORDER BY created_at DESC, id DESC",
     )
     .bind(company_id.to_string())
-    .bind(cutoff.as_deref())
-    .bind(cutoff.as_deref())
+    .bind(cutoff.as_deref().unwrap_or(""))
     .fetch_all(conn)
     .await?;
     let mut latest = canonical;
@@ -1584,7 +2016,6 @@ async fn owed_resume(
         }
     }
     if let Some(row) = latest
-        && opt_uuid(&row, "agent_id")? == Some(agent_id)
         && text(&row, "status")? == "cancelled"
         && opt_text(&row, "tree_pause_resumed_at")?.is_none()
         && let Some(hold_id) = opt_uuid(&row, "tree_pause_hold_id")?
@@ -1592,6 +2023,7 @@ async fn owed_resume(
         return Ok(Some(ResumeRun {
             id: parse_uuid("id", &text(&row, "id")?)?,
             hold_id,
+            agent_id: parse_uuid("agent_id", &text(&row, "agent_id")?)?,
         }));
     }
     Ok(None)
@@ -1623,10 +2055,7 @@ async fn resume_target(
         return Ok(None);
     };
     let status = issue_status(&text(&row, "status")?)?;
-    if (!restoring && !resume_executable(status))
-        || status.is_terminal()
-        || active_pause(conn, company_id, issue_id).await?.is_some()
-    {
+    if (!restoring && !resume_executable(status)) || status.is_terminal() {
         return Ok(None);
     }
     opt_uuid(&row, "assignee_agent_id")
@@ -1692,31 +2121,37 @@ impl Store {
         active_pause(&mut conn, company_id, issue_id).await
     }
 
+    pub async fn readable_tree_issues(
+        &self,
+        company_id: Uuid,
+        actor: &TreeControlActor,
+        issue_ids: &BTreeSet<Uuid>,
+    ) -> StoreResult<BTreeSet<Uuid>> {
+        let mut conn = self.pool.acquire().await?;
+        readable_tree_issues_on(&mut conn, company_id, actor, issue_ids).await
+    }
+
     pub async fn preview_issue_tree_control(
         &self,
         company_id: Uuid,
         root_id: Uuid,
         mode: TreeMode,
         policy: Option<ReleasePolicy>,
-        user_id: &str,
+        actor: &TreeControlActor,
     ) -> StoreResult<TreePreview> {
         let mut tx = self.begin_tree_write(company_id).await?;
-        let tree = tree_issues(&mut tx, company_id, root_id).await?;
-        let snapshots = if mode == TreeMode::Restore {
-            cancel_snapshots(&mut tx, company_id, root_id).await?.1
-        } else {
-            HashMap::new()
-        };
+        let operation = load_tree_operation(&mut tx, company_id, root_id, mode).await?;
         let preview = preview_on(
             &mut tx,
             company_id,
             root_id,
             mode,
             policy.unwrap_or_default(),
-            &tree,
-            &snapshots,
+            &operation,
+            actor,
         )
         .await?;
+        let user_id = &actor.user_id;
         audit(&mut tx, company_id, root_id, "user", user_id, "issue.tree_control_previewed", &json!({
             "mode": mode, "totals": preview.totals,
             "warningCodes": preview.warnings.iter().map(|warning| warning.code).collect::<Vec<_>>(),
@@ -1764,37 +2199,34 @@ impl Store {
         root_id: Uuid,
         mode: TreeMode,
         options: HoldOptions,
-        user_id: &str,
+        actor: &TreeControlActor,
     ) -> StoreResult<TreeHoldCreated> {
         options.require_supported_policy()?;
         let mut tx = self.begin_tree_write(company_id).await?;
-        let tree = tree_issues(&mut tx, company_id, root_id).await?;
-        if mode == TreeMode::Cancel && tree[0].conversation_agent_id.is_some() {
-            return Err(StoreError::TreeControlInvalid(
-                "Stop the active reply instead of cancelling the persistent conversation".into(),
-            ));
-        }
-        let (cancel_hold_ids, snapshots) = if mode == TreeMode::Restore {
-            cancel_snapshots(&mut tx, company_id, root_id).await?
-        } else {
-            (Vec::new(), HashMap::new())
-        };
+        let operation = load_tree_operation(&mut tx, company_id, root_id, mode).await?;
         let preview = preview_on(
             &mut tx,
             company_id,
             root_id,
             mode,
             options.release_policy.clone().unwrap_or_default(),
-            &tree,
-            &snapshots,
+            &operation,
+            actor,
         )
         .await?;
+        let user_id = actor.user_id.as_str();
+        if mode == TreeMode::Cancel && operation.tree[0].conversation_agent_id.is_some() {
+            return Err(StoreError::TreeControlInvalid(
+                "Stop the active reply instead of cancelling the persistent conversation".into(),
+            ));
+        }
         let hold_id = new_id();
         let stamp = fmt_time(now());
         insert_snapshot(
             &mut tx,
             hold_id,
             &preview,
+            &operation.tree,
             options.reason.as_deref(),
             user_id,
             &stamp,
@@ -1824,29 +2256,32 @@ impl Store {
                     }
                 }
                 cancel_unclaimed_wakes(
-                    &mut tx, company_id, hold_id, root_id, &tree, reason, &stamp,
+                    &mut tx,
+                    company_id,
+                    hold_id,
+                    root_id,
+                    &operation.tree,
+                    reason,
+                    &stamp,
                 )
                 .await?;
                 if mode == TreeMode::Cancel {
-                    let ids = cancel_statuses(&mut tx, &preview, &stamp).await?;
+                    let ids = cancel_statuses(&mut tx, &preview, user_id, &stamp).await?;
                     audit(&mut tx, company_id, root_id, "user", user_id, "issue.tree_cancel_status_updated", &json!({
                         "holdId": hold_id, "cancelledIssueIds": ids, "cancelledIssueCount": ids.len(),
                     }), &stamp).await?;
                 }
             }
             TreeMode::Resume => {
-                let pauses = pause_holds_in_tree(&mut tx, company_id, root_id).await?;
-                let ids: Vec<_> = pauses.iter().map(|hold| hold.id).collect();
+                let ids: Vec<_> = operation.pause_holds.iter().map(|hold| hold.id).collect();
                 let release_reason = options
                     .reason
                     .as_deref()
                     .unwrap_or("Subtree resume applied.");
-                let mut candidates = BTreeSet::new();
-                for pause in pauses {
+                for pause in operation.pause_holds {
                     mark_released(&mut tx, company_id, pause.id, user_id, Some(release_reason), None, Some(&json!({
                         "resumedByResumeHoldId": hold_id, "resumeHoldMode": "tree_resume", "resumedPauseHoldId": pause.id,
                     })), &stamp).await?;
-                    candidates.extend(collect_resume_candidates(&mut tx, &pause).await?);
                 }
                 mark_released(
                     &mut tx,
@@ -1869,7 +2304,7 @@ impl Store {
                         hold_id,
                         user_id,
                         reason: RESUME_REASON,
-                        candidates,
+                        candidates: operation.resume_candidates,
                         explicit: BTreeSet::new(),
                     },
                 )
@@ -1877,7 +2312,10 @@ impl Store {
                 resumed_pause_hold_ids = Some(ids);
             }
             TreeMode::Restore => {
-                let restored = restore_statuses(&mut tx, &preview, &snapshots, &stamp).await?;
+                let snapshots = operation.cancel_snapshots;
+                let restored =
+                    restore_statuses(&mut tx, &preview, &snapshots.statuses, &stamp).await?;
+                let cancel_hold_ids = snapshots.hold_ids;
                 for cancel_id in &cancel_hold_ids {
                     mark_released(
                         &mut tx,
@@ -1937,7 +2375,11 @@ impl Store {
             }
         }
         let mut hold = load_hold(&mut tx, company_id, hold_id).await?;
-        hold.members = Some(load_members(&mut tx, company_id, hold_id).await?);
+        let mut members = load_members(&mut tx, company_id, hold_id).await?;
+        if let Some(root_member) = members.iter_mut().find(|member| member.issue_id == root_id) {
+            root_member.parent_issue_id = preview.issues[0].parent_id;
+        }
+        hold.members = Some(members);
         tx.commit().await?;
         Ok(TreeHoldCreated {
             hold,
@@ -1953,16 +2395,39 @@ impl Store {
         root_id: Uuid,
         hold_id: Uuid,
         options: HoldOptions,
-        user_id: &str,
+        actor: &TreeControlActor,
     ) -> StoreResult<TreeHold> {
-        options.require_supported_policy()?;
         let mut tx = self.begin_tree_write(company_id).await?;
         let hold = load_hold(&mut tx, company_id, hold_id).await?;
         if hold.root_issue_id != root_id {
-            return Err(StoreError::TreeControlInvalid(
-                "Issue tree hold does not belong to the requested root issue".into(),
-            ));
+            return Err(StoreError::NotFound("Issue tree hold not found".into()));
         }
+        let mut members = load_members(&mut tx, company_id, hold_id).await?;
+        let candidates = if hold.mode == TreeMode::Pause {
+            collect_resume_candidates(&mut tx, &hold, &members).await?
+        } else if actor.instance_admin {
+            BTreeSet::new()
+        } else {
+            tree_issues(&mut tx, company_id, root_id)
+                .await?
+                .into_iter()
+                .map(|issue| issue.id)
+                .collect()
+        };
+        if !actor.instance_admin {
+            let mut required = candidates.clone();
+            required.extend(members.iter().map(|member| member.issue_id));
+            required.insert(root_id);
+            let mut referenced = required.clone();
+            referenced.extend(members.iter().filter_map(|member| member.parent_issue_id));
+            let readable = readable_tree_issues_on(&mut tx, company_id, actor, &referenced).await?;
+            require_readable_scope(&required, &readable, root_id)?;
+            for member in &mut members {
+                member.parent_issue_id = member.parent_issue_id.filter(|id| readable.contains(id));
+            }
+        }
+        options.require_supported_policy()?;
+        let user_id = actor.user_id.as_str();
         let stamp = fmt_time(now());
         mark_released(
             &mut tx,
@@ -1975,7 +2440,6 @@ impl Store {
             &stamp,
         )
         .await?;
-        let members = load_members(&mut tx, company_id, hold_id).await?;
         audit(&mut tx, company_id, root_id, "user", user_id, "issue.tree_hold_released", &json!({
             "holdId": hold_id, "mode": hold.mode, "reason": options.reason, "memberCount": members.len(),
         }), &stamp).await?;
@@ -1985,7 +2449,6 @@ impl Store {
             } else {
                 BTreeSet::new()
             };
-            let candidates = collect_resume_candidates(&mut tx, &hold).await?;
             self.dispatch_tree_work(
                 &mut tx,
                 ResumeWork {
@@ -2013,16 +2476,39 @@ impl Store {
     ) -> StoreResult<()> {
         let restoring = work.reason == RESTORE_REASON;
         for issue_id in work.candidates {
+            let owed = if restoring {
+                None
+            } else {
+                owed_resume(conn, work.company_id, issue_id).await?
+            };
+            let explicit = work.explicit.contains(&issue_id);
+            if owed.is_none() && !explicit {
+                continue;
+            }
+            if let Some(gate) = active_pause(conn, work.company_id, issue_id).await? {
+                if let Some(owed) = owed
+                    && owed.hold_id != gate.hold_id
+                {
+                    // Remember which remaining release must revisit this issue,
+                    // including if it moves away before that hold is released.
+                    sqlx::query(
+                        "UPDATE heartbeat_runs SET tree_pause_hold_id = ? WHERE company_id = ? AND id = ? \
+                         AND tree_pause_resumed_at IS NULL",
+                    )
+                    .bind(gate.hold_id.to_string())
+                    .bind(work.company_id.to_string())
+                    .bind(owed.id.to_string())
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                continue;
+            }
             let Some(agent_id) = resume_target(conn, work.company_id, issue_id, restoring).await?
             else {
                 continue;
             };
-            let owed = if restoring {
-                None
-            } else {
-                owed_resume(conn, work.company_id, issue_id, agent_id).await?
-            };
-            if owed.is_none() && !work.explicit.contains(&issue_id) {
+            let owed = owed.filter(|run| run.agent_id == agent_id);
+            if owed.is_none() && !explicit {
                 continue;
             }
             let hold_id = owed.as_ref().map_or(work.hold_id, |run| run.hold_id);
@@ -2078,18 +2564,18 @@ impl Store {
     pub async fn admit_heartbeat_execution(
         &self,
         run: &HeartbeatRun,
-    ) -> StoreResult<(HeartbeatRun, Option<TreePauseGate>)> {
+    ) -> StoreResult<(HeartbeatRun, Option<String>)> {
+        let owner = execution_owner();
         let mut tx = self.begin_tree_write(run.company_id).await?;
         let mut current = Self::get_run_on(&mut *tx, run.id).await?;
-        let mut interaction_hold = None;
+        let mut interaction_comment = None;
         let issue_id = run_issue_id(&mut tx, &current).await?;
         if current.status == HeartbeatRunStatus::Running
             && let Some(issue_id) = issue_id
             && let Some(gate) = active_pause(&mut tx, current.company_id, issue_id).await?
         {
-            if verified_run_interaction(&mut tx, &current, issue_id).await? {
-                interaction_hold = Some(gate);
-            } else {
+            interaction_comment = verified_run_interaction(&mut tx, &current, issue_id).await?;
+            if interaction_comment.is_none() {
                 suppress_run(&mut tx, &current, &gate).await?;
                 current = Self::get_run_on(&mut *tx, run.id).await?;
             }
@@ -2098,10 +2584,12 @@ impl Store {
             && let Some(issue_id) = issue_id
         {
             let marked = sqlx::query(
-                "UPDATE heartbeat_runs SET tree_executor_active = 1 WHERE id = ? AND company_id = ? AND status = 'running' \
+                "UPDATE heartbeat_runs SET tree_executor_active = 1, tree_executor_owner = ? \
+                 WHERE id = ? AND company_id = ? AND status = 'running' AND tree_executor_active = 0 \
                  AND EXISTS (SELECT 1 FROM issues i WHERE i.company_id = heartbeat_runs.company_id AND i.id = ? \
                     AND i.checkout_run_id = heartbeat_runs.id AND i.execution_run_id = heartbeat_runs.id)",
             )
+            .bind(owner)
             .bind(run.id.to_string())
             .bind(run.company_id.to_string())
             .bind(issue_id.to_string())
@@ -2111,29 +2599,108 @@ impl Store {
                 current = Self::get_run_on(&mut *tx, run.id).await?;
                 if current.status == HeartbeatRunStatus::Running {
                     return Err(StoreError::Conflict(format!(
-                        "run {} lost its issue checkout before execution",
+                        "run {} cannot acquire executor ownership",
                         run.id
                     )));
                 }
             }
         }
         tx.commit().await?;
-        Ok((current, interaction_hold))
+        current.issue_id = issue_id;
+        Ok((current, interaction_comment))
     }
 
-    /// A worker calls this after the adapter returns, including cancellation.
-    /// A replacement may claim the checkout only after this acknowledgment.
-    pub async fn finish_heartbeat_execution(&self, run: &HeartbeatRun) -> StoreResult<()> {
+    /// Serialize the local process spawn itself with a durable pause. The
+    /// callback must only attempt the synchronous spawn. The adapter owns
+    /// the child and handles any cancellation after this transaction.
+    pub async fn with_heartbeat_spawn_admission<T>(
+        &self,
+        run: &HeartbeatRun,
+        spawn: impl FnOnce() -> T,
+    ) -> StoreResult<Option<T>> {
         let mut tx = self.begin_tree_write(run.company_id).await?;
-        sqlx::query(
-            "UPDATE heartbeat_runs SET tree_executor_active = 0 WHERE company_id = ? AND id = ?",
+        let admitted: Option<String> = sqlx::query_scalar(
+            "SELECT r.id FROM heartbeat_runs r JOIN issues i ON i.company_id = r.company_id \
+             AND i.checkout_run_id = r.id AND i.execution_run_id = r.id \
+             WHERE r.company_id = ? AND r.id = ? AND i.id = ? \
+               AND r.status = 'running' AND r.tree_executor_active = 1",
         )
         .bind(run.company_id.to_string())
         .bind(run.id.to_string())
-        .execute(&mut *tx)
+        .bind(run.issue_id.map(|id| id.to_string()))
+        .fetch_optional(&mut *tx)
         .await?;
-        clear_stopped_run_locks(&mut tx, run.company_id, run.id, &fmt_time(now())).await?;
+        let result = admitted.map(|_| spawn());
         tx.commit().await?;
-        Ok(())
+        Ok(result)
+    }
+
+    /// Reap stale unadmitted runs and executions whose owning process can
+    /// be proved gone. Cutoff age alone never releases an admitted checkout.
+    pub async fn reap_stuck_runs(&self, older_than_seconds: i64) -> StoreResult<u64> {
+        let cutoff = fmt_time(now() - time::Duration::seconds(older_than_seconds));
+        let mut reaped = 0;
+        let rows = sqlx::query(
+            "SELECT id, company_id, tree_executor_active, tree_executor_owner FROM heartbeat_runs \
+             WHERE (status = 'running' AND started_at < ?) OR \
+                   (tree_executor_active = 1 AND status NOT IN ('queued', 'running', 'scheduled_retry') \
+                    AND finished_at < ?)",
+        )
+        .bind(&cutoff)
+        .bind(&cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let active = int(&row, "tree_executor_active")? != 0;
+            let owner = opt_text(&row, "tree_executor_owner")?;
+            if active && !owner.as_deref().is_some_and(execution_owner_exited) {
+                continue;
+            }
+            let company_id = parse_uuid("company_id", &text(&row, "company_id")?)?;
+            let run_id = parse_uuid("id", &text(&row, "id")?)?;
+            let mut tx = self.begin_tree_write(company_id).await?;
+            let Some(current) = sqlx::query(
+                "SELECT status, tree_executor_active, tree_executor_owner FROM heartbeat_runs \
+                 WHERE company_id = ? AND id = ? AND ((status = 'running' AND started_at < ?) OR \
+                       (tree_executor_active = 1 AND status NOT IN ('queued', 'running', 'scheduled_retry') \
+                        AND finished_at < ?))",
+            )
+            .bind(company_id.to_string())
+            .bind(run_id.to_string())
+            .bind(&cutoff)
+            .bind(&cutoff)
+            .fetch_optional(&mut *tx)
+            .await?
+            else {
+                continue;
+            };
+            // An execution admitted after the candidate scan belongs to the
+            // real worker even if its earlier unadmitted claim was stale.
+            if (int(&current, "tree_executor_active")? != 0) != active
+                || opt_text(&current, "tree_executor_owner")? != owner
+            {
+                continue;
+            }
+            if text(&current, "status")? == "running" {
+                Self::settle_run_on(
+                    &mut tx,
+                    run_id,
+                    company_id,
+                    HeartbeatRunStatus::Failed,
+                    &super::RunSettlement {
+                        error: Some("orphaned: server restarted during run"),
+                        ..Default::default()
+                    },
+                    active,
+                )
+                .await?;
+            } else {
+                acknowledge_terminal_executor(&mut tx, company_id, run_id, &fmt_time(now()))
+                    .await?;
+            }
+            tx.commit().await?;
+            reaped += 1;
+        }
+        Ok(reaped)
     }
 }

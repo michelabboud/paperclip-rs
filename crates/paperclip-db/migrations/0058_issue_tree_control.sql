@@ -1,7 +1,7 @@
 -- Issue tree hold snapshots and durable pause resume bookkeeping.
 -- Portable TEXT fields mirror the issue and heartbeat tables.
 CREATE TABLE IF NOT EXISTS issue_tree_holds (
-  id TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   company_id TEXT NOT NULL REFERENCES companies (id),
   root_issue_id TEXT NOT NULL,
   mode TEXT NOT NULL CHECK (mode IN ('pause', 'resume', 'cancel', 'restore')),
@@ -25,12 +25,12 @@ CREATE TABLE IF NOT EXISTS issue_tree_holds (
   FOREIGN KEY (company_id, root_issue_id) REFERENCES issues (company_id, id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS issue_tree_holds_company_root_status_idx
-  ON issue_tree_holds (company_id, root_issue_id, status);
+  ON issue_tree_holds (company_id, root_issue_id, status, mode);
 CREATE INDEX IF NOT EXISTS issue_tree_holds_company_status_mode_idx
   ON issue_tree_holds (company_id, status, mode);
 
 CREATE TABLE IF NOT EXISTS issue_tree_hold_members (
-  id TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   company_id TEXT NOT NULL REFERENCES companies (id),
   hold_id TEXT NOT NULL,
   issue_id TEXT NOT NULL,
@@ -60,5 +60,21 @@ ALTER TABLE heartbeat_runs ADD COLUMN tree_pause_hold_id TEXT
 ALTER TABLE heartbeat_runs ADD COLUMN tree_pause_resumed_at TEXT;
 ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_active INTEGER NOT NULL DEFAULT 0
   CHECK (tree_executor_active IN (0, 1));
+ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_owner TEXT;
 CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_pause_idx
-  ON heartbeat_runs (company_id, tree_pause_hold_id) WHERE tree_pause_hold_id IS NOT NULL;
+  ON heartbeat_runs (company_id, tree_pause_hold_id)
+  WHERE tree_pause_hold_id IS NOT NULL AND tree_pause_resumed_at IS NULL;
+CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_issue_latest_idx
+  ON heartbeat_runs (company_id, issue_id, created_at DESC, id DESC) WHERE issue_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_legacy_latest_idx
+  ON heartbeat_runs (company_id, created_at DESC, id DESC)
+  WHERE issue_id IS NULL AND scope_kind = 'issue';
+CREATE INDEX IF NOT EXISTS heartbeat_runs_watchdog_running_idx
+  ON heartbeat_runs (started_at) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_terminal_executor_idx
+  ON heartbeat_runs (finished_at)
+  WHERE tree_executor_active = 1 AND status NOT IN ('queued', 'running', 'scheduled_retry');
+CREATE INDEX IF NOT EXISTS issues_tree_checkout_owner_idx
+  ON issues (company_id, checkout_run_id, created_at, id) WHERE checkout_run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS issues_tree_execution_owner_idx
+  ON issues (company_id, execution_run_id, created_at, id) WHERE execution_run_id IS NOT NULL;
