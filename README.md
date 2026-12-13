@@ -302,6 +302,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   pinned-grant credentials, grant-pinned sources in the
   background sync). 1725 workspace
   tests; scenarios still 10/10.
+- **Access release 0.1.46 (done):** keys follow their
+  owner's membership, administrator-only plugin management
+  and company creation (migration 0058). 1782 workspace
+  tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

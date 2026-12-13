@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.1.46 — 2026-12-13
+
+Access rights. Read "Before you upgrade" first: some keys
+change behaviour.
+
+- Security: an agent key now belongs to the person who made
+  it. It stops when that person leaves the company and is
+  read-only while they are a viewer. `responsibleUserId` in
+  the request body is ignored.
+- Security: board keys follow their owner's current
+  memberships. Keys with limited scopes or a locked profile
+  cannot manage agent keys or approve agent joins.
+- Security: instance plugin management needs an instance
+  administrator; plugin screens and discovery need company
+  membership. The plugin proxy accepts `companyId`.
+- Security: creating a company needs an instance
+  administrator, who becomes its owner.
+- Security: identity links, human invites and the
+  first-administrator claim need a browser session; the
+  trusted local board can still invite and claim.
+- Security: approving a budget request resumes only an agent
+  of the same company that was paused for budget.
+- Security: queued project adoption is rechecked against the
+  requester's current access when it runs.
+- Security: a record of another company and a missing record
+  now give the same answer, and a secret can no longer name
+  another company's provider vault.
+- Command-line login stores the requested company unverified
+  until approval (migration 0058). An administrator login
+  issues a key that is not tied to a company.
+- A join approval issues a key only for a person who can act
+  in the company. A refused claim keeps its secret usable.
+- `GET /api/companies?scope=accessible` lists the companies
+  you are a member of.
+- Issue references are found in linear time and after any
+  Unicode text.
+- 1782 workspace tests; scenarios 10/10.
+  Record: docs/reviews/2026-12-13-access-release-review.md.
+
+Before you upgrade:
+
+- Migration 0058 gives an instance administrator an owner
+  membership in companies where one of their live keys
+  depends on it. It never changes an existing membership.
+- Agent keys whose responsible user is not a member of the
+  company stop working. Add the person, or issue a new key.
+- Agent keys from a join that an agent approved stop working.
+  Issue new ones. An agent can approve a join only when it or
+  the request names a responsible person.
+- Agents paused for budget resume on approval if that request
+  is still pending. Resume others by hand.
+- Clients that matched "does not belong to this company" or
+  similar texts now see the missing-record answer.
+
 ## 0.1.45 — 2026-12-13
 
 - Connection grants: an organization or a user can give a saved
