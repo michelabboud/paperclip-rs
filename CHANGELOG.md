@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.51 — 2026-12-14
+
+- Docs: the owner approved GitHub sign-in with the operator's
+  own GitHub App, and recording who each run works for. Added
+  the contract for GitHub sign-in. No code changes.
+
 ## 0.1.50 — 2026-12-13
 
 - Tests: a refused request never reaches a running instance

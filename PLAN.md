@@ -2,7 +2,7 @@
 
 | Plan | Description | Status |
 | --- | --- | --- |
-| [docs/plans/2026-12-13-run-identity-plan.md](docs/plans/2026-12-13-run-identity-plan.md) | Record which person each agent run works for, after aligning the features that read it | draft (written 2026-12-13) |
-| [docs/plans/2026-12-13-github-sign-in-plan.md](docs/plans/2026-12-13-github-sign-in-plan.md) | Connect a GitHub account and keep it connected; replaces OAuth refresh for grants | draft (written 2026-12-13) |
+| [docs/plans/2026-12-13-run-identity-plan.md](docs/plans/2026-12-13-run-identity-plan.md) | Record which person each agent run works for, after aligning the features that read it | approved 2026-12-14, all four steps (written 2026-12-13) |
+| [docs/plans/2026-12-13-github-sign-in-plan.md](docs/plans/2026-12-13-github-sign-in-plan.md) | Connect a GitHub account and keep it connected; replaces OAuth refresh for grants. [Contract](docs/plans/2026-12-14-github-sign-in-contract.md) | approved 2026-12-14, option 1 (written 2026-12-13) |
 | [docs/plans/2026-12-09-rust-migration.md](docs/plans/2026-12-09-rust-migration.md) | Paperclip TypeScript → Rust migration, Phases 1–4 | running (written 2026-12-09) |
 | [docs/plans/2026-12-09-modular-phases-plan.md](docs/plans/2026-12-09-modular-phases-plan.md) | Detailed modular decomposition, phase tasks P0–P4, dependency graph, test strategy | running (written 2026-12-09, owner-requested) |

@@ -693,3 +693,6 @@
   a running instance plugin. The lane also examined recording the
   responsible person on runs and stopped: it needs new tables and
   changes who can do what. Draft plan written instead.
+- 2026-12-14 — 0.1.51: both draft plans approved by the owner;
+  contract written for GitHub sign-in, checked against GitHub's
+  documentation and the existing grant code.

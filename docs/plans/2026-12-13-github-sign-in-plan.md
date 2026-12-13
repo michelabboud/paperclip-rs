@@ -1,6 +1,7 @@
 # Plan: connect a GitHub account, and keep it connected
 
-Status: **draft, waiting for the owner's approval.** Written 2026-12-13. Replaces the narrower "OAuth refresh for grants"
+Status: **approved 2026-12-14, option 1.** Contract:
+[2026-12-14-github-sign-in-contract.md](2026-12-14-github-sign-in-contract.md). Written 2026-12-13. Replaces the narrower "OAuth refresh for grants"
 task (Phase 43 contract, E43-8).
 Dev mode: none recorded for this repository; the plan assumes production.
 
@@ -52,5 +53,5 @@ secrets use the existing tables.
    sends it users' refresh tokens, and needs its agreement to enroll.
 3. **Postpone.** Saved GitHub tokens keep working as they do today.
 
-Before building: a contract that checks GitHub's current token, PKCE and expiry rules against its documentation.
+Before building (done 2026-12-14): a contract that checks GitHub's current token, PKCE and expiry rules against its documentation.
 Owner of each step: one development lane, with a deep review per step because all of them handle credentials.

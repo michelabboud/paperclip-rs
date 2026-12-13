@@ -1,6 +1,6 @@
 # Plan: know which person each agent run works for
 
-Status: **draft, waiting for the owner's approval.** Written 2026-12-13.
+Status: **approved 2026-12-14, option 1.** Written 2026-12-13.
 Dev mode: none recorded for this repository; the plan assumes production.
 
 ## Problem
