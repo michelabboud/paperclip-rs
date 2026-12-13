@@ -2101,6 +2101,10 @@ mod tests {
                 false,
             ),
             (Some("active = 0"), false),
+            (
+                Some("source_id = '00000000-0000-4000-8000-000000000001'"),
+                false,
+            ),
             // A slow scan can outlive its lease. Until another sweep
             // replaces the token the claim is still this worker's.
             (Some("lease_expires_at = '2000-01-01T00:00:00.000Z'"), true),
@@ -2213,6 +2217,77 @@ mod tests {
             actual, expected,
             "only the claim holder can publish, link and refund, and only once"
         );
+    }
+
+    #[tokio::test]
+    async fn p43_binding_reports_a_repository_that_changed_identity() {
+        use crate::services::skill_scan::test_fakes::{FakeAudit, make_rig, skill_md};
+        use std::collections::HashMap;
+
+        let mut blobs = HashMap::new();
+        let entries = vec![skill_md("one/SKILL.md", "# One", &mut blobs)];
+        let rig = make_rig(entries, blobs);
+        let store = Store::connect_memory().await.unwrap();
+        let company_id = make_company(&store, "IDENT").await;
+        let project_id = make_project(&store, company_id).await;
+        let input = ScanInput {
+            repository_url: "https://github.com/Owner/Repo".to_owned(),
+            tracking_ref: Some("main".to_owned()),
+            package_mode: Some(PackageMode::Repository),
+            ..ScanInput::default()
+        };
+        let binding_id = seed_binding_full(
+            &store,
+            company_id,
+            project_id,
+            &input.repository_url,
+            board_setup(),
+            None,
+            None,
+            Some("main"),
+        )
+        .await;
+        let scan = scan_github_skills(
+            &input,
+            &rig.read,
+            &FakeAudit::empty(),
+            &ScanOptions::default(),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO company_skill_sources \
+             (id, company_id, repository_url, tracking_ref, repository_id, created_at) \
+             VALUES (?, ?, ?, 'main', 'another-repository', ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(company_id.to_string())
+        .bind(&scan.repository_url)
+        .bind(PAST)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let claim = store
+            .claim_pending_skill_source_bindings(
+                company_id,
+                1,
+                &fmt_stamp(now),
+                &fmt_stamp(now + TimeDuration::minutes(10)),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let policy = store.get_skill_policy(company_id).await.unwrap();
+        assert!(!finish_binding_scan(&store, &policy, &claim, now, (scan, None, None)).await);
+        let row = binding_row(&store, company_id, binding_id).await;
+        assert_eq!(row.source_id, None);
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("Source repository or branch changed during import. Retry from Skills.")
+        );
+        assert_eq!(row.lease_token, None, "released for a later retry");
     }
 
     #[tokio::test]
