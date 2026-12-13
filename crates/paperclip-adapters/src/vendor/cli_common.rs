@@ -17,9 +17,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{
-    AdapterError, AdapterEvent, ExecCtx, ExecResult, RedactHoldback, append_tail_async,
-    fmt_duration, redact_secrets, secrets_from_args, sort_secrets, status_signal, stream_reader,
-    terminate_group,
+    AdapterError, AdapterEvent, ExecCtx, ExecResult, PIPE_DRAIN_TIMEOUT, RedactHoldback,
+    append_tail_async, drain_reader, fmt_duration, redact_secrets, secrets_from_args, sort_secrets,
+    status_signal, stream_reader, terminate_group,
 };
 
 /// Everything needed to spawn one vendor child process.
@@ -240,10 +240,6 @@ where
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
     if !cwd.as_os_str().is_empty() {
         cmd.current_dir(&cwd);
     }
@@ -331,18 +327,14 @@ where
         }
     };
 
-    // Readers end when the pipes close; bound each wait so a detached
-    // grandchild holding a pipe cannot hang settle (lib.rs:843). A
-    // stdout reader that does not finish loses its parser outcome.
-    let parse = match stdout_reader {
-        Some(reader) => match tokio::time::timeout(Duration::from_secs(2), reader).await {
-            Ok(Ok(parse)) => parse,
-            _ => ParseOutcome::default(),
-        },
-        None => ParseOutcome::default(),
+    let deadline = tokio::time::Instant::now() + PIPE_DRAIN_TIMEOUT;
+    let parse = if let Some(reader) = stdout_reader {
+        drain_reader(reader, deadline).await.unwrap_or_default()
+    } else {
+        ParseOutcome::default()
     };
     if let Some(reader) = stderr_reader {
-        let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
+        drain_reader(reader, deadline).await;
     }
 
     let status =

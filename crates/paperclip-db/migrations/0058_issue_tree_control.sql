@@ -61,6 +61,13 @@ ALTER TABLE heartbeat_runs ADD COLUMN tree_pause_resumed_at TEXT;
 ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_active INTEGER NOT NULL DEFAULT 0
   CHECK (tree_executor_active IN (0, 1));
 ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_owner TEXT;
+ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_group INTEGER;
+ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_finished INTEGER NOT NULL DEFAULT 0
+  CHECK (tree_executor_finished IN (0, 1));
+ALTER TABLE heartbeat_runs ADD COLUMN tree_reply_only INTEGER NOT NULL DEFAULT 0
+  CHECK (tree_reply_only IN (0, 1));
+CREATE INDEX IF NOT EXISTS agent_wakeup_requests_company_run_idx
+  ON agent_wakeup_requests (company_id, run_id);
 CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_pause_idx
   ON heartbeat_runs (company_id, tree_pause_hold_id)
   WHERE tree_pause_hold_id IS NOT NULL AND tree_pause_resumed_at IS NULL;

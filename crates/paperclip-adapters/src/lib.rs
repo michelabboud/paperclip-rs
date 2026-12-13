@@ -130,6 +130,18 @@ impl ExecCtx {
         command: &mut tokio::process::Command,
         label: &str,
     ) -> Result<tokio::process::Child, AdapterError> {
+        // A private session gives this run a process group that unrelated
+        // commands cannot join. Its group ID is the PID returned by spawn.
+        #[cfg(unix)]
+        // SAFETY: setsid is async-signal-safe. This hook makes no allocation
+        // and accesses no state shared with another thread after fork.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(|_| ())
+                    .map_err(std::io::Error::from)
+            });
+        }
         let mut spawn = || {
             if self.cancellation.is_cancelled() {
                 return Err(AdapterError::Cancelled);
@@ -717,53 +729,107 @@ pub(crate) fn status_signal(_status: std::process::ExitStatus) -> Option<String>
     None
 }
 
-/// Send `SIGTERM`/`SIGKILL` to the child's whole process group (unix,
-/// via nix `killpg`), so grandchildren spawned by the command are killed
-/// too. The target group is the child's actual pgid; if that were ever
-/// our own process group (process-group setup failed), fall back to
-/// signalling only the child rather than killing ourselves. Off-unix,
-/// signalling only the child is all that is available.
-pub(crate) async fn kill_group(child: &mut tokio::process::Child, grace_kill: bool) {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{Signal, kill, killpg};
-        use nix::unistd::{Pid, getpgid};
-        if let Some(pid) = child.id() {
-            let sig = if grace_kill {
-                Signal::SIGKILL
-            } else {
-                Signal::SIGTERM
-            };
-            let child_pid = Pid::from_raw(pid as i32);
-            let own_pgid = getpgid(None).ok();
-            match getpgid(Some(child_pid)) {
-                Ok(pgid) if Some(pgid) != own_pgid => {
-                    let _ = killpg(pgid, sig);
-                }
-                _ => {
-                    let _ = kill(child_pid, sig);
-                }
-            }
-            return;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = grace_kill;
-    let _ = child.start_kill();
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+// The unreaped child pins the numeric ID used to create its group. On
+// Linux, observe the leader without consuming its exit status so a
+// descendant that survives TERM can still be signalled safely.
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+fn leader_status(child: nix::unistd::Pid) -> nix::Result<nix::sys::wait::WaitStatus> {
+    use nix::sys::wait::{Id, WaitPidFlag, waitid};
+    waitid(
+        Id::Pid(child),
+        WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+    )
 }
 
-/// TERM the group, wait out the grace period, then KILL the group.
-/// Returns the final exit status.
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+async fn wait_for_leader_exit(child: nix::unistd::Pid, grace: Duration) {
+    use nix::sys::wait::WaitStatus;
+
+    const LEADER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+    let deadline = tokio::time::Instant::now() + grace;
+    while matches!(
+        leader_status(child),
+        Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR)
+    ) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        tokio::time::sleep_until(deadline.min(now + LEADER_POLL_INTERVAL)).await;
+    }
+}
+
+#[cfg(unix)]
+fn signal_child_group(child: nix::unistd::Pid, signal: nix::sys::signal::Signal) {
+    use nix::sys::signal::killpg;
+
+    // An unexpected external reap invalidates the handle's numeric ID.
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    if let Err(error) = leader_status(child) {
+        tracing::warn!(%error, pid = child.as_raw(), "could not prove local process group ownership");
+        return;
+    }
+
+    if let Err(error) = killpg(child, signal)
+        && error != nix::errno::Errno::ESRCH
+    {
+        tracing::warn!(%error, pgid = child.as_raw(), ?signal, "could not signal local process group");
+    }
+}
+
+/// Allow a protocol-level shutdown to complete while the child handle
+/// still pins the process group identity.
+pub(crate) async fn cooperative_shutdown_grace(pid: Option<u32>, grace: Duration) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    wait_for_leader_exit(nix::unistd::Pid::from_raw(pid as i32), grace).await;
+    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+    {
+        let _ = pid;
+        tokio::time::sleep(grace).await;
+    }
+}
+
+/// Signal the group before reaping its leader. A leader that exits on
+/// TERM ends its grace period, after which KILL also reaches survivors.
+/// The caller acknowledges checkout only after the group has emptied.
 pub(crate) async fn terminate_group(
     child: &mut tokio::process::Child,
     grace: Duration,
 ) -> std::io::Result<std::process::ExitStatus> {
-    kill_group(child, false).await;
-    match tokio::time::timeout(grace, child.wait()).await {
-        Ok(status) => status,
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        use nix::sys::signal::Signal;
+        let leader = nix::unistd::Pid::from_raw(pid as i32);
+        signal_child_group(leader, Signal::SIGTERM);
+        cooperative_shutdown_grace(Some(pid), grace).await;
+        signal_child_group(leader, Signal::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        child.start_kill()?;
+    }
+    tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait())
+        .await
+        .map_err(std::io::Error::from)?
+}
+
+pub(crate) async fn drain_reader<T>(
+    mut reader: tokio::task::JoinHandle<T>,
+    deadline: tokio::time::Instant,
+) -> Option<T> {
+    match tokio::time::timeout_at(deadline, &mut reader).await {
+        Ok(result) => result.ok(),
         Err(_) => {
-            kill_group(child, true).await;
-            child.wait().await
+            reader.abort();
+            let _ = reader.await;
+            None
         }
     }
 }
@@ -805,10 +871,6 @@ impl Adapter for ProcessAdapter {
             // If this future is dropped (task abort, panic unwind), tokio
             // kills the child instead of leaving it running detached.
             .kill_on_drop(true);
-        #[cfg(unix)]
-        {
-            cmd.process_group(0); // pgid == pid, for group kill
-        }
         if !cwd.as_os_str().is_empty() {
             cmd.current_dir(&cwd);
         }
@@ -897,10 +959,11 @@ impl Adapter for ProcessAdapter {
             }
         };
 
-        // Readers end when the pipes close (child + group dead); bound the
-        // wait so a detached grandchild holding a pipe cannot hang us.
+        // A detached process can retain a pipe. End both readers at the
+        // same deadline so neither keeps the heartbeat event channel open.
+        let deadline = tokio::time::Instant::now() + PIPE_DRAIN_TIMEOUT;
         for reader in readers {
-            let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
+            drain_reader(reader, deadline).await;
         }
 
         let status = status_result

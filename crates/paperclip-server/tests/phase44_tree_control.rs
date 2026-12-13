@@ -35,9 +35,30 @@ struct Fixture {
     agent: Uuid,
 }
 
+fn fixture_config(authenticated: bool) -> Config {
+    Config::from_getter(|key| match key {
+        "PAPERCLIP_DEPLOYMENT_MODE" if authenticated => Some("authenticated".into()),
+        "PAPERCLIP_SIGNING_SECRET" if authenticated => {
+            Some("phase44-test-signing-secret-0123456789".into())
+        }
+        // Neither the router nor its providers should inspect a real application's home.
+        "PAPERCLIP_HOME" => Some(
+            std::env::temp_dir()
+                .join(format!("phase44-home-{}", Uuid::new_v4()))
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        _ => None,
+    })
+    .unwrap()
+}
+
 impl Fixture {
     async fn new(authenticated: bool) -> Self {
-        let store = Store::connect_memory().await.unwrap();
+        Self::from_store(Store::connect_memory().await.unwrap(), authenticated).await
+    }
+
+    async fn from_store(store: Store, authenticated: bool) -> Self {
         let company = store
             .create_company("Tree control", "TREE")
             .await
@@ -66,21 +87,7 @@ impl Fixture {
             )
             .await
             .unwrap();
-        let config = Config::from_getter(|key| match key {
-            "PAPERCLIP_DEPLOYMENT_MODE" if authenticated => Some("authenticated".into()),
-            "PAPERCLIP_SIGNING_SECRET" if authenticated => {
-                Some("phase44-test-signing-secret-0123456789".into())
-            }
-            // Neither the router nor its providers should inspect a real application's home.
-            "PAPERCLIP_HOME" => Some(
-                std::env::temp_dir()
-                    .join(format!("phase44-home-{}", Uuid::new_v4()))
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            _ => None,
-        })
-        .unwrap();
+        let config = fixture_config(authenticated);
         let router = app(AppState::new(store.clone(), config));
         Self {
             store,
@@ -774,6 +781,206 @@ async fn mark_private(f: &Fixture, issue: Uuid) {
 }
 
 #[tokio::test]
+async fn hold_history_and_issue_activity_redact_private_tree_references() {
+    let f = Fixture::new(false).await;
+    non_admin_board(&f).await;
+    let root = f.issue(None, IssueStatus::Todo, true).await;
+    let hidden = f.issue(Some(root), IssueStatus::Todo, true).await;
+    let visible = f.issue(Some(root), IssueStatus::Todo, true).await;
+    mark_private(&f, hidden).await;
+    let cancel = f.hold(root, "cancel", StatusCode::CREATED).await;
+    let restore = f.hold(root, "restore", StatusCode::OK).await;
+    let hold_id = restore["hold"]["id"].as_str().unwrap();
+    let history = format!("/api/issues/{root}/tree-holds");
+    let activity = format!("/api/issues/{root}/activity");
+    let mut disclosures = Vec::new();
+    for path in [
+        history.clone(),
+        format!("{history}?includeMembers=true"),
+        format!("{history}/{hold_id}"),
+        activity,
+    ] {
+        let (status, response) = f.send("GET", &path, Some(BOARD_KEY), None).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let wire = response.to_string();
+        assert!(wire.contains(&visible.to_string()), "{path}: {response}");
+        assert!(
+            wire.contains(cancel["hold"]["id"].as_str().unwrap()),
+            "{path}: {response}"
+        );
+        if wire.contains(&hidden.to_string()) {
+            disclosures.push(path);
+        }
+    }
+
+    let outside = f.issue(None, IssueStatus::Todo, true).await;
+    let private_pause = f.hold(outside, "pause", StatusCode::CREATED).await;
+    mark_private(&f, outside).await;
+    f.move_issue(visible, outside).await;
+    let local_pause = f.hold(visible, "pause", StatusCode::CREATED).await;
+    let wake = format!("/api/agents/{}/wakeup", f.agent);
+    assert_eq!(
+        f.post(&wake, json!({"issueId": visible})).await.0,
+        StatusCode::CONFLICT
+    );
+    let local_id = local_pause["hold"]["id"].as_str().unwrap();
+    assert_eq!(
+        f.post(
+            &format!("/api/issues/{visible}/tree-holds/{local_id}/release"),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.post(&wake, json!({"issueId": visible})).await.0,
+        StatusCode::CONFLICT
+    );
+    let (status, response) = f
+        .send(
+            "GET",
+            &format!("/api/issues/{visible}/activity"),
+            Some(BOARD_KEY),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let wire = response.to_string();
+    assert!(wire.contains(local_id), "{response}");
+    assert!(
+        wire.contains("issue.tree_hold_wakeup_deferred"),
+        "{response}"
+    );
+    if wire.contains(private_pause["hold"]["id"].as_str().unwrap())
+        || wire.contains(&outside.to_string())
+    {
+        disclosures.push(format!("/api/issues/{visible}/activity"));
+    }
+    assert!(
+        disclosures.is_empty(),
+        "private tree references in {disclosures:?}"
+    );
+}
+
+#[tokio::test]
+async fn wake_and_checkout_conflicts_disclose_only_readable_pause_roots() {
+    let f = Fixture::new(false).await;
+    non_admin_board(&f).await;
+    let root = f.issue(None, IssueStatus::Todo, false).await;
+    let child = f.issue(None, IssueStatus::Todo, true).await;
+    let wake = format!("/api/agents/{}/wakeup", f.agent);
+    let checkout = format!("/api/issues/{child}/checkout");
+    let (status, queued) = f.post(&wake, json!({"issueId": child})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let pause = f.hold(root, "pause", StatusCode::CREATED).await;
+    f.move_issue(child, root).await;
+    mark_private(&f, root).await;
+    let mut disclosures = Vec::new();
+    for (path, input) in [
+        (&wake, json!({"issueId": child})),
+        (&checkout, json!({})),
+        (&checkout, json!({"runId": queued["id"]})),
+    ] {
+        let (status, full) = f.post(path, input.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{full}");
+        assert_eq!(full["code"], "issue_paused");
+        assert_eq!(full["details"]["holdId"], pause["hold"]["id"]);
+        assert_eq!(full["details"]["rootIssueId"], json!(root));
+        let (status, restricted) = f.send("POST", path, Some(BOARD_KEY), Some(input)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{restricted}");
+        assert_eq!(restricted["code"], full["code"]);
+        assert_eq!(restricted["details"]["issueId"], json!(child));
+        assert_eq!(restricted["details"]["mode"], "pause");
+        let wire = restricted.to_string();
+        if wire.contains(&root.to_string()) || wire.contains(pause["hold"]["id"].as_str().unwrap())
+        {
+            disclosures.push((path, restricted));
+        } else {
+            assert_eq!(
+                restricted["error"],
+                format!("Issue {child} is paused by a subtree hold")
+            );
+        }
+    }
+    assert!(
+        disclosures.is_empty(),
+        "private pause references in {disclosures:?}"
+    );
+}
+
+#[tokio::test]
+async fn tree_cancel_expires_a_stale_card_after_the_proposal_sweep() {
+    let f = Fixture::new(false).await;
+    let root = f.issue(None, IssueStatus::Todo, true).await;
+    let (_, origin) = f
+        .post(
+            &format!("/api/agents/{}/wakeup", f.agent),
+            json!({"issueId": root}),
+        )
+        .await;
+    let interaction = Uuid::new_v4();
+    let proposal = Uuid::new_v4();
+    let stamp = "2000-01-01T00:00:00Z";
+    sqlx::query(
+        "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, payload, created_at, updated_at)
+         VALUES (?, ?, ?, 'request_confirmation', ?, ?, ?)",
+    )
+    .bind(interaction.to_string()).bind(f.company.to_string()).bind(root.to_string())
+    .bind(json!({"secretProposal": {"proposalId": proposal}}).to_string())
+    .bind(stamp).bind(stamp).execute(f.store.pool()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO company_secret_proposals (id, company_id, kind, proposed_name, proposed_key,
+         justification, value_ciphertext, proposed_by_agent_id, origin_run_id, interaction_id,
+         expires_at, created_at, updated_at)
+         VALUES (?, ?, 'secret', 'fixture/name', 'fixture/key', 'fixture', 'sealed test fixture', ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(proposal.to_string()).bind(f.company.to_string()).bind(f.agent.to_string())
+    .bind(origin["id"].as_str().unwrap()).bind(interaction.to_string())
+    .bind(stamp).bind(stamp).bind(stamp).execute(f.store.pool()).await.unwrap();
+    let (status, response) = f
+        .send(
+            "GET",
+            &format!("/api/companies/{}/secret-proposals", f.company),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let expired = f
+        .store
+        .get_secret_proposal(f.company, proposal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired.status, "expired");
+    assert!(expired.value_ciphertext.is_none());
+    let card_status = || async {
+        sqlx::query_scalar::<_, String>("SELECT status FROM issue_thread_interactions WHERE id = ?")
+            .bind(interaction.to_string())
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap()
+    };
+    assert_eq!(card_status().await, "pending");
+    f.hold(root, "cancel", StatusCode::CREATED).await;
+    assert_eq!(card_status().await, "expired");
+    let preserved = f
+        .store
+        .get_secret_proposal(f.company, proposal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(preserved.status, expired.status);
+    assert_eq!(preserved.resolution_reason, expired.resolution_reason);
+    assert_eq!(preserved.updated_at, expired.updated_at);
+    assert_eq!(
+        f.store.get_issue(root).await.unwrap().status,
+        IssueStatus::Cancelled
+    );
+}
+
+#[tokio::test]
 async fn private_current_member_refuses_preview_and_mutation_without_side_effects() {
     let f = Fixture::new(false).await;
     non_admin_board(&f).await;
@@ -1256,5 +1463,444 @@ async fn a_durable_pause_after_admission_prevents_local_spawn() {
     assert!(
         rx.await.unwrap(),
         "adapter attempted to spawn after a durable pause won"
+    );
+}
+
+enum LateSpawnChange {
+    Move { issue: Uuid, parent: Uuid },
+    DeleteComment(Uuid),
+    CancelRun { db: String },
+}
+
+struct LateSpawnAdapter {
+    store: Store,
+    change: LateSpawnChange,
+    rejected: Mutex<Option<oneshot::Sender<bool>>>,
+}
+
+#[async_trait::async_trait]
+impl Adapter for LateSpawnAdapter {
+    fn type_id(&self) -> &str {
+        "process"
+    }
+
+    async fn probe(&self, _ctx: &ExecCtx) -> Result<ProbeOk, AdapterError> {
+        panic!("unexpected probe")
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ExecCtx,
+        events: mpsc::Sender<AdapterEvent>,
+    ) -> Result<ExecResult, AdapterError> {
+        match &self.change {
+            LateSpawnChange::Move { issue, parent } => {
+                sqlx::query("UPDATE issues SET parent_id = ? WHERE id = ?")
+                    .bind(parent.to_string())
+                    .bind(issue.to_string())
+                    .execute(self.store.pool())
+                    .await
+                    .unwrap();
+            }
+            LateSpawnChange::DeleteComment(comment) => {
+                assert!(ctx.prompt.contains("Reply with the fixture detail"));
+                self.store
+                    .soft_delete_comment(*comment, None, Some("fixture"))
+                    .await
+                    .unwrap();
+            }
+            LateSpawnChange::CancelRun { db } => {
+                request_remote_cancel(
+                    db,
+                    ctx.run_id,
+                    "remote_company_run_cancellation_prevents_local_spawn",
+                )
+                .await;
+            }
+        }
+        // Store writes in the same polling turn do not signal the local
+        // token. Only the spawn transaction can reject this attempt.
+        assert!(!ctx.cancellation.is_cancelled());
+        let result = paperclip_adapters::ProcessAdapter::new(
+            json!({"command": "phase44-nonexistent-executable-fixture"}),
+        )
+        .unwrap()
+        .execute(ctx, events)
+        .await;
+        self.rejected
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(matches!(result, Err(AdapterError::Cancelled)))
+            .unwrap();
+        result
+    }
+}
+
+async fn late_spawn(f: &Fixture, change: LateSpawnChange) -> RunOutcome {
+    let (tx, rx) = oneshot::channel();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(LateSpawnAdapter {
+        store: f.store.clone(),
+        change,
+        rejected: Mutex::new(Some(tx)),
+    }));
+    let outcome = tokio::time::timeout(
+        TEST_TIMEOUT,
+        heartbeat::run_once(&f.store, &registry, f.agent, None, None),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(
+        rx.await.unwrap(),
+        "adapter reached the executable after admission went stale"
+    );
+    outcome
+}
+
+#[tokio::test]
+async fn move_into_a_pause_after_admission_prevents_spawn_and_preserves_resume() {
+    let f = Fixture::new(false).await;
+    let parent = f.issue(None, IssueStatus::Backlog, false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let pause = f.hold(parent, "pause", StatusCode::CREATED).await;
+    assert_eq!(
+        f.post(
+            &format!("/api/agents/{}/wakeup", f.agent),
+            json!({"issueId": issue})
+        )
+        .await
+        .0,
+        StatusCode::ACCEPTED
+    );
+    let outcome = late_spawn(&f, LateSpawnChange::Move { issue, parent }).await;
+    assert_eq!(outcome.run.status, HeartbeatRunStatus::Cancelled);
+    let hold_id = pause["hold"]["id"].as_str().unwrap();
+    assert_eq!(
+        f.post(
+            &format!("/api/issues/{parent}/tree-holds/{hold_id}/release"),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let resumed = f.store.claim_next_run(f.agent).await.unwrap().unwrap();
+    assert_eq!(resumed.issue_id, Some(issue));
+    assert_ne!(resumed.id, outcome.run.id);
+    assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn deleting_the_waiver_comment_after_admission_prevents_spawn() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    f.hold(issue, "pause", StatusCode::CREATED).await;
+    let (status, comment) = f
+        .post(
+            &format!("/api/issues/{issue}/comments"),
+            json!({"body": "Reply with the fixture detail"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{comment}");
+    let comment = Uuid::parse_str(comment["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        f.post(
+            &format!("/api/agents/{}/wakeup", f.agent),
+            json!({"issueId": issue, "commentId": comment})
+        )
+        .await
+        .0,
+        StatusCode::ACCEPTED
+    );
+    let outcome = late_spawn(&f, LateSpawnChange::DeleteComment(comment)).await;
+    assert_eq!(outcome.run.status, HeartbeatRunStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn remote_company_run_cancellation_prevents_local_spawn() {
+    if serve_remote_cancel().await {
+        return;
+    }
+    let (scratch, db, f) = remote_cancel_fixture().await;
+    assert_eq!(
+        f.post(&format!("/api/agents/{}/wakeup", f.agent), json!({}))
+            .await
+            .0,
+        StatusCode::ACCEPTED
+    );
+    let outcome = late_spawn(&f, LateSpawnChange::CancelRun { db }).await;
+    assert_eq!(outcome.run.status, HeartbeatRunStatus::Cancelled);
+    f.store.pool().close().await;
+    drop(scratch);
+}
+
+#[cfg(unix)]
+async fn wait_for_spawn(f: &Fixture, run: Uuid) {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            if f.store
+                .list_run_events(run)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event["eventType"] == "spawn")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("local spawn event");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_company_run_cancellation_stops_a_running_local_process() {
+    if serve_remote_cancel().await {
+        return;
+    }
+    let (scratch, db, f) = remote_cancel_fixture().await;
+    let (status, run) = f
+        .post(&format!("/api/agents/{}/wakeup", f.agent), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    let id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(
+        paperclip_adapters::ProcessAdapter::new(
+            json!({"command": "/bin/sh", "args": ["-c", "exec sleep 9"], "graceSec": 0.1}),
+        )
+        .unwrap(),
+    ));
+    let store = f.store.clone();
+    let agent = f.agent;
+    let mut runner = tokio::spawn(async move {
+        heartbeat::run_once(&store, &registry, agent, None, None)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    wait_for_spawn(&f, id).await;
+    request_remote_cancel(
+        &db,
+        id,
+        "remote_company_run_cancellation_stops_a_running_local_process",
+    )
+    .await;
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, &mut runner).await;
+    if outcome.is_err() {
+        // Let the finite fixture exit and the dispatcher settle before
+        // reporting the regression.
+        let _ = tokio::time::timeout(TEST_TIMEOUT, runner).await;
+    }
+    assert_eq!(
+        outcome
+            .expect("durable company cancellation did not stop the child")
+            .unwrap()
+            .run
+            .status,
+        HeartbeatRunStatus::Cancelled
+    );
+    f.store.pool().close().await;
+    drop(scratch);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_pause_waits_for_the_group_after_its_leader_exits() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let (status, run) = f
+        .post(
+            &format!("/api/agents/{}/wakeup", f.agent),
+            json!({"issueId": issue}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    let id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+    let mut registry = Registry::new();
+    // The pipe stays open after the leader exits on TERM. Only the
+    // owned process group's KILL (or the finite fixture lifetime) ends it.
+    registry.register(Arc::new(
+        paperclip_adapters::ProcessAdapter::new(json!({
+            "command": "/bin/sh",
+            "args": ["-c", r#"trap 'sleep 0.4; exit 0' TERM
+            /bin/sh -c 'trap "" TERM; printf "descendant-ready %s\n" "$$"; printf "%1024s" ""; exec sleep 9' &
+            wait"#],
+            "graceSec": 0.6
+        }))
+        .unwrap(),
+    ));
+    let store = f.store.clone();
+    let agent = f.agent;
+    let mut runner = tokio::spawn(async move {
+        heartbeat::run_once(&store, &registry, agent, None, None)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let descendant_pid = tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let events = f.store.list_run_events(id).await.unwrap();
+            if let Some(pid) = events
+                .iter()
+                .filter_map(|event| event["message"].as_str())
+                .find_map(|message| {
+                    message
+                        .trim()
+                        .strip_prefix("descendant-ready ")?
+                        .parse::<u32>()
+                        .ok()
+                })
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("descendant started");
+    let hold = f.hold(issue, "pause", StatusCode::CREATED).await;
+    let hold_id = hold["hold"]["id"].as_str().unwrap();
+    assert_eq!(
+        f.post(
+            &format!("/api/issues/{issue}/tree-holds/{hold_id}/release"),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.store.get_issue(issue).await.unwrap().checkout_run_id,
+        Some(id)
+    );
+    assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, &mut runner).await;
+    if outcome.is_err() {
+        let _ = tokio::time::timeout(TEST_TIMEOUT, runner).await;
+    }
+    assert_eq!(
+        outcome
+            .expect("dispatcher did not finish bounded group shutdown")
+            .unwrap()
+            .run
+            .status,
+        HeartbeatRunStatus::Cancelled
+    );
+    let resumed = f.store.claim_next_run(f.agent).await.unwrap().unwrap();
+    assert_eq!(resumed.issue_id, Some(issue));
+    assert_ne!(resumed.id, id);
+    assert!(
+        !std::path::Path::new(&format!("/proc/{descendant_pid}")).exists(),
+        "replacement claimed while the fixture descendant still existed"
+    );
+}
+
+struct RemoteCancelDb(std::path::PathBuf);
+
+impl Drop for RemoteCancelDb {
+    fn drop(&mut self) {
+        for name in ["fixture.db", "fixture.db-shm", "fixture.db-wal"] {
+            let _ = std::fs::remove_file(self.0.join(name));
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+async fn remote_cancel_fixture() -> (RemoteCancelDb, String, Fixture) {
+    let scratch =
+        RemoteCancelDb(std::env::temp_dir().join(format!("phase44-cancel-{}", Uuid::new_v4())));
+    std::fs::create_dir(&scratch.0).unwrap();
+    let db = format!(
+        "sqlite://{}?mode=rwc",
+        scratch.0.join("fixture.db").display()
+    );
+    let f = Fixture::from_store(Store::connect(&db).await.unwrap(), false).await;
+    (scratch, db, f)
+}
+
+async fn request_remote_cancel(db: &str, run: Uuid, test: &str) {
+    let output = tokio::time::timeout(
+        TEST_TIMEOUT,
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("PAPERCLIP_PHASE44_CANCEL_DB", db)
+            .env("PAPERCLIP_PHASE44_CANCEL_RUN", run.to_string())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("remote cancel server timed out")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "remote cancel server failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn serve_remote_cancel() -> bool {
+    let Ok(db) = std::env::var("PAPERCLIP_PHASE44_CANCEL_DB") else {
+        return false;
+    };
+    let run = std::env::var("PAPERCLIP_PHASE44_CANCEL_RUN").unwrap();
+    let store = Store::connect(&db).await.unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/heartbeat-runs/{run}/cancel"))
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let mut request = request;
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+    let response = app(AppState::new(store.clone(), fixture_config(false)))
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["status"], "cancelled");
+    store.pool().close().await;
+    true
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn process_adapter_aborts_and_joins_a_reader_past_its_drain_deadline() {
+    let adapter = paperclip_adapters::ProcessAdapter::new(
+        json!({"command": "/bin/sh", "args": ["-c", "printf fixture"]}),
+    )
+    .unwrap();
+    let ctx = ExecCtx::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        json!({}),
+        Default::default(),
+    );
+    // The spawn event fills the channel. Keep it full until execute returns
+    // to force the output reader past its drain deadline.
+    let (events, mut observed) = mpsc::channel(1);
+    let execution = tokio::time::timeout(TEST_TIMEOUT, adapter.execute(&ctx, events))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(execution.exit_code, Some(0));
+    assert!(matches!(
+        observed.recv().await,
+        Some(AdapterEvent::Spawn { .. })
+    ));
+    assert!(
+        observed.recv().await.is_none(),
+        "pipe reader outlived adapter shutdown"
     );
 }

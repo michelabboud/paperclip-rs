@@ -843,7 +843,7 @@ async fn checkout_issue(
             Actor::Board { .. } => ("board".to_owned(), board_user_id(&actor)),
             Actor::None => ("board".to_owned(), board_user_id(&actor)),
         };
-        let (run, checked_out) = state
+        let checkout = state
             .store
             .enqueue_and_checkout(
                 issue.company_id,
@@ -856,8 +856,9 @@ async fn checkout_issue(
                 Some(&actor_type),
                 Some(&actor_id),
             )
-            .await
-            .map_err(ApiError::from)?;
+            .await;
+        let (run, checked_out) =
+            ApiError::with_tree_access(&state, &actor, issue.company_id, checkout).await?;
         // sourceTrust retain (Phase 11 S1.2): run_once retains
         // again at claim; retain here too so a denied checkout
         // never stands. Explicit-runId arm does not re-retain.
@@ -905,11 +906,9 @@ async fn checkout_issue(
         Some(_) => return Err(validation("runId must be a valid uuid")),
         None => unreachable!("handled above"),
     };
-    let checked_out = state
-        .store
-        .checkout_issue(id, agent_id, run_id)
-        .await
-        .map_err(ApiError::from)?;
+    let checkout = state.store.checkout_issue(id, agent_id, run_id).await;
+    let checked_out =
+        ApiError::with_tree_access(&state, &actor, issue.company_id, checkout).await?;
     issue_response(StatusCode::CREATED, &checked_out)
 }
 
@@ -3147,11 +3146,30 @@ async fn issue_activity(
     } else {
         1000
     };
-    let rows = state
+    let mut rows = state
         .store
         .list_issue_activity(issue.company_id, issue.id, limit)
         .await
         .map_err(p13_store_error)?;
+    let board = crate::routes_tree_control::tree_board_actor(&actor);
+    let tree_details = rows
+        .iter_mut()
+        .filter_map(|row| {
+            let action = row.get("action")?.as_str()?;
+            if !action.starts_with("issue.tree_") {
+                return None;
+            }
+            row.get_mut("details")?.as_object_mut()
+        })
+        .collect();
+    crate::routes_tree_control::filter_tree_references(
+        &state,
+        issue.company_id,
+        board.as_ref(),
+        tree_details,
+        Default::default(),
+    )
+    .await?;
     let rows = p13_with_actor_names(&state, &issue, rows).await?;
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }

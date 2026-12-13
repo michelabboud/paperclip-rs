@@ -12,8 +12,8 @@ use sqlx::{Any, AnyConnection, Transaction};
 use uuid::Uuid;
 
 use super::{
-    Store, StoreError, StoreResult, WakeupInput, fmt_time, int, opt_json, opt_text, opt_uuid,
-    parse_uuid, text,
+    Store, StoreError, StoreResult, WakeupInput, fmt_time, int, opt_int, opt_json, opt_text,
+    opt_uuid, parse_uuid, text,
 };
 
 pub const ISSUE_PAUSED: &str = "issue_paused";
@@ -598,26 +598,32 @@ pub(super) async fn verified_interaction(
     actor_id: Option<&str>,
 ) -> StoreResult<bool> {
     Ok(
-        verified_comment_body(conn, company_id, issue_id, payload, actor_type, actor_id)
+        verified_comment(conn, company_id, issue_id, payload, actor_type, actor_id)
             .await?
             .is_some(),
     )
 }
 
-async fn verified_comment_body(
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedComment {
+    pub id: Uuid,
+    pub body: String,
+}
+
+async fn verified_comment(
     conn: &mut AnyConnection,
     company_id: Uuid,
     issue_id: Uuid,
     payload: &Value,
     actor_type: Option<&str>,
     actor_id: Option<&str>,
-) -> StoreResult<Option<String>> {
+) -> StoreResult<Option<VerifiedComment>> {
     let (Some("user" | "board"), Some(actor_id), Some(comment_id)) =
         (actor_type, actor_id, interaction_comment(payload, issue_id))
     else {
         return Ok(None);
     };
-    Ok(sqlx::query_scalar::<_, String>(
+    let body = sqlx::query_scalar::<_, String>(
         "SELECT body FROM issue_comments WHERE company_id = ? AND issue_id = ? AND id = ? \
          AND author_user_id = ? AND author_agent_id IS NULL AND deleted_at IS NULL",
     )
@@ -626,7 +632,11 @@ async fn verified_comment_body(
     .bind(comment_id.to_string())
     .bind(actor_id)
     .fetch_optional(conn)
-    .await?)
+    .await?;
+    Ok(body.map(|body| VerifiedComment {
+        id: comment_id,
+        body,
+    }))
 }
 
 pub(super) async fn run_issue_id(
@@ -694,7 +704,7 @@ async fn verified_run_interaction(
     conn: &mut AnyConnection,
     run: &HeartbeatRun,
     issue_id: Uuid,
-) -> StoreResult<Option<String>> {
+) -> StoreResult<Option<VerifiedComment>> {
     // Never trust the mutable run snapshot to identify who requested a wake.
     // Only the exact, same-company wake receipt linked in both directions can waive.
     if let Some(receipt) = sqlx::query(
@@ -710,7 +720,7 @@ async fn verified_run_interaction(
     .await?
         && let Some(payload) = opt_json(&receipt, "payload")?
     {
-        return verified_comment_body(
+        return verified_comment(
             conn,
             run.company_id,
             issue_id,
@@ -953,7 +963,14 @@ fn execution_owner() -> Option<String> {
         Some(format!("{scope}/{pid}/{start}"))
     }
     #[cfg(not(target_os = "linux"))]
-    None
+    {
+        static LOCAL_OWNER: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
+        Some(format!(
+            "local/{}/{}",
+            std::process::id(),
+            LOCAL_OWNER.get_or_init(Uuid::new_v4)
+        ))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -990,6 +1007,50 @@ fn procfs_shows_pid(mounts: &str, pid: u32) -> bool {
         found_procfs = true;
     }
     found_procfs
+}
+
+// A signal-zero probe observes group absence atomically in the kernel.
+// PID reuse cannot cause a signal or a false report of absence. Any result
+// besides ESRCH keeps the checkout, including permission errors.
+fn execution_group_empty(owner: Option<&str>, group: Option<i64>) -> bool {
+    if group == Some(0) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::c_int;
+
+        unsafe extern "C" {
+            fn kill(pid: c_int, signal: c_int) -> c_int;
+        }
+        const ESRCH: c_int = 3;
+
+        #[cfg(target_os = "linux")]
+        let same_scope = owner
+            .and_then(|owner| owner.rsplitn(3, '/').nth(2))
+            .zip(linux_process_scope())
+            .is_some_and(|(recorded, current)| recorded == current);
+        #[cfg(not(target_os = "linux"))]
+        let same_scope = owner.is_some() && owner == execution_owner().as_deref();
+        let Some(pgid) = group
+            .and_then(|group| c_int::try_from(group).ok())
+            .filter(|id| *id > 1)
+        else {
+            return false;
+        };
+        if !same_scope {
+            return false;
+        }
+        // SAFETY: pgid is positive and in range. Negation selects a group in
+        // this namespace. Signal zero does not deliver a signal.
+        let result = unsafe { kill(-pgid, 0) };
+        result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = owner;
+        false
+    }
 }
 
 fn execution_owner_exited(owner: &str) -> bool {
@@ -1344,12 +1405,18 @@ fn skip_reason(
     }
 }
 
-fn preview_agents(issues: &[PreviewIssue], mode: TreeMode) -> Vec<PreviewAgent> {
+fn preview_agents(
+    issues: &[PreviewIssue],
+    mode: TreeMode,
+    still_paused: &BTreeSet<Uuid>,
+) -> Vec<PreviewAgent> {
     let mut agents = BTreeMap::new();
     for issue in issues.iter().filter(|issue| !issue.skipped) {
         let run_agent = issue.active_run.as_ref().map(|run| run.agent_id);
         let mut targets = BTreeSet::new();
-        if mode != TreeMode::Resume || resume_executable(issue.status) {
+        if mode != TreeMode::Resume
+            || (resume_executable(issue.status) && !still_paused.contains(&issue.id))
+        {
             targets.extend(issue.assignee_agent_id);
         }
         if mode != TreeMode::Resume {
@@ -1372,6 +1439,7 @@ fn preview_warnings(
     issues: &[PreviewIssue],
     active_runs: &[PreviewRun],
     mode: TreeMode,
+    still_paused: &BTreeSet<Uuid>,
 ) -> Vec<PreviewWarning> {
     let affected: HashSet<_> = issues
         .iter()
@@ -1427,10 +1495,18 @@ fn preview_warnings(
                 BTreeSet::new(),
             );
         }
+        if !still_paused.is_empty() {
+            warning(
+                "resume_tasks_remain_paused",
+                "Some tasks will remain paused by holds outside this subtree.",
+                still_paused.clone(),
+            );
+        }
         let idle: BTreeSet<_> = issues
             .iter()
             .filter(|issue| {
                 !issue.skipped
+                    && !still_paused.contains(&issue.id)
                     && (!resume_executable(issue.status) || issue.assignee_agent_id.is_none())
             })
             .map(|issue| issue.id)
@@ -1526,6 +1602,7 @@ async fn preview_on(
     }
     let mut coverage: HashMap<Uuid, Vec<HoldScope>> = HashMap::new();
     let mut counts_by_status = BTreeMap::new();
+    let mut still_paused = BTreeSet::new();
     let mut issues = Vec::with_capacity(operation.tree.len());
     // The breadth-first walk inherits current coverage without querying the
     // ancestor chain for each member. A resume can only release roots inside
@@ -1551,6 +1628,14 @@ async fn preview_on(
             pause_held,
             operation.cancel_snapshots.statuses.get(&issue.id).copied(),
         );
+        if mode == TreeMode::Resume
+            && skip_reason.is_none()
+            && pauses
+                .iter()
+                .any(|hold| !local_pause_ids.contains(&hold.id))
+        {
+            still_paused.insert(issue.id);
+        }
         let active_hold_ids = pauses
             .iter()
             .copied()
@@ -1581,8 +1666,8 @@ async fn preview_on(
         .filter(|issue| issue.skipped)
         .cloned()
         .collect();
-    let affected_agents = preview_agents(&issues, mode);
-    let warnings = preview_warnings(&issues, &active_runs, mode);
+    let affected_agents = preview_agents(&issues, mode, &still_paused);
+    let warnings = preview_warnings(&issues, &active_runs, mode, &still_paused);
     let running = active_runs
         .iter()
         .filter(|run| run.status == HeartbeatRunStatus::Running)
@@ -1765,8 +1850,8 @@ async fn cancel_statuses(
                 };
                 let interaction_id = parse_uuid("id", &text(&interaction, "id")?)?;
                 let proposal = sqlx::query(
-                    "SELECT kind, origin_issue_id FROM company_secret_proposals \
-                     WHERE company_id = ? AND id = ? AND interaction_id = ? AND status = 'pending'",
+                    "SELECT status, kind, origin_issue_id FROM company_secret_proposals \
+                     WHERE company_id = ? AND id = ? AND interaction_id = ?",
                 )
                 .bind(preview.company_id.to_string())
                 .bind(proposal_id.to_string())
@@ -1774,8 +1859,15 @@ async fn cancel_statuses(
                 .fetch_optional(&mut *conn)
                 .await?
                 .ok_or_else(|| {
-                    StoreError::Conflict("Linked secret proposal is no longer pending".into())
+                    StoreError::Conflict(
+                        "Secret proposal is no longer linked to the confirmation".into(),
+                    )
                 })?;
+                // The normal expiry sweep can settle the proposal before its
+                // confirmation is updated. Preserve that terminal decision.
+                if text(&proposal, "status")? != "pending" {
+                    continue;
+                }
                 linked_proposals.push((
                     text(&proposal, "kind")? == "secret",
                     proposal_id,
@@ -1982,7 +2074,8 @@ async fn owed_resume(
     // older issue-scoped runs which carry the issue only in their snapshot.
     let canonical = sqlx::query(
         "SELECT id, agent_id, status, tree_pause_hold_id, tree_pause_resumed_at, created_at \
-         FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+         FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? AND tree_reply_only = 0 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(company_id.to_string())
     .bind(issue_id.to_string())
@@ -1995,7 +2088,7 @@ async fn owed_resume(
     let legacy = sqlx::query(
         "SELECT id, agent_id, status, context_snapshot, scope_kind, tree_pause_hold_id, tree_pause_resumed_at, created_at \
          FROM heartbeat_runs WHERE company_id = ? AND issue_id IS NULL AND scope_kind = 'issue' \
-           AND created_at >= ? ORDER BY created_at DESC, id DESC",
+           AND tree_reply_only = 0 AND created_at >= ? ORDER BY created_at DESC, id DESC",
     )
     .bind(company_id.to_string())
     .bind(cutoff.as_deref().unwrap_or(""))
@@ -2119,6 +2212,33 @@ impl Store {
     ) -> StoreResult<Option<TreePauseGate>> {
         let mut conn = self.pool.acquire().await?;
         active_pause(&mut conn, company_id, issue_id).await
+    }
+
+    pub async fn tree_hold_roots(
+        &self,
+        company_id: Uuid,
+        hold_ids: &BTreeSet<Uuid>,
+    ) -> StoreResult<BTreeMap<Uuid, Uuid>> {
+        let mut roots = BTreeMap::new();
+        let ids: Vec<_> = hold_ids.iter().map(Uuid::to_string).collect();
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, root_issue_id FROM issue_tree_holds WHERE company_id = ? \
+                 AND id IN ({placeholders})"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                roots.insert(
+                    parse_uuid("id", &text(&row, "id")?)?,
+                    parse_uuid("root_issue_id", &text(&row, "root_issue_id")?)?,
+                );
+            }
+        }
+        Ok(roots)
     }
 
     pub async fn readable_tree_issues(
@@ -2564,7 +2684,7 @@ impl Store {
     pub async fn admit_heartbeat_execution(
         &self,
         run: &HeartbeatRun,
-    ) -> StoreResult<(HeartbeatRun, Option<String>)> {
+    ) -> StoreResult<(HeartbeatRun, Option<VerifiedComment>)> {
         let owner = execution_owner();
         let mut tx = self.begin_tree_write(run.company_id).await?;
         let mut current = Self::get_run_on(&mut *tx, run.id).await?;
@@ -2580,19 +2700,22 @@ impl Store {
                 current = Self::get_run_on(&mut *tx, run.id).await?;
             }
         }
-        if current.status == HeartbeatRunStatus::Running
-            && let Some(issue_id) = issue_id
-        {
+        if current.status == HeartbeatRunStatus::Running {
+            let issue_key = issue_id.map(|id| id.to_string());
             let marked = sqlx::query(
-                "UPDATE heartbeat_runs SET tree_executor_active = 1, tree_executor_owner = ? \
+                "UPDATE heartbeat_runs SET tree_executor_active = 1, tree_executor_owner = ?, \
+                    tree_executor_group = 0, tree_executor_finished = 0, tree_reply_only = ? \
                  WHERE id = ? AND company_id = ? AND status = 'running' AND tree_executor_active = 0 \
-                 AND EXISTS (SELECT 1 FROM issues i WHERE i.company_id = heartbeat_runs.company_id AND i.id = ? \
-                    AND i.checkout_run_id = heartbeat_runs.id AND i.execution_run_id = heartbeat_runs.id)",
+                 AND (CAST(? AS TEXT) IS NULL OR EXISTS ( \
+                    SELECT 1 FROM issues i WHERE i.company_id = heartbeat_runs.company_id AND i.id = ? \
+                    AND i.checkout_run_id = heartbeat_runs.id AND i.execution_run_id = heartbeat_runs.id))",
             )
             .bind(owner)
+            .bind(i32::from(interaction_comment.is_some()))
             .bind(run.id.to_string())
             .bind(run.company_id.to_string())
-            .bind(issue_id.to_string())
+            .bind(&issue_key)
+            .bind(&issue_key)
             .execute(&mut *tx)
             .await?;
             if marked.rows_affected() == 0 {
@@ -2610,41 +2733,154 @@ impl Store {
         Ok((current, interaction_comment))
     }
 
-    /// Serialize the local process spawn itself with a durable pause. The
-    /// callback must only attempt the synchronous spawn. The adapter owns
-    /// the child and handles any cancellation after this transaction.
-    pub async fn with_heartbeat_spawn_admission<T>(
+    /// Serialize spawn with durable cancellation and current pause eligibility.
+    /// A committed intent fences a crash between starting the child and
+    /// committing its group. A failed launch or refusal clears that intent.
+    pub async fn with_heartbeat_spawn_admission<T, E>(
         &self,
         run: &HeartbeatRun,
-        spawn: impl FnOnce() -> T,
-    ) -> StoreResult<Option<T>> {
-        let mut tx = self.begin_tree_write(run.company_id).await?;
-        let admitted: Option<String> = sqlx::query_scalar(
-            "SELECT r.id FROM heartbeat_runs r JOIN issues i ON i.company_id = r.company_id \
-             AND i.checkout_run_id = r.id AND i.execution_run_id = r.id \
-             WHERE r.company_id = ? AND r.id = ? AND i.id = ? \
-               AND r.status = 'running' AND r.tree_executor_active = 1",
+        prepared_comment: Option<&VerifiedComment>,
+        spawn: impl FnOnce() -> Result<(T, Option<u32>), E>,
+    ) -> StoreResult<Option<Result<T, E>>> {
+        let owner = execution_owner();
+        let mut reservation = self.begin_tree_write(run.company_id).await?;
+        let previous = sqlx::query(
+            "SELECT tree_executor_group FROM heartbeat_runs WHERE company_id = ? AND id = ? \
+             AND status = 'running' AND tree_executor_active = 1 \
+             AND COALESCE(tree_executor_owner, '') = ?",
         )
         .bind(run.company_id.to_string())
         .bind(run.id.to_string())
-        .bind(run.issue_id.map(|id| id.to_string()))
-        .fetch_optional(&mut *tx)
+        .bind(owner.as_deref().unwrap_or_default())
+        .fetch_optional(&mut *reservation)
         .await?;
-        let result = admitted.map(|_| spawn());
+        let previous_group = previous
+            .as_ref()
+            .map(|row| opt_int(row, "tree_executor_group"))
+            .transpose()?
+            .flatten();
+        if !execution_group_empty(owner.as_deref(), previous_group) {
+            reservation.commit().await?;
+            return Ok(None);
+        }
+        // A previous probe can leave a recorded group for this run.
+        // Reserve another launch only after proving that group absent.
+        sqlx::query(
+            "UPDATE heartbeat_runs SET tree_executor_group = NULL WHERE company_id = ? AND id = ?",
+        )
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .execute(&mut *reservation)
+        .await?;
+        reservation.commit().await?;
+
+        let mut tx = self.begin_tree_write(run.company_id).await?;
+        let issue_key = run.issue_id.map(|id| id.to_string());
+        let running = sqlx::query_scalar::<_, String>(
+            "SELECT r.id FROM heartbeat_runs r WHERE r.company_id = ? AND r.id = ? \
+             AND r.status = 'running' AND r.tree_executor_active = 1 \
+             AND COALESCE(r.tree_executor_owner, '') = ? \
+             AND (CAST(? AS TEXT) IS NULL OR EXISTS ( \
+                 SELECT 1 FROM issues i WHERE i.company_id = r.company_id AND i.id = ? \
+                   AND i.checkout_run_id = r.id AND i.execution_run_id = r.id))",
+        )
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .bind(owner.as_deref().unwrap_or_default())
+        .bind(&issue_key)
+        .bind(&issue_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        let admitted = if !running {
+            false
+        } else if let Some(issue_id) = run.issue_id
+            && let Some(gate) = active_pause(&mut tx, run.company_id, issue_id).await?
+        {
+            let live_comment = verified_run_interaction(&mut tx, run, issue_id).await?;
+            let matches = live_comment.is_some() && live_comment.as_ref() == prepared_comment;
+            if !matches {
+                suppress_run(&mut tx, run, &gate).await?;
+            }
+            matches
+        } else {
+            prepared_comment.is_none()
+        };
+        let (result, group) = match admitted.then(spawn) {
+            Some(Ok((child, pid))) => {
+                #[cfg(unix)]
+                let group = pid
+                    .and_then(|pid| i32::try_from(pid).ok())
+                    .filter(|id| *id > 1);
+                #[cfg(not(unix))]
+                let group = {
+                    let _ = pid;
+                    Some(0_i32)
+                };
+                (Some(Ok(child)), group)
+            }
+            Some(Err(err)) => (Some(Err(err)), Some(0)),
+            None => (None, Some(0)),
+        };
+        sqlx::query(
+            "UPDATE heartbeat_runs SET tree_executor_group = ? WHERE company_id = ? AND id = ?",
+        )
+        .bind(group)
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(result)
     }
 
-    /// Reap stale unadmitted runs and executions whose owning process can
-    /// be proved gone. Cutoff age alone never releases an admitted checkout.
+    /// Confirm local adapter return before releasing checkout. An unresolved
+    /// group leaves the terminal row owned for the watchdog or operator.
+    pub(super) async fn record_heartbeat_executor_return(
+        conn: &mut AnyConnection,
+        run: &HeartbeatRun,
+    ) -> StoreResult<bool> {
+        let row = sqlx::query(
+            "SELECT tree_executor_active, tree_executor_owner, tree_executor_group FROM heartbeat_runs \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        if int(&row, "tree_executor_active")? == 0 {
+            return Ok(true);
+        }
+        let owner = opt_text(&row, "tree_executor_owner")?;
+        if owner != execution_owner() {
+            return Err(StoreError::Conflict(format!(
+                "run {} is owned by another executor",
+                run.id
+            )));
+        }
+        if execution_group_empty(owner.as_deref(), opt_int(&row, "tree_executor_group")?) {
+            return Ok(true);
+        }
+        sqlx::query(
+            "UPDATE heartbeat_runs SET tree_executor_finished = 1 WHERE company_id = ? AND id = ?",
+        )
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .execute(conn)
+        .await?;
+        Ok(false)
+    }
+
+    /// Reap stale unadmitted runs, exited orphans with empty groups, and
+    /// returned adapters whose group has since emptied.
     pub async fn reap_stuck_runs(&self, older_than_seconds: i64) -> StoreResult<u64> {
         let cutoff = fmt_time(now() - time::Duration::seconds(older_than_seconds));
         let mut reaped = 0;
         let rows = sqlx::query(
-            "SELECT id, company_id, tree_executor_active, tree_executor_owner FROM heartbeat_runs \
+            "SELECT id, company_id, tree_executor_active, tree_executor_owner, tree_executor_group, tree_executor_finished FROM heartbeat_runs \
              WHERE (status = 'running' AND started_at < ?) OR \
                    (tree_executor_active = 1 AND status NOT IN ('queued', 'running', 'scheduled_retry') \
-                    AND finished_at < ?)",
+                    AND (finished_at < ? OR tree_executor_finished = 1))",
         )
         .bind(&cutoff)
         .bind(&cutoff)
@@ -2653,17 +2889,22 @@ impl Store {
         for row in rows {
             let active = int(&row, "tree_executor_active")? != 0;
             let owner = opt_text(&row, "tree_executor_owner")?;
-            if active && !owner.as_deref().is_some_and(execution_owner_exited) {
+            let group = opt_int(&row, "tree_executor_group")?;
+            let finished = int(&row, "tree_executor_finished")? != 0;
+            if active
+                && ((!finished && !owner.as_deref().is_some_and(execution_owner_exited))
+                    || !execution_group_empty(owner.as_deref(), group))
+            {
                 continue;
             }
             let company_id = parse_uuid("company_id", &text(&row, "company_id")?)?;
             let run_id = parse_uuid("id", &text(&row, "id")?)?;
             let mut tx = self.begin_tree_write(company_id).await?;
             let Some(current) = sqlx::query(
-                "SELECT status, tree_executor_active, tree_executor_owner FROM heartbeat_runs \
-                 WHERE company_id = ? AND id = ? AND ((status = 'running' AND started_at < ?) OR \
+                "SELECT status, tree_executor_active, tree_executor_owner, tree_executor_group, tree_executor_finished \
+                 FROM heartbeat_runs WHERE company_id = ? AND id = ? AND ((status = 'running' AND started_at < ?) OR \
                        (tree_executor_active = 1 AND status NOT IN ('queued', 'running', 'scheduled_retry') \
-                        AND finished_at < ?))",
+                        AND (finished_at < ? OR tree_executor_finished = 1)))",
             )
             .bind(company_id.to_string())
             .bind(run_id.to_string())
@@ -2678,6 +2919,8 @@ impl Store {
             // real worker even if its earlier unadmitted claim was stale.
             if (int(&current, "tree_executor_active")? != 0) != active
                 || opt_text(&current, "tree_executor_owner")? != owner
+                || opt_int(&current, "tree_executor_group")? != group
+                || (int(&current, "tree_executor_finished")? != 0) != finished
             {
                 continue;
             }

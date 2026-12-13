@@ -30,8 +30,9 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{
-    AdapterError, AdapterEvent, ExecCtx, ExecResult, append_tail_async, as_object, get_secs,
-    redact_secrets, sort_secrets, stream_reader, terminate_group,
+    AdapterError, AdapterEvent, ExecCtx, ExecResult, append_tail_async, as_object,
+    cooperative_shutdown_grace, get_secs, redact_secrets, sort_secrets, stream_reader,
+    terminate_group,
 };
 
 use super::cli_common::{
@@ -256,25 +257,66 @@ fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
 /// spawn in this crate the probe never inherits the server env:
 /// `env_clear()` plus PATH only (the shim's `#!/usr/bin/env`
 /// shebang still resolves), so DB/secret credentials stay out.
-async fn gemini_acp_args(cwd: &Path) -> Vec<String> {
-    let candidate = ancestor_or_bare(cwd, "gemini");
-    let mut probe_cmd = tokio::process::Command::new(&candidate);
-    probe_cmd.arg("--version").kill_on_drop(true).env_clear();
+async fn gemini_version(
+    ctx: &ExecCtx,
+    program: &Path,
+) -> Result<Option<(u32, u32, u32)>, AdapterError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    const VERSION_OUTPUT_LIMIT: u64 = 4096;
+
+    let mut probe_cmd = tokio::process::Command::new(program);
+    probe_cmd
+        .arg("--version")
+        .kill_on_drop(true)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if let Ok(path) = std::env::var("PATH") {
         probe_cmd.env("PATH", path);
     }
-    let probe = probe_cmd.output();
-    let version = match tokio::time::timeout(GEMINI_VERSION_PROBE_TIMEOUT, probe).await {
-        Ok(Ok(output)) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
-            parse_version(&text)
-        }
-        _ => None,
+    let mut child = match ctx
+        .spawn_local(&mut probe_cmd, "Gemini version probe")
+        .await
+    {
+        Ok(child) => child,
+        Err(err @ AdapterError::Cancelled) => return Err(err),
+        Err(_) => return Ok(None),
     };
-    match version {
-        Some(v) if v < (0, 33, 0) => vec!["--experimental-acp".to_owned()],
-        _ => vec!["--acp".to_owned()],
+    let capture = async {
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(std::io::Error::other(
+                "Gemini version probe pipes unavailable",
+            ));
+        };
+        let mut stdout = stdout.take(VERSION_OUTPUT_LIMIT);
+        let mut stderr = stderr.take(VERSION_OUTPUT_LIMIT);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))?;
+        // Keep the leader unreaped until the pipes close. A timeout or
+        // cancellation can still stop any surviving group members.
+        child.wait().await?;
+        let mut text = String::from_utf8_lossy(&out).into_owned();
+        text.push_str(&String::from_utf8_lossy(&err));
+        Ok(parse_version(&text))
+    };
+    let result = tokio::select! {
+        biased;
+        _ = ctx.cancellation.cancelled() => {
+            let _ = terminate_group(&mut child, Duration::ZERO).await;
+            return Err(AdapterError::Cancelled);
+        }
+        result = tokio::time::timeout(GEMINI_VERSION_PROBE_TIMEOUT, capture) => result,
+    };
+    match result {
+        Ok(Ok(version)) => Ok(version),
+        _ => {
+            let _ = terminate_group(&mut child, Duration::ZERO).await;
+            Ok(None)
+        }
     }
 }
 
@@ -290,9 +332,10 @@ async fn gemini_acp_args(cwd: &Path) -> Vec<String> {
 /// so no ancestor walk — kimi-style bare program.
 pub(crate) async fn resolve_builtin(
     vendor: &str,
-    cwd: &Path,
+    ctx: &ExecCtx,
     custom: Option<&str>,
 ) -> Result<SpawnSpec, AdapterError> {
+    let cwd = &ctx.cwd;
     let owned_vendor = vendor.to_owned();
     if let Some(custom) = custom {
         let (program, args) = split_custom_command(custom)?;
@@ -314,11 +357,18 @@ pub(crate) async fn resolve_builtin(
             args: Vec::new(),
             vendor: owned_vendor,
         }),
-        "gemini" => Ok(SpawnSpec {
-            program: ancestor_or_bare(cwd, "gemini"),
-            args: gemini_acp_args(cwd).await,
-            vendor: owned_vendor,
-        }),
+        "gemini" => {
+            let program = ancestor_or_bare(cwd, "gemini");
+            let flag = match gemini_version(ctx, &program).await? {
+                Some(version) if version < (0, 33, 0) => "--experimental-acp",
+                _ => "--acp",
+            };
+            Ok(SpawnSpec {
+                program,
+                args: vec![flag.to_owned()],
+                vendor: owned_vendor,
+            })
+        }
         "kimi" => Ok(SpawnSpec {
             program: PathBuf::from("kimi"),
             args: vec!["acp".to_owned()],
@@ -621,14 +671,8 @@ impl Session {
 /// (TERM, grace, KILL via [`terminate_group`]). Callers that hold
 /// a session send `session/cancel` first.
 async fn terminate_and_wait(child: &mut Child, grace: Duration) {
-    tokio::select! {
-        status = child.wait() => {
-            let _ = status;
-        }
-        _ = tokio::time::sleep(grace) => {
-            let _ = terminate_group(child, Duration::from_secs(2)).await;
-        }
-    }
+    cooperative_shutdown_grace(child.id(), grace).await;
+    let _ = terminate_group(child, Duration::from_secs(2)).await;
 }
 
 async fn stderr_excerpt(tail: &Arc<Mutex<String>>, secrets: &[String], fallback: &str) -> String {
@@ -706,10 +750,6 @@ pub(crate) async fn execute_with_options(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
     if !ctx.cwd.as_os_str().is_empty() {
         cmd.current_dir(&ctx.cwd);
     }
@@ -1119,19 +1159,15 @@ pub(crate) async fn execute_with_options(
     // before terminating its group; already-reaped children return
     // their cached status immediately.
     drop(session);
-    tokio::select! {
-        status = child.wait() => {
-            let _ = status;
-        }
-        _ = tokio::time::sleep(SHUTDOWN_GRACE) => {
-            let _ = terminate_group(&mut child, Duration::from_secs(1)).await;
-        }
-    }
+    cooperative_shutdown_grace(child.id(), SHUTDOWN_GRACE).await;
+    let _ = terminate_group(&mut child, Duration::from_secs(1)).await;
     if let Some(reader) = stdout_reader {
         reader.abort();
+        let _ = reader.await;
     }
     if let Some(reader) = stderr_reader {
         reader.abort();
+        let _ = reader.await;
     }
 
     Ok(ExecResult {
@@ -1303,21 +1339,33 @@ mod tests {
     #[tokio::test]
     async fn resolve_builtin_spawn_table() {
         let dir = temp_dir("resolve");
-        let claude = resolve_builtin("claude_local", &dir, None).await.unwrap();
+        let claude = resolve_builtin("claude_local", &test_ctx(&dir, Value::Null, ""), None)
+            .await
+            .unwrap();
         assert_eq!(claude.program, PathBuf::from("claude-agent-acp"));
         assert!(claude.args.is_empty());
-        let codex = resolve_builtin("codex_local", &dir, None).await.unwrap();
+        let codex = resolve_builtin("codex_local", &test_ctx(&dir, Value::Null, ""), None)
+            .await
+            .unwrap();
         assert_eq!(codex.program, PathBuf::from("codex-acp"));
-        let kimi = resolve_builtin("kimi_local", &dir, None).await.unwrap();
+        let kimi = resolve_builtin("kimi_local", &test_ctx(&dir, Value::Null, ""), None)
+            .await
+            .unwrap();
         assert_eq!(kimi.program, PathBuf::from("kimi"));
         assert_eq!(kimi.args, vec!["acp"]);
         // Grok spawn arm landed on the phase 7 section 4.3 fake
         // spike pass: bare candidate, no ancestor walk.
-        let grok = resolve_builtin("grok_local", &dir, None).await.unwrap();
+        let grok = resolve_builtin("grok_local", &test_ctx(&dir, Value::Null, ""), None)
+            .await
+            .unwrap();
         assert_eq!(grok.program, PathBuf::from("grok"));
         assert_eq!(grok.args, vec!["agent", "stdio"]);
         assert_eq!(grok.vendor, "grok_local");
-        assert!(resolve_builtin("cursor", &dir, None).await.is_err());
+        assert!(
+            resolve_builtin("cursor", &test_ctx(&dir, Value::Null, ""), None)
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1334,10 +1382,52 @@ mod tests {
             let quoted = format!("{version:?}");
             let body = format!("#!/usr/bin/env python3\nimport sys\nprint({quoted})\n");
             write_script(&bin_dir, "gemini", &body);
-            let spec = resolve_builtin("gemini_local", &dir, None).await.unwrap();
+            let spec = resolve_builtin("gemini_local", &test_ctx(&dir, Value::Null, ""), None)
+                .await
+                .unwrap();
             assert_eq!(spec.args, vec![expected], "version {version}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gemini_probe_obeys_local_spawn_admission() {
+        #[derive(Debug)]
+        struct RefuseSpawn;
+
+        #[async_trait::async_trait]
+        impl crate::LocalSpawnGuard for RefuseSpawn {
+            async fn spawn(
+                &self,
+                _spawn: &mut (dyn FnMut() -> Result<Child, AdapterError> + Send),
+            ) -> Result<Child, AdapterError> {
+                Err(AdapterError::Cancelled)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("phase44-gemini-{}", uuid::Uuid::new_v4()));
+        let bin_dir = dir.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let marker = dir.join("version-probed");
+        write_script(
+            &bin_dir,
+            "gemini",
+            &format!("#!/bin/sh\n: > {:?}\nprintf '0.33.0\n'\n", marker),
+        );
+        let mut ctx = test_ctx(&dir, json!({"engine": "acp"}), "fixture");
+        ctx.local_spawn_guard = Some(Arc::new(RefuseSpawn));
+        assert!(!ctx.cancellation.is_cancelled());
+        let adapter = crate::Registry::new()
+            .from_config("gemini_local", ctx.config.clone())
+            .unwrap();
+        let (events, _receiver) = mpsc::channel(4);
+        let result = adapter.execute(&ctx, events).await;
+        assert!(matches!(result, Err(AdapterError::Cancelled)), "{result:?}");
+        assert!(
+            !marker.exists(),
+            "Gemini version probe bypassed local spawn admission"
+        );
     }
 
     #[tokio::test]
@@ -1355,7 +1445,9 @@ mod tests {
         unsafe {
             std::env::set_var("PL_TEST_PROBE_SECRET", "probe-secret-value");
         }
-        let spec = resolve_builtin("gemini_local", &dir, None).await.unwrap();
+        let spec = resolve_builtin("gemini_local", &test_ctx(&dir, Value::Null, ""), None)
+            .await
+            .unwrap();
         // SAFETY: as above.
         unsafe {
             std::env::remove_var("PL_TEST_PROBE_SECRET");
@@ -1493,9 +1585,13 @@ while True:
         let script = write_script(&dir, "fake_acp.py", FAKE_AGENT);
         let capture = dir.join("capture.jsonl");
         let custom = format!("{} {} {}", script.display(), capture.display(), mode);
-        let spec = resolve_builtin("claude_local", &dir, Some(&custom))
-            .await
-            .expect("custom spec");
+        let spec = resolve_builtin(
+            "claude_local",
+            &test_ctx(&dir, Value::Null, ""),
+            Some(&custom),
+        )
+        .await
+        .expect("custom spec");
         Harness { dir, spec, capture }
     }
 
@@ -1761,9 +1857,13 @@ while True:
         let script = write_script(&dir, "fake_acp.py", FAKE_AGENT);
         let capture = dir.join("capture.jsonl");
         let custom = format!("{} {} {}", script.display(), capture.display(), mode);
-        let spec = resolve_builtin("grok_local", &dir, Some(&custom))
-            .await
-            .expect("custom spec");
+        let spec = resolve_builtin(
+            "grok_local",
+            &test_ctx(&dir, Value::Null, ""),
+            Some(&custom),
+        )
+        .await
+        .expect("custom spec");
         (dir, spec, capture)
     }
 
@@ -1805,9 +1905,13 @@ while True:
             script.display(),
             capture.display()
         );
-        let spec = resolve_builtin("grok_local", &dir, Some(&custom))
-            .await
-            .expect("custom spec");
+        let spec = resolve_builtin(
+            "grok_local",
+            &test_ctx(&dir, Value::Null, ""),
+            Some(&custom),
+        )
+        .await
+        .expect("custom spec");
         assert_eq!(spec.vendor, "grok_local");
         assert_eq!(spec.args[..2], ["agent", "stdio"], "candidate argv");
         let ctx = test_ctx(&dir, json!({}), "do the thing verbatim");
@@ -2022,9 +2126,13 @@ while True:
             dump.display(),
             capture.display()
         );
-        let spec = resolve_builtin("grok_local", &dir, Some(&custom))
-            .await
-            .expect("custom spec");
+        let spec = resolve_builtin(
+            "grok_local",
+            &test_ctx(&dir, Value::Null, ""),
+            Some(&custom),
+        )
+        .await
+        .expect("custom spec");
         // SAFETY: unique key; removed before asserts (gemini probe
         // test pattern).
         unsafe {

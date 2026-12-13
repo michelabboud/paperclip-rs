@@ -514,7 +514,7 @@ impl Adapter for GrokAdapter {
         let merged = merged_config(&self.config, &ctx.config);
         let cfg = GrokConfig::parse(&merged)?;
         if matches!(cfg.engine, Engine::Acp) {
-            let spec = resolve_builtin(TYPE_ID, &ctx.cwd, cfg.acp_command.as_deref()).await?;
+            let spec = resolve_builtin(TYPE_ID, ctx, cfg.acp_command.as_deref()).await?;
             // The ACP engine reads sessionId/timeoutSec/
             // acpCancelGraceSec from `ctx.config`; pass the merged
             // config so adapter-level values take effect exactly as

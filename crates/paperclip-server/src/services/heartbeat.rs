@@ -262,6 +262,7 @@ async fn watch_durable_cancel(
 struct HeartbeatSpawnGuard {
     store: Store,
     run: HeartbeatRun,
+    prepared_comment: Option<paperclip_db::tree_control::VerifiedComment>,
 }
 
 impl std::fmt::Debug for HeartbeatSpawnGuard {
@@ -280,7 +281,11 @@ impl LocalSpawnGuard for HeartbeatSpawnGuard {
     ) -> Result<tokio::process::Child, AdapterError> {
         match self
             .store
-            .with_heartbeat_spawn_admission(&self.run, spawn)
+            .with_heartbeat_spawn_admission(&self.run, self.prepared_comment.as_ref(), || {
+                let child = spawn()?;
+                let pid = child.id();
+                Ok((child, pid))
+            })
             .await
         {
             Ok(Some(child)) => child,
@@ -304,7 +309,7 @@ async fn settle_execution(
     let mut delay = Duration::from_millis(50);
     loop {
         match store.settle_heartbeat_execution(run, status, result).await {
-            Err(StoreError::Database(err)) if run.issue_id.is_some() => {
+            Err(StoreError::Database(err)) => {
                 tracing::warn!(run_id = %run.id, %err, ?delay, "retrying executor settlement and acknowledgment");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(2));
@@ -1239,9 +1244,9 @@ pub async fn run_once(
     // Register first. A cancellation committed before registration is visible
     // in the admission check; a later commit can reach the token.
     let admission = store.admit_heartbeat_execution(&run).await;
-    let interaction_comment = match admission {
+    let (admitted, interaction_comment) = match admission {
         Ok((current, interaction_comment)) if current.status == HeartbeatRunStatus::Running => {
-            interaction_comment
+            (current, interaction_comment)
         }
         Ok((current, _)) => {
             unregister_cancellation(run.id);
@@ -1256,7 +1261,7 @@ pub async fn run_once(
         }
     };
 
-    if let Some(comment) = interaction_comment {
+    if let Some(comment) = &interaction_comment {
         let issue_context = issue.as_ref().map_or_else(
             || {
                 run.issue_id
@@ -1271,20 +1276,20 @@ pub async fn run_once(
             },
         );
         ctx.prompt = format!(
-            "The issue is paused. Respond only to the verified human comment and leave the paused work stopped.\n\n{issue_context}\n\nVerified human comment:\n{comment}"
+            "The issue is paused. Respond only to the verified human comment and leave the paused work stopped.\n\n{issue_context}\n\nVerified human comment:\n{}",
+            comment.body,
         );
     } else {
         ctx.prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
     }
-    if run.issue_id.is_some() {
-        ctx.local_spawn_guard = Some(Arc::new(HeartbeatSpawnGuard {
-            store: store.clone(),
-            run: run.clone(),
-        }));
-        // Complete a durable check before polling any adapter. The spawn
-        // guard closes the remaining cross-process race for local commands.
-        check_durable_cancel(store, run.id, &cancellation).await;
-    }
+    ctx.local_spawn_guard = Some(Arc::new(HeartbeatSpawnGuard {
+        store: store.clone(),
+        run: admitted,
+        prepared_comment: interaction_comment,
+    }));
+    // Complete a durable check before polling any adapter. The spawn
+    // guard closes the remaining cross-process race for local commands.
+    check_durable_cancel(store, run.id, &cancellation).await;
 
     // Event pump: stream adapter events into heartbeat_run_events and
     // capture the last Usage payload for settle.
@@ -1333,7 +1338,7 @@ pub async fn run_once(
         tokio::pin!(execute);
         let outcome = if cancellation.is_cancelled() {
             Ok(Err(AdapterError::Cancelled))
-        } else if run.issue_id.is_some() {
+        } else {
             let execution_done = CancellationToken::new();
             let watch = watch_durable_cancel(store, run_id, &cancellation, &execution_done);
             tokio::pin!(watch);
@@ -1347,8 +1352,6 @@ pub async fn run_once(
                 }
                 () = &mut watch => execute.await,
             }
-        } else {
-            execute.await
         };
         match outcome {
             Ok(result) => result,

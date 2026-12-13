@@ -15,8 +15,12 @@ pub enum ApiError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
-    #[error("{0}")]
-    IssuePaused(Box<paperclip_db::tree_control::TreePauseGate>),
+    #[error("Issue is paused by a subtree hold")]
+    IssuePaused {
+        gate: Box<paperclip_db::tree_control::TreePauseGate>,
+        show_issue: bool,
+        show_root: bool,
+    },
     #[error("unauthorized")]
     Unauthorized(String),
     #[error("forbidden: {0}")]
@@ -68,10 +72,40 @@ impl ApiError {
         Self::TooManyRequests(message.into())
     }
 
+    pub(crate) async fn with_tree_access<T>(
+        state: &crate::AppState,
+        actor: &crate::auth::Actor,
+        company_id: uuid::Uuid,
+        result: paperclip_db::StoreResult<T>,
+    ) -> ApiResult<T> {
+        let Err(paperclip_db::StoreError::IssuePaused(gate)) = result else {
+            return Ok(result?);
+        };
+        let ids = std::collections::BTreeSet::from([gate.issue_id, gate.root_issue_id]);
+        let board = crate::routes_tree_control::tree_board_actor(actor);
+        let readable = crate::routes_tree_control::filter_tree_references(
+            state,
+            company_id,
+            board.as_ref(),
+            Vec::new(),
+            ids,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not verify access to blocking tree hold");
+            Default::default()
+        });
+        Err(Self::IssuePaused {
+            show_issue: readable.contains(&gate.issue_id),
+            show_root: readable.contains(&gate.root_issue_id),
+            gate,
+        })
+    }
+
     pub fn status(&self) -> StatusCode {
         match self {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) | Self::IssuePaused(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::IssuePaused { .. } => StatusCode::CONFLICT,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -87,7 +121,11 @@ impl From<paperclip_db::StoreError> for ApiError {
         match err {
             paperclip_db::StoreError::NotFound(msg) => Self::NotFound(msg),
             paperclip_db::StoreError::Conflict(msg) => Self::Conflict(msg),
-            paperclip_db::StoreError::IssuePaused(gate) => Self::IssuePaused(gate),
+            paperclip_db::StoreError::IssuePaused(gate) => Self::IssuePaused {
+                gate,
+                show_issue: false,
+                show_root: false,
+            },
             paperclip_db::StoreError::TreeControlInvalid(msg) => Self::Validation(msg),
             paperclip_db::StoreError::TreeControlForbidden => Self::Forbidden(err.to_string()),
             // Database, InvalidData and InvalidJson are operator-visible
@@ -105,18 +143,30 @@ impl IntoResponse for ApiError {
                 tracing::error!(error = %detail, "internal api error");
                 "internal server error".to_owned()
             }
-            Self::IssuePaused(gate) => {
+            Self::IssuePaused {
+                gate,
+                show_issue,
+                show_root,
+            } => {
+                let mut details = json!({ "mode": gate.mode });
+                if *show_issue {
+                    details["issueId"] = json!(gate.issue_id);
+                }
+                if *show_root {
+                    details["rootIssueId"] = json!(gate.root_issue_id);
+                    details["holdId"] = json!(gate.hold_id);
+                }
+                let message = match (*show_issue, *show_root) {
+                    (true, true) => gate.to_string(),
+                    (true, false) => format!("Issue {} is paused by a subtree hold", gate.issue_id),
+                    _ => self.to_string(),
+                };
                 return (
                     status,
                     Json(json!({
-                        "error": gate.to_string(),
+                        "error": message,
                         "code": paperclip_db::tree_control::ISSUE_PAUSED,
-                        "details": {
-                            "holdId": gate.hold_id,
-                            "rootIssueId": gate.root_issue_id,
-                            "issueId": gate.issue_id,
-                            "mode": gate.mode,
-                        },
+                        "details": details,
                     })),
                 )
                     .into_response();

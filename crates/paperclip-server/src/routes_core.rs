@@ -1560,7 +1560,7 @@ async fn agent_wakeup(
     } else {
         json!({ "issueId": issue_id.map(|u| u.to_string()) })
     };
-    let run = state
+    let wake = state
         .store
         .enqueue_wakeup(
             agent.company_id,
@@ -1573,7 +1573,8 @@ async fn agent_wakeup(
             Some(actor_type),
             Some(&actor_id),
         )
-        .await?;
+        .await;
+    let run = ApiError::with_tree_access(&state, &actor, agent.company_id, wake).await?;
     Ok((StatusCode::ACCEPTED, Json(to_json(&run)?)))
 }
 

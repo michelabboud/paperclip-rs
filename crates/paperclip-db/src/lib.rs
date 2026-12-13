@@ -4867,8 +4867,22 @@ impl Store {
         result: &RunSettlement<'_>,
     ) -> StoreResult<HeartbeatRun> {
         let mut tx = self.begin_tree_write(run.company_id).await?;
-        let settled =
-            Self::settle_run_on(&mut tx, run.id, run.company_id, status, result, true).await?;
+        let executor_exited = Self::record_heartbeat_executor_return(&mut tx, run).await?;
+        let settled = match Self::settle_run_on(
+            &mut tx,
+            run.id,
+            run.company_id,
+            status,
+            result,
+            executor_exited,
+        )
+        .await
+        {
+            Err(StoreError::Conflict(_)) if !executor_exited => {
+                Self::get_run_on(&mut *tx, run.id).await?
+            }
+            outcome => outcome?,
+        };
         tx.commit().await?;
         Ok(settled)
     }
@@ -4931,8 +4945,11 @@ impl Store {
         };
         sqlx::query(
             "UPDATE agent_wakeup_requests SET status = ?, finished_at = ?, error = COALESCE(?, error), updated_at = ? \
-             WHERE company_id = ? AND (run_id = ? OR id IN \
-                 (SELECT wakeup_request_id FROM heartbeat_runs WHERE company_id = ? AND id = ?))",
+             WHERE id IN ( \
+                 SELECT id FROM agent_wakeup_requests WHERE company_id = ? AND run_id = ? \
+                 UNION ALL SELECT w.id FROM heartbeat_runs r JOIN agent_wakeup_requests w \
+                     ON w.id = r.wakeup_request_id AND w.company_id = r.company_id \
+                     WHERE r.company_id = ? AND r.id = ?)",
         )
         .bind(wake_status)
         .bind(&stamp)
@@ -6588,8 +6605,19 @@ impl Store {
         deleted_by_agent_id: Option<Uuid>,
         deleted_by_user_id: Option<&str>,
     ) -> StoreResult<()> {
+        let Some(company) =
+            sqlx::query_scalar::<_, String>("SELECT company_id FROM issue_comments WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await?
+        else {
+            return Ok(());
+        };
+        let mut tx = self
+            .begin_tree_write(parse_uuid("company_id", &company)?)
+            .await?;
         sqlx::query(
-            "UPDATE issue_comments SET deleted_at = ?, deleted_by_type = ?, deleted_by_agent_id = ?,              deleted_by_user_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+            "UPDATE issue_comments SET deleted_at = ?, deleted_by_type = ?, deleted_by_agent_id = ?,              deleted_by_user_id = ?, updated_at = ? WHERE id = ? AND company_id = ? AND deleted_at IS NULL",
         )
         .bind(fmt_time(now()))
         .bind(if deleted_by_agent_id.is_some() { "agent" } else { "user" })
@@ -6597,8 +6625,10 @@ impl Store {
         .bind(deleted_by_user_id)
         .bind(fmt_time(now()))
         .bind(id.to_string())
-        .execute(&self.pool)
+        .bind(company)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
