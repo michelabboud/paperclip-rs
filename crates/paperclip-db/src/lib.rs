@@ -15999,13 +15999,19 @@ impl Store {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        let budget = sqlx::query(
+        // A publish refunds under a different advisory lock, so hold the
+        // row until the new balance lands (upstream `:14`).
+        let budget_query = if self.sqlite {
             "SELECT available_bytes, updated_at \
-             FROM company_skill_import_budgets WHERE company_id = ?",
-        )
-        .bind(company_id.to_string())
-        .fetch_one(&mut *tx)
-        .await?;
+             FROM company_skill_import_budgets WHERE company_id = ?"
+        } else {
+            "SELECT available_bytes, updated_at \
+             FROM company_skill_import_budgets WHERE company_id = ? FOR UPDATE"
+        };
+        let budget = sqlx::query(budget_query)
+            .bind(company_id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
         let stored_bytes = int(&budget, "available_bytes")?;
         let stored_stamp = text(&budget, "updated_at")?;
         let stored_at = parse_time("updated_at", &stored_stamp)?;
@@ -16552,6 +16558,7 @@ impl Store {
             source_id,
             None,
             None,
+            None,
         )
         .await
     }
@@ -16559,34 +16566,52 @@ impl Store {
     /// Link and refund within the same lease-guarded transaction, as in
     /// upstream `skill-source-sync.ts:230-244` (hexe Phase 43 harvest).
     /// Losing the link never refunds. The source row is read first
-    /// (upstream lock order) and a removed source conflicts verbatim.
+    /// (upstream lock order) and a removed source conflicts verbatim, as does
+    /// one whose repository, branch or identity no longer matches `expected`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn link_claimed_skill_source_binding_and_settle(
         &self,
         company_id: Uuid,
         binding_id: Uuid,
         lease_token: &str,
         source_id: Uuid,
+        expected: Option<&SkillSourceProvenance<'_>>,
         download: Option<u64>,
         scan: Option<u64>,
     ) -> StoreResult<bool> {
         let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
         let source_query = if self.sqlite {
-            "SELECT access_scope FROM company_skill_sources \
+            "SELECT repository_url, tracking_ref, repository_id \
+             FROM company_skill_sources \
              WHERE company_id = ? AND id = ? AND removed_at IS NULL"
         } else {
-            "SELECT access_scope FROM company_skill_sources \
+            "SELECT repository_url, tracking_ref, repository_id \
+             FROM company_skill_sources \
              WHERE company_id = ? AND id = ? AND removed_at IS NULL FOR UPDATE"
         };
-        let access_scope: Option<String> = sqlx::query_scalar(source_query)
+        let source = sqlx::query(source_query)
             .bind(company_id.to_string())
             .bind(source_id.to_string())
             .fetch_optional(&mut *tx)
             .await?;
-        let Some(access_scope) = access_scope else {
+        let Some(source) = source else {
             return Err(StoreError::Conflict(
                 "Source was removed during import. Retry to start independent tracking.".to_owned(),
             ));
         };
+        if let Some(expected) = expected {
+            let same_url = opt_text(&source, "repository_url")?
+                .is_some_and(|url| url.eq_ignore_ascii_case(expected.repository_url));
+            let same_ref = opt_text(&source, "tracking_ref")?.as_deref() == expected.tracking_ref;
+            let other_identity = opt_text(&source, "repository_id")?
+                .is_some_and(|id| !id.is_empty() && id != expected.repository_id);
+            if !same_url || !same_ref || other_identity {
+                return Err(StoreError::Conflict(
+                    "Source repository or branch changed during import. Retry from Skills."
+                        .to_owned(),
+                ));
+            }
+        }
         let claim = SkillSourceBindingSettlement {
             binding_id,
             lease_token: lease_token.to_owned(),
@@ -16594,13 +16619,7 @@ impl Store {
             scan_bytes: scan,
         };
         let linked = self
-            .link_and_settle_skill_source_binding_on(
-                &mut tx,
-                company_id,
-                &claim,
-                source_id,
-                &access_scope,
-            )
+            .link_and_settle_skill_source_binding_on(&mut tx, company_id, &claim, source_id)
             .await?;
         tx.commit().await?;
         Ok(linked)
@@ -16608,35 +16627,32 @@ impl Store {
 
     /// The source row must be locked or newly inserted before locking the binding.
     /// The binding remains locked through linking, refunding and publication.
+    /// The lease token alone proves the claim (upstream `:239-241`): expiry only
+    /// lets another sweep replace the token, so a slow scan that nobody took
+    /// over still lands. Skill visibility is publication's job, never linking's.
     async fn link_and_settle_skill_source_binding_on(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
         company_id: Uuid,
         claim: &SkillSourceBindingSettlement,
         source_id: Uuid,
-        access_scope: &str,
     ) -> StoreResult<bool> {
         let binding_query = if self.sqlite {
-            "SELECT repository_url, lease_expires_at FROM project_skill_sources
+            "SELECT id FROM project_skill_sources
              WHERE id = ? AND company_id = ? AND active = 1
              AND source_id IS NULL AND lease_token = ?"
         } else {
-            "SELECT repository_url, lease_expires_at FROM project_skill_sources
+            "SELECT id FROM project_skill_sources
              WHERE id = ? AND company_id = ? AND active = 1
              AND source_id IS NULL AND lease_token = ? FOR NO KEY UPDATE"
         };
-        let binding = sqlx::query(binding_query)
+        let binding: Option<String> = sqlx::query_scalar(binding_query)
             .bind(claim.binding_id.to_string())
             .bind(company_id.to_string())
             .bind(&claim.lease_token)
             .fetch_optional(&mut **tx)
             .await?;
-        let Some(binding) = binding else {
-            return Ok(false);
-        };
-        let expiry = opt_text(&binding, "lease_expires_at")?
-            .and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
-        if expiry.is_none_or(|expiry| expiry <= now()) {
+        if binding.is_none() {
             return Ok(false);
         }
         let linked = sqlx::query(
@@ -16652,22 +16668,6 @@ impl Store {
         .await?;
         if linked.rows_affected() == 0 {
             return Ok(false);
-        }
-        if access_scope == "projects"
-            && let Some(repository_url) = opt_text(&binding, "repository_url")?
-        {
-            sqlx::query(
-                "UPDATE company_skills
-                 SET access_source_id = ?, updated_at = ?
-                 WHERE company_id = ? AND source_type = 'github'
-                 AND source_locator = ?",
-            )
-            .bind(source_id.to_string())
-            .bind(fmt_time(now()))
-            .bind(company_id.to_string())
-            .bind(repository_url)
-            .execute(&mut **tx)
-            .await?;
         }
         Self::refund_initial_skill_work(
             &mut **tx,
@@ -18832,6 +18832,13 @@ pub enum PublishSourceTarget {
 }
 
 pub const SKILL_SOURCE_BINDING_CHANGED: &str = "Project repository changed during import.";
+
+/// What a scan saw, compared with the source row under its lock.
+pub struct SkillSourceProvenance<'a> {
+    pub repository_url: &'a str,
+    pub tracking_ref: Option<&'a str>,
+    pub repository_id: &'a str,
+}
 
 pub struct SkillSourceBindingSettlement {
     pub binding_id: Uuid,
@@ -25930,11 +25937,7 @@ impl Store {
                 if let PublishSourceTarget::InsertForBinding { settlement, .. } = &target
                     && !self
                         .link_and_settle_skill_source_binding_on(
-                            &mut tx,
-                            company_id,
-                            settlement,
-                            source_id,
-                            &new.access_scope,
+                            &mut tx, company_id, settlement, source_id,
                         )
                         .await?
                 {
@@ -31149,6 +31152,7 @@ mod skill_source_credential_tests {
                     binding,
                     token,
                     source_id,
+                    None,
                     Some(download),
                     Some(0),
                 )

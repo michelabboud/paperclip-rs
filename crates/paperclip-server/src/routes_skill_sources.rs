@@ -992,7 +992,11 @@ async fn create_skill_source(
                 &actor,
                 company_id,
                 "skills.import",
-                &json!({"sourceType": "git", "sourceLocator": skill_key}),
+                &json!({
+                    "sourceType": "git",
+                    "sourceLocator": scan.repository_url,
+                    "skillKey": skill_key,
+                }),
             )
             .await?;
         }

@@ -1054,7 +1054,7 @@ async fn setup_adopted(
 }
 
 #[test]
-fn claim_link_happy_publishes_source_and_stamps() {
+fn claim_link_happy_publishes_source_without_relabel() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let (company_id, _project_id, binding_id, skill_id) = setup_adopted(
@@ -1064,8 +1064,8 @@ fn claim_link_happy_publishes_source_and_stamps() {
             "https://github.com/owner/repo",
         )
         .await;
-        // Neighbours the stamp must NOT touch: other
-        // locator, and right locator but wrong type.
+        // Installed skills that linking must not relabel, one
+        // of them from the same repository (`skill_id`).
         let other_locator = seed_skill(
             &store,
             company_id,
@@ -1152,11 +1152,7 @@ fn claim_link_happy_publishes_source_and_stamps() {
             source.10
         );
 
-        // Exact-match stamp only.
-        assert_eq!(
-            skill_stamp(&store, skill_id).await.0.as_deref(),
-            Some(source_id_raw.as_str())
-        );
+        assert_eq!(skill_stamp(&store, skill_id).await.0, None);
         assert_eq!(skill_stamp(&store, other_locator).await.0, None);
         assert_eq!(skill_stamp(&store, local_skill).await.0, None);
         assert_eq!(source_count(&store, company_id).await, 1);
@@ -1598,7 +1594,7 @@ fn claim_skips_leased_and_future_claims_null_and_expired() {
 // -- Phase 33 W hardening -------------------------------------------------
 
 #[test]
-fn claim_link_reuses_projects_source_and_stamps() {
+fn claim_link_reuses_projects_source_without_relabel() {
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let company_id = make_company(&store, "P33A").await;
@@ -1671,12 +1667,9 @@ fn claim_link_reuses_projects_source_and_stamps() {
         assert_eq!(snap.0.as_deref(), Some(existing_id.to_string().as_str()));
         assert_eq!(snap.1, "ready");
         assert_eq!(source_count(&store, company_id).await, 1);
-        // E33-5: a reused projects-scope source DOES
-        // stamp (exact-match locator).
-        assert_eq!(
-            skill_stamp(&store, skill_id).await.0.as_deref(),
-            Some(existing_id.to_string().as_str())
-        );
+        // Publication alone decides skill visibility (upstream
+        // `skill-sources.ts:171`); linking leaves it untouched.
+        assert_eq!(skill_stamp(&store, skill_id).await.0, None);
     });
 }
 
@@ -1764,11 +1757,8 @@ fn claim_poison_binding_isolated_from_good_binding() {
         assert_eq!(good.1, "ready");
         assert_eq!(good.3, None);
         assert_eq!(good.5, 0);
-        let good_source = good.0.clone().expect("good source linked");
-        assert_eq!(
-            skill_stamp(&store, good_skill).await.0.as_deref(),
-            Some(good_source.as_str())
-        );
+        assert!(good.0.is_some(), "good source linked");
+        assert_eq!(skill_stamp(&store, good_skill).await.0, None);
         assert_eq!(source_count(&store, company_id).await, 1);
 
         // Second sweep (allow-all): the good binding is
