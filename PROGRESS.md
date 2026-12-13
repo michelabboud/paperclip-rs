@@ -696,3 +696,7 @@
 - 2026-12-14 — 0.1.51: both draft plans approved by the owner;
   contract written for GitHub sign-in, checked against GitHub's
   documentation and the existing grant code.
+- 2026-12-14 — 0.1.52: measured the gap to the original (344 of
+  1,172 routes served). Program in five waves, a guide for small
+  models and plan P01. The format is tested on one plan before
+  the others are written.

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.52 — 2026-12-14
+
+- Docs: program for the 828 routes of the original that this
+  port does not serve yet, the full list, a guide for building
+  from a plan with a small model, and the first such plan.
+- Added `scripts/route_gap.py`, which measures that list.
+  No behavior change.
+
 ## 0.1.51 — 2026-12-14
 
 - Docs: the owner approved GitHub sign-in with the operator's

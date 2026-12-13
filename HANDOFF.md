@@ -4,7 +4,7 @@ Current seam: migration Phases 8-44 and access release 0.1.46 done + live scenar
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.51 (see VERSION). 1891 workspace tests
+HEAD: checkpoint/0.1.52 (see VERSION). 1891 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
@@ -42,7 +42,9 @@ Development runs on Ari through hexe (owner direction
 Next: docs/plans/2026-12-13-github-sign-in-plan.md (replaces
 E43-8, refresh for grants) and
 docs/plans/2026-12-13-run-identity-plan.md, both approved
-2026-12-14, step by step, then the rest of BACKLOG.md in SMALLER chunks
+2026-12-14, step by step. All missing features:
+docs/plans/2026-12-14-parity-program.md (plans written by a
+strong model, built by muse-ember-1.1). Then the rest of BACKLOG.md in SMALLER chunks
 (never API-billed profiles. Disk: coordinator cargo
 clean BEFORE gates whenever free disk < 30G, build
 BOTH binaries before scenarios. Workflow findings
