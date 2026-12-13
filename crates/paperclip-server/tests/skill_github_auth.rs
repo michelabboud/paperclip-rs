@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use paperclip_db::{NewSecret, NewToolApplication, NewToolConnection, Store};
 use paperclip_server::auth::{Actor, BoardSource, sha256_hex};
-use paperclip_server::services::secrets::{LocalEncryptedProvider, SecretProvider};
+use paperclip_server::services::secrets::{LocalEncryptedProvider, SecretProvider, SecretResult};
 use paperclip_server::services::skill_github_auth::{
     CandidateDescriptor, RECONNECT_MESSAGE, SkillScanCaller, SkillScanFallback,
     resolve_candidate_descriptors, resolve_descriptor, resolve_github_readers,
@@ -304,6 +304,17 @@ fn board_user(user_id: Uuid) -> Actor {
     }
 }
 
+/// A session user with the active membership that saved
+/// credentials require.
+async fn board_member(store: &Store, company: Uuid) -> Actor {
+    let user_id = Uuid::new_v4();
+    store
+        .ensure_membership(company, "user", &user_id.to_string(), Some("member"))
+        .await
+        .expect("membership");
+    board_user(user_id)
+}
+
 fn board_nil(source: BoardSource) -> Actor {
     Actor::Board {
         user_id: Uuid::nil(),
@@ -417,7 +428,7 @@ async fn pinned_resolves_exact_token_and_stamps_ids() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41S1").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
 
     // Stored plaintext already carries a Bearer prefix: the
@@ -523,7 +534,7 @@ async fn unpinned_newest_first_anonymous_last() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41S2").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
 
     let older = make_connection(
@@ -623,7 +634,7 @@ async fn gate_and_policy_skip_never_downgrade() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41S3").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
 
     #[allow(clippy::too_many_arguments)]
@@ -740,7 +751,7 @@ async fn secret_selection_single_pass_newest_match_wins_and_none_skips() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41S4").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
 
     // GAP-FIX F3 upstream single-pass: bindings arrive
@@ -910,12 +921,13 @@ async fn secret_selection_single_pass_newest_match_wins_and_none_skips() {
 
 #[tokio::test]
 async fn non_latest_selector_skips_with_version_missing_event() {
-    let (base, _recorded) = spawn_stub(fixed(200)).await;
+    let base = "http://invalid.test";
     let store = Store::connect_memory().await.expect("memory store");
-    let provider = test_provider();
+    let counts = Arc::new(CountingGrantProvider::default());
+    let provider: Arc<dyn SecretProvider> = counts.clone();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41S5").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let conn = make_connection(
         &store,
@@ -942,7 +954,7 @@ async fn non_latest_selector_skips_with_version_missing_event() {
         secret,
         conn,
         "oauth.access_token",
-        "v2",
+        "3",
         "2026-12-01T00:00:00.000Z",
     )
     .await;
@@ -951,7 +963,7 @@ async fn non_latest_selector_skips_with_version_missing_event() {
         &store,
         &provider,
         &shared,
-        &base,
+        base,
         &caller,
         &actor,
         Some(conn),
@@ -963,6 +975,7 @@ async fn non_latest_selector_skips_with_version_missing_event() {
         readers.is_empty(),
         "non-latest selector fails the candidate"
     );
+    assert_eq!(counts.0.load(Ordering::SeqCst), 0);
     let events = access_event_lines(&store, company).await;
     assert_eq!(events.len(), 1);
     assert_eq!(
@@ -978,7 +991,7 @@ async fn fence_cross_company_and_soft_deleted_skip_with_event_no_decrypt() {
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41S6").await;
     let other_company = make_company(&store, "P41S6B").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
 
     // Secret row lives in another company; ciphertext is
@@ -1111,7 +1124,7 @@ async fn audit_success_one_row_and_corrupt_decrypt_skips() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41S7").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
 
     let conn = make_connection(
@@ -1335,6 +1348,7 @@ async fn agent_none_and_pinned_grant_arms() {
         Some("def-flip".to_owned()),
     )
     .await;
+    seed_tool_declaration(&store, company, "def-flip", conn, "oauth.access_token").await;
     seed_grant(
         &store,
         company,
@@ -1569,7 +1583,7 @@ async fn denied_board_connection_force_refreshes_once_then_succeeds() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41S9").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let conn = make_connection(
         &store,
@@ -1651,7 +1665,7 @@ async fn fallthrough_404_and_denied_advance_to_anonymous() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41S10").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
 
     // Denied connection is newest (tried first, force-refresh
@@ -1749,7 +1763,7 @@ async fn fallthrough_aborts_on_ref_unavailable_rate_limit_and_cancelled() {
         let provider = test_provider();
         let shared = production_shared_github_deps();
         let company = make_company(&store, &format!("P41AB{}", token.len())).await;
-        let actor = board_user(Uuid::new_v4());
+        let actor = board_member(&store, company).await;
         let caller = scan_caller(&actor, company);
         let conn = make_connection(
             &store,
@@ -1813,7 +1827,7 @@ async fn fallthrough_aborts_on_ref_unavailable_rate_limit_and_cancelled() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41CAN").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let descriptors = resolve_candidate_descriptors(&store, &caller, &actor, None, None)
         .await
@@ -1855,7 +1869,7 @@ async fn exhaustion_returns_last_error_and_agent_never_refreshes() {
     // Pinned 404-only candidate: exhaustion returns the last
     // operation error (NotFound), no force-refresh (404 is
     // not the denied arm).
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let conn = make_connection(
         &store,
@@ -1964,6 +1978,44 @@ async fn wired_conn(
 }
 
 // ---- Phase 43 grant-arm fixtures ---------------------------------------
+
+#[derive(Default)]
+struct CountingGrantProvider(AtomicUsize);
+
+impl SecretProvider for CountingGrantProvider {
+    fn encrypt(&self, _company: &str, plaintext: &str) -> SecretResult<String> {
+        Ok(plaintext.to_owned())
+    }
+
+    fn decrypt(&self, _company: &str, stored: &str) -> SecretResult<String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(stored.to_owned())
+    }
+}
+
+async fn seed_tool_declaration(
+    store: &Store,
+    company: Uuid,
+    definition: &str,
+    connection: Uuid,
+    path: &str,
+) {
+    sqlx::query(
+        "INSERT INTO user_secret_declarations
+         (id, company_id, user_secret_definition_id, target_type, target_id, config_path,
+          env_key, created_at, updated_at)
+         VALUES (?, ?, ?, 'tool_connection', ?, ?, 'GH_TOKEN',
+                 '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(company.to_string())
+    .bind(definition)
+    .bind(connection.to_string())
+    .bind(path)
+    .execute(store.pool())
+    .await
+    .expect("seed tool declaration");
+}
 
 /// Creates a user + membership row (role verbatim).
 async fn make_member_user(store: &Store, company: Uuid, slug: &str, role: &str) -> Uuid {
@@ -2124,7 +2176,7 @@ async fn lazy_first_success_never_decrypts_later_candidates() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41LZ1").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let newest = wired_conn(
         &store,
@@ -2198,7 +2250,7 @@ async fn lazy_corrupt_newest_skips_to_valid_older() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41LZ2").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let older = wired_conn(
         &store,
@@ -2268,7 +2320,7 @@ async fn empty_plaintext_records_failure_not_success() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41EMP").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     for (name, plaintext) in [
         ("empty", "   "),
@@ -2314,7 +2366,7 @@ async fn shared_connection_rejects_misbound_user_secrets_and_deleted_status() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41SCOPES").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let ctx = fallback_ctx(
         &store,
@@ -2381,7 +2433,7 @@ async fn limited_scan_rejects_before_decrypting_candidate() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41LIMIT").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let conn = wired_conn(
         &store,
@@ -2428,7 +2480,7 @@ async fn credential_resolution_failures_consume_candidate_budget() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41BAD").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let conn = wired_conn(
         &store,
@@ -2541,7 +2593,7 @@ async fn successful_refresh_reuses_its_permit_and_charges_both_attempts() {
     let provider = test_provider();
     let shared = production_shared_github_deps();
     let company = make_company(&store, "P41RETRY").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let conn = wired_conn(
         &store,
@@ -2909,6 +2961,8 @@ async fn pinned_user_grants_select_caller_token_only() {
         true,
     )
     .await;
+    // A path has exactly one declaration. Both owners supply a value for it.
+    let definition = "def-users";
     for (slug, subject, token) in [("alice", alice, "token_alice"), ("bob", bob, "token_bob")] {
         let secret = seed_secret_scoped(
             &store,
@@ -2918,7 +2972,7 @@ async fn pinned_user_grants_select_caller_token_only() {
             &format!("tok-{slug}"),
             "user",
             Some(subject.to_string()),
-            Some(format!("def-{slug}")),
+            Some(definition.to_owned()),
         )
         .await;
         seed_grant(
@@ -2934,6 +2988,7 @@ async fn pinned_user_grants_select_caller_token_only() {
         )
         .await;
     }
+    seed_tool_declaration(&store, company, definition, conn, "oauth.access_token").await;
     let actor = board_user(alice);
     let caller = scan_caller(&actor, company);
     let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
@@ -2955,7 +3010,7 @@ async fn pinned_user_grants_select_caller_token_only() {
     );
     assert_eq!(
         grant_event_rows(&store, company).await,
-        vec![format!("user|{alice}|user|{alice}|{alice}|def-alice")]
+        vec![format!("user|{alice}|user|{alice}|{alice}|def-users")]
     );
     // Matrix (d): pinning BOB's grant as alice skips with
     // zero new hits and zero new events.
@@ -3104,12 +3159,241 @@ async fn pinned_grant_audience_matrix() {
     assert!(recorded.lock().unwrap().is_empty());
 }
 
+#[derive(Clone, Default)]
+struct GrantReadBarrier {
+    state: Arc<GrantReadBarrierState>,
+}
+
+#[derive(Default)]
+struct GrantReadBarrierState {
+    worker: Mutex<Option<std::thread::ThreadId>>,
+    pause: Mutex<Option<GrantReadPause>>,
+}
+
+struct GrantReadPause {
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for GrantReadBarrier {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        struct Statement(String);
+        impl tracing::field::Visit for Statement {
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "db.statement" {
+                    self.0 = value.to_owned();
+                }
+            }
+        }
+
+        let mut statement = Statement(String::new());
+        event.record(&mut statement);
+        let worker_id = std::thread::current().id();
+        if statement.0.contains("phase43_grant_read_barrier") {
+            *self.state.worker.lock().unwrap() = Some(worker_id);
+        }
+        if *self.state.worker.lock().unwrap() == Some(worker_id)
+            && statement.0.contains("FROM connection_grants ")
+            && let Some(pause) = self.state.pause.lock().unwrap().take()
+        {
+            let _ = pause.reached.send(());
+            let _ = pause
+                .resume
+                .recv_timeout(std::time::Duration::from_secs(10));
+        }
+    }
+}
+
+#[tokio::test]
+async fn restricted_grant_stays_denied_when_deleted_at_grant_read_boundary() {
+    use tracing_subscriber::prelude::*;
+
+    let barrier = GrantReadBarrier::default();
+    tracing_subscriber::registry()
+        .with(barrier.clone())
+        .try_init()
+        .expect("install query observer");
+    let store = Store::connect_memory().await.expect("memory store");
+    let counter = Arc::new(CountingGrantProvider::default());
+    let provider: Arc<dyn SecretProvider> = counter.clone();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43RACE").await;
+    let actor = board_nil(BoardSource::LocalImplicit);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "http://invalid.test",
+        &caller,
+        &actor,
+    );
+    let connection_id = make_connection(
+        &store,
+        company,
+        "race",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    let secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "fixture",
+        "grant-race",
+        "company",
+        None,
+        None,
+    )
+    .await;
+    let grant = "grant-read-race";
+    seed_grant(
+        &store,
+        company,
+        connection_id,
+        grant,
+        "organization",
+        None,
+        None,
+        &grant_refs_json(secret),
+        "active",
+    )
+    .await;
+    seed_grant_member(&store, company, grant, "allowed-user").await;
+    sqlx::query("SELECT 1 AS phase43_grant_read_barrier WHERE 1 = 1")
+        .execute(store.pool())
+        .await
+        .expect("identify this fixture's SQLite worker");
+
+    let (reached, grant_read) = tokio::sync::oneshot::channel();
+    let (release, paused) = std::sync::mpsc::channel();
+    *barrier.state.pause.lock().unwrap() = Some(GrantReadPause {
+        reached,
+        resume: paused,
+    });
+    let descriptor = CandidateDescriptor::Connection {
+        connection_id,
+        grant_id: Some(grant.to_owned()),
+    };
+    let delete_fixture = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), grant_read)
+            .await
+            .expect("grant read was observed")
+            .expect("SQLite worker is paused");
+        let deletion = sqlx::query("DELETE FROM connection_grants WHERE company_id = ? AND id = ?")
+            .bind(company.to_string())
+            .bind(grant)
+            .execute(store.pool());
+        let mut deletion = std::pin::pin!(deletion);
+        // Queue on the single-connection pool before the paused read completes,
+        // so the cascade runs before a separate audience read could acquire it.
+        assert!(futures::poll!(deletion.as_mut()).is_pending());
+        release.send(()).expect("release the grant read");
+        assert_eq!(
+            deletion
+                .await
+                .expect("delete fixture grant")
+                .rows_affected(),
+            1
+        );
+    };
+
+    let (reader, ()) = tokio::join!(resolve_descriptor(&ctx, &descriptor), delete_fixture);
+    assert!(
+        reader.expect("resolve").is_none(),
+        "a restricted grant cannot become eligible when its audience cascades away",
+    );
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    assert!(access_event_lines(&store, company).await.is_empty());
+}
+
+#[tokio::test]
+async fn grant_revoked_after_probe_is_refused_by_scan() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let counter = Arc::new(CountingGrantProvider::default());
+    let provider: Arc<dyn SecretProvider> = counter.clone();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43REVK").await;
+    let actor = board_nil(BoardSource::LocalImplicit);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "http://invalid.test",
+        &caller,
+        &actor,
+    );
+    let conn = make_connection(
+        &store,
+        company,
+        "revoke",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    let secret = seed_secret_scoped(
+        &store, &provider, company, "fixture", "revoke", "company", None, None,
+    )
+    .await;
+    let grant = "grant-revoked-after-probe";
+    seed_grant(
+        &store,
+        company,
+        conn,
+        grant,
+        "organization",
+        None,
+        None,
+        &grant_refs_json(secret),
+        "active",
+    )
+    .await;
+    let candidates =
+        resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), Some(grant))
+            .await
+            .expect("pinned candidates");
+
+    let (_, _, probe_grant) = scan_with_fallback(&ctx, candidates.clone(), |reader| async move {
+        Ok(minimal_scan(&reader))
+    })
+    .await
+    .expect("probe resolves the live grant");
+    assert_eq!(probe_grant.as_deref(), Some(grant));
+    let probe_audit = access_event_lines(&store, company).await;
+    assert_eq!(probe_audit.len(), 1);
+
+    sqlx::query("UPDATE connection_grants SET status = 'revoked' WHERE id = ?")
+        .bind(grant)
+        .execute(store.pool())
+        .await
+        .expect("revoke grant after probe");
+    let error = scan_with_fallback(&ctx, candidates, |_| async {
+        panic!("scan must not receive a reader for the revoked grant");
+    })
+    .await
+    .expect_err("scan exhausts the pinned candidate");
+    assert!(matches!(error, ScanError::Unprocessable(ref message) if message == RECONNECT_MESSAGE));
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    assert_eq!(access_event_lines(&store, company).await, probe_audit);
+}
+
 #[tokio::test]
 async fn pinned_grant_policy_matrix() {
-    // Matrix (i): org grant under per_user skips; user grant
-    // under per_user resolves; the same per_user connection
-    // unpinned yields no candidates (B2 pin).
-    let (base, _recorded) = spawn_stub(fixed(200)).await;
     let store = Store::connect_memory().await.expect("memory store");
     let provider = test_provider();
     let shared = production_shared_github_deps();
@@ -3117,18 +3401,14 @@ async fn pinned_grant_policy_matrix() {
     let member = make_member_user(&store, company, "p43pol", "member").await;
     let actor = board_user(member);
     let caller = scan_caller(&actor, company);
-    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
-
-    let per_user_conn = make_connection(
+    let ctx = fallback_ctx(
         &store,
-        company,
-        "peruser",
-        GITHUB_CONFIG,
-        "per_user",
-        "active",
-        true,
-    )
-    .await;
+        &provider,
+        &shared,
+        "http://invalid.test",
+        &caller,
+        &actor,
+    );
     let org_secret = seed_secret_scoped(
         &store,
         &provider,
@@ -3140,18 +3420,7 @@ async fn pinned_grant_policy_matrix() {
         None,
     )
     .await;
-    seed_grant(
-        &store,
-        company,
-        per_user_conn,
-        "grant-pol-org",
-        "organization",
-        None,
-        None,
-        &grant_refs_json(org_secret),
-        "active",
-    )
-    .await;
+    let definition = "def-pol";
     let user_secret = seed_secret_scoped(
         &store,
         &provider,
@@ -3160,54 +3429,71 @@ async fn pinned_grant_policy_matrix() {
         "tok-pol-user",
         "user",
         Some(member.to_string()),
-        Some("def-pol".to_owned()),
-    )
-    .await;
-    seed_grant(
-        &store,
-        company,
-        per_user_conn,
-        "grant-pol-user",
-        "user",
-        Some(member.to_string().as_str()),
-        None,
-        &grant_refs_json(user_secret),
-        "active",
+        Some(definition.to_owned()),
     )
     .await;
 
-    let org_descriptor = CandidateDescriptor::Connection {
-        connection_id: per_user_conn,
-        grant_id: Some("grant-pol-org".to_string()),
-    };
-    assert!(
-        resolve_descriptor(&ctx, &org_descriptor)
+    let mut expected_events = 0;
+    for (policy, allow_org) in [
+        ("per_user", false),
+        ("per_agent", false),
+        ("per_user_with_fallback", true),
+    ] {
+        let conn = make_connection(
+            &store,
+            company,
+            policy,
+            GITHUB_CONFIG,
+            policy,
+            "active",
+            true,
+        )
+        .await;
+        seed_tool_declaration(&store, company, definition, conn, "oauth.access_token").await;
+        let owner = member.to_string();
+        for (kind, subject, secret, allowed) in [
+            ("organization", None, org_secret, allow_org),
+            ("user", Some(owner.as_str()), user_secret, true),
+        ] {
+            let grant_id = format!("grant-{policy}-{kind}");
+            seed_grant(
+                &store,
+                company,
+                conn,
+                &grant_id,
+                kind,
+                subject,
+                None,
+                &grant_refs_json(secret),
+                "active",
+            )
+            .await;
+            let descriptor = CandidateDescriptor::Connection {
+                connection_id: conn,
+                grant_id: Some(grant_id),
+            };
+            assert_eq!(
+                resolve_descriptor(&ctx, &descriptor)
+                    .await
+                    .expect("resolve")
+                    .is_some(),
+                allowed,
+                "{policy} / {kind}",
+            );
+            expected_events += usize::from(allowed);
+            assert_eq!(
+                access_event_lines(&store, company).await.len(),
+                expected_events
+            );
+        }
+    }
+
+    assert_eq!(
+        resolve_candidate_descriptors(&store, &caller, &actor, None, None)
             .await
-            .expect("resolve")
-            .is_none(),
-        "org grant under per_user skips"
+            .expect("unpinned"),
+        vec![CandidateDescriptor::Anonymous],
     );
-    let user_descriptor = CandidateDescriptor::Connection {
-        connection_id: per_user_conn,
-        grant_id: Some("grant-pol-user".to_string()),
-    };
-    assert!(
-        resolve_descriptor(&ctx, &user_descriptor)
-            .await
-            .expect("resolve")
-            .is_some(),
-        "user grant under per_user resolves"
-    );
-    let unpinned = resolve_candidate_descriptors(&store, &caller, &actor, None, None)
-        .await
-        .expect("unpinned");
-    assert!(
-        unpinned
-            .iter()
-            .all(|d| d.connection_id() != Some(per_user_conn)),
-        "per_user connection yields no unpinned candidates: {unpinned:?}"
-    );
-    assert_eq!(access_event_lines(&store, company).await.len(), 1);
 }
 
 #[tokio::test]
@@ -3329,6 +3615,9 @@ async fn pinned_grant_ownership_and_ref_skips_record_nothing() {
         &grant_refs_json(wrong_owner_secret),
     )
     .await;
+    // Declared, so only the foreign owner can refuse it.
+    let f_connection = d.connection_id().expect("connection descriptor");
+    seed_tool_declaration(&store, company, "def-f", f_connection, "oauth.access_token").await;
     assert!(
         resolve_descriptor(&ctx, &d)
             .await
@@ -3697,6 +3986,7 @@ async fn pinned_grant_stale_token_denied_retry_exhausts_without_shared_downgrade
         Some("def-stale".to_owned()),
     )
     .await;
+    seed_tool_declaration(&store, company, "def-stale", conn, "oauth.access_token").await;
     seed_grant(
         &store,
         company,
@@ -3781,7 +4071,7 @@ async fn grant_only_pin_fails_closed_empty() {
     // same empty arm when unpinned-connection).
     let store = Store::connect_memory().await.expect("memory store");
     let company = make_company(&store, "P43ONLY").await;
-    let actor = board_user(Uuid::new_v4());
+    let actor = board_member(&store, company).await;
     let caller = scan_caller(&actor, company);
     let descriptors = resolve_candidate_descriptors(&store, &caller, &actor, None, Some("grant-x"))
         .await
@@ -3919,49 +4209,43 @@ async fn legacy_shared_suppressed_when_grant_rows_exist() {
 }
 
 #[tokio::test]
-async fn absent_version_selector_defaults_to_latest() {
-    // GAP-FIX MEDIUM-latent: upstream resolves
-    // `ref.versionSelector ?? "latest"`
-    // (`connection-credentials.ts:169,174`) — an absent (or
-    // non-string) selector mints the current token; only an
-    // explicit non-`latest` selector records
-    // `version_missing` (pinned by
-    // `non_latest_selector_skips_with_version_missing_event`).
-    let (base, _recorded) = spawn_stub(fixed(200)).await;
+async fn user_grant_requires_active_definition_and_exact_declaration() {
     let store = Store::connect_memory().await.expect("memory store");
-    let provider = test_provider();
+    let counter = Arc::new(CountingGrantProvider::default());
+    let provider: Arc<dyn SecretProvider> = counter.clone();
     let shared = production_shared_github_deps();
-    let company = make_company(&store, "P43VER").await;
-    let member = make_member_user(&store, company, "p43ver", "member").await;
+    let company = make_company(&store, "P43DECL").await;
+    let member = make_member_user(&store, company, "p43decl", "member").await;
     let actor = board_user(member);
     let caller = scan_caller(&actor, company);
-    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
-    let secret = seed_secret_scoped(
+    let ctx = fallback_ctx(
         &store,
         &provider,
+        &shared,
+        "http://invalid.test",
+        &caller,
+        &actor,
+    );
+    let other = make_connection(
+        &store,
         company,
-        "tok-verabs",
-        "token_verabs",
-        "user",
-        Some(member.to_string()),
-        Some("def-verabs".to_owned()),
+        "other",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
     )
     .await;
-    // One connection per grant: UNIQUE(connection, subject)
-    // admits only one user grant per subject per connection.
-    for (tag, grant_id, refs) in [
-        (
-            "verabs1",
-            "grant-nover",
-            format!(r#"[{{"secretId":"{secret}","configPath":"oauth.access_token"}}]"#),
-        ),
-        (
-            "verabs2",
-            "grant-numver",
-            format!(
-                r#"[{{"secretId":"{secret}","versionSelector":3,"configPath":"oauth.access_token"}}]"#
-            ),
-        ),
+
+    let mut refused = Vec::new();
+    for (tag, required) in [
+        ("disabled", true),
+        ("undeclared", true),
+        ("other-path", true),
+        ("other-connection", true),
+        ("optional-undeclared", false),
+        ("value-deleted", true),
+        ("optional-value-deleted", false),
     ] {
         let conn = make_connection(
             &store,
@@ -3973,33 +4257,253 @@ async fn absent_version_selector_defaults_to_latest() {
             true,
         )
         .await;
+        let secret = seed_secret_scoped(
+            &store,
+            &provider,
+            company,
+            "fixture",
+            tag,
+            "user",
+            Some(member.to_string()),
+            Some(tag.to_owned()),
+        )
+        .await;
+
+        match tag {
+            "disabled" => {
+                seed_tool_declaration(&store, company, tag, conn, "oauth.access_token").await;
+                sqlx::query("UPDATE user_secret_definitions SET status = 'disabled' WHERE id = ?")
+                    .bind(tag)
+                    .execute(store.pool())
+                    .await
+                    .expect("disable definition");
+            }
+            "other-path" => {
+                seed_tool_declaration(&store, company, tag, conn, "oauth.refresh_token").await;
+            }
+            "other-connection" => {
+                seed_tool_declaration(&store, company, tag, other, "oauth.access_token").await;
+            }
+            "value-deleted" | "optional-value-deleted" => {
+                seed_tool_declaration(&store, company, tag, conn, "oauth.access_token").await;
+                sqlx::query("UPDATE company_secrets SET status = 'deleted' WHERE id = ?")
+                    .bind(secret.to_string())
+                    .execute(store.pool())
+                    .await
+                    .expect("delete fixture value");
+            }
+            _ => {}
+        }
+        let refs = serde_json::json!([{
+            "secretId": secret,
+            "configPath": "oauth.access_token",
+            "required": required,
+        }]);
         seed_grant(
             &store,
             company,
             conn,
-            grant_id,
+            tag,
             "user",
-            Some(member.to_string().as_str()),
+            Some(&member.to_string()),
             None,
-            &refs,
+            &refs.to_string(),
             "active",
         )
         .await;
         let descriptor = CandidateDescriptor::Connection {
             connection_id: conn,
-            grant_id: Some(grant_id.to_string()),
+            grant_id: Some(tag.to_owned()),
         };
-        assert!(
+        refused.push((
+            tag,
+            resolve_descriptor(&ctx, &descriptor)
+                .await
+                .expect("resolve")
+                .is_none(),
+        ));
+    }
+
+    let events = access_event_lines(&store, company).await;
+    assert!(
+        refused.iter().all(|(_, denied)| *denied)
+            && counter.0.load(Ordering::SeqCst) == 0
+            && events.is_empty(),
+        "expected every case to refuse before decrypt or secret-access audit: {refused:?}, decrypts={}, access events={events:?}",
+        counter.0.load(Ordering::SeqCst),
+    );
+}
+
+#[tokio::test]
+async fn optional_user_grant_resolves_an_available_declared_value() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let count = Arc::new(CountingGrantProvider::default());
+    let provider: Arc<dyn SecretProvider> = count.clone();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43OPTV").await;
+    let member = make_member_user(&store, company, "p43optv", "member").await;
+    let actor = board_user(member);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "http://invalid.test",
+        &caller,
+        &actor,
+    );
+    let conn = make_connection(
+        &store,
+        company,
+        "optional",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    let definition = "def-optional";
+    let secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "fixture",
+        "optional",
+        "user",
+        Some(member.to_string()),
+        Some(definition.to_owned()),
+    )
+    .await;
+    seed_tool_declaration(&store, company, definition, conn, "oauth.access_token").await;
+    let refs = serde_json::json!([{
+        "secretId": secret,
+        "configPath": "oauth.access_token",
+        "required": false,
+    }]);
+    seed_grant(
+        &store,
+        company,
+        conn,
+        "optional",
+        "user",
+        Some(&member.to_string()),
+        None,
+        &refs.to_string(),
+        "active",
+    )
+    .await;
+    let descriptor = CandidateDescriptor::Connection {
+        connection_id: conn,
+        grant_id: Some("optional".to_owned()),
+    };
+    assert!(
+        resolve_descriptor(&ctx, &descriptor)
+            .await
+            .expect("resolve")
+            .is_some()
+    );
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        access_event_lines(&store, company).await,
+        vec![format!(
+            "tool_connection|{conn}|oauth.access_token|success|<null>"
+        )],
+    );
+}
+
+#[tokio::test]
+async fn grant_version_selector_only_defaults_for_absent_or_null() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let counts = Arc::new(CountingGrantProvider::default());
+    let provider: Arc<dyn SecretProvider> = counts.clone();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43VER").await;
+    let actor = board_nil(BoardSource::LocalImplicit);
+    let caller = scan_caller(&actor, company);
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "http://invalid.test",
+        &caller,
+        &actor,
+    );
+    let secret = seed_secret_scoped(
+        &store,
+        &provider,
+        company,
+        "tok-verabs",
+        "token_verabs",
+        "company",
+        None,
+        None,
+    )
+    .await;
+    let mut expected_decrypts = 0;
+    let mut expected_events = Vec::new();
+    for (tag, selector, resolves) in [
+        ("absent", None, true),
+        ("null", Some(serde_json::Value::Null), true),
+        ("latest", Some(serde_json::json!("latest")), true),
+        ("numeric", Some(serde_json::json!(3)), false),
+        ("string", Some(serde_json::json!("3")), false),
+        ("bool", Some(serde_json::json!(false)), false),
+        ("object", Some(serde_json::json!({})), false),
+    ] {
+        let conn = make_connection(
+            &store,
+            company,
+            tag,
+            GITHUB_CONFIG,
+            "shared",
+            "active",
+            true,
+        )
+        .await;
+        let grant_id = format!("grant-{tag}");
+        let mut reference = serde_json::json!({
+            "secretId": secret,
+            "configPath": "oauth.access_token",
+        });
+        if let Some(selector) = selector {
+            reference["versionSelector"] = selector;
+        }
+        seed_grant(
+            &store,
+            company,
+            conn,
+            &grant_id,
+            "organization",
+            None,
+            None,
+            &serde_json::json!([reference]).to_string(),
+            "active",
+        )
+        .await;
+        let descriptor = CandidateDescriptor::Connection {
+            connection_id: conn,
+            grant_id: Some(grant_id),
+        };
+        assert_eq!(
             resolve_descriptor(&ctx, &descriptor)
                 .await
                 .expect("resolve")
                 .is_some(),
-            "{grant_id} absent/numeric selector defaults to latest"
+            resolves,
+            "{tag} version selector",
         );
+        expected_decrypts += usize::from(resolves);
+        assert_eq!(counts.0.load(Ordering::SeqCst), expected_decrypts, "{tag}");
+        let outcome = if resolves {
+            "success|<null>"
+        } else {
+            "failure|version_missing"
+        };
+        expected_events.push(format!(
+            "tool_connection|{conn}|oauth.access_token|{outcome}"
+        ));
+        assert_eq!(access_event_lines(&store, company).await, expected_events);
     }
-    let events = access_event_lines(&store, company).await;
-    assert_eq!(events.len(), 2);
-    assert!(events.iter().all(|e| e.contains("|success|")), "{events:?}");
 }
 
 #[tokio::test]
@@ -4009,7 +4513,7 @@ async fn grant_fence_failure_event_carries_no_secret_attribution() {
     // one `provider_error` event with NO secret attribution
     // — the shared arm's posture (only fence-passing
     // secrets supply audit metadata).
-    let (base, recorded) = spawn_stub(fixed(200)).await;
+    let base = "http://invalid.test";
     let store = Store::connect_memory().await.expect("memory store");
     let provider = test_provider();
     let shared = production_shared_github_deps();
@@ -4017,7 +4521,7 @@ async fn grant_fence_failure_event_carries_no_secret_attribution() {
     let member = make_member_user(&store, company, "p43fence", "member").await;
     let actor = board_user(member);
     let caller = scan_caller(&actor, company);
-    let ctx = fallback_ctx(&store, &provider, &shared, &base, &caller, &actor);
+    let ctx = fallback_ctx(&store, &provider, &shared, base, &caller, &actor);
     let conn = make_connection(
         &store,
         company,
@@ -4051,6 +4555,7 @@ async fn grant_fence_failure_event_carries_no_secret_attribution() {
         "active",
     )
     .await;
+    seed_tool_declaration(&store, company, "def-fence", conn, "oauth.access_token").await;
     soft_delete_secret(&store, secret).await;
     let descriptor = CandidateDescriptor::Connection {
         connection_id: conn,
@@ -4076,16 +4581,79 @@ async fn grant_fence_failure_event_carries_no_secret_attribution() {
     assert_eq!(row.2, "failure");
     assert_eq!(row.3.as_deref(), Some("provider_error"));
     assert_eq!(access_event_lines(&store, company).await.len(), 1);
-    assert!(recorded.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn viewer_grant_only_pin_yields_anonymous_not_refusal() {
-    // GAP-FIX LOW: the viewer fence refuses only a pinned
-    // CONNECTION (E43-5 step 3); a grant-only pin is
-    // unpinned at the fence and yields the anonymous
-    // candidate (resolve-time viewer recheck still blocks
-    // any credential mint).
+async fn instance_admin_without_membership_cannot_use_saved_credentials() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let counter = Arc::new(CountingGrantProvider::default());
+    let provider: Arc<dyn SecretProvider> = counter.clone();
+    let shared = production_shared_github_deps();
+    let company = make_company(&store, "P43ADM").await;
+    let conn = make_connection(
+        &store,
+        company,
+        "admin",
+        GITHUB_CONFIG,
+        "shared",
+        "active",
+        true,
+    )
+    .await;
+    let secret = seed_secret_scoped(
+        &store, &provider, company, "fixture", "admin", "company", None, None,
+    )
+    .await;
+    insert_binding(
+        &store,
+        company,
+        secret,
+        conn,
+        "oauth.access_token",
+        "latest",
+        "2026-12-01T00:00:00.000Z",
+    )
+    .await;
+    // `board_user` is an instance administrator; this one
+    // belongs to no company.
+    let admin = board_user(Uuid::new_v4());
+    let caller = scan_caller(&admin, company);
+    let ctx = fallback_ctx(
+        &store,
+        &provider,
+        &shared,
+        "http://invalid.test",
+        &caller,
+        &admin,
+    );
+
+    let unpinned = resolve_candidate_descriptors(&store, &caller, &admin, None, None)
+        .await
+        .expect("unpinned candidates");
+    let pinned = resolve_candidate_descriptors(&store, &caller, &admin, Some(conn), None).await;
+    let direct = resolve_descriptor(
+        &ctx,
+        &CandidateDescriptor::Connection {
+            connection_id: conn,
+            grant_id: None,
+        },
+    )
+    .await
+    .expect("resolve");
+
+    assert_eq!(unpinned, vec![CandidateDescriptor::Anonymous]);
+    assert!(
+        matches!(&pinned, Err(ScanError::Unprocessable(message))
+            if message == "GitHub access requires an active company member."),
+        "{pinned:?}"
+    );
+    assert!(direct.is_none());
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    assert!(access_event_lines(&store, company).await.is_empty());
+}
+
+#[tokio::test]
+async fn viewer_grant_only_pin_fails_closed() {
     let store = Store::connect_memory().await.expect("memory store");
     let company = make_company(&store, "P43VGO").await;
     let viewer = make_member_user(&store, company, "p43vgo", "viewer").await;
@@ -4104,7 +4672,10 @@ async fn viewer_grant_only_pin_yields_anonymous_not_refusal() {
     let grant_only = resolve_candidate_descriptors(&store, &caller, &actor, None, Some("grant-x"))
         .await
         .expect("viewer grant-only");
-    assert_eq!(grant_only, vec![CandidateDescriptor::Anonymous]);
+    assert!(
+        grant_only.is_empty(),
+        "incomplete pin must have no candidates: {grant_only:?}"
+    );
     let err = resolve_candidate_descriptors(&store, &caller, &actor, Some(conn), Some("grant-x"))
         .await
         .expect_err("viewer pinned connection refused");
