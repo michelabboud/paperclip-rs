@@ -513,6 +513,96 @@ async fn agent_cannot_create_hire_agent_approval() {
 }
 
 #[tokio::test]
+async fn budget_override_without_requester_approves_without_resuming_an_agent() {
+    use paperclip_domain::{AgentRole, AgentStatus};
+
+    let (router, store) = router().await;
+    let company = store.create_company("Co", "OPT").await.expect("company");
+    let agent_id = seed_agent_with_key(
+        &store,
+        company.id,
+        "Worker",
+        AgentRole::Engineer,
+        serde_json::json!({}),
+        "paused-fixture",
+    )
+    .await;
+    store
+        .pause_agent_for_budget(company.id, agent_id)
+        .await
+        .expect("pause agent");
+    let (status, created) = send(
+        router.clone(),
+        board_request(
+            Method::POST,
+            &format!("/api/companies/{}/approvals", company.id),
+            Some(serde_json::json!({ "type": "budget_override_required" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["status"], "pending");
+    assert!(created.get("requestedByAgentId").is_none());
+    let id = created["id"].as_str().expect("approval id");
+    let (status, approved) = send(
+        router,
+        board_request(Method::POST, &format!("/api/approvals/{id}/approve"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(
+        store.get_agent(agent_id).await.expect("agent").status,
+        AgentStatus::Paused
+    );
+}
+
+#[tokio::test]
+async fn foreign_approval_requester_looks_missing() {
+    let (router, store) = router().await;
+    let company = store.create_company("Alpha", "ALP").await.expect("company");
+    let other = store
+        .create_company("Beta", "BET")
+        .await
+        .expect("other company");
+    let agent_id = seed_agent_with_key(
+        &store,
+        other.id,
+        "Worker",
+        paperclip_domain::AgentRole::Engineer,
+        serde_json::json!({}),
+        "foreign-fixture",
+    )
+    .await;
+    let path = format!("/api/companies/{}/approvals", company.id);
+    let create_with = |id| {
+        send(
+            router.clone(),
+            board_request(
+                Method::POST,
+                &path,
+                Some(serde_json::json!({
+                    "type": "budget_override_required",
+                    "requestedByAgentId": id,
+                })),
+            ),
+        )
+    };
+    let missing = create_with(Uuid::new_v4()).await;
+    let foreign = create_with(agent_id).await;
+    assert_eq!(missing.0, StatusCode::UNPROCESSABLE_ENTITY, "{missing:?}");
+    assert_eq!(missing.1["error"], "requestedByAgentId not found");
+    assert_eq!(foreign, missing);
+    assert!(
+        store
+            .list_approvals(company.id, None)
+            .await
+            .expect("approvals")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn budget_override_preserves_a_manual_pause() {
     use paperclip_domain::{AgentRole, AgentStatus};
 

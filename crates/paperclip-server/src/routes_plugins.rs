@@ -7,9 +7,9 @@
 //! the worker lifecycle, and `/api/plugins/{id}/api/{*path}`
 //! forwards to the running worker's `handleApiRequest` — only
 //! when the manifest declared `apiRoutes` and the worker
-//! advertised the method, never a host-synthesized response. All
-//! Discovery requires organization access. Instance management and
-//! assets require instance administration, while company workers
+//! advertised the method, never a host-synthesized response.
+//! Discovery and UI assets require organization access. Instance
+//! management requires instance administration. Company workers
 //! use the actor's effective company access.
 
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post, put};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -495,17 +496,34 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
         .map_err(|_| ApiError::internal("failed to build plugin response"))
 }
 
-/// `GET /_plugins/{id}/ui/{*path}` (Phase 5 section 6C): serve a
-/// declared plugin UI asset after per-request canonical containment
-/// inside the canonical ui dir (symlinks included), so any escape
-/// is refused and outside bytes are never served. Instance-admin only.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginUiQuery {
+    company_id: Option<String>,
+}
+
+/// Serve a declared UI asset within the canonical UI directory.
 async fn serve_plugin_ui(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, path)): Path<(String, String)>,
+    Query(query): Query<PluginUiQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    actor.require_instance_admin()?;
+    if !matches!(actor, Actor::Agent { .. }) {
+        actor.require_board_org_access()?;
+    }
+    if let Some(company_id) = query
+        .company_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let company_id =
+            uuid::Uuid::parse_str(company_id).map_err(|_| ApiError::resource_not_found())?;
+        actor.require_company(company_id)?;
+        state.store.get_company(company_id).await?;
+    }
     let Some(ui_dir) = state.plugins.ui_dir(&id).await.map_err(plugin_error)? else {
         return Err(ApiError::not_found(format!(
             "plugin {id} has no UI entrypoint"

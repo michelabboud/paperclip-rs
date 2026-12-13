@@ -29,6 +29,41 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+const ACTIVE_USER_COMPANY_ROLE: &str =
+    "SELECT m.membership_role FROM company_memberships m
+     JOIN \"user\" u ON u.id = m.principal_id
+     WHERE m.company_id = ? AND m.principal_type = 'user' AND m.principal_id = ? AND m.status = 'active'";
+
+#[cfg(test)]
+mod delegation_query_tests {
+    use super::*;
+
+    #[test]
+    fn delegation_role_lookup_uses_company_principal_index() {
+        sqlx::test_block_on(async {
+            let store = Store::connect_memory().await.unwrap();
+            let explain = format!("EXPLAIN QUERY PLAN {ACTIVE_USER_COMPANY_ROLE}");
+            let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(explain.as_str()))
+                .bind(Uuid::new_v4().to_string())
+                .bind(Uuid::new_v4().to_string())
+                .fetch_all(store.pool())
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+            assert!(
+                plan.iter().any(|step| {
+                    step.contains("SEARCH")
+                        && step.contains("company_memberships_company_principal_unique_idx")
+                        && step.contains("company_id=? AND principal_type=? AND principal_id=?")
+                }),
+                "{plan:?}"
+            );
+        });
+    }
+}
+
 /// Embedded migration set, applied in order; the ledger row name is the
 /// gate, so a database at 0001 picks up 0002+ on next connect.
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -595,6 +630,17 @@ pub struct Store {
     pool: AnyPool,
     /// True when the URL named SQLite (embedded dev mode).
     pub sqlite: bool,
+}
+
+/// Persisted run-token binding. Authorization rechecks this row on every use.
+#[derive(Debug)]
+pub struct RunTokenRow {
+    pub company_id: Uuid,
+    pub agent_id: Uuid,
+    pub status: String,
+    pub token_hash: String,
+    pub expires_at: String,
+    pub responsible_user_id: Option<String>,
 }
 
 impl Store {
@@ -6338,18 +6384,19 @@ impl Store {
             cur.company_id,
         )
         .await?;
+        let status = upd.status.map(|status| status.as_str());
         sqlx::query(
-            "UPDATE agents SET name = ?, title = ?, role = ?, status = ?,
-             pause_reason = CASE WHEN ? = 1 THEN NULL ELSE pause_reason END,
-             paused_at = CASE WHEN ? = 1 THEN NULL ELSE paused_at END,
+            "UPDATE agents SET name = ?, title = ?, role = ?, status = COALESCE(?, status),
+             pause_reason = CASE WHEN ? <> status THEN NULL ELSE pause_reason END,
+             paused_at = CASE WHEN ? <> status THEN NULL ELSE paused_at END,
              reports_to = ?, capabilities = ?, adapter_config = ?, runtime_config = ?, budget_monthly_cents = ?, updated_at = ? WHERE id = ?",
         )
         .bind(upd.name.unwrap_or(cur.name.clone()))
         .bind(upd.title.unwrap_or(cur.title.clone()))
         .bind(upd.role.unwrap_or(cur.role).as_str())
-        .bind(upd.status.unwrap_or(cur.status).as_str())
-        .bind(i64::from(upd.status.is_some()))
-        .bind(i64::from(upd.status.is_some()))
+        .bind(status)
+        .bind(status)
+        .bind(status)
         .bind(upd.reports_to.unwrap_or(cur.reports_to).map(|u| u.to_string()))
         .bind(upd.capabilities.unwrap_or(cur.capabilities.clone()))
         .bind(upd.adapter_config.unwrap_or(cur.adapter_config.clone()).to_string())
@@ -8667,6 +8714,19 @@ impl Store {
                 ))
             })
             .collect()
+    }
+
+    /// The role from one active membership. An active membership can have no role.
+    pub async fn get_active_user_company_role(
+        &self,
+        company_id: Uuid,
+        user_id: Uuid,
+    ) -> StoreResult<Option<Option<String>>> {
+        Ok(sqlx::query_scalar(ACTIVE_USER_COMPANY_ROLE)
+            .bind(company_id.to_string())
+            .bind(user_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     /// Atomically claim the first-admin slot: succeeds (true) only for
@@ -13688,7 +13748,8 @@ impl Store {
     /// approved by the same user -> current projection
     /// (idempotent replay, no second key minted). Pending:
     /// inserts the `board_api_keys` row (user = approver,
-    /// company = verified `requested_company_intent`, unscoped), stamps
+    /// company = verified `requested_company_intent` for a company login,
+    /// unscoped for an administrator login), stamps
     /// `pending_key_name`/`pending_key_hash` to the minted
     /// pair, approval fields, and `board_api_key_id`. The
     /// guarded `UPDATE` (still pending + unexpired +
@@ -13734,14 +13795,13 @@ impl Store {
                 "cli-auth challenge {id} was already approved"
             )));
         }
-        let requested_company = opt_uuid(&row, "requested_company_intent")?;
         let requires_admin = text(&row, "requested_access")? == "instance_admin_required";
+        let requested_company = if requires_admin {
+            None
+        } else {
+            opt_uuid(&row, "requested_company_intent")?
+        };
         if let Some(company_id) = requested_company {
-            if requires_admin {
-                return Err(StoreError::Conflict(
-                    "A company-scoped key cannot provide instance administrator access".to_owned(),
-                ));
-            }
             let active_member: Option<i64> = sqlx::query_scalar(
                 "SELECT CAST(1 AS BIGINT) FROM company_memberships WHERE company_id = ?
                  AND principal_type = 'user' AND principal_id = ? AND status = 'active'
@@ -14764,31 +14824,28 @@ impl Store {
         Ok(())
     }
 
-    /// (company_id, agent_id, status, run_token_hash,
-    /// run_token_expires_at) for extractor binding; `None` when the
-    /// run is missing or carries no token. Expiry is returned raw for
-    /// the caller to check against its own clock reading.
-    pub async fn get_run_token_row(
-        &self,
-        run_id: Uuid,
-    ) -> StoreResult<Option<(Uuid, Uuid, String, String, String)>> {
+    /// Return the run-token binding, if present. Expiry stays raw for the
+    /// caller to check against its own clock reading.
+    pub async fn get_run_token_row(&self, run_id: Uuid) -> StoreResult<Option<RunTokenRow>> {
         let row = sqlx::query(
-            "SELECT company_id, agent_id, status, run_token_hash, run_token_expires_at \
+            "SELECT company_id, agent_id, status, run_token_hash, run_token_expires_at, responsible_user_id \
              FROM heartbeat_runs WHERE id = ? AND run_token_hash IS NOT NULL",
         )
         .bind(run_id.to_string())
         .fetch_optional(&self.pool)
         .await?;
-        match row {
-            Some(row) => Ok(Some((
-                parse_uuid("company_id", &text(&row, "company_id")?)?,
-                parse_uuid("agent_id", &text(&row, "agent_id")?)?,
-                text(&row, "status")?,
-                text(&row, "run_token_hash")?,
-                text(&row, "run_token_expires_at")?,
-            ))),
-            None => Ok(None),
-        }
+        row.map(|row| {
+            Ok(RunTokenRow {
+                company_id: parse_uuid("company_id", &text(&row, "company_id")?)?,
+                agent_id: parse_uuid("agent_id", &text(&row, "agent_id")?)?,
+                status: text(&row, "status")?,
+                token_hash: text(&row, "run_token_hash")?,
+                expires_at: text(&row, "run_token_expires_at")?,
+                responsible_user_id: opt_text(&row, "responsible_user_id")?
+                    .filter(|id| !id.trim().is_empty()),
+            })
+        })
+        .transpose()
     }
 
     // -- company skills (Phase 8 contract section 3.6, migration

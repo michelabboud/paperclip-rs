@@ -1083,15 +1083,23 @@ async fn cross_company_and_user_scope_secret_rejected_zero_write() {
     let foreign_id = make_secret(&store, other.id, "foreign_secret", "company").await;
     let user_scope_id = make_secret(&store, cid, "user_secret", "user").await;
 
-    let (status, body) = create_agent(
+    let missing = create_agent(
+        &router,
+        cid,
+        "Missing",
+        json!({ "env": { "GREETING": plain_ref(Uuid::new_v4()) } }),
+    )
+    .await;
+    let foreign = create_agent(
         &router,
         cid,
         "Foreign",
         json!({ "env": { "GREETING": plain_ref(foreign_id) } }),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["error"], "Secret must belong to same company");
+    assert_eq!(missing.0, StatusCode::NOT_FOUND, "{missing:?}");
+    assert_eq!(missing.1["error"], "Secret not found");
+    assert_eq!(foreign, missing);
 
     let (status, body) = create_agent(
         &router,

@@ -3667,12 +3667,7 @@ async fn create_interaction(
         }
         match state.store.get_agent(addressee).await {
             Ok(agent) if agent.company_id == issue.company_id => {}
-            Ok(_) => {
-                return Err(validation(
-                    "addresseeAgentId does not belong to this company",
-                ));
-            }
-            Err(paperclip_db::StoreError::NotFound(_)) => {
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
                 return Err(validation("addresseeAgentId was not found"));
             }
             Err(err) => return Err(ApiError::from(err)),
@@ -3699,60 +3694,34 @@ async fn create_interaction(
     // must belong to the actor agent in this company, for ALL kinds.
     // Board-created rows keep the body value (company match still
     // required in every case).
+    if let Actor::Agent {
+        run_id: Some(run), ..
+    } = &actor
     {
-        let mut effective_source_run_id = prepared.source_run_id;
-        match &actor {
-            Actor::Agent {
-                run_id: Some(run), ..
-            } => {
-                if let Some(body_run) = prepared.source_run_id
-                    && body_run != *run
-                {
-                    return Err(validation(
-                        "sourceRunId does not match the authenticated run",
-                    ));
-                }
-                effective_source_run_id = Some(*run);
-            }
-            Actor::Agent { agent_id, .. } => {
-                if let Some(run_id) = prepared.source_run_id {
-                    let row =
-                        sqlx::query("SELECT company_id, agent_id FROM heartbeat_runs WHERE id = ?")
-                            .bind(run_id.to_string())
-                            .fetch_optional(state.store.pool())
-                            .await
-                            .map_err(db_err)?;
-                    let Some(row) = row else {
-                        return Err(validation("sourceRunId was not found"));
-                    };
-                    if row_uuid(&row, "company_id")? != issue.company_id {
-                        return Err(validation("sourceRunId does not belong to this company"));
-                    }
-                    if row_uuid(&row, "agent_id")? != *agent_id {
-                        return Err(validation(
-                            "sourceRunId does not belong to the creating agent",
-                        ));
-                    }
-                }
-            }
-            Actor::Board { .. } | Actor::None => {
-                if let Some(run_id) = prepared.source_run_id {
-                    let row =
-                        sqlx::query("SELECT company_id, agent_id FROM heartbeat_runs WHERE id = ?")
-                            .bind(run_id.to_string())
-                            .fetch_optional(state.store.pool())
-                            .await
-                            .map_err(db_err)?;
-                    let Some(row) = row else {
-                        return Err(validation("sourceRunId was not found"));
-                    };
-                    if row_uuid(&row, "company_id")? != issue.company_id {
-                        return Err(validation("sourceRunId does not belong to this company"));
-                    }
-                }
-            }
+        if let Some(body_run) = prepared.source_run_id
+            && body_run != *run
+        {
+            return Err(validation(
+                "sourceRunId does not match the authenticated run",
+            ));
         }
-        prepared.source_run_id = effective_source_run_id;
+        prepared.source_run_id = Some(*run);
+    } else if let Some(run_id) = prepared.source_run_id {
+        let row =
+            sqlx::query("SELECT agent_id FROM heartbeat_runs WHERE id = ? AND company_id = ?")
+                .bind(run_id.to_string())
+                .bind(issue.company_id.to_string())
+                .fetch_optional(state.store.pool())
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| validation("sourceRunId was not found"))?;
+        if let Actor::Agent { agent_id, .. } = &actor
+            && row_uuid(&row, "agent_id")? != *agent_id
+        {
+            return Err(validation(
+                "sourceRunId does not belong to the creating agent",
+            ));
+        }
     }
     let stamp = fmt_time(now());
     let interaction_id = new_id();

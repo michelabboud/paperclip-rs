@@ -1687,6 +1687,96 @@ fn interaction_verdicts_partial_complete_replay_and_refusals() {
 // -- T4 cli-auth -----------------------------------------------------------
 
 #[test]
+fn cli_admin_approval_checks_admin_and_mints_an_unscoped_key() {
+    run(async {
+        let store = Store::connect_memory().await.unwrap();
+        let admin = store
+            .create_user("Admin", "admin@example.test", None)
+            .await
+            .unwrap();
+        let member = store
+            .create_user("Member", "member@example.test", None)
+            .await
+            .unwrap();
+        store.set_user_instance_admin(admin.id, true).await.unwrap();
+        let company = store.create_company("Acme", "ACME").await.unwrap();
+        store
+            .ensure_membership(company.id, "user", &member.id.to_string(), Some("owner"))
+            .await
+            .unwrap();
+        let now = paperclip_domain::now();
+        let expires = now + time::Duration::hours(1);
+        let stamp = stamp_of(now);
+        let challenge = store
+            .create_cli_auth_challenge(NewCliAuthChallenge {
+                secret_hash: "admin-challenge-secret".to_owned(),
+                command: "paperclip login".to_owned(),
+                client_name: None,
+                requested_access: "instance_admin_required".to_owned(),
+                challenge_kind: "board".to_owned(),
+                requested_agent_name: None,
+                requested_agent_role: None,
+                requested_company_id: Some(company.id),
+                pending_key_hash: "admin-pending-key".to_owned(),
+                pending_key_name: "cli-auth".to_owned(),
+                expires_at: expires,
+            })
+            .await
+            .unwrap();
+        let challenge_id = challenge["id"].as_str().unwrap().parse().unwrap();
+        let error = store
+            .approve_cli_auth_challenge(
+                challenge_id,
+                &member.id.to_string(),
+                "cli",
+                "member-denied-key",
+                expires,
+                &stamp,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::Conflict(ref message) if message == "Instance admin required"),
+            "{error}"
+        );
+        assert!(
+            store
+                .get_board_key_by_hash("member-denied-key")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .get_cli_auth_challenge(challenge_id)
+                .await
+                .unwrap()
+                .unwrap()["approvedAt"],
+            Value::Null
+        );
+
+        store
+            .approve_cli_auth_challenge(
+                challenge_id,
+                &admin.id.to_string(),
+                "cli",
+                "admin-key",
+                expires,
+                &stamp,
+            )
+            .await
+            .unwrap();
+        let key = store
+            .get_board_key_by_hash("admin-key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.user_id, admin.id);
+        assert_eq!(key.company_id, None);
+    });
+}
+
+#[test]
 fn cli_auth_challenge_lifecycle_cas_and_board_access() {
     run(async {
         let store = Store::connect_memory().await.expect("memory");
