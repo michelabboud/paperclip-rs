@@ -880,16 +880,22 @@ fn direct_cancel_preserves_checkout_until_the_executor_acknowledges() {
 }
 
 #[test]
-fn watchdog_keeps_a_live_executor_even_past_the_stale_cutoff() {
+fn watchdog_keeps_a_renewed_lease_even_past_the_stale_cutoff() {
     run(async {
         let f = Fixture::memory().await;
         let (issue, running) = admitted_issue(&f).await;
-        sqlx::query("UPDATE heartbeat_runs SET started_at = ? WHERE id = ?")
-            .bind(OLD_STAMP)
-            .bind(running.id.to_string())
-            .execute(f.store.pool())
-            .await
-            .unwrap();
+        let previous: i64 = sqlx::query_scalar(
+            "UPDATE heartbeat_runs SET started_at = ?, tree_executor_lease_until = \
+             CAST(unixepoch('subsec') * 1000 AS BIGINT) + 5000 WHERE id = ? RETURNING tree_executor_lease_until",
+        ).bind(OLD_STAMP).bind(running.id.to_string()).fetch_one(f.store.pool()).await.unwrap();
+        assert!(f.store.renew_heartbeat_execution(&running).await.unwrap());
+        let renewed: i64 =
+            sqlx::query_scalar("SELECT tree_executor_lease_until FROM heartbeat_runs WHERE id = ?")
+                .bind(running.id.to_string())
+                .fetch_one(f.store.pool())
+                .await
+                .unwrap();
+        assert!(renewed > previous);
         assert_eq!(f.store.reap_stuck_runs(1).await.unwrap(), 0);
         assert_eq!(
             f.store.get_run(running.id).await.unwrap().status,
@@ -898,201 +904,6 @@ fn watchdog_keeps_a_live_executor_even_past_the_stale_cutoff() {
         assert_eq!(
             f.store.get_issue(issue).await.unwrap().checkout_run_id,
             Some(running.id)
-        );
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn watchdog_recovers_cancelled_checkout_after_executor_process_exits() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    if let Ok(url) = std::env::var("PAPERCLIP_PHASE44_WATCHDOG_FIXTURE") {
-        run(async {
-            let f = Fixture::new(Store::connect(&url).await.unwrap(), "ORPH").await;
-            let (issue, admitted) = admitted_issue(&f).await;
-            let release_path = std::env::var("PAPERCLIP_PHASE44_WATCHDOG_RELEASE").unwrap();
-            #[allow(clippy::zombie_processes, reason = "the fixture server must exit while its child group still runs")]
-            let local = f
-                .store
-                .with_heartbeat_spawn_admission(&admitted, None, || {
-                    let child = Command::new("/bin/sh")
-                        .args([
-                            "-c",
-                            r#"i=0; while [ "$i" -lt 200 ]; do [ -e "$1" ] && exit 0; i=$((i+1)); sleep 0.05; done"#,
-                            "watchdog",
-                            &release_path,
-                        ])
-                        .process_group(0)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()?;
-                    let pid = child.id();
-                    Ok::<_, std::io::Error>((child, Some(pid)))
-                })
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            writeln!(std::io::stdout(), "watchdog child pid {}", local.id()).unwrap();
-            let hold = f.hold(issue, TreeMode::Pause).await;
-            f.release(issue, hold.hold.id).await;
-            sqlx::query("UPDATE heartbeat_runs SET finished_at = ? WHERE status = 'cancelled'")
-                .bind(OLD_STAMP)
-                .execute(f.store.pool())
-                .await
-                .unwrap();
-            assert!(
-                f.claim().await.is_none(),
-                "live executor still owns checkout"
-            );
-        });
-        writeln!(std::io::stdout(), "watchdog fixture ready").unwrap();
-        std::io::stdout().flush().unwrap();
-        std::io::stdin()
-            .lock()
-            .read_line(&mut String::new())
-            .unwrap();
-        return;
-    }
-    let scratch =
-        ScratchDb(std::env::temp_dir().join(format!("paperclip-phase44-{}", Uuid::new_v4())));
-    std::fs::create_dir(&scratch.0).unwrap();
-    let url = format!("sqlite://{}?mode=rwc", scratch.0.join("race.db").display());
-    let release_path = scratch.0.join("release");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "watchdog_recovers_cancelled_checkout_after_executor_process_exits",
-            "--nocapture",
-        ])
-        .env("PAPERCLIP_PHASE44_WATCHDOG_FIXTURE", &url)
-        .env("PAPERCLIP_PHASE44_WATCHDOG_RELEASE", &release_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let (ready, observation) = std::sync::mpsc::sync_channel(1);
-    let stdout = child.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        let mut local_pid = None;
-        for line in BufReader::new(stdout).lines() {
-            let line = line.unwrap();
-            if let Some(pid) = line.trim().strip_prefix("watchdog child pid ") {
-                local_pid = Some(pid.parse::<u32>().unwrap());
-            }
-            if line.trim() == "watchdog fixture ready" {
-                ready.send(local_pid.unwrap()).unwrap();
-            }
-        }
-    });
-    let local_pid = observation
-        .recv_timeout(std::time::Duration::from_secs(6))
-        .expect("worker exited before admission");
-    run(async {
-        let store = Store::connect(&url).await.unwrap();
-        assert_eq!(
-            store.reap_stuck_runs(1).await.unwrap(),
-            0,
-            "another server owns the active checkout"
-        );
-        let agent_id: String = sqlx::query_scalar("SELECT id FROM agents")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        let agent_id = agent_id.parse().unwrap();
-        assert!(store.claim_next_run(agent_id).await.unwrap().is_none());
-        drop(child.stdin.take());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success());
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "fixture server did not exit"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(std::path::Path::new(&format!("/proc/{local_pid}")).is_dir());
-        let reaped_while_child_alive = store.reap_stuck_runs(1).await.unwrap();
-        let prematurely_claimed = store.claim_next_run(agent_id).await.unwrap();
-        std::fs::write(&release_path, []).unwrap();
-        assert_eq!(
-            reaped_while_child_alive, 0,
-            "server exited but its group still owns checkout"
-        );
-        assert!(prematurely_claimed.is_none());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while store.reap_stuck_runs(1).await.unwrap() == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "orphaned cancelled executor must be acknowledged after its group exits"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let claim = store.claim_next_run(agent_id).await.unwrap();
-        assert!(claim.is_some(), "replacement wake was stranded");
-        assert_eq!(store.reap_stuck_runs(1).await.unwrap(), 0);
-        store.pool().close().await;
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn local_spawn_admission_reuses_a_run_only_after_its_previous_group_exits() {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    run(async {
-        let f = Fixture::memory().await;
-        let (_, admitted) = admitted_issue(&f).await;
-        let mut first = f
-            .store
-            .with_heartbeat_spawn_admission(&admitted, None, || {
-                let child = Command::new("/bin/sh")
-                    .args(["-c", "read -r command"])
-                    .process_group(0)
-                    .stdin(Stdio::piped())
-                    .spawn()?;
-                let pid = child.id();
-                Ok::<_, std::io::Error>((child, Some(pid)))
-            })
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(
-            f.store
-                .with_heartbeat_spawn_admission::<(), std::io::Error>(&admitted, None, || {
-                    panic!("a second group cannot start while the first group exists")
-                })
-                .await
-                .unwrap()
-                .is_none()
-        );
-        drop(first.stdin.take());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while first.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "fixture probe did not exit");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let second_launch = f
-            .store
-            .with_heartbeat_spawn_admission(&admitted, None, || {
-                Err::<((), _), _>("fixture reached spawn")
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            second_launch,
-            Some(Err("fixture reached spawn")),
-            "an exited group must allow the next command in the same run"
         );
     });
 }
@@ -1403,7 +1214,7 @@ fn replay_and_run_owner_queries_use_scoped_indexes() {
               WHERE id IN (SELECT id FROM issues WHERE company_id = 'company' AND checkout_run_id = 'run' \
                            UNION ALL SELECT id FROM issues WHERE company_id = 'company' AND execution_run_id = 'run') \
               AND EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.id = 'run' AND r.company_id = 'company' \
-                          AND r.status NOT IN ('queued', 'running', 'scheduled_retry') AND r.tree_executor_active = 0)",
+                          AND r.status NOT IN ('queued', 'running', 'scheduled_retry') AND r.tree_executor_boot_id IS NULL)",
                 &[
                     "issues_tree_checkout_owner_idx",
                     "issues_tree_execution_owner_idx",
@@ -1522,5 +1333,208 @@ fn cancelling_unclaimed_wake_does_not_diagnose_an_active_pause() {
                 .await
                 .unwrap();
         assert_eq!(status, "cancelled");
+    });
+}
+
+#[test]
+fn legacy_queued_run_waits_for_stopping_checkout() {
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, running) = admitted_issue(&f).await;
+        f.store.cancel_run(running.id).await.unwrap();
+        let queued = f.enqueue(issue, Some("legacy")).await.unwrap();
+        sqlx::query("UPDATE heartbeat_runs SET issue_id = NULL WHERE id = ?")
+            .bind(queued.id.to_string())
+            .execute(f.store.pool())
+            .await
+            .unwrap();
+        assert!(
+            f.claim().await.is_none(),
+            "claimed snapshot-only issue behind a stopping executor"
+        );
+        assert_eq!(
+            f.store.get_run(queued.id).await.unwrap().status,
+            HeartbeatRunStatus::Queued
+        );
+        f.store
+            .settle_heartbeat_execution(
+                &running,
+                HeartbeatRunStatus::Cancelled,
+                &RunSettlement::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            f.claim().await.map(|r| (r.id, r.issue_id)),
+            Some((queued.id, Some(issue)))
+        );
+    });
+}
+
+#[test]
+fn releasing_pause_queues_the_replacement_while_reply_runs() {
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, interrupted) = admitted_issue(&f).await;
+        let hold = f.hold(issue, TreeMode::Pause).await;
+        f.store
+            .settle_heartbeat_execution(
+                &interrupted,
+                HeartbeatRunStatus::Cancelled,
+                &RunSettlement::default(),
+            )
+            .await
+            .unwrap();
+        let comment = f
+            .store
+            .create_comment(
+                f.company,
+                issue,
+                None,
+                Some(ACTOR),
+                None,
+                "A narrowly scoped reply",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let reply = f.store.enqueue_wakeup(
+            f.company, f.agent, Some(issue), "automation", Some("system"),
+            &json!({"issueId": issue, "commentId": comment, "wakeReason": "issue_commented", "source": "issue.comment"}),
+            None, Some("user"), Some(ACTOR),
+        ).await.unwrap();
+        let claimed = f.claim().await.unwrap();
+        assert_eq!(claimed.id, reply.id);
+        f.store
+            .checkout_issue(issue, f.agent, reply.id)
+            .await
+            .unwrap();
+        let (reply, comment) = f.store.admit_heartbeat_execution(&claimed).await.unwrap();
+        assert!(comment.is_some());
+
+        f.release(issue, hold.hold.id).await;
+        assert_eq!(
+            f.queue_count(issue).await,
+            1,
+            "release stranded the ordinary resume obligation"
+        );
+        assert!(f.claim().await.is_none(), "reply still owns checkout");
+        f.store
+            .settle_heartbeat_execution(
+                &reply,
+                HeartbeatRunStatus::Succeeded,
+                &RunSettlement::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(f.claim().await.unwrap().issue_id, Some(issue));
+        assert!(f.claim().await.is_none());
+    });
+}
+
+#[test]
+fn expired_unrecorded_execution_is_released_once_across_pools() {
+    let scratch =
+        ScratchDb(std::env::temp_dir().join(format!("paperclip-phase44-{}", Uuid::new_v4())));
+    std::fs::create_dir(&scratch.0).unwrap();
+    let url = format!("sqlite://{}?mode=rwc", scratch.0.join("race.db").display());
+    let (f, issue, admitted) = run(async {
+        let f = Fixture::new(Store::connect(&url).await.unwrap(), "TREE").await;
+        let (issue, admitted) = admitted_issue(&f).await;
+        let hold = f.hold(issue, TreeMode::Pause).await;
+        f.release(issue, hold.hold.id).await;
+        sqlx::query("UPDATE heartbeat_runs SET tree_executor_lease_until = 0 WHERE id = ?")
+            .bind(admitted.id.to_string())
+            .execute(f.store.pool())
+            .await
+            .unwrap();
+        (f, issue, admitted)
+    });
+    let second = run(Store::connect(&url)).unwrap();
+    let start = Barrier::new(2);
+    let total = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            start.wait();
+            run(second.reap_stuck_runs(3660)).unwrap()
+        });
+        start.wait();
+        run(f.store.reap_stuck_runs(3660)).unwrap() + worker.join().unwrap()
+    });
+    assert_eq!(
+        total, 1,
+        "an abandoned execution without a recorded group must release exactly once"
+    );
+    assert_eq!(run(f.claim()).unwrap().issue_id, Some(issue));
+    assert!(run(f.claim()).is_none());
+    assert!(matches!(
+        run(f.store.settle_heartbeat_execution(
+            &admitted,
+            HeartbeatRunStatus::Succeeded,
+            &RunSettlement::default()
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        run(f.store.get_run(admitted.id)).unwrap().status,
+        HeartbeatRunStatus::Cancelled
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchdog_keeps_same_scope_live_group_but_releases_zombie_only_group() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, execution) = admitted_issue(&f).await;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read -r command"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(
+            f.store
+                .record_heartbeat_process(&execution, child.id())
+                .await
+                .unwrap()
+        );
+        f.store.cancel_run(execution.id).await.unwrap();
+        sqlx::query("UPDATE heartbeat_runs SET tree_executor_lease_until = 0 WHERE id = ?")
+            .bind(execution.id.to_string())
+            .execute(f.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            f.store.reap_stuck_runs(3660).await.unwrap(),
+            0,
+            "the still-live group must retain checkout"
+        );
+        assert_eq!(
+            f.store.get_issue(issue).await.unwrap().checkout_run_id,
+            Some(execution.id)
+        );
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stat = format!("/proc/{}/stat", child.id());
+        while !std::fs::read_to_string(&stat)
+            .unwrap()
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .trim_start()
+            .starts_with('Z')
+        {
+            assert!(Instant::now() < deadline, "fixture did not become a zombie");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let recovered = f.store.reap_stuck_runs(3660).await.unwrap();
+        child.wait().unwrap();
+        assert_eq!(recovered, 1, "zombie-only group must not pin checkout");
+        assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
     });
 }

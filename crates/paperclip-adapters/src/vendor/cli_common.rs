@@ -15,12 +15,15 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     AdapterError, AdapterEvent, ExecCtx, ExecResult, PIPE_DRAIN_TIMEOUT, RedactHoldback,
-    append_tail_async, drain_reader, fmt_duration, redact_secrets, secrets_from_args, sort_secrets,
-    status_signal, stream_reader, terminate_group,
+    append_tail_async, drain_reader, fmt_duration, local_exit_status, redact_secrets,
+    secrets_from_args, sort_secrets, status_signal, stream_reader, terminate_group,
 };
+
+const STDOUT_FINALIZE_GRACE: Duration = Duration::from_millis(100);
 
 /// Everything needed to spawn one vendor child process.
 #[derive(Debug, Clone)]
@@ -264,7 +267,7 @@ where
         .env("PAPERCLIP_AGENT_ID", ctx.agent_id.to_string())
         .env("PAPERCLIP_COMPANY_ID", ctx.company_id.to_string());
 
-    let mut child = ctx.spawn_local(&mut cmd, &format!("{command:?}")).await?;
+    let mut child = ctx.spawn_local(cmd, &format!("{command:?}")).await?;
 
     let spawn_pid = child.id();
     if let Some(pid) = spawn_pid {
@@ -278,13 +281,16 @@ where
     secrets.extend(secrets_from_args(&argv));
     sort_secrets(&mut secrets);
 
+    let parser = Arc::new(std::sync::Mutex::new(parser));
+    let stop_stdout = CancellationToken::new();
     let stdout_reader = child.stdout.take().map(|stdout| {
         tokio::spawn(stdout_line_reader(
             stdout,
             events.clone(),
             Arc::clone(&stdout_tail),
             secrets.clone(),
-            parser,
+            parser.clone(),
+            stop_stdout.clone(),
         ))
     });
     let stderr_reader = child.stderr.take().map(|stderr| {
@@ -316,7 +322,12 @@ where
     let mut cancelled = false;
     let status_result: std::io::Result<std::process::ExitStatus> = tokio::select! {
         biased;
-        res = child.wait() => res,
+        res = child.wait() => {
+            if res.is_err() {
+                let _ = terminate_group(&mut child, grace).await;
+            }
+            res
+        }
         _ = tokio::time::sleep(timeout.unwrap_or(Duration::MAX)), if timeout.is_some() => {
             timed_out = true;
             terminate_tree(&mut child, grace).await
@@ -328,22 +339,29 @@ where
     };
 
     let deadline = tokio::time::Instant::now() + PIPE_DRAIN_TIMEOUT;
-    let parse = if let Some(reader) = stdout_reader {
-        drain_reader(reader, deadline).await.unwrap_or_default()
-    } else {
-        ParseOutcome::default()
-    };
+    if let Some(mut reader) = stdout_reader
+        && tokio::time::timeout_at(deadline, &mut reader)
+            .await
+            .is_err()
+    {
+        stop_stdout.cancel();
+        drain_reader(reader, deadline + STDOUT_FINALIZE_GRACE).await;
+    }
     if let Some(reader) = stderr_reader {
         drain_reader(reader, deadline).await;
     }
 
-    let status =
-        status_result.map_err(|e| AdapterError::Spawn(format!("waiting for child failed: {e}")))?;
+    let status = local_exit_status(status_result, timed_out || cancelled)?;
+    let parse = Arc::try_unwrap(parser)
+        .ok()
+        .and_then(|parser| parser.into_inner().ok())
+        .map(LineParser::finish)
+        .unwrap_or_default();
 
     Ok(RunOutcome {
         outcome: ChildRunOutcome {
-            exit_code: status.code(),
-            signal: status_signal(status),
+            exit_code: status.and_then(|status| status.code()),
+            signal: status.and_then(status_signal),
             timed_out,
             cancelled,
             stdout_tail: redact_secrets(&stdout_tail.lock().await.clone(), &secrets),
@@ -367,9 +385,9 @@ async fn stdout_line_reader<R, P>(
     events: mpsc::Sender<AdapterEvent>,
     tail: Arc<Mutex<String>>,
     secrets: Vec<String>,
-    mut parser: P,
-) -> ParseOutcome
-where
+    parser: Arc<std::sync::Mutex<P>>,
+    stop: CancellationToken,
+) where
     R: tokio::io::AsyncRead + Unpin,
     P: LineParser,
 {
@@ -379,49 +397,45 @@ where
     let mut line_buffer = String::new();
     let mut send_failed = false;
     loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let chunk = holdback.push(&String::from_utf8_lossy(&buf[..n]));
-                if chunk.is_empty() {
-                    continue;
-                }
-                append_tail_async(&tail, &chunk).await;
-                if !send_failed
-                    && events
-                        .send(AdapterEvent::Log {
-                            stream: "stdout",
-                            chunk: chunk.clone(),
-                        })
-                        .await
-                        .is_err()
-                {
-                    send_failed = true;
-                }
-                line_buffer.push_str(&chunk);
-                drain_complete_lines(&mut line_buffer, &mut parser);
+        let chunk = tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            read = reader.read(&mut buf) => match read {
+                Ok(0) | Err(_) => None,
+                Ok(n) => Some(holdback.push(&String::from_utf8_lossy(&buf[..n]))),
+            }
+        };
+        let finished = chunk.is_none();
+        let chunk = chunk.unwrap_or_else(|| holdback.flush());
+        if !chunk.is_empty() {
+            line_buffer.push_str(&chunk);
+            drain_complete_lines(&mut line_buffer, &mut *parser.lock().unwrap());
+            append_tail_async(&tail, &chunk).await;
+            if !send_failed {
+                let event = AdapterEvent::Log {
+                    stream: "stdout",
+                    chunk,
+                };
+                send_failed = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => {
+                        let _ = events.try_send(event);
+                        true
+                    }
+                    permit = events.reserve() => match permit {
+                        Ok(permit) => { permit.send(event); false }
+                        Err(_) => true,
+                    },
+                };
             }
         }
-    }
-    let chunk = holdback.flush();
-    if !chunk.is_empty() {
-        append_tail_async(&tail, &chunk).await;
-        if !send_failed {
-            let _ = events
-                .send(AdapterEvent::Log {
-                    stream: "stdout",
-                    chunk: chunk.clone(),
-                })
-                .await;
+        if finished {
+            if !stop.is_cancelled() && !line_buffer.is_empty() {
+                parser.lock().unwrap().feed_line(line_buffer.trim_end());
+            }
+            return;
         }
-        line_buffer.push_str(&chunk);
-        drain_complete_lines(&mut line_buffer, &mut parser);
     }
-    if !line_buffer.is_empty() {
-        let last = std::mem::take(&mut line_buffer);
-        parser.feed_line(last.trim_end());
-    }
-    parser.finish()
 }
 
 fn drain_complete_lines<P: LineParser>(buffer: &mut String, parser: &mut P) {

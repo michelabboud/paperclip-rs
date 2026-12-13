@@ -59,11 +59,26 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("bind {bind}"))?;
 
-    // Heartbeat dispatcher: poll for queued runs and execute them.
-    // Admission is bounded: at most 4 runs execute concurrently, each in
-    // its own task holding a semaphore permit. Each loop first reaps
-    // runs stuck beyond the watchdog horizon (max execute timeout 3600s
-    // plus grace), so a crashed execution cannot wedge its agent queue.
+    const EXECUTION_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+    const UNADMITTED_RUN_STALE_SECS: i64 = 3660;
+    const MAX_HEARTBEAT_TASKS: usize = 4;
+
+    // The watchdog must keep running when every dispatcher slot is busy.
+    let watchdog_store = store.clone();
+    let watchdog = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(EXECUTION_WATCHDOG_INTERVAL);
+        loop {
+            tick.tick().await;
+            if let Err(err) = watchdog_store
+                .reap_stuck_runs(UNADMITTED_RUN_STALE_SECS)
+                .await
+            {
+                tracing::error!(%err, "stuck-run reap failed");
+            }
+        }
+    });
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let dispatch_shutdown = shutdown.clone();
     let dispatch_store = store.clone();
     // Per-run JWT minting context; None when no signing secret is set
     // (runs then execute without a run token, as in Phase 1).
@@ -86,35 +101,39 @@ async fn main() -> Result<()> {
     };
     let dispatcher = tokio::spawn(async move {
         let registry = std::sync::Arc::new(paperclip_adapters::Registry::new());
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let mut runs = tokio::task::JoinSet::new();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-        loop {
-            tick.tick().await;
-            if let Err(err) = dispatch_store.reap_stuck_runs(3660).await {
-                tracing::error!(%err, "stuck-run reap failed");
+        'dispatch: loop {
+            tokio::select! {
+                _ = dispatch_shutdown.cancelled() => break,
+                _ = tick.tick() => {}
             }
+            while runs.try_join_next().is_some() {}
             match dispatch_store.agents_with_queued_runs().await {
                 Ok(agents) => {
                     for agent_id in agents {
-                        let Ok(permit) = std::sync::Arc::clone(&semaphore).acquire_owned().await
-                        else {
-                            tracing::error!("heartbeat semaphore closed");
-                            return;
-                        };
+                        if runs.len() == MAX_HEARTBEAT_TASKS {
+                            tokio::select! {
+                                _ = dispatch_shutdown.cancelled() => break 'dispatch,
+                                _ = runs.join_next() => {}
+                            }
+                        }
                         let task_store = dispatch_store.clone();
-                        let task_registry = std::sync::Arc::clone(&registry);
+                        let task_registry = registry.clone();
                         let task_run_auth = run_auth_ctx.clone();
                         let task_provider = secret_provider.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Err(err) = paperclip_server::services::heartbeat::run_once(
-                                &task_store,
-                                &task_registry,
-                                agent_id,
-                                task_run_auth,
-                                task_provider,
-                            )
-                            .await
+                        let task_shutdown = dispatch_shutdown.clone();
+                        runs.spawn(async move {
+                            if let Err(err) =
+                                paperclip_server::services::heartbeat::run_once_with_shutdown(
+                                    &task_store,
+                                    &task_registry,
+                                    agent_id,
+                                    task_run_auth,
+                                    task_provider,
+                                    &task_shutdown,
+                                )
+                                .await
                             {
                                 tracing::error!(%err, %agent_id, "heartbeat dispatch failed");
                             }
@@ -124,6 +143,8 @@ async fn main() -> Result<()> {
                 Err(err) => tracing::error!(%err, "heartbeat queue poll failed"),
             }
         }
+        // Each adapter keeps its lease through shutdown and settlement.
+        while runs.join_next().await.is_some() {}
     });
 
     let ticker = paperclip_server::services::routines::spawn_ticker(
@@ -164,17 +185,23 @@ async fn main() -> Result<()> {
         }
     });
 
-    axum::serve(
+    let http_shutdown = shutdown.clone();
+    let served = axum::serve(
         listener,
         app(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("serve http")?;
-    dispatcher.abort();
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        http_shutdown.cancel();
+    })
+    .await;
+    shutdown.cancel();
     ticker.abort();
     skill_source_ticker.abort();
-    Ok(())
+    let drained = dispatcher.await;
+    watchdog.abort();
+    drained.context("drain heartbeat dispatcher")?;
+    served.context("serve http")
 }
 
 /// Mask the password in a database URL for logging: everything between

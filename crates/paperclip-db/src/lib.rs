@@ -3739,7 +3739,7 @@ impl Store {
              execution_locked_at = NULL, updated_at = ? \
              WHERE company_id = ? AND id = ? AND (checkout_run_id = ? OR execution_run_id = ?) \
              AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = issues.company_id \
-                             AND r.id = ? AND r.tree_executor_active = 1)",
+                             AND r.id = ? AND r.tree_executor_boot_id IS NOT NULL)",
         )
         .bind(fmt_time(now()))
         .bind(company_id)
@@ -4779,30 +4779,44 @@ impl Store {
         };
         let company_id = parse_uuid("company_id", &company)?;
         let mut tx = self.begin_tree_write(company_id).await?;
+        let (mut after_time, mut after_id) = (String::new(), String::new());
         loop {
-            let candidate = sqlx::query_scalar::<_, String>(
-                "SELECT q.id FROM heartbeat_runs q WHERE q.company_id = ? AND q.agent_id = ? AND q.status = 'queued' \
-                 AND NOT EXISTS (SELECT 1 FROM issues i JOIN heartbeat_runs stopping \
-                   ON stopping.company_id = i.company_id AND (stopping.id = i.checkout_run_id OR stopping.id = i.execution_run_id) \
-                   WHERE i.company_id = q.company_id AND i.id = q.issue_id \
-                     AND stopping.tree_executor_active = 1) \
-                 ORDER BY q.created_at, q.id LIMIT 1",
+            let candidate = sqlx::query_as::<_, (String, String)>(
+                "SELECT created_at, id FROM heartbeat_runs \
+                 WHERE company_id = ? AND agent_id = ? AND status = 'queued' \
+                 AND (created_at, id) > (?, ?) ORDER BY created_at, id LIMIT 1",
             )
             .bind(&company)
             .bind(agent_id.to_string())
+            .bind(&after_time)
+            .bind(&after_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some(id) = candidate else {
+            let Some(candidate) = candidate else {
                 tx.commit().await?;
                 return Ok(None);
             };
-            let run = Self::get_run_on(&mut *tx, parse_uuid("id", &id)?).await?;
+            (after_time, after_id) = candidate;
+            let run = Self::get_run_on(&mut *tx, parse_uuid("id", &after_id)?).await?;
             let issue_id = tree_control::run_issue_id(&mut tx, &run).await?;
-            if let Some(issue_id) = issue_id
-                && let Some(gate) = tree_control::run_pause_gate(&mut tx, &run, issue_id).await?
-            {
-                tree_control::suppress_run(&mut tx, &run, &gate).await?;
-                continue;
+            if let Some(issue_id) = issue_id {
+                let fenced = sqlx::query_scalar::<_, i32>(
+                    "SELECT 1 FROM issues i JOIN heartbeat_runs r ON r.company_id = i.company_id \
+                     AND (r.id = i.checkout_run_id OR r.id = i.execution_run_id) \
+                     WHERE i.company_id = ? AND i.id = ? AND r.tree_executor_boot_id IS NOT NULL LIMIT 1",
+                )
+                .bind(&company)
+                .bind(issue_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some();
+                if fenced {
+                    continue;
+                }
+                if let Some(gate) = tree_control::run_pause_gate(&mut tx, &run, issue_id).await? {
+                    tree_control::suppress_run(&mut tx, &run, &gate).await?;
+                    continue;
+                }
             }
             if let Some(mut claimed) =
                 Self::start_queued_run(&mut tx, run.id, HeartbeatRunStatus::Queued).await?
@@ -4857,43 +4871,13 @@ impl Store {
         Ok(settled)
     }
 
-    /// Commit the adapter result, its wake and its checkout acknowledgment
-    /// together. A competing cancellation that won the tree lock remains
-    /// the result, and this call only acknowledges that executor's exit.
-    pub async fn settle_heartbeat_execution(
-        &self,
-        run: &HeartbeatRun,
-        status: HeartbeatRunStatus,
-        result: &RunSettlement<'_>,
-    ) -> StoreResult<HeartbeatRun> {
-        let mut tx = self.begin_tree_write(run.company_id).await?;
-        let executor_exited = Self::record_heartbeat_executor_return(&mut tx, run, status).await?;
-        let settled = match Self::settle_run_on(
-            &mut tx,
-            run.id,
-            run.company_id,
-            status,
-            result,
-            executor_exited,
-        )
-        .await
-        {
-            Err(StoreError::Conflict(_)) if !executor_exited => {
-                Self::get_run_on(&mut *tx, run.id).await?
-            }
-            outcome => outcome?,
-        };
-        tx.commit().await?;
-        Ok(settled)
-    }
-
     async fn settle_run_on(
         conn: &mut sqlx::AnyConnection,
         run_id: Uuid,
         company_id: Uuid,
         status: HeartbeatRunStatus,
         result: &RunSettlement<'_>,
-        executor_exited: bool,
+        preserve_terminal: bool,
     ) -> StoreResult<HeartbeatRun> {
         let stamp = fmt_time(now());
         let settled = sqlx::query(
@@ -4901,9 +4885,7 @@ impl Store {
              usage_json = COALESCE(?, usage_json), result_json = COALESCE(?, result_json), \
              stdout_excerpt = COALESCE(?, stdout_excerpt), stderr_excerpt = COALESCE(?, stderr_excerpt), \
              session_id_after = COALESCE(?, session_id_after), run_token_hash = NULL, run_token_expires_at = NULL, \
-             finished_at = ?, updated_at = ?, \
-             tree_executor_active = CASE WHEN ? = 1 THEN 0 ELSE tree_executor_active END, \
-             tree_executor_owner = CASE WHEN ? = 1 THEN NULL ELSE tree_executor_owner END \
+             finished_at = ?, updated_at = ? \
              WHERE id = ? AND company_id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
         )
         .bind(status.as_str())
@@ -4917,16 +4899,13 @@ impl Store {
         .bind(result.session_after)
         .bind(&stamp)
         .bind(&stamp)
-        .bind(i32::from(executor_exited))
-        .bind(i32::from(executor_exited))
         .bind(run_id.to_string())
         .bind(company_id.to_string())
         .execute(&mut *conn)
         .await?;
         if settled.rows_affected() == 0 {
-            if executor_exited {
-                tree_control::acknowledge_terminal_executor(conn, company_id, run_id, &stamp)
-                    .await?;
+            if preserve_terminal {
+                tree_control::clear_stopped_run_locks(conn, company_id, run_id, &stamp).await?;
                 return Self::get_run_on(conn, run_id).await;
             }
             return match Self::get_run_on(conn, run_id).await {

@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use paperclip_domain::{HeartbeatRun, HeartbeatRunStatus, IssueStatus, new_id, now};
 use serde::{Deserialize, Serialize};
@@ -12,8 +14,8 @@ use sqlx::{Any, AnyConnection, Transaction};
 use uuid::Uuid;
 
 use super::{
-    Store, StoreError, StoreResult, WakeupInput, fmt_time, int, opt_int, opt_json, opt_text,
-    opt_uuid, parse_uuid, text,
+    RunSettlement, Store, StoreError, StoreResult, WakeupInput, fmt_time, int, opt_int, opt_json,
+    opt_text, opt_uuid, parse_uuid, text,
 };
 
 pub const ISSUE_PAUSED: &str = "issue_paused";
@@ -22,6 +24,16 @@ const TREE_CANCEL_REASON: &str = "Cancelled by a board operator's subtree cancel
 const WAKE_DEFERRED_ACTION: &str = "issue.tree_hold_wakeup_deferred";
 const RESUME_REASON: &str = "issue_tree_resumed";
 const RESTORE_REASON: &str = "issue_tree_restored";
+
+pub const EXECUTION_LEASE_DURATION: Duration = Duration::from_secs(60);
+const CLEAR_EXECUTION_LEASE: &str = "UPDATE heartbeat_runs SET tree_executor_boot_id = NULL, tree_executor_lease_until = NULL, \
+     tree_executor_scope = NULL, tree_executor_group = NULL \
+     WHERE company_id = ? AND id = ?";
+
+fn execution_boot_id() -> &'static str {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    BOOT_ID.get_or_init(|| Uuid::new_v4().to_string())
+}
 
 /// Tree routes supply the authenticated board identity. Instance
 /// administrators can read every issue in the authorized company.
@@ -880,7 +892,7 @@ pub(super) async fn clear_stopped_run_locks(
          WHERE id IN (SELECT id FROM issues WHERE company_id = ? AND checkout_run_id = ? \
                       UNION ALL SELECT id FROM issues WHERE company_id = ? AND execution_run_id = ?) \
            AND EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.id = ? AND r.company_id = ? \
-                       AND r.status NOT IN ('queued', 'running', 'scheduled_retry') AND r.tree_executor_active = 0)",
+                       AND r.status NOT IN ('queued', 'running', 'scheduled_retry') AND r.tree_executor_boot_id IS NULL)",
     )
     .bind(stamp)
     .bind(company_id.to_string())
@@ -894,196 +906,60 @@ pub(super) async fn clear_stopped_run_locks(
     Ok(())
 }
 
-pub(super) async fn acknowledge_terminal_executor(
-    conn: &mut AnyConnection,
-    company_id: Uuid,
-    run_id: Uuid,
-    stamp: &str,
-) -> StoreResult<()> {
-    sqlx::query(
-        "UPDATE heartbeat_runs SET tree_executor_active = 0, tree_executor_owner = NULL \
-         WHERE company_id = ? AND id = ? AND tree_executor_active = 1 \
-           AND status NOT IN ('queued', 'running', 'scheduled_retry')",
-    )
-    .bind(company_id.to_string())
-    .bind(run_id.to_string())
-    .execute(&mut *conn)
-    .await?;
-    clear_stopped_run_locks(conn, company_id, run_id, stamp).await
-}
-
 #[cfg(target_os = "linux")]
-fn linux_process_scope() -> Option<String> {
+fn process_scope() -> Option<String> {
     use std::fs::{read_link, read_to_string};
 
-    // Check that this procfs mount uses our PID numbering. Reading a procfs
-    // mounted in an ancestor namespace can otherwise misidentify the owner.
-    let pid = std::process::id().to_string();
-    if read_link("/proc/self").ok()?.to_str()? != pid {
+    // An ancestor namespace's procfs mount includes additional PID numbers.
+    let status = read_to_string("/proc/self/status").ok()?;
+    let namespace_pid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))?;
+    if namespace_pid.trim() != std::process::id().to_string() {
         return None;
     }
     let boot = read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    let boot: Uuid = boot.trim().parse().ok()?;
-    let pid_namespace = read_link("/proc/self/ns/pid").ok()?;
-    let user_namespace = read_link("/proc/self/ns/user").ok()?;
-    let status = read_to_string("/proc/self/status").ok()?;
-    let uid = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))?
-        .split_whitespace()
-        .nth(1)?
-        .parse::<u32>()
-        .ok()?;
-    Some(format!(
-        "{boot}/{}/{}/{uid}",
-        pid_namespace.to_str()?,
-        user_namespace.to_str()?
-    ))
+    let namespace = read_link("/proc/self/ns/pid").ok()?;
+    Some(format!("{}/{}", boot.trim(), namespace.to_str()?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_scope() -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "linux")]
-fn linux_process_start(stat: &str) -> Option<u64> {
-    // comm is parenthesized and can itself contain whitespace and ')'.
-    // Start time is field 22, after the state and the following 18 fields.
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
-
-fn execution_owner() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let scope = linux_process_scope()?;
-        let pid = std::process::id();
-        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-        let start = linux_process_start(&stat)?;
-        Some(format!("{scope}/{pid}/{start}"))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        static LOCAL_OWNER: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
-        Some(format!(
-            "local/{}/{}",
-            std::process::id(),
-            LOCAL_OWNER.get_or_init(Uuid::new_v4)
-        ))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn procfs_shows_pid(mounts: &str, pid: u32) -> bool {
-    let process_dir = format!("/proc/{pid}");
-    let mut found_procfs = false;
-    for line in mounts.lines() {
-        let Some((mount, fs)) = line.split_once(" - ") else {
-            return false;
-        };
-        let Some(path) = mount.split_whitespace().nth(4) else {
-            return false;
-        };
-        if path == process_dir
-            || path
-                .strip_prefix(&process_dir)
-                .is_some_and(|rest| rest.starts_with('/'))
+fn live_process_group(group: i64) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .is_none()
         {
             return false;
         }
-        if path != "/proc" {
-            continue;
-        }
-        let mut fields = fs.split_whitespace();
-        if fields.next() != Some("proc")
-            || !fields.nth(1).is_some_and(|options| {
-                options.split(',').all(|option| {
-                    !option.starts_with("hidepid=") || matches!(option, "hidepid=0" | "hidepid=off")
-                })
-            })
-        {
-            return false;
-        }
-        found_procfs = true;
-    }
-    found_procfs
-}
-
-// A signal-zero probe observes group absence atomically in the kernel.
-// PID reuse cannot cause a signal or a false report of absence. Any result
-// besides ESRCH keeps the checkout, including permission errors.
-fn execution_group_empty(owner: Option<&str>, group: Option<i64>) -> bool {
-    if group == Some(0) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::ffi::c_int;
-
-        unsafe extern "C" {
-            fn kill(pid: c_int, signal: c_int) -> c_int;
-        }
-        const ESRCH: c_int = 3;
-
-        #[cfg(target_os = "linux")]
-        let same_scope = owner
-            .and_then(|owner| owner.rsplitn(3, '/').nth(2))
-            .zip(linux_process_scope())
-            .is_some_and(|(recorded, current)| recorded == current);
-        #[cfg(not(target_os = "linux"))]
-        let same_scope = owner.is_some() && owner == execution_owner().as_deref();
-        let Some(pgid) = group
-            .and_then(|group| c_int::try_from(group).ok())
-            .filter(|id| *id > 1)
-        else {
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
             return false;
         };
-        if !same_scope {
-            return false;
-        }
-        // SAFETY: pgid is positive and in range. Negation selects a group in
-        // this namespace. Signal zero does not deliver a signal.
-        let result = unsafe { kill(-pgid, 0) };
-        result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = owner;
-        false
-    }
-}
-
-fn execution_owner_exited(owner: &str) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let mut parts = owner.rsplitn(3, '/');
-        let Some((start, pid, scope)) = (|| {
-            Some((
-                parts.next()?.parse::<u64>().ok()?,
-                parts.next()?.parse::<u32>().ok()?,
-                parts.next()?,
-            ))
-        })() else {
+        let Some(close) = stat.iter().rposition(|&byte| byte == b')') else {
             return false;
         };
-        if pid == 0 || linux_process_scope().as_deref() != Some(scope) {
+        let Ok(fields) = std::str::from_utf8(&stat[close + 1..]) else {
             return false;
-        }
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => linux_process_start(&stat).is_some_and(|actual| actual != start),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // A restricted procfs can return ENOENT for live processes.
-                std::fs::read_to_string("/proc/self/mountinfo")
-                    .is_ok_and(|mounts| procfs_shows_pid(&mounts, pid))
-            }
-            Err(_) => false,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = owner;
-        false
-    }
+        };
+        let mut fields = fields.split_whitespace();
+        !matches!(fields.next(), None | Some("Z" | "X" | "x"))
+            && fields.nth(1).and_then(|pgrp| pgrp.parse().ok()) == Some(group)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_process_group(_group: i64) -> bool {
+    false
 }
 
 async fn load_members(
@@ -1964,7 +1840,7 @@ async fn restore_statuses(
                 "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, execution_locked_at = NULL \
                  WHERE company_id = ? AND id = ? AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r \
                    WHERE r.company_id = issues.company_id AND (r.id = issues.checkout_run_id OR r.id = issues.execution_run_id) \
-                     AND r.tree_executor_active = 1)",
+                     AND r.tree_executor_boot_id IS NOT NULL)",
             )
             .bind(preview.company_id.to_string())
             .bind(issue.id.to_string())
@@ -2138,7 +2014,8 @@ async fn resume_target(
          WHERE rel.company_id = i.company_id AND rel.related_issue_id = i.id AND rel.type = 'blocks' \
          AND blocker.status <> 'done') \
          AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = i.company_id \
-         AND r.issue_id = i.id AND r.status IN ('queued', 'running', 'scheduled_retry'))",
+         AND r.issue_id = i.id AND r.status IN ('queued', 'running', 'scheduled_retry') \
+         AND NOT (r.status = 'running' AND r.tree_reply_only = 1))",
     )
     .bind(company_id.to_string())
     .bind(issue_id.to_string())
@@ -2685,7 +2562,6 @@ impl Store {
         &self,
         run: &HeartbeatRun,
     ) -> StoreResult<(HeartbeatRun, Option<VerifiedComment>)> {
-        let owner = execution_owner();
         let mut tx = self.begin_tree_write(run.company_id).await?;
         let mut current = Self::get_run_on(&mut *tx, run.id).await?;
         let mut interaction_comment = None;
@@ -2702,15 +2578,17 @@ impl Store {
         }
         if current.status == HeartbeatRunStatus::Running {
             let issue_key = issue_id.map(|id| id.to_string());
-            let marked = sqlx::query(
-                "UPDATE heartbeat_runs SET tree_executor_active = 1, tree_executor_owner = ?, \
-                    tree_executor_group = 0, tree_executor_finished = 0, tree_reply_only = ? \
-                 WHERE id = ? AND company_id = ? AND status = 'running' AND tree_executor_active = 0 \
+            let clock = self.lease_clock();
+            let marked = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE heartbeat_runs SET tree_executor_boot_id = ?, \
+                    tree_executor_lease_until = {clock} + ?, tree_reply_only = ? \
+                 WHERE id = ? AND company_id = ? AND status = 'running' AND tree_executor_boot_id IS NULL \
                  AND (CAST(? AS TEXT) IS NULL OR EXISTS ( \
                     SELECT 1 FROM issues i WHERE i.company_id = heartbeat_runs.company_id AND i.id = ? \
                     AND i.checkout_run_id = heartbeat_runs.id AND i.execution_run_id = heartbeat_runs.id))",
-            )
-            .bind(owner)
+            )))
+            .bind(execution_boot_id())
+            .bind(EXECUTION_LEASE_DURATION.as_millis() as i64)
             .bind(i32::from(interaction_comment.is_some()))
             .bind(run.id.to_string())
             .bind(run.company_id.to_string())
@@ -2733,225 +2611,203 @@ impl Store {
         Ok((current, interaction_comment))
     }
 
-    /// Serialize spawn with durable cancellation and current pause eligibility.
-    /// A committed intent fences a crash between starting the child and
-    /// committing its group. A failed launch or refusal clears that intent.
-    pub async fn with_heartbeat_spawn_admission<T, E>(
+    /// Authorize a local launch against a single snapshot under the tree lock.
+    /// The transaction ends before the adapter calls the operating system.
+    pub async fn check_heartbeat_spawn(
         &self,
         run: &HeartbeatRun,
         prepared_comment: Option<&VerifiedComment>,
-        spawn: impl FnOnce() -> Result<(T, Option<u32>), E>,
-    ) -> StoreResult<Option<Result<T, E>>> {
-        let owner = execution_owner();
-        let mut reservation = self.begin_tree_write(run.company_id).await?;
-        let previous = sqlx::query(
-            "SELECT tree_executor_group FROM heartbeat_runs WHERE company_id = ? AND id = ? \
-             AND status = 'running' AND tree_executor_active = 1 \
-             AND COALESCE(tree_executor_owner, '') = ?",
-        )
-        .bind(run.company_id.to_string())
-        .bind(run.id.to_string())
-        .bind(owner.as_deref().unwrap_or_default())
-        .fetch_optional(&mut *reservation)
-        .await?;
-        let previous_group = previous
-            .as_ref()
-            .map(|row| opt_int(row, "tree_executor_group"))
-            .transpose()?
-            .flatten();
-        if !execution_group_empty(owner.as_deref(), previous_group) {
-            reservation.commit().await?;
-            return Ok(None);
-        }
-        // A previous probe can leave a recorded group for this run.
-        // Reserve another launch only after proving that group absent.
-        sqlx::query(
-            "UPDATE heartbeat_runs SET tree_executor_group = NULL WHERE company_id = ? AND id = ?",
-        )
-        .bind(run.company_id.to_string())
-        .bind(run.id.to_string())
-        .execute(&mut *reservation)
-        .await?;
-        reservation.commit().await?;
-
+    ) -> StoreResult<bool> {
         let mut tx = self.begin_tree_write(run.company_id).await?;
         let issue_key = run.issue_id.map(|id| id.to_string());
-        let running = sqlx::query_scalar::<_, String>(
-            "SELECT r.id FROM heartbeat_runs r WHERE r.company_id = ? AND r.id = ? \
-             AND r.status = 'running' AND r.tree_executor_active = 1 \
-             AND COALESCE(r.tree_executor_owner, '') = ? \
+        let clock = self.lease_clock();
+        let mut allowed = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM heartbeat_runs r WHERE r.company_id = ? AND r.id = ? \
+             AND r.status = 'running' AND r.tree_executor_boot_id = ? \
+             AND r.tree_executor_lease_until > {clock} \
              AND (CAST(? AS TEXT) IS NULL OR EXISTS ( \
                  SELECT 1 FROM issues i WHERE i.company_id = r.company_id AND i.id = ? \
                    AND i.checkout_run_id = r.id AND i.execution_run_id = r.id))",
-        )
+        )))
         .bind(run.company_id.to_string())
         .bind(run.id.to_string())
-        .bind(owner.as_deref().unwrap_or_default())
+        .bind(execution_boot_id())
         .bind(&issue_key)
         .bind(&issue_key)
         .fetch_optional(&mut *tx)
         .await?
         .is_some();
-        let admitted = if !running {
-            false
-        } else if let Some(issue_id) = run.issue_id
-            && let Some(gate) = active_pause(&mut tx, run.company_id, issue_id).await?
-        {
-            let live_comment = verified_run_interaction(&mut tx, run, issue_id).await?;
-            let matches = live_comment.is_some() && live_comment.as_ref() == prepared_comment;
-            if !matches {
-                suppress_run(&mut tx, run, &gate).await?;
+        if allowed && let Some(issue_id) = run.issue_id {
+            let pause = active_pause(&mut tx, run.company_id, issue_id).await?;
+            allowed = if prepared_comment.is_some() {
+                verified_run_interaction(&mut tx, run, issue_id)
+                    .await?
+                    .as_ref()
+                    == prepared_comment
+            } else {
+                pause.is_none()
+            };
+            if !allowed && let Some(pause) = pause {
+                suppress_run(&mut tx, run, &pause).await?;
             }
-            matches
-        } else {
-            prepared_comment.is_none()
-        };
-        let (result, group) = match admitted.then(spawn) {
-            Some(Ok((child, pid))) => {
-                #[cfg(unix)]
-                let group = pid
-                    .and_then(|pid| i32::try_from(pid).ok())
-                    .filter(|id| *id > 1);
-                #[cfg(not(unix))]
-                let group = {
-                    let _ = pid;
-                    Some(0_i32)
-                };
-                (Some(Ok(child)), group)
-            }
-            Some(Err(err)) => (Some(Err(err)), Some(0)),
-            None => (None, Some(0)),
-        };
-        sqlx::query(
-            "UPDATE heartbeat_runs SET tree_executor_group = ? WHERE company_id = ? AND id = ?",
-        )
-        .bind(group)
-        .bind(run.company_id.to_string())
-        .bind(run.id.to_string())
-        .execute(&mut *tx)
-        .await?;
+        }
         tx.commit().await?;
-        Ok(result)
+        Ok(allowed)
     }
 
-    /// Confirm local adapter return before releasing checkout. A run that
-    /// finished on its own releases at once, as upstream does, even if its
-    /// command left a background process. A stopped run must also prove its
-    /// group empty. Otherwise the terminal row stays owned for the watchdog
-    /// or operator.
-    pub(super) async fn record_heartbeat_executor_return(
-        conn: &mut AnyConnection,
+    /// A durable stop can win during launch. Still record the group while
+    /// this lease is held so the adapter can finish stopping its child.
+    pub async fn record_heartbeat_process(
+        &self,
         run: &HeartbeatRun,
-        outcome: HeartbeatRunStatus,
+        pid: u32,
     ) -> StoreResult<bool> {
-        let row = sqlx::query(
-            "SELECT status, tree_executor_active, tree_executor_owner, tree_executor_group FROM heartbeat_runs \
-             WHERE company_id = ? AND id = ?",
+        let clock = self.lease_clock();
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE heartbeat_runs SET tree_executor_scope = ?, tree_executor_group = ? \
+             WHERE company_id = ? AND id = ? AND tree_executor_boot_id = ? \
+             AND tree_executor_lease_until > {clock}",
+        )))
+        .bind(process_scope())
+        .bind(i32::try_from(pid).ok())
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .bind(execution_boot_id())
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    pub async fn forget_heartbeat_process(&self, run: &HeartbeatRun, pid: u32) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE heartbeat_runs SET tree_executor_scope = NULL, tree_executor_group = NULL \
+             WHERE company_id = ? AND id = ? AND tree_executor_boot_id = ? AND tree_executor_group = ?",
         )
         .bind(run.company_id.to_string())
         .bind(run.id.to_string())
-        .fetch_one(&mut *conn)
+        .bind(execution_boot_id())
+        .bind(i32::try_from(pid).ok())
+        .execute(&self.pool)
         .await?;
-        if int(&row, "tree_executor_active")? == 0 {
-            return Ok(true);
+        Ok(())
+    }
+
+    pub async fn renew_heartbeat_execution(&self, run: &HeartbeatRun) -> StoreResult<bool> {
+        let clock = self.lease_clock();
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE heartbeat_runs SET tree_executor_lease_until = {clock} + ? \
+             WHERE company_id = ? AND id = ? AND tree_executor_boot_id = ? \
+             AND tree_executor_lease_until > {clock}",
+        )))
+        .bind(EXECUTION_LEASE_DURATION.as_millis() as i64)
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .bind(execution_boot_id())
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    /// The only SQL interpolations in these statements are fixed SQL
+    /// fragments. Bind every run value and use the database's clock.
+    fn lease_clock(&self) -> &'static str {
+        if self.sqlite {
+            "CAST(unixepoch('subsec') * 1000 AS BIGINT)"
+        } else {
+            "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)"
         }
-        let owner = opt_text(&row, "tree_executor_owner")?;
-        if owner != execution_owner() {
+    }
+
+    /// Adapter return commits the result, wake status and checkout release.
+    /// A durable stop that committed first keeps its terminal result.
+    pub async fn settle_heartbeat_execution(
+        &self,
+        run: &HeartbeatRun,
+        status: HeartbeatRunStatus,
+        result: &RunSettlement<'_>,
+    ) -> StoreResult<HeartbeatRun> {
+        let mut tx = self.begin_tree_write(run.company_id).await?;
+        let clock = self.lease_clock();
+        let released = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{CLEAR_EXECUTION_LEASE} AND tree_executor_boot_id = ? AND tree_executor_lease_until > {clock}",
+        )))
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .bind(execution_boot_id())
+        .execute(&mut *tx)
+        .await?;
+        if released.rows_affected() == 0 {
             return Err(StoreError::Conflict(format!(
-                "run {} is owned by another executor",
+                "execution lease lost for run {}",
                 run.id
             )));
         }
-        let finished_on_its_own = text(&row, "status")? == HeartbeatRunStatus::Running.as_str()
-            && matches!(
-                outcome,
-                HeartbeatRunStatus::Succeeded | HeartbeatRunStatus::Failed
-            );
-        if finished_on_its_own
-            || execution_group_empty(owner.as_deref(), opt_int(&row, "tree_executor_group")?)
-        {
-            return Ok(true);
-        }
-        sqlx::query(
-            "UPDATE heartbeat_runs SET tree_executor_finished = 1 WHERE company_id = ? AND id = ?",
-        )
-        .bind(run.company_id.to_string())
-        .bind(run.id.to_string())
-        .execute(conn)
-        .await?;
-        Ok(false)
+        let settled =
+            Self::settle_run_on(&mut tx, run.id, run.company_id, status, result, true).await?;
+        tx.commit().await?;
+        Ok(settled)
     }
 
-    /// Reap stale unadmitted runs, exited orphans with empty groups, and
-    /// returned adapters whose group has since emptied.
+    /// Reap expired leases, or stale claims that never acquired a lease.
     pub async fn reap_stuck_runs(&self, older_than_seconds: i64) -> StoreResult<u64> {
         let cutoff = fmt_time(now() - time::Duration::seconds(older_than_seconds));
-        let mut reaped = 0;
-        let rows = sqlx::query(
-            "SELECT id, company_id, tree_executor_active, tree_executor_owner, tree_executor_group, tree_executor_finished FROM heartbeat_runs \
-             WHERE (status = 'running' AND started_at < ?) OR \
-                   (tree_executor_active = 1 AND status NOT IN ('queued', 'running', 'scheduled_retry') \
-                    AND (finished_at < ? OR tree_executor_finished = 1))",
-        )
-        .bind(&cutoff)
+        let clock = self.lease_clock();
+        let scope = process_scope();
+        let reapable = format!(
+            "((tree_executor_boot_id IS NULL AND status = 'running' AND started_at < ?) OR \
+               (tree_executor_boot_id IS NOT NULL AND tree_executor_lease_until <= {clock}))",
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT id, company_id, tree_executor_boot_id, tree_executor_lease_until, \
+                    tree_executor_scope, tree_executor_group FROM heartbeat_runs WHERE {reapable}",
+        )))
         .bind(&cutoff)
         .fetch_all(&self.pool)
         .await?;
+        let mut reaped = 0;
         for row in rows {
-            let active = int(&row, "tree_executor_active")? != 0;
-            let owner = opt_text(&row, "tree_executor_owner")?;
             let group = opt_int(&row, "tree_executor_group")?;
-            let finished = int(&row, "tree_executor_finished")? != 0;
-            if active
-                && ((!finished && !owner.as_deref().is_some_and(execution_owner_exited))
-                    || !execution_group_empty(owner.as_deref(), group))
+            let recorded_scope = opt_text(&row, "tree_executor_scope")?;
+            if recorded_scope.is_some()
+                && recorded_scope == scope
+                && group.is_some_and(live_process_group)
             {
                 continue;
             }
             let company_id = parse_uuid("company_id", &text(&row, "company_id")?)?;
             let run_id = parse_uuid("id", &text(&row, "id")?)?;
             let mut tx = self.begin_tree_write(company_id).await?;
-            let Some(current) = sqlx::query(
-                "SELECT status, tree_executor_active, tree_executor_owner, tree_executor_group, tree_executor_finished \
-                 FROM heartbeat_runs WHERE company_id = ? AND id = ? AND ((status = 'running' AND started_at < ?) OR \
-                       (tree_executor_active = 1 AND status NOT IN ('queued', 'running', 'scheduled_retry') \
-                        AND (finished_at < ? OR tree_executor_finished = 1)))",
-            )
+            let released = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "{CLEAR_EXECUTION_LEASE} AND {reapable} AND COALESCE(tree_executor_boot_id, '') = ? \
+                 AND COALESCE(tree_executor_lease_until, 0) = ? AND COALESCE(tree_executor_group, 0) = ? \
+                 AND COALESCE(tree_executor_scope, '') = ?",
+            )))
             .bind(company_id.to_string())
             .bind(run_id.to_string())
             .bind(&cutoff)
-            .bind(&cutoff)
-            .fetch_optional(&mut *tx)
-            .await?
-            else {
-                continue;
-            };
-            // An execution admitted after the candidate scan belongs to the
-            // real worker even if its earlier unadmitted claim was stale.
-            if (int(&current, "tree_executor_active")? != 0) != active
-                || opt_text(&current, "tree_executor_owner")? != owner
-                || opt_int(&current, "tree_executor_group")? != group
-                || (int(&current, "tree_executor_finished")? != 0) != finished
-            {
+            .bind(opt_text(&row, "tree_executor_boot_id")?.unwrap_or_default())
+            .bind(opt_int(&row, "tree_executor_lease_until")?.unwrap_or(0))
+            .bind(group.unwrap_or(0))
+            .bind(recorded_scope.unwrap_or_default())
+            .execute(&mut *tx)
+            .await?;
+            if released.rows_affected() == 0 {
                 continue;
             }
-            if text(&current, "status")? == "running" {
-                Self::settle_run_on(
-                    &mut tx,
-                    run_id,
-                    company_id,
-                    HeartbeatRunStatus::Failed,
-                    &super::RunSettlement {
-                        error: Some("orphaned: server restarted during run"),
-                        ..Default::default()
-                    },
-                    active,
-                )
-                .await?;
-            } else {
-                acknowledge_terminal_executor(&mut tx, company_id, run_id, &fmt_time(now()))
-                    .await?;
-            }
+            Self::settle_run_on(
+                &mut tx,
+                run_id,
+                company_id,
+                HeartbeatRunStatus::Failed,
+                &RunSettlement {
+                    error: Some("orphaned: server restarted during run"),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await?;
             tx.commit().await?;
             reaped += 1;
         }

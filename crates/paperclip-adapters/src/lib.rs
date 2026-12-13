@@ -75,13 +75,14 @@ impl ProbeOk {
     }
 }
 
-/// Optional dispatcher admission for the synchronous local spawn operation.
+/// A synchronous local launch, prepared by the adapter.
+pub type LocalChildSpawn = Box<dyn FnOnce() -> Result<tokio::process::Child, AdapterError> + Send>;
+
+/// Optional dispatcher admission and recording for a local launch.
 #[async_trait]
 pub trait LocalSpawnGuard: std::fmt::Debug + Send + Sync {
-    async fn spawn(
-        &self,
-        spawn: &mut (dyn FnMut() -> Result<tokio::process::Child, AdapterError> + Send),
-    ) -> Result<tokio::process::Child, AdapterError>;
+    async fn spawn(&self, spawn: LocalChildSpawn) -> Result<tokio::process::Child, AdapterError>;
+    async fn finish_probe(&self, pid: u32) -> Result<(), AdapterError>;
 }
 
 /// Everything an adapter needs for one execution.
@@ -127,7 +128,7 @@ impl ExecCtx {
 
     pub(crate) async fn spawn_local(
         &self,
-        command: &mut tokio::process::Command,
+        mut command: tokio::process::Command,
         label: &str,
     ) -> Result<tokio::process::Child, AdapterError> {
         // A private session gives this run a process group that unrelated
@@ -142,8 +143,10 @@ impl ExecCtx {
                     .map_err(std::io::Error::from)
             });
         }
-        let mut spawn = || {
-            if self.cancellation.is_cancelled() {
+        let label = label.to_owned();
+        let cancellation = self.cancellation.clone();
+        let mut spawn = move || {
+            if cancellation.is_cancelled() {
                 return Err(AdapterError::Cancelled);
             }
             command
@@ -151,7 +154,7 @@ impl ExecCtx {
                 .map_err(|err| AdapterError::Spawn(format!("failed to spawn {label}: {err}")))
         };
         if let Some(guard) = &self.local_spawn_guard {
-            guard.spawn(&mut spawn).await
+            guard.spawn(Box::new(spawn)).await
         } else {
             spawn()
         }
@@ -729,7 +732,7 @@ pub(crate) fn status_signal(_status: std::process::ExitStatus) -> Option<String>
     None
 }
 
-const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+const CHILD_REAP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 // The unreaped child pins the numeric ID used to create its group. On
@@ -797,8 +800,8 @@ pub(crate) async fn cooperative_shutdown_grace(pid: Option<u32>, grace: Duration
 
 /// Signal the group before reaping its leader. A leader that exits on
 /// TERM ends its grace period, after which KILL also reaches survivors.
-/// The caller acknowledges checkout only after the group has emptied.
-pub(crate) async fn terminate_group(
+/// The leader remains owned until it is reaped.
+pub async fn terminate_group(
     child: &mut tokio::process::Child,
     grace: Duration,
 ) -> std::io::Result<std::process::ExitStatus> {
@@ -813,11 +816,46 @@ pub(crate) async fn terminate_group(
     #[cfg(not(unix))]
     {
         let _ = grace;
-        child.start_kill()?;
+        if let Err(error) = child.start_kill() {
+            tracing::warn!(%error, "could not kill local child");
+        }
     }
-    tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait())
-        .await
-        .map_err(std::io::Error::from)?
+    let mut reported = false;
+    loop {
+        match child.wait().await {
+            Ok(status) => return Ok(status),
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ECHILD as i32) => {
+                // An external waiter already consumed this child's status.
+                return Err(error);
+            }
+            Err(error) => {
+                if !reported {
+                    tracing::warn!(%error, "retrying local child reap");
+                    reported = true;
+                }
+                tokio::time::sleep(CHILD_REAP_RETRY_INTERVAL).await;
+            }
+        }
+    }
+}
+
+/// Keep timeout and cancellation authoritative even if the leader's exit
+/// status is unavailable. A plain wait error remains an adapter failure.
+pub(crate) fn local_exit_status(
+    status: std::io::Result<std::process::ExitStatus>,
+    stopped: bool,
+) -> Result<Option<std::process::ExitStatus>, AdapterError> {
+    match status {
+        Ok(status) => Ok(Some(status)),
+        Err(error) if stopped => {
+            tracing::warn!(%error, "no exit status after stopping local child");
+            Ok(None)
+        }
+        Err(error) => Err(AdapterError::Spawn(format!(
+            "waiting for child failed: {error}"
+        ))),
+    }
 }
 
 pub(crate) async fn drain_reader<T>(
@@ -895,9 +933,7 @@ impl Adapter for ProcessAdapter {
             .env("PAPERCLIP_AGENT_ID", ctx.agent_id.to_string())
             .env("PAPERCLIP_COMPANY_ID", ctx.company_id.to_string());
 
-        let mut child = ctx
-            .spawn_local(&mut cmd, &format!("{:?}", cfg.command))
-            .await?;
+        let mut child = ctx.spawn_local(cmd, &format!("{:?}", cfg.command)).await?;
 
         if let Some(pid) = child.id() {
             let _ = events.send(AdapterEvent::Spawn { pid }).await;
@@ -948,7 +984,12 @@ impl Adapter for ProcessAdapter {
 
         let status_result: std::io::Result<std::process::ExitStatus> = tokio::select! {
             biased;
-            res = child.wait() => res,
+            res = child.wait() => {
+                if res.is_err() {
+                    let _ = terminate_group(&mut child, grace).await;
+                }
+                res
+            }
             _ = tokio::time::sleep(timeout_dur.unwrap_or(Duration::MAX)), if timeout_dur.is_some() => {
                 timed_out = true;
                 terminate_group(&mut child, grace).await
@@ -966,11 +1007,9 @@ impl Adapter for ProcessAdapter {
             drain_reader(reader, deadline).await;
         }
 
-        let status = status_result
-            .map_err(|e| AdapterError::Spawn(format!("waiting for child failed: {e}")))?;
-
-        let exit_code = status.code();
-        let signal = status_signal(status);
+        let status = local_exit_status(status_result, timed_out || cancelled)?;
+        let exit_code = status.and_then(|status| status.code());
+        let signal = status.and_then(status_signal);
         let error = if timed_out {
             Some(format!("timed out after {}", fmt_duration(timeout_dur)))
         } else if cancelled {
@@ -1566,6 +1605,49 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timeout_survives_a_lost_leader_exit_status() {
+        use nix::sys::wait::{WaitStatus, waitpid};
+        use nix::unistd::Pid;
+
+        let adapter = ProcessAdapter::new(serde_json::json!({
+            "command": "/bin/sleep", "args": ["8"], "timeoutSec": 0.3, "graceSec": 0.5
+        }))
+        .unwrap();
+        let ctx = ExecCtx::new(
+            Uuid::nil(),
+            Uuid::nil(),
+            Uuid::nil(),
+            Value::Null,
+            PathBuf::new(),
+        );
+        let (events, mut observed) = mpsc::channel(4);
+        let run = tokio::spawn(async move { adapter.execute(&ctx, events).await });
+        let Some(AdapterEvent::Spawn { pid }) = observed.recv().await else {
+            panic!("timeout fixture did not spawn");
+        };
+        // Inject loss of the leader status after TERM but before the adapter's reap.
+        let external_waiter =
+            tokio::task::spawn_blocking(move || waitpid(Pid::from_raw(pid as i32), None));
+        let output = tokio::time::timeout(Duration::from_secs(3), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(external_waiter.await.unwrap(), Ok(WaitStatus::Signaled(..))),
+            "fixture did not intercept exit status"
+        );
+        let result = output.expect("loss of exit status converted a timeout into a spawn error");
+        assert!(result.timed_out);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("timed out after "))
+        );
+    }
 
     #[tokio::test]
     async fn guard_url_refuses_ipv4_mapped_blocked_and_metadata() {

@@ -58,12 +58,10 @@ CREATE INDEX IF NOT EXISTS issue_tree_hold_members_hold_depth_idx
 ALTER TABLE heartbeat_runs ADD COLUMN tree_pause_hold_id TEXT
   REFERENCES issue_tree_holds (id) ON DELETE SET NULL;
 ALTER TABLE heartbeat_runs ADD COLUMN tree_pause_resumed_at TEXT;
-ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_active INTEGER NOT NULL DEFAULT 0
-  CHECK (tree_executor_active IN (0, 1));
-ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_owner TEXT;
+ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_boot_id TEXT;
+ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_lease_until BIGINT;
+ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_scope TEXT;
 ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_group INTEGER;
-ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_finished INTEGER NOT NULL DEFAULT 0
-  CHECK (tree_executor_finished IN (0, 1));
 ALTER TABLE heartbeat_runs ADD COLUMN tree_reply_only INTEGER NOT NULL DEFAULT 0
   CHECK (tree_reply_only IN (0, 1));
 CREATE INDEX IF NOT EXISTS agent_wakeup_requests_company_run_idx
@@ -77,10 +75,9 @@ CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_legacy_latest_idx
   ON heartbeat_runs (company_id, created_at DESC, id DESC)
   WHERE issue_id IS NULL AND scope_kind = 'issue';
 CREATE INDEX IF NOT EXISTS heartbeat_runs_watchdog_running_idx
-  ON heartbeat_runs (started_at) WHERE status = 'running';
-CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_terminal_executor_idx
-  ON heartbeat_runs (finished_at)
-  WHERE tree_executor_active = 1 AND status NOT IN ('queued', 'running', 'scheduled_retry');
+  ON heartbeat_runs (started_at) WHERE status = 'running' AND tree_executor_boot_id IS NULL;
+CREATE INDEX IF NOT EXISTS heartbeat_runs_executor_lease_idx
+  ON heartbeat_runs (tree_executor_lease_until) WHERE tree_executor_boot_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS issues_tree_checkout_owner_idx
   ON issues (company_id, checkout_run_id, created_at, id) WHERE checkout_run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS issues_tree_execution_owner_idx

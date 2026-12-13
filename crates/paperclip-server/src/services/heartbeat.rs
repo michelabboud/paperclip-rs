@@ -19,14 +19,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
-use paperclip_adapters::{AdapterError, AdapterEvent, ExecCtx, LocalSpawnGuard, Registry};
+use paperclip_adapters::{
+    AdapterError, AdapterEvent, ExecCtx, LocalChildSpawn, LocalSpawnGuard, Registry,
+    terminate_group,
+};
+use paperclip_db::tree_control::EXECUTION_LEASE_DURATION;
 use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
 use paperclip_domain::{
     AgentStatus, ApprovalStatus, ApprovalType, CostEvent, CostStatus, HeartbeatRun,
     HeartbeatRunStatus, Issue, budget_exceeded, new_id, now,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -63,6 +68,8 @@ const DEFAULT_TIMEOUT_SECS: f64 = 300.0;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 /// Fallback for durable tree cancellation committed by another server.
 const DURABLE_CANCEL_INTERVAL: Duration = Duration::from_secs(1);
+const EXECUTION_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+const LAUNCH_RECORD_FAILURE_GRACE: Duration = Duration::from_millis(250);
 
 /// Live cancellation tokens by run id: [`run_once`] registers its token
 /// before executing and removes it once execution ends, so a cancel
@@ -244,6 +251,7 @@ async fn watch_durable_cancel(
     run_id: Uuid,
     cancellation: &CancellationToken,
     execution_done: &CancellationToken,
+    launched: &Notify,
 ) {
     let mut poll = tokio::time::interval(DURABLE_CANCEL_INTERVAL);
     loop {
@@ -251,6 +259,7 @@ async fn watch_durable_cancel(
             _ = cancellation.cancelled() => return,
             _ = execution_done.cancelled() => return,
             _ = poll.tick() => {}
+            _ = launched.notified() => {}
         }
         check_durable_cancel(store, run_id, cancellation).await;
         if cancellation.is_cancelled() {
@@ -259,10 +268,13 @@ async fn watch_durable_cancel(
     }
 }
 
+#[derive(Clone)]
 struct HeartbeatSpawnGuard {
     store: Store,
     run: HeartbeatRun,
     prepared_comment: Option<paperclip_db::tree_control::VerifiedComment>,
+    cancellation: CancellationToken,
+    launched: Arc<Notify>,
 }
 
 impl std::fmt::Debug for HeartbeatSpawnGuard {
@@ -275,29 +287,96 @@ impl std::fmt::Debug for HeartbeatSpawnGuard {
 
 #[async_trait::async_trait]
 impl LocalSpawnGuard for HeartbeatSpawnGuard {
-    async fn spawn(
-        &self,
-        spawn: &mut (dyn FnMut() -> Result<tokio::process::Child, AdapterError> + Send),
-    ) -> Result<tokio::process::Child, AdapterError> {
-        match self
-            .store
-            .with_heartbeat_spawn_admission(&self.run, self.prepared_comment.as_ref(), || {
-                let child = spawn()?;
-                let pid = child.id();
-                Ok((child, pid))
-            })
-            .await
-        {
-            Ok(Some(child)) => child,
-            Ok(None) => Err(AdapterError::Cancelled),
-            Err(err) => {
-                tracing::warn!(run_id = %self.run.id, %err, "could not verify local spawn admission");
-                Err(AdapterError::Spawn(
-                    "could not verify local spawn admission".into(),
-                ))
+    async fn spawn(&self, spawn: LocalChildSpawn) -> Result<tokio::process::Child, AdapterError> {
+        let guard = self.clone();
+        let mut child = tokio::task::spawn_blocking(move || {
+            let admitted = tokio::runtime::Handle::current().block_on(
+                guard.store.check_heartbeat_spawn(&guard.run, guard.prepared_comment.as_ref()),
+            );
+            match admitted {
+                Ok(true) => spawn(),
+                Ok(false) => Err(AdapterError::Cancelled),
+                Err(err) => {
+                    tracing::warn!(run_id = %guard.run.id, %err, "could not verify local spawn admission");
+                    Err(AdapterError::Spawn("could not verify local spawn admission".into()))
+                }
+            }
+        })
+        .await
+        .map_err(|err| AdapterError::Spawn(format!("local spawn task failed: {err}")))??;
+
+        if let Some(pid) = child.id() {
+            let recorded = tokio::select! {
+                biased;
+                result = self.store.record_heartbeat_process(&self.run, pid) => result,
+                _ = self.cancellation.cancelled() => Ok(false),
+            };
+            let failure = match recorded {
+                Ok(true) => None,
+                Ok(false) => Some(AdapterError::Cancelled),
+                Err(err) => {
+                    tracing::warn!(run_id = %self.run.id, %err, "could not record local launch");
+                    Some(AdapterError::Spawn("could not record local launch".into()))
+                }
+            };
+            if let Some(error) = failure {
+                if !matches!(error, AdapterError::Cancelled)
+                    || !matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    let _ = terminate_group(&mut child, LAUNCH_RECORD_FAILURE_GRACE).await;
+                }
+                return Err(error);
             }
         }
+        // Trigger a durable check as soon as the child is under supervision.
+        self.launched.notify_one();
+        Ok(child)
     }
+
+    async fn finish_probe(&self, pid: u32) -> Result<(), AdapterError> {
+        self.store.forget_heartbeat_process(&self.run, pid).await.map_err(|err| {
+            tracing::warn!(run_id = %self.run.id, %err, "could not clear completed local probe");
+            AdapterError::Spawn("could not clear completed local probe".into())
+        })
+    }
+}
+
+async fn watch_execution_lease(
+    store: &Store,
+    run: &HeartbeatRun,
+    admitted_at: Instant,
+    cancellation: &CancellationToken,
+    lease_lost: &CancellationToken,
+    done: &CancellationToken,
+) {
+    let mut poll = tokio::time::interval_at(
+        admitted_at + EXECUTION_LEASE_RENEW_INTERVAL,
+        EXECUTION_LEASE_RENEW_INTERVAL,
+    );
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let deadline = tokio::time::sleep_until(admitted_at + EXECUTION_LEASE_DURATION);
+    tokio::pin!(deadline);
+    loop {
+        let renew = async {
+            poll.tick().await;
+            let started = Instant::now();
+            (started, store.renew_heartbeat_execution(run).await)
+        };
+        let (started, renewed) = tokio::select! {
+            biased;
+            _ = done.cancelled() => return,
+            _ = &mut deadline => break,
+            renewal = renew => renewal,
+        };
+        match renewed {
+            Ok(true) => deadline.as_mut().reset(started + EXECUTION_LEASE_DURATION),
+            Ok(false) => break,
+            Err(err) => tracing::warn!(run_id = %run.id, %err, "could not renew execution lease"),
+        }
+    }
+    tracing::warn!(run_id = %run.id, "execution lease lost");
+    lease_lost.cancel();
+    cancellation.cancel();
 }
 
 async fn settle_execution(
@@ -305,12 +384,18 @@ async fn settle_execution(
     run: &HeartbeatRun,
     status: HeartbeatRunStatus,
     result: &RunSettlement<'_>,
+    lease_lost: &CancellationToken,
 ) -> Result<HeartbeatRun, ServiceError> {
     let mut delay = Duration::from_millis(50);
     loop {
+        if lease_lost.is_cancelled() {
+            return Err(
+                StoreError::Conflict(format!("execution lease lost for run {}", run.id)).into(),
+            );
+        }
         match store.settle_heartbeat_execution(run, status, result).await {
             Err(StoreError::Database(err)) => {
-                tracing::warn!(run_id = %run.id, %err, ?delay, "retrying executor settlement and acknowledgment");
+                tracing::warn!(run_id = %run.id, %err, ?delay, "retrying execution settlement");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(2));
             }
@@ -956,6 +1041,28 @@ pub async fn run_once(
     run_auth: Option<RunAuthContext>,
     provider: Option<Arc<dyn SecretProvider>>,
 ) -> Result<Option<RunOutcome>, ServiceError> {
+    run_once_with_shutdown(
+        store,
+        registry,
+        agent_id,
+        run_auth,
+        provider,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+pub async fn run_once_with_shutdown(
+    store: &Store,
+    registry: &Registry,
+    agent_id: Uuid,
+    run_auth: Option<RunAuthContext>,
+    provider: Option<Arc<dyn SecretProvider>>,
+    shutdown: &CancellationToken,
+) -> Result<Option<RunOutcome>, ServiceError> {
+    if shutdown.is_cancelled() {
+        return Ok(None);
+    }
     let Some(run) = store.claim_next_run(agent_id).await? else {
         return Ok(None);
     };
@@ -1175,7 +1282,7 @@ pub async fn run_once(
     }
 
     let snapshot = context_snapshot_json(store, run.id).await;
-    let cancellation = CancellationToken::new();
+    let cancellation = shutdown.child_token();
     let mut ctx = ExecCtx::new(
         run.id,
         agent_id,
@@ -1243,6 +1350,7 @@ pub async fn run_once(
     register_cancellation(run.id, cancellation.clone());
     // Register first. A cancellation committed before registration is visible
     // in the admission check; a later commit can reach the token.
+    let admitted_at = Instant::now();
     let admission = store.admit_heartbeat_execution(&run).await;
     let (admitted, interaction_comment) = match admission {
         Ok((current, interaction_comment)) if current.status == HeartbeatRunStatus::Running => {
@@ -1260,6 +1368,23 @@ pub async fn run_once(
             return Err(err.into());
         }
     };
+
+    let lease_lost = CancellationToken::new();
+    let lease_done = CancellationToken::new();
+    let lease_guard = lease_done.clone().drop_guard();
+    let (lease_store, lease_run) = (store.clone(), admitted.clone());
+    let (lease_stop, lease_failure) = (cancellation.clone(), lease_lost.clone());
+    tokio::spawn(async move {
+        watch_execution_lease(
+            &lease_store,
+            &lease_run,
+            admitted_at,
+            &lease_stop,
+            &lease_failure,
+            &lease_done,
+        )
+        .await;
+    });
 
     if let Some(comment) = &interaction_comment {
         let issue_context = issue.as_ref().map_or_else(
@@ -1282,13 +1407,16 @@ pub async fn run_once(
     } else {
         ctx.prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
     }
+    let launched = Arc::new(Notify::new());
     ctx.local_spawn_guard = Some(Arc::new(HeartbeatSpawnGuard {
         store: store.clone(),
         run: admitted,
         prepared_comment: interaction_comment,
+        cancellation: cancellation.clone(),
+        launched: launched.clone(),
     }));
-    // Complete a durable check before polling any adapter. The spawn
-    // guard closes the remaining cross-process race for local commands.
+    // Complete a durable check before polling any adapter. Local commands
+    // also recheck just before launch and see stops committed during launch.
     check_durable_cancel(store, run.id, &cancellation).await;
 
     // Event pump: stream adapter events into heartbeat_run_events and
@@ -1298,7 +1426,7 @@ pub async fn run_once(
     let pump_usage = Arc::clone(&last_usage);
     let pump_store = store.clone();
     let run_id = run.id;
-    let pump = tokio::spawn(async move {
+    let drain_events = async move {
         while let Some(event) = rx.recv().await {
             let (event_type, stream, message, payload) = match event {
                 AdapterEvent::Log { stream, chunk } => ("log", Some(stream), Some(chunk), None),
@@ -1326,32 +1454,34 @@ pub async fn run_once(
                 tracing::warn!(run_id = %run_id, event_type, error = %e, "failed to append run event");
             }
         }
+    };
+    let pump_lease_lost = lease_lost.clone();
+    let pump = tokio::spawn(async move {
+        // Dropping the receiver unblocks adapter event sends on lease loss.
+        tokio::select! {
+            biased;
+            _ = pump_lease_lost.cancelled() => {}
+            _ = drain_events => {}
+        }
     });
 
     // A panicking adapter must not unwind the dispatcher: catch it and
     // settle the run Failed below.
     let mut panic_message: Option<String> = None;
     let executed = {
-        let execute = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-            adapter.execute(&ctx, tx),
-        ));
-        tokio::pin!(execute);
         let outcome = if cancellation.is_cancelled() {
             Ok(Err(AdapterError::Cancelled))
         } else {
-            let execution_done = CancellationToken::new();
-            let watch = watch_durable_cancel(store, run_id, &cancellation, &execution_done);
-            tokio::pin!(watch);
-            tokio::select! {
-                result = &mut execute => {
-                    // Let the current database check finish. Dropping an
-                    // in-flight acquisition can discard the pool connection.
-                    execution_done.cancel();
-                    watch.await;
-                    result
-                }
-                () = &mut watch => execute.await,
-            }
+            let done = CancellationToken::new();
+            let _stop_watching = done.clone().drop_guard();
+            let (watch_store, watch_cancel) = (store.clone(), cancellation.clone());
+            tokio::spawn(async move {
+                watch_durable_cancel(&watch_store, run_id, &watch_cancel, &done, &launched).await;
+            });
+            futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                adapter.execute(&ctx, tx),
+            ))
+            .await
         };
         match outcome {
             Ok(result) => result,
@@ -1416,8 +1546,10 @@ pub async fn run_once(
             stderr_excerpt: stderr_excerpt.as_deref(),
             ..Default::default()
         },
+        &lease_lost,
     )
     .await?;
+    drop(lease_guard);
     record_run_cost(store, &run, usage.as_ref()).await;
     Ok(Some(RunOutcome {
         run: settled,
@@ -1490,11 +1622,97 @@ mod tests {
         let token = CancellationToken::new();
         tokio::time::timeout(
             DURABLE_CANCEL_INTERVAL / 2,
-            watch_durable_cancel(&store, run.id, &token, &CancellationToken::new()),
+            watch_durable_cancel(
+                &store,
+                run.id,
+                &token,
+                &CancellationToken::new(),
+                &Notify::new(),
+            ),
         )
         .await
         .expect("durable cancellation must be checked without waiting a full poll interval");
         assert!(token.is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_lease_renewal_stops_execution_and_prevents_settlement() {
+        use paperclip_adapters::{Adapter, ProcessAdapter};
+
+        let (store, company, agent) = seeded(json!({})).await;
+        let issue = store.create_issue(company, issue_for(agent)).await.unwrap();
+        wake(
+            &store,
+            company,
+            agent,
+            Some(issue.id),
+            "test",
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let run = store.claim_next_run(agent).await.unwrap().unwrap();
+        store.checkout_issue(issue.id, agent, run.id).await.unwrap();
+        store.admit_heartbeat_execution(&run).await.unwrap();
+        sqlx::query("CREATE TRIGGER refuse_renewal BEFORE UPDATE OF tree_executor_lease_until ON heartbeat_runs
+            WHEN NEW.tree_executor_lease_until IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'injected renewal error'); END")
+            .execute(store.pool()).await.unwrap();
+        let failure = store.renew_heartbeat_execution(&run).await.unwrap_err();
+        assert!(failure.to_string().contains("injected renewal error"));
+
+        let ctx = ExecCtx::new(run.id, agent, company, json!({}), PathBuf::new());
+        let cancellation = ctx.cancellation.clone();
+        let (events, mut observed) = mpsc::channel(4);
+        let child = tokio::spawn(async move {
+            let adapter = ProcessAdapter::new(
+                json!({"command": "/bin/sleep", "args": ["8"], "graceSec": 0.1}),
+            )
+            .unwrap();
+            adapter.execute(&ctx, events).await.unwrap()
+        });
+        assert!(matches!(
+            observed.recv().await,
+            Some(AdapterEvent::Spawn { .. })
+        ));
+        let lost = CancellationToken::new();
+        // Emulate admission just before the local deadline, keeping the DB
+        // lease valid to distinguish the local fence from the SQL fence.
+        let admitted_at = Instant::now() - EXECUTION_LEASE_DURATION + Duration::from_millis(300);
+        watch_execution_lease(
+            &store,
+            &run,
+            admitted_at,
+            &cancellation,
+            &lost,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(child.await.unwrap().error.as_deref(), Some("cancelled"));
+        let outcome = settle_execution(
+            &store,
+            &run,
+            HeartbeatRunStatus::Cancelled,
+            &RunSettlement::default(),
+            &lost,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(ServiceError::Store(StoreError::Conflict(_)))
+        ));
+        assert_eq!(
+            store.get_run(run.id).await.unwrap().status,
+            HeartbeatRunStatus::Running
+        );
+        assert_eq!(
+            store.get_issue(issue.id).await.unwrap().checkout_run_id,
+            Some(run.id)
+        );
     }
 
     #[tokio::test]

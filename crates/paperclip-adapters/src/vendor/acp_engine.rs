@@ -54,6 +54,7 @@ const GEMINI_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a settled child may linger on open stdio before the
 /// shutdown path terminates its process group.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const ACP_FAILURE_GRACE: Duration = Duration::from_secs(1);
 
 /// Which execution engine a vendor config selects. Parsed inside
 /// each vendor's `Config::parse` (integration wiring); this module
@@ -277,14 +278,12 @@ async fn gemini_version(
     if let Ok(path) = std::env::var("PATH") {
         probe_cmd.env("PATH", path);
     }
-    let mut child = match ctx
-        .spawn_local(&mut probe_cmd, "Gemini version probe")
-        .await
-    {
+    let mut child = match ctx.spawn_local(probe_cmd, "Gemini version probe").await {
         Ok(child) => child,
         Err(err @ AdapterError::Cancelled) => return Err(err),
         Err(_) => return Ok(None),
     };
+    let probe_pid = child.id();
     let capture = async {
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(std::io::Error::other(
@@ -303,21 +302,26 @@ async fn gemini_version(
         text.push_str(&String::from_utf8_lossy(&err));
         Ok(parse_version(&text))
     };
-    let result = tokio::select! {
+    let outcome = tokio::select! {
         biased;
+        result = tokio::time::timeout(GEMINI_VERSION_PROBE_TIMEOUT, capture) => match result {
+            Ok(Ok(version)) => Ok(version),
+            _ => {
+                let _ = terminate_group(&mut child, Duration::ZERO).await;
+                Ok(None)
+            }
+        },
         _ = ctx.cancellation.cancelled() => {
-            let _ = terminate_group(&mut child, Duration::ZERO).await;
-            return Err(AdapterError::Cancelled);
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = terminate_group(&mut child, Duration::ZERO).await;
+            }
+            Err(AdapterError::Cancelled)
         }
-        result = tokio::time::timeout(GEMINI_VERSION_PROBE_TIMEOUT, capture) => result,
     };
-    match result {
-        Ok(Ok(version)) => Ok(version),
-        _ => {
-            let _ = terminate_group(&mut child, Duration::ZERO).await;
-            Ok(None)
-        }
+    if let (Some(guard), Some(pid)) = (&ctx.local_spawn_guard, probe_pid) {
+        guard.finish_probe(pid).await?;
     }
+    outcome
 }
 
 /// Resolve the spawn for one of the five spawn-table vendors
@@ -394,8 +398,7 @@ enum AwaitOutcome {
     Cancelled,
     HandshakeTimeout,
     OverallTimeout,
-    ChildExited(std::io::Result<std::process::ExitStatus>),
-    Eof,
+    Closed,
 }
 
 /// Live ACP session state: the writer half of stdin, the raw-line
@@ -441,20 +444,6 @@ impl Session {
             .await
             .map_err(|e| e.to_string())?;
         self.stdin.flush().await.map_err(|e| e.to_string())
-    }
-
-    async fn request(&mut self, method: &str, params: Value) -> u64 {
-        self.next_id += 1;
-        let id = self.next_id;
-        let _ = self
-            .send_value(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            }))
-            .await;
-        id
     }
 
     async fn notify(&mut self, method: &str, params: Value) {
@@ -590,80 +579,95 @@ impl Session {
         let _ = self.send_value(&value).await;
     }
 
-    async fn await_response(
+    async fn exchange(
         &mut self,
         ctx: &ExecCtx,
         child: &mut Child,
-        id: u64,
+        (method, params): (&str, Value),
         handshake_deadline: Option<Instant>,
         overall_deadline: Option<Instant>,
     ) -> AwaitOutcome {
-        loop {
-            let (deadline, is_handshake) = match (handshake_deadline, overall_deadline) {
-                (Some(h), Some(o)) => {
-                    if h <= o {
-                        (Some(h), true)
-                    } else {
-                        (Some(o), false)
+        let handshake_first =
+            handshake_deadline.is_some_and(|h| overall_deadline.is_none_or(|o| h <= o));
+        let deadline = if handshake_first {
+            handshake_deadline
+        } else {
+            overall_deadline
+        };
+        let timeout = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                None => std::future::pending().await,
+            }
+            if handshake_first {
+                AwaitOutcome::HandshakeTimeout
+            } else {
+                AwaitOutcome::OverallTimeout
+            }
+        };
+
+        self.next_id += 1;
+        let id = self.next_id;
+        let protocol = async {
+            let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            if self.send_value(&request).await.is_err() {
+                return AwaitOutcome::Closed;
+            }
+            while let Some(line) = self.inbound.recv().await {
+                let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let Some(obj) = value.as_object() else {
+                    continue;
+                };
+                let method = obj.get("method").and_then(Value::as_str);
+                match (obj.get("id"), method) {
+                    (Some(id), Some(method)) => {
+                        self.handle_server_request(id.clone(), method).await
                     }
-                }
-                (Some(h), None) => (Some(h), true),
-                (None, Some(o)) => (Some(o), false),
-                (None, None) => (None, false),
-            };
-            let wake_at = deadline
-                .map(tokio::time::Instant::from_std)
-                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(24 * 3600));
-            tokio::select! {
-                biased;
-                _ = ctx.cancellation.cancelled() => return AwaitOutcome::Cancelled,
-                _ = tokio::time::sleep_until(wake_at), if deadline.is_some() => {
-                    return if is_handshake {
-                        AwaitOutcome::HandshakeTimeout
-                    } else {
-                        AwaitOutcome::OverallTimeout
-                    };
-                }
-                status = child.wait() => return AwaitOutcome::ChildExited(status),
-                line = self.inbound.recv() => {
-                    let Some(line) = line else { return AwaitOutcome::Eof };
-                    let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    let Some(obj) = value.as_object() else { continue };
-                    let method = obj.get("method").and_then(Value::as_str);
-                    match (obj.get("id"), method) {
-                        (Some(id_value), Some(m)) => {
-                            let m = m.to_owned();
-                            let id_value = id_value.clone();
-                            self.handle_server_request(id_value, &m).await;
-                        }
-                        (None, Some(m)) => {
-                            let m = m.to_owned();
-                            let params = obj.get("params").cloned().unwrap_or(Value::Null);
-                            self.handle_notification(&m, params).await;
-                        }
-                        (Some(_), None) => {
-                            if obj.get("id").and_then(Value::as_u64) != Some(id) {
-                                continue;
-                            }
-                            if let Some(error) = obj.get("error") {
-                                let message = error
+                    (None, Some(method)) => {
+                        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+                        self.handle_notification(method, params).await;
+                    }
+                    (Some(response_id), None) if response_id.as_u64() == Some(id) => {
+                        if let Some(error) = obj.get("error") {
+                            return AwaitOutcome::RpcError(
+                                error
                                     .get("message")
                                     .and_then(Value::as_str)
                                     .unwrap_or("acp rpc error")
-                                    .to_owned();
-                                return AwaitOutcome::RpcError(message);
-                            }
-                            return AwaitOutcome::Result(
-                                obj.get("result").cloned().unwrap_or(Value::Null)
+                                    .to_owned(),
                             );
                         }
-                        (None, None) => continue,
+                        return AwaitOutcome::Result(
+                            obj.get("result").cloned().unwrap_or(Value::Null),
+                        );
                     }
+                    _ => {}
                 }
             }
+            AwaitOutcome::Closed
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = ctx.cancellation.cancelled() => {
+                // An exit that preceded cancellation is natural.
+                let _ = child.try_wait();
+                AwaitOutcome::Cancelled
+            }
+            elapsed = timeout => elapsed,
+            response = protocol => response,
+            status = child.wait() => {
+                if let Err(error) = status {
+                    tracing::warn!(%error, "could not wait for ACP child");
+                }
+                AwaitOutcome::Closed
+            }
+        };
+        if matches!(outcome, AwaitOutcome::Closed) && child.id().is_some() {
+            let _ = terminate_group(child, ACP_FAILURE_GRACE).await;
         }
+        outcome
     }
 }
 
@@ -772,8 +776,15 @@ pub(crate) async fn execute_with_options(
         .env("PAPERCLIP_COMPANY_ID", ctx.company_id.to_string());
 
     let mut child = ctx
-        .spawn_local(&mut cmd, &format!("{:?} for {}", spec.program, spec.vendor))
+        .spawn_local(cmd, &format!("{:?} for {}", spec.program, spec.vendor))
         .await?;
+    let Some(stdin) = child.stdin.take() else {
+        let _ = terminate_group(&mut child, ACP_FAILURE_GRACE).await;
+        return Err(AdapterError::Spawn(format!(
+            "failed to spawn {:?} for {}: no stdin pipe",
+            spec.program, spec.vendor
+        )));
+    };
     if let Some(pid) = child.id() {
         let _ = events.send(AdapterEvent::Spawn { pid }).await;
     }
@@ -803,12 +814,6 @@ pub(crate) async fn execute_with_options(
             secrets.clone(),
         ))
     });
-    let stdin = child.stdin.take().ok_or_else(|| {
-        AdapterError::Spawn(format!(
-            "failed to spawn {:?} for {}: no stdin pipe",
-            spec.program, spec.vendor
-        ))
-    })?;
     let mut session = Session {
         stdin,
         inbound: line_rx,
@@ -825,36 +830,31 @@ pub(crate) async fn execute_with_options(
     } else {
         ctx.cwd.to_string_lossy().into_owned()
     };
-    let kill_on_failure_grace = Duration::from_secs(1);
-
-    let (exit_code, timed_out, error): (i32, bool, Option<String>) = 'run: {
+    let (mut exit_code, timed_out, mut error): (i32, bool, Option<String>) = 'run: {
         // 1. initialize, bounded by the handshake timeout.
         let handshake_deadline = Instant::now().checked_add(
             options
                 .handshake_timeout
                 .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT),
         );
-        let init_id = session
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": ACP_PROTOCOL_VERSION,
-                    "clientCapabilities": {
-                        "fs": { "readTextFile": false, "writeTextFile": false },
-                        "terminal": false,
-                    },
-                    "clientInfo": {
-                        "name": "paperclip-rs",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                }),
-            )
-            .await;
         match session
-            .await_response(
+            .exchange(
                 ctx,
                 &mut child,
-                init_id,
+                (
+                    "initialize",
+                    json!({
+                        "protocolVersion": ACP_PROTOCOL_VERSION,
+                        "clientCapabilities": {
+                            "fs": { "readTextFile": false, "writeTextFile": false },
+                            "terminal": false,
+                        },
+                        "clientInfo": {
+                            "name": "paperclip-rs",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        },
+                    }),
+                ),
                 handshake_deadline,
                 overall_deadline,
             )
@@ -864,42 +864,22 @@ pub(crate) async fn execute_with_options(
                 if result.get("protocolVersion").and_then(Value::as_u64)
                     != Some(ACP_PROTOCOL_VERSION)
                 {
-                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
                     break 'run (1, false, Some("unsupported ACP protocolVersion".to_owned()));
                 }
             }
             AwaitOutcome::HandshakeTimeout => {
-                terminate_and_wait(&mut child, kill_on_failure_grace).await;
                 break 'run (1, false, Some("acp handshake timeout".to_owned()));
             }
             AwaitOutcome::Cancelled => {
-                terminate_and_wait(&mut child, kill_on_failure_grace).await;
                 break 'run (1, false, Some("cancelled".to_owned()));
             }
             AwaitOutcome::OverallTimeout => {
-                terminate_and_wait(&mut child, kill_on_failure_grace).await;
                 break 'run (1, true, Some("timed out".to_owned()));
             }
             AwaitOutcome::RpcError(message) => {
-                terminate_and_wait(&mut child, kill_on_failure_grace).await;
                 break 'run (1, false, Some(message));
             }
-            AwaitOutcome::ChildExited(_) => {
-                break 'run (
-                    1,
-                    false,
-                    Some(
-                        stderr_excerpt(
-                            &stderr_tail,
-                            &secrets,
-                            "acp child exited before initialize response",
-                        )
-                        .await,
-                    ),
-                );
-            }
-            AwaitOutcome::Eof => {
-                terminate_and_wait(&mut child, kill_on_failure_grace).await;
+            AwaitOutcome::Closed => {
                 break 'run (
                     1,
                     false,
@@ -917,138 +897,71 @@ pub(crate) async fn execute_with_options(
 
         // 2. session/load when a validated sessionId is configured
         // (one retry with session/new on RPC error), else session/new.
-        let session_id: String = 'sess: {
-            if let Some(wanted) = configured_session.clone() {
-                let load_id = session
-                    .request(
-                        "session/load",
-                        json!({
-                            "sessionId": wanted,
-                            "cwd": cwd_text,
-                            "mcpServers": [],
-                        }),
+        let loaded = if let Some(wanted) = configured_session {
+            Some(
+                session
+                    .exchange(
+                        ctx,
+                        &mut child,
+                        (
+                            "session/load",
+                            json!({"sessionId": wanted, "cwd": cwd_text, "mcpServers": []}),
+                        ),
+                        None,
+                        overall_deadline,
                     )
-                    .await;
-                match session
-                    .await_response(ctx, &mut child, load_id, None, overall_deadline)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let response = match loaded {
+            Some(response) if !matches!(response, AwaitOutcome::RpcError(_)) => response,
+            _ => {
+                session
+                    .exchange(
+                        ctx,
+                        &mut child,
+                        ("session/new", json!({"cwd": cwd_text, "mcpServers": []})),
+                        None,
+                        overall_deadline,
+                    )
                     .await
-                {
-                    AwaitOutcome::Result(result) => {
-                        match result.get("sessionId").and_then(Value::as_str) {
-                            Some(s) => break 'sess s.to_owned(),
-                            None => {
-                                terminate_and_wait(&mut child, kill_on_failure_grace).await;
-                                break 'run (
-                                    1,
-                                    false,
-                                    Some("acp session response missing sessionId".to_owned()),
-                                );
-                            }
-                        }
-                    }
-                    AwaitOutcome::RpcError(_) => {
-                        // Fall through to exactly one session/new.
-                    }
-                    AwaitOutcome::Cancelled => {
-                        terminate_and_wait(&mut child, kill_on_failure_grace).await;
-                        break 'run (1, false, Some("cancelled".to_owned()));
-                    }
-                    AwaitOutcome::OverallTimeout | AwaitOutcome::HandshakeTimeout => {
-                        terminate_and_wait(&mut child, kill_on_failure_grace).await;
-                        break 'run (1, true, Some("timed out".to_owned()));
-                    }
-                    AwaitOutcome::ChildExited(_) => {
-                        break 'run (
-                            1,
-                            false,
-                            Some(
-                                stderr_excerpt(
-                                    &stderr_tail,
-                                    &secrets,
-                                    "acp child exited before session response",
-                                )
-                                .await,
-                            ),
-                        );
-                    }
-                    AwaitOutcome::Eof => {
-                        terminate_and_wait(&mut child, kill_on_failure_grace).await;
-                        break 'run (
-                            1,
-                            false,
-                            Some(
-                                stderr_excerpt(
-                                    &stderr_tail,
-                                    &secrets,
-                                    "acp child exited before session response",
-                                )
-                                .await,
-                            ),
-                        );
-                    }
-                }
             }
-            let new_id = session
-                .request("session/new", json!({ "cwd": cwd_text, "mcpServers": [] }))
-                .await;
-            match session
-                .await_response(ctx, &mut child, new_id, None, overall_deadline)
-                .await
-            {
-                AwaitOutcome::Result(result) => {
-                    match result.get("sessionId").and_then(Value::as_str) {
-                        Some(s) => break 'sess s.to_owned(),
-                        None => {
-                            terminate_and_wait(&mut child, kill_on_failure_grace).await;
-                            break 'run (
-                                1,
-                                false,
-                                Some("acp session response missing sessionId".to_owned()),
-                            );
-                        }
-                    }
-                }
-                AwaitOutcome::RpcError(message) => {
-                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
-                    break 'run (1, false, Some(message));
-                }
-                AwaitOutcome::Cancelled => {
-                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
-                    break 'run (1, false, Some("cancelled".to_owned()));
-                }
-                AwaitOutcome::OverallTimeout | AwaitOutcome::HandshakeTimeout => {
-                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
-                    break 'run (1, true, Some("timed out".to_owned()));
-                }
-                AwaitOutcome::ChildExited(_) => {
+        };
+        let session_id = match response {
+            AwaitOutcome::Result(result) => {
+                let Some(id) = result.get("sessionId").and_then(Value::as_str) else {
                     break 'run (
                         1,
                         false,
-                        Some(
-                            stderr_excerpt(
-                                &stderr_tail,
-                                &secrets,
-                                "acp child exited before session response",
-                            )
-                            .await,
-                        ),
+                        Some("acp session response missing sessionId".to_owned()),
                     );
-                }
-                AwaitOutcome::Eof => {
-                    terminate_and_wait(&mut child, kill_on_failure_grace).await;
-                    break 'run (
-                        1,
-                        false,
-                        Some(
-                            stderr_excerpt(
-                                &stderr_tail,
-                                &secrets,
-                                "acp child exited before session response",
-                            )
-                            .await,
-                        ),
-                    );
-                }
+                };
+                id.to_owned()
+            }
+            AwaitOutcome::RpcError(message) => {
+                break 'run (1, false, Some(message));
+            }
+            AwaitOutcome::Cancelled => {
+                break 'run (1, false, Some("cancelled".to_owned()));
+            }
+            AwaitOutcome::OverallTimeout | AwaitOutcome::HandshakeTimeout => {
+                break 'run (1, true, Some("timed out".to_owned()));
+            }
+            AwaitOutcome::Closed => {
+                break 'run (
+                    1,
+                    false,
+                    Some(
+                        stderr_excerpt(
+                            &stderr_tail,
+                            &secrets,
+                            "acp child exited before session response",
+                        )
+                        .await,
+                    ),
+                );
             }
         };
         let _ = session
@@ -1061,17 +974,20 @@ pub(crate) async fn execute_with_options(
         let _ = session.events.send(AdapterEvent::Dispatched).await;
 
         // 3. session/prompt, prompt verbatim, streamed to events.
-        let prompt_id = session
-            .request(
-                "session/prompt",
-                json!({
-                    "sessionId": session_id,
-                    "prompt": [{ "type": "text", "text": ctx.prompt }],
-                }),
-            )
-            .await;
         match session
-            .await_response(ctx, &mut child, prompt_id, None, overall_deadline)
+            .exchange(
+                ctx,
+                &mut child,
+                (
+                    "session/prompt",
+                    json!({
+                        "sessionId": session_id,
+                        "prompt": [{ "type": "text", "text": ctx.prompt }],
+                    }),
+                ),
+                None,
+                overall_deadline,
+            )
             .await
         {
             AwaitOutcome::Result(result) => {
@@ -1107,37 +1023,24 @@ pub(crate) async fn execute_with_options(
                 session.flush_pending_tools().await;
                 (1, false, Some(message))
             }
-            AwaitOutcome::Cancelled => {
-                session
-                    .notify("session/cancel", json!({ "sessionId": session_id }))
+            stopped @ (AwaitOutcome::Cancelled
+            | AwaitOutcome::OverallTimeout
+            | AwaitOutcome::HandshakeTimeout) => {
+                let timed_out = !matches!(stopped, AwaitOutcome::Cancelled);
+                if child.id().is_some() {
+                    let started = Instant::now();
+                    let _ = tokio::time::timeout(
+                        cancel_grace,
+                        session.notify("session/cancel", json!({ "sessionId": session_id })),
+                    )
                     .await;
-                terminate_and_wait(&mut child, cancel_grace).await;
-                (1, false, Some("cancelled".to_owned()))
+                    terminate_and_wait(&mut child, cancel_grace.saturating_sub(started.elapsed()))
+                        .await;
+                }
+                let reason = if timed_out { "timed out" } else { "cancelled" };
+                (1, timed_out, Some(reason.to_owned()))
             }
-            AwaitOutcome::OverallTimeout | AwaitOutcome::HandshakeTimeout => {
-                session
-                    .notify("session/cancel", json!({ "sessionId": session_id }))
-                    .await;
-                terminate_and_wait(&mut child, cancel_grace).await;
-                (1, true, Some("timed out".to_owned()))
-            }
-            AwaitOutcome::ChildExited(_) => {
-                session.flush_pending_tools().await;
-                (
-                    1,
-                    false,
-                    Some(
-                        stderr_excerpt(
-                            &stderr_tail,
-                            &secrets,
-                            "acp child exited before prompt response",
-                        )
-                        .await,
-                    ),
-                )
-            }
-            AwaitOutcome::Eof => {
-                terminate_and_wait(&mut child, kill_on_failure_grace).await;
+            AwaitOutcome::Closed => {
                 session.flush_pending_tools().await;
                 (
                     1,
@@ -1155,12 +1058,26 @@ pub(crate) async fn execute_with_options(
         }
     };
 
-    // Close stdin, then give the child a bounded moment to exit
-    // before terminating its group; already-reaped children return
-    // their cached status immediately.
     drop(session);
-    cooperative_shutdown_grace(child.id(), SHUTDOWN_GRACE).await;
-    let _ = terminate_group(&mut child, Duration::from_secs(1)).await;
+    if error.is_none() {
+        // Closing stdin lets a successful agent exit cooperatively, leaving
+        // any background work started during the turn alone.
+        let graceful = tokio::select! {
+            biased;
+            status = child.wait() => status.is_ok(),
+            _ = ctx.cancellation.cancelled() => {
+                exit_code = 1;
+                error = Some("cancelled".to_owned());
+                false
+            }
+            _ = tokio::time::sleep(SHUTDOWN_GRACE) => false,
+        };
+        if !graceful {
+            let _ = terminate_group(&mut child, ACP_FAILURE_GRACE).await;
+        }
+    } else if child.id().is_some() {
+        let _ = terminate_group(&mut child, ACP_FAILURE_GRACE).await;
+    }
     if let Some(reader) = stdout_reader {
         reader.abort();
         let _ = reader.await;
@@ -1398,11 +1315,12 @@ mod tests {
 
         #[async_trait::async_trait]
         impl crate::LocalSpawnGuard for RefuseSpawn {
-            async fn spawn(
-                &self,
-                _spawn: &mut (dyn FnMut() -> Result<Child, AdapterError> + Send),
-            ) -> Result<Child, AdapterError> {
+            async fn spawn(&self, _spawn: crate::LocalChildSpawn) -> Result<Child, AdapterError> {
                 Err(AdapterError::Cancelled)
+            }
+
+            async fn finish_probe(&self, _pid: u32) -> Result<(), AdapterError> {
+                unreachable!("probe never started")
             }
         }
 
@@ -1474,7 +1392,7 @@ mod tests {
     // -- fake ACP agent + live-protocol tests ---------------------------
 
     const FAKE_AGENT: &str = r#"#!/usr/bin/env python3
-import sys, json, time
+import sys, json, subprocess, time
 
 capture_path = sys.argv[1]
 mode = sys.argv[2] if len(sys.argv) > 2 else "happy"
@@ -1529,6 +1447,8 @@ while True:
             result(mid, {"sessionId": params.get("sessionId", "sess-1")})
     elif method == "session/new":
         result(mid, {"sessionId": "sess-new" if mode == "loadfail" else "sess-1"})
+        if mode == "stalled_input":
+            time.sleep(8)
     elif method == "session/prompt":
         if mode == "happy":
             send_raw("this is not json")
@@ -1551,6 +1471,12 @@ while True:
             read_msg()
             notif({"sessionUpdate": "agent_message_chunk",
                    "content": {"type": "text", "text": "done"}})
+            result(mid, {"stopReason": "end_turn"})
+        elif mode == "background":
+            subprocess.Popen(
+                ["/bin/sh", "-c", 'for i in $(seq 100); do if [ -e "$1" ]; then : > "$2"; exit; fi; sleep 0.05; done',
+                 "fixture", capture_path + ".release", capture_path + ".helper"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             result(mid, {"stopReason": "end_turn"})
         elif mode == "refused":
             notif({"sessionUpdate": "agent_message_chunk",
@@ -1593,6 +1519,66 @@ while True:
         .await
         .expect("custom spec");
         Harness { dir, spec, capture }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_acp_interrupts_a_blocked_prompt_write() {
+        let h = harness("stalled_input").await;
+        let ctx = test_ctx(&h.dir, Value::Null, &"x".repeat(1024 * 1024));
+        let cancellation = ctx.cancellation.clone();
+        let (events, mut observed) = mpsc::channel(32);
+        let mut run = tokio::spawn(async move {
+            execute_with_options(
+                &ctx,
+                &h.spec,
+                events,
+                AcpOptions {
+                    cancel_grace: Some(Duration::from_millis(100)),
+                    ..AcpOptions::default()
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = observed.recv().await {
+                if matches!(event, AdapterEvent::Dispatched) {
+                    return;
+                }
+            }
+            panic!("ACP fixture exited before dispatch");
+        })
+        .await
+        .expect("ACP fixture did not reach the prompt");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancellation.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(3), &mut run).await;
+        if ended.is_err() {
+            run.abort();
+            let _ = run.await;
+        }
+        let result = ended
+            .expect("cancellation did not interrupt the blocked prompt write")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.error.as_deref(), Some("cancelled"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn successful_acp_turn_leaves_cooperative_leaders_helper_running() {
+        let h = harness("background").await;
+        let ctx = test_ctx(&h.dir, Value::Null, "fixture");
+        let (result, _) = execute_settled(&ctx, &h.spec, AcpOptions::default()).await;
+        assert_eq!(result.error, None);
+        std::fs::write(h.capture.with_extension("jsonl.release"), []).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !h.capture.with_extension("jsonl.helper").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("successful ACP turn killed the helper before it could respond");
     }
 
     /// Execute and drain events, retrying only the ETXTBSY spawn
