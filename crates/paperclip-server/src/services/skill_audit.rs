@@ -12,7 +12,7 @@
 //! Patterns are hand-rolled std-only case-insensitive ASCII
 //! scanning with upstream regex semantics: `\b` is a
 //! non-`[A-Za-z0-9_]` neighbor boundary and `[\s\S]{0,160}`
-//! is any chars (incl. newline) within 160. No regex crate
+//! is any UTF-16 code units (incl. newline) within 160. No regex crate
 //! exists in the workspace and none is added.
 
 use std::collections::HashSet;
@@ -318,6 +318,23 @@ fn skip_while(chars: &[char], mut pos: usize, pred: impl Fn(char) -> bool) -> us
     pos
 }
 
+fn js_whitespace(c: char) -> bool {
+    // ECMAScript also includes the BOM and excludes NEL (U+0085).
+    c == '\u{FEFF}' || (c != '\u{0085}' && c.is_whitespace())
+}
+
+fn pattern_window_end(chars: &[char], start: usize) -> usize {
+    const MAX_PATTERN_DISTANCE: usize = 160;
+    let mut units = 0;
+    for (offset, c) in chars[start..].iter().enumerate() {
+        units += c.len_utf16();
+        if units > MAX_PATTERN_DISTANCE {
+            return start + offset;
+        }
+    }
+    chars.len()
+}
+
 /// Upstream `remoteExecPattern`:
 /// `\b(?:curl|wget)\b[\s\S]{0,160}\|\s*(?:sh|bash)`
 /// | `\b(?:bash|sh)\s+-c\b` | `\beval(?:\s*\(|[ \t]+["'$`])`
@@ -327,11 +344,11 @@ fn remote_fetch_exec(chars: &[char]) -> bool {
     while let Some((pos, word)) = find_any_word(chars, &["curl", "wget"], from) {
         let end = pos + word.len();
         // `[\s\S]{0,160}` then `|`: pipe position within 160
-        // chars of the word end, and inside the text.
-        let hi = (end + 160).min(chars.len().saturating_sub(1));
+        // UTF-16 code units of the word end, and inside the text.
+        let hi = pattern_window_end(chars, end).min(chars.len() - 1);
         for p in end..=hi {
             if chars[p] == '|' {
-                let q = skip_while(chars, p + 1, |c| c.is_whitespace());
+                let q = skip_while(chars, p + 1, js_whitespace);
                 if eq_ci(chars, q, "sh") || eq_ci(chars, q, "bash") {
                     return true;
                 }
@@ -353,7 +370,7 @@ fn remote_fetch_exec(chars: &[char]) -> bool {
         // `$`, backtick, `(`) is non-word, so the trailing
         // boundary `find_any_word` also checked is implied.
         let q = pos + 4;
-        let after_spaces = skip_while(chars, q, |c| c.is_whitespace());
+        let after_spaces = skip_while(chars, q, js_whitespace);
         if chars.get(after_spaces) == Some(&'(') {
             return true;
         }
@@ -389,45 +406,32 @@ fn shell_eval(chars: &[char]) -> bool {
             from = pos + 1;
         }
     }
-    for q0 in ends {
-        // `[ \t]*` then zero+ `(command|builtin)[ \t]+` reps:
-        // collect every reachable position (rep counts 0..n).
-        let mut reachable: Vec<usize> = vec![skip_while(chars, q0, |c| c == ' ' || c == '\t')];
-        let mut frontier = reachable.clone();
-        loop {
-            let mut added = false;
-            for &p in &frontier {
-                for w in ["command", "builtin"] {
-                    if eq_ci(chars, p, w) {
-                        let r = p + w.len();
-                        if r < chars.len() && (chars[r] == ' ' || chars[r] == '\t') {
-                            let e = skip_while(chars, r, |c| c == ' ' || c == '\t');
-                            if !reachable.contains(&e) {
-                                reachable.push(e);
-                                added = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if !added {
+    let horizontal_space = |c| c == ' ' || c == '\t';
+    for start in ends {
+        let mut pos = skip_while(chars, start, horizontal_space);
+        // A wrapper cannot also match eval, so there is only one candidate
+        // position after consuming the wrapper chain.
+        while let Some(wrapper) = ["command", "builtin"]
+            .iter()
+            .find(|wrapper| eq_ci(chars, pos, wrapper))
+        {
+            let end = pos + wrapper.len();
+            let next = skip_while(chars, end, horizontal_space);
+            if next == end {
                 break;
             }
-            frontier = reachable.clone();
+            pos = next;
         }
-        for p in reachable {
-            let mut r = p;
-            if matches!(chars.get(r), Some('"') | Some('\'')) {
-                r += 1;
+        if matches!(chars.get(pos), Some('"') | Some('\'')) {
+            pos += 1;
+        }
+        if eq_ci(chars, pos, "eval") {
+            let mut end = pos + 4;
+            if matches!(chars.get(end), Some('"') | Some('\'')) {
+                end += 1;
             }
-            if eq_ci(chars, r, "eval") {
-                let mut e = r + 4;
-                if matches!(chars.get(e), Some('"') | Some('\'')) {
-                    e += 1;
-                }
-                if e >= chars.len() || chars[e].is_whitespace() || chars[e] == ';' {
-                    return true;
-                }
+            if end == chars.len() || js_whitespace(chars[end]) || chars[end] == ';' {
+                return true;
             }
         }
     }
@@ -452,12 +456,12 @@ fn secret_exfiltration(chars: &[char]) -> bool {
     let mut from = 0;
     while let Some((pos, word)) = find_any_word(chars, &["cat", "printenv", "env", "grep"], from) {
         let end = pos + word.len();
-        let limit = (end + 160).min(chars.len());
+        let limit = pattern_window_end(chars, end);
         for p in end..=limit {
             for lit in SECRET_LITERALS {
                 if eq_ci(chars, p, lit) {
                     let send = p + lit.len();
-                    let to = (send + 160).min(chars.len());
+                    let to = pattern_window_end(chars, send);
                     if find_any_word_range(
                         chars,
                         &["curl", "wget", "nc", "netcat", "scp"],
@@ -533,32 +537,25 @@ fn secret_reference(chars: &[char]) -> bool {
 /// Upstream `extractMarkdownLinks`: `/\[[^\]]+\]\(([^)]+)\)/g`,
 /// each capture trimmed, empties dropped.
 fn extract_markdown_links(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
     let mut links = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '[' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != ']' {
-                j += 1;
+    let mut remaining = text;
+    while let Some((_, label)) = remaining.split_once('[') {
+        let Some((label, after_label)) = label.split_once(']') else {
+            break;
+        };
+        remaining = after_label;
+        if !label.is_empty()
+            && let Some(target) = after_label.strip_prefix('(')
+        {
+            let Some((target, rest)) = target.split_once(')') else {
+                break;
+            };
+            let target = target.trim_matches(js_whitespace);
+            if !target.is_empty() {
+                links.push(target.to_string());
             }
-            if j < chars.len() && j > i + 1 && chars.get(j + 1) == Some(&'(') {
-                let mut k = j + 2;
-                while k < chars.len() && chars[k] != ')' {
-                    k += 1;
-                }
-                if k < chars.len() && k > j + 2 {
-                    let raw: String = chars[j + 2..k].iter().collect();
-                    let link = raw.trim().to_string();
-                    if !link.is_empty() {
-                        links.push(link);
-                    }
-                    i = k + 1;
-                    continue;
-                }
-            }
+            remaining = rest;
         }
-        i += 1;
     }
     links
 }
@@ -568,8 +565,8 @@ fn word_then_dash_flag(chars: &[char], words: &[&str], flag: &str) -> bool {
     let mut from = 0;
     while let Some((pos, word)) = find_any_word(chars, words, from) {
         let after = pos + word.len();
-        if after < chars.len() && chars[after].is_whitespace() {
-            let q = skip_while(chars, after, |c| c.is_whitespace());
+        if after < chars.len() && js_whitespace(chars[after]) {
+            let q = skip_while(chars, after, js_whitespace);
             if eq_ci(chars, q, flag) && boundary(chars, q + flag.len()) {
                 return true;
             }

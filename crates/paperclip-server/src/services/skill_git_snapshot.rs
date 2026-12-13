@@ -31,8 +31,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use paperclip_db::parse_github_skill_repository_url;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -318,7 +317,6 @@ fn directory_bytes(directory: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-type FailSender = mpsc::UnboundedSender<String>;
 type DownloadCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
 
 fn trim_to_last_chars(text: &mut String, max_chars: usize) {
@@ -334,8 +332,7 @@ fn trim_to_last_chars(text: &mut String, max_chars: usize) {
 async fn pump_stdout<R: AsyncRead + Unpin>(
     mut stdout: R,
     cap: usize,
-    fail_tx: FailSender,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ScanError> {
     let mut out: Vec<u8> = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -343,24 +340,19 @@ async fn pump_stdout<R: AsyncRead + Unpin>(
             Ok(0) => return Ok(out),
             Ok(n) => {
                 if out.len() + n > cap {
-                    let _ = fail_tx.send(MSG_CONTENTS_EXCEED.to_string());
-                    return Err(MSG_CONTENTS_EXCEED.to_string());
+                    return Err(unprocessable(MSG_CONTENTS_EXCEED));
                 }
                 out.extend_from_slice(&buf[..n]);
             }
-            Err(_) => {
-                let _ = fail_tx.send(MSG_READ_FILES_FAILED.to_string());
-                return Err(MSG_READ_FILES_FAILED.to_string());
-            }
+            Err(_) => return Err(unprocessable(MSG_READ_FILES_FAILED)),
         }
     }
 }
 
 async fn pump_stderr<R: AsyncRead + Unpin>(
     mut stderr: R,
-    on_download: Option<DownloadCallback>,
-    fail_tx: FailSender,
-) -> Result<String, String> {
+    on_download: Option<&DownloadCallback>,
+) -> Result<String, ScanError> {
     let mut tail = String::new();
     let mut partial = String::new();
     let mut buf = [0u8; 8192];
@@ -378,7 +370,7 @@ async fn pump_stderr<R: AsyncRead + Unpin>(
         let mut completed: Vec<String> = lines.by_ref().map(str::to_string).collect();
         partial = completed.pop().unwrap_or_default();
         trim_to_last_chars(&mut partial, STDERR_LINE_CHARS);
-        if let Some(callback) = &on_download {
+        if let Some(callback) = on_download {
             for line in &completed {
                 let Some(progress) = parse_git_download_progress(line) else {
                     continue;
@@ -387,63 +379,73 @@ async fn pump_stderr<R: AsyncRead + Unpin>(
                     callback(progress);
                 }));
                 if result.is_err() {
-                    let _ = fail_tx.send(MSG_DOWNLOAD_INTERRUPTED.to_string());
-                    return Err(MSG_DOWNLOAD_INTERRUPTED.to_string());
+                    return Err(unprocessable(MSG_DOWNLOAD_INTERRUPTED));
                 }
             }
         }
     }
 }
 
-async fn pump_stdin<W: AsyncWrite + Unpin>(
-    mut stdin: W,
-    input: Vec<u8>,
-    fail_tx: FailSender,
-) -> Result<(), String> {
-    let result = match stdin.write_all(&input).await {
-        Ok(()) => stdin.shutdown().await,
-        Err(err) => Err(err),
-    };
-    match result {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = fail_tx.send(MSG_READ_FILES_FAILED.to_string());
-            Err(MSG_READ_FILES_FAILED.to_string())
+async fn pump_stdin<W: AsyncWrite + Unpin>(mut stdin: W, input: &[u8]) -> Result<(), ScanError> {
+    stdin
+        .write_all(input)
+        .await
+        .map_err(|_| unprocessable(MSG_READ_FILES_FAILED))?;
+    stdin
+        .shutdown()
+        .await
+        .map_err(|_| unprocessable(MSG_READ_FILES_FAILED))
+}
+
+// Git starts in a fresh process group whose ID is its PID. Keep the leader
+// unreaped until pipe I/O completes or the group is killed so that ID cannot
+// be reused while this guard can still signal it.
+#[cfg(unix)]
+struct GitProcessGroup(Option<nix::unistd::Pid>);
+
+#[cfg(unix)]
+impl GitProcessGroup {
+    fn signal(&self, signal: nix::sys::signal::Signal) {
+        if let Some(group) = self.0 {
+            let _ = nix::sys::signal::killpg(group, signal);
         }
     }
 }
 
-/// Send SIGTERM/SIGKILL to the child's whole process group
-/// (unix, via nix `killpg`), falling back to the child pid
-/// alone when the pgid is ours or unresolvable — the
-/// adapters/plugin-worker shape. Off-unix, child kill only.
-fn signal_group(child: &tokio::process::Child, kill: bool) {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{Signal, kill as nix_kill, killpg};
-        use nix::unistd::{Pid, getpgid};
-        if let Some(pid) = child.id() {
-            let sig = if kill {
-                Signal::SIGKILL
-            } else {
-                Signal::SIGTERM
-            };
-            let child_pid = Pid::from_raw(pid as i32);
-            let own_pgid = getpgid(None).ok();
-            match getpgid(Some(child_pid)) {
-                Ok(pgid) if Some(pgid) != own_pgid => {
-                    let _ = killpg(pgid, sig);
-                }
-                _ => {
-                    let _ = nix_kill(child_pid, sig);
-                }
-            }
-        }
+#[cfg(unix)]
+impl Drop for GitProcessGroup {
+    fn drop(&mut self) {
+        self.signal(nix::sys::signal::Signal::SIGKILL);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (child, kill);
-    }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "haiku",
+    all(target_os = "linux", not(target_env = "uclibc")),
+))]
+fn git_leader_exited(pid: Option<u32>) -> bool {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    use nix::unistd::Pid;
+
+    pid.is_some_and(|pid| {
+        waitid(
+            Id::Pid(Pid::from_raw(pid as i32)),
+            WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+        )
+        .is_ok_and(|status| status != WaitStatus::StillAlive)
+    })
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "haiku",
+    all(target_os = "linux", not(target_env = "uclibc")),
+)))]
+fn git_leader_exited(_pid: Option<u32>) -> bool {
+    false
 }
 
 /// E40-12 stderr classification (upstream `:150-153`
@@ -508,34 +510,10 @@ struct RunGit<'a> {
     cancel: &'a CancellationToken,
     on_download: Option<&'a DownloadCallback>,
     token: Option<&'a str>,
-    github_extra_header: bool,
     allow_file_protocol: bool,
     download: bool,
     max_output: usize,
     input: Option<&'a [u8]>,
-}
-
-enum RunOutcome {
-    Status(std::io::Result<std::process::ExitStatus>),
-    Failed(ScanError),
-}
-
-/// Bounded pump join (F2): after `child.wait()` succeeds the
-/// 180s deadline is no longer raced, so an unbounded await
-/// would hang `open` forever if a grandchild inherited the
-/// pipe fds and kept them open after the child exited. On
-/// grace expiry the pump is aborted and `None` reported,
-/// mirroring the failure arm's abort. Normally pumps finish
-/// immediately at pipe close, well inside the grace.
-async fn join_pump_bounded<T>(task: &mut tokio::task::JoinHandle<T>, grace: Duration) -> Option<T> {
-    match tokio::time::timeout(grace, &mut *task).await {
-        Ok(Ok(value)) => Some(value),
-        Ok(Err(_)) => None,
-        Err(_) => {
-            task.abort();
-            None
-        }
-    }
 }
 
 /// One hardened `git` invocation (E40-9/E40-10; upstream
@@ -587,139 +565,113 @@ async fn run_git(
         cmd.env("PAPERCLIP_GIT_TOKEN", token)
             .env("GH_TOKEN", token)
             .env("GITHUB_TOKEN", token);
-        if opts.github_extra_header {
-            let encoded =
-                base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
-            cmd.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
-                .env(
-                    "GIT_CONFIG_VALUE_0",
-                    format!("Authorization: Basic {encoded}"),
-                );
-        }
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Basic {encoded}"),
+            );
     }
-    let mut child = cmd.spawn().map_err(|err| {
+    let child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             unprocessable(MSG_GIT_REQUIRED)
         } else {
             unprocessable(MSG_START_FAILED)
         }
     })?;
-    let (fail_tx, mut fail_rx) = mpsc::unbounded_channel::<String>();
+    run_git_process(child, directory, opts).await
+}
+
+async fn run_git_process(
+    mut child: Child,
+    directory: &Path,
+    opts: RunGit<'_>,
+) -> Result<Vec<u8>, ScanError> {
+    let leader = child.id();
+    #[cfg(unix)]
+    let mut group = GitProcessGroup(leader.map(|pid| nix::unistd::Pid::from_raw(pid as i32)));
     let stdout_pipe = child.stdout.take().expect("stdout piped");
     let stderr_pipe = child.stderr.take().expect("stderr piped");
-    let mut stdout_task = tokio::spawn(pump_stdout(stdout_pipe, opts.max_output, fail_tx.clone()));
-    let mut stderr_task = tokio::spawn(pump_stderr(
-        stderr_pipe,
-        opts.on_download.cloned(),
-        fail_tx.clone(),
-    ));
-    let stdin_task = opts.input.map(|input| {
-        let stdin_pipe = child.stdin.take().expect("stdin piped");
-        tokio::spawn(pump_stdin(stdin_pipe, input.to_vec(), fail_tx.clone()))
-    });
-    drop(fail_tx);
+    let stdin_pipe = child.stdin.take();
     let deadline = tokio::time::sleep(GIT_TIMEOUT);
     tokio::pin!(deadline);
-    let mut poll = if opts.download {
-        let mut interval = tokio::time::interval(DOWNLOAD_POLL_INTERVAL);
-        interval.tick().await;
-        Some(interval)
-    } else {
-        None
-    };
-    let outcome = loop {
-        tokio::select! {
-            biased;
-            _ = opts.cancel.cancelled() => {
-                break RunOutcome::Failed(ScanError::Cancelled);
-            }
-            _ = &mut deadline => {
-                break RunOutcome::Failed(unprocessable(MSG_DOWNLOAD_TIMEOUT));
-            }
-            Some(message) = fail_rx.recv() => {
-                break RunOutcome::Failed(unprocessable(&message));
-            }
-            _ = async {
-                match &mut poll {
-                    Some(interval) => { interval.tick().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            }, if opts.download => {
-                match directory_bytes(directory) {
-                    Ok(size) if size > MAX_DOWNLOAD_BYTES => {
-                        break RunOutcome::Failed(unprocessable(MSG_DOWNLOAD_EXCEEDS));
+    let mut timeout_message = MSG_DOWNLOAD_TIMEOUT;
+    let mut observed_leader_exit = false;
+    let mut poll = tokio::time::interval_at(
+        tokio::time::Instant::now() + DOWNLOAD_POLL_INTERVAL,
+        DOWNLOAD_POLL_INTERVAL,
+    );
+    let result = {
+        let complete = async {
+            let (out, tail, ()) = tokio::try_join!(
+                pump_stdout(stdout_pipe, opts.max_output),
+                pump_stderr(stderr_pipe, opts.on_download),
+                async {
+                    if let (Some(pipe), Some(input)) = (stdin_pipe, opts.input) {
+                        pump_stdin(pipe, input).await?;
                     }
-                    Ok(_) => {}
-                    Err(_) => {
-                        break RunOutcome::Failed(unprocessable(MSG_READ_DIR_FAILED));
-                    }
+                    Ok(())
                 }
-            }
-            status = child.wait() => {
-                break RunOutcome::Status(status);
-            }
-        }
-    };
-    match outcome {
-        RunOutcome::Status(Ok(status)) => {
-            // Bounded joins (F2): the child has exited, so a
-            // grandchild holding the pipe fds open must not
-            // hang the open past the deadline machinery.
-            let stdout_result = join_pump_bounded(&mut stdout_task, PUMP_JOIN_GRACE)
+            )?;
+            let status = child
+                .wait()
                 .await
-                .unwrap_or_else(|| Err(MSG_DOWNLOAD_INTERRUPTED.to_string()));
-            let stderr_result = join_pump_bounded(&mut stderr_task, PUMP_JOIN_GRACE)
-                .await
-                .unwrap_or_else(|| Err(MSG_DOWNLOAD_INTERRUPTED.to_string()));
-            // Stdin timeout/panic is ignored (abort + proceed):
-            // the child already exited, so its status — not
-            // the feeder pump — governs the outcome.
-            if let Some(mut stdin_task) = stdin_task
-                && let Some(Err(message)) =
-                    join_pump_bounded(&mut stdin_task, PUMP_JOIN_GRACE).await
+                .map_err(|_| unprocessable(MSG_DOWNLOAD_FAILED))?;
+            #[cfg(unix)]
             {
-                return Err(unprocessable(&message));
+                group.0 = None;
             }
-            let tail = match stderr_result {
-                Ok(tail) => tail,
-                Err(message) => return Err(unprocessable(&message)),
-            };
-            let bytes = match stdout_result {
-                Ok(bytes) => bytes,
-                Err(message) => return Err(unprocessable(&message)),
-            };
             if status.success() {
-                Ok(bytes)
+                Ok(out)
             } else {
                 Err(map_git_error(&tail))
             }
-        }
-        RunOutcome::Status(Err(_)) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            if let Some(stdin_task) = stdin_task {
-                stdin_task.abort();
+        };
+        tokio::pin!(complete);
+        loop {
+            tokio::select! {
+                biased;
+                _ = opts.cancel.cancelled() => break Err(ScanError::Cancelled),
+                _ = &mut deadline => break Err(unprocessable(timeout_message)),
+                _ = poll.tick(), if opts.download || (cfg!(unix) && !observed_leader_exit) => {
+                    if opts.download {
+                        match directory_bytes(directory) {
+                            Ok(size) if size > MAX_DOWNLOAD_BYTES => {
+                                break Err(unprocessable(MSG_DOWNLOAD_EXCEEDS));
+                            }
+                            Ok(_) => {}
+                            Err(_) => break Err(unprocessable(MSG_READ_DIR_FAILED)),
+                        }
+                    }
+                    // Detect an exited leader without reaping it. Inherited pipe
+                    // descriptors get a short drain window before group cleanup.
+                    if !observed_leader_exit && git_leader_exited(leader) {
+                        observed_leader_exit = true;
+                        let pipe_deadline = tokio::time::Instant::now() + PUMP_JOIN_GRACE;
+                        if pipe_deadline < deadline.deadline() {
+                            deadline.as_mut().reset(pipe_deadline);
+                            timeout_message = MSG_DOWNLOAD_INTERRUPTED;
+                        }
+                    }
+                }
+                result = &mut complete => break result,
             }
-            Err(unprocessable(MSG_DOWNLOAD_FAILED))
         }
-        RunOutcome::Failed(error) => {
-            signal_group(&child, false);
-            if tokio::time::timeout(KILL_GRACE, child.wait())
-                .await
-                .is_err()
-            {
-                signal_group(&child, true);
-                let _ = child.wait().await;
-            }
-            stdout_task.abort();
-            stderr_task.abort();
-            if let Some(stdin_task) = stdin_task {
-                stdin_task.abort();
-            }
-            Err(error)
+    };
+    if child.id().is_some() {
+        #[cfg(unix)]
+        {
+            group.signal(nix::sys::signal::Signal::SIGTERM);
+            tokio::time::sleep(KILL_GRACE).await;
+            drop(group);
         }
+        #[cfg(not(unix))]
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(KILL_GRACE, child.wait()).await;
     }
+    result
 }
 
 fn strings(args: &[&str]) -> Vec<String> {
@@ -762,11 +714,13 @@ impl TempDirGuard {
     }
 
     fn remove_tree(&self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-
-    fn disarm(&self) {
-        self.armed.store(false, Ordering::SeqCst);
+        let removed = match std::fs::remove_dir_all(&self.path) {
+            Ok(()) => true,
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        };
+        if removed {
+            self.armed.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -848,7 +802,6 @@ impl BareRepoSnapshot {
             cancel,
             on_download: None,
             token: None,
-            github_extra_header: false,
             allow_file_protocol: self.allow_file_protocol,
             download: false,
             max_output: MAX_TREE_BYTES,
@@ -979,7 +932,6 @@ impl GitSkillSnapshot for BareRepoSnapshot {
     async fn release(&self) -> Result<(), ScanError> {
         if !self.released.swap(true, Ordering::SeqCst) {
             self.dir.remove_tree();
-            self.dir.disarm();
         }
         Ok(())
     }
@@ -996,7 +948,8 @@ pub async fn open_git_skill_snapshot(
     opts: GitSnapshotOpenOptions,
 ) -> Result<Arc<dyn GitSkillSnapshot>, ScanError> {
     throw_if_cancelled(&opts.cancel)?;
-    let (fetch_url, is_github_https) = validate_input(&input, opts.allow_file_protocol)?;
+    let allow_file_protocol = cfg!(any(test, feature = "test-support")) && opts.allow_file_protocol;
+    let (fetch_url, is_github_https) = validate_input(&input, allow_file_protocol)?;
     let _slot = DownloadSlot::acquire()?;
     if let Some(before_download) = &opts.before_download {
         before_download()?;
@@ -1006,8 +959,7 @@ pub async fn open_git_skill_snapshot(
         cancel: &opts.cancel,
         on_download: opts.on_download.as_ref(),
         token: None,
-        github_extra_header: false,
-        allow_file_protocol: opts.allow_file_protocol,
+        allow_file_protocol,
         download: false,
         max_output: MAX_TREE_BYTES,
         input: None,
@@ -1020,15 +972,10 @@ pub async fn open_git_skill_snapshot(
     .await?;
     let pinned_sha = input.commit_sha.clone();
     if pinned_sha.is_none() && !is_hex40(&input.ref_) {
-        let run = RunGit {
-            token: None,
-            github_extra_header: false,
-            ..base
-        };
         run_git(
             dir.path(),
             &strings(&["check-ref-format", "--branch", &input.ref_]),
-            run,
+            base,
         )
         .await?;
     }
@@ -1047,8 +994,7 @@ pub async fn open_git_skill_snapshot(
     fetch_args.push(fetch_url.clone());
     fetch_args.push(fetch_ref);
     let fetch_run = RunGit {
-        token,
-        github_extra_header: is_github_https,
+        token: if is_github_https { token } else { None },
         download: true,
         ..base
     };
@@ -1058,15 +1004,10 @@ pub async fn open_git_skill_snapshot(
     if download_bytes > MAX_DOWNLOAD_BYTES {
         return Err(unprocessable(MSG_DOWNLOAD_EXCEEDS));
     }
-    let rev_run = RunGit {
-        token: None,
-        github_extra_header: false,
-        ..base
-    };
     let commit_raw = run_git(
         dir.path(),
         &strings(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"]),
-        rev_run,
+        base,
     )
     .await?;
     let commit_sha = String::from_utf8_lossy(&commit_raw).trim().to_string();
@@ -1081,7 +1022,7 @@ pub async fn open_git_skill_snapshot(
     let tree_raw = run_git(
         dir.path(),
         &strings(&["rev-parse", "--verify", &tree_arg]),
-        rev_run,
+        base,
     )
     .await?;
     let tree_sha = String::from_utf8_lossy(&tree_raw).trim().to_string();
@@ -1091,7 +1032,7 @@ pub async fn open_git_skill_snapshot(
     let tree_bytes = run_git(
         dir.path(),
         &strings(&["ls-tree", "-r", "-l", "-z", "--full-tree", &commit_sha]),
-        rev_run,
+        base,
     )
     .await?;
     let entries = parse_tree(&tree_bytes)?;
@@ -1101,7 +1042,7 @@ pub async fn open_git_skill_snapshot(
         download_bytes,
         entries,
         dir,
-        allow_file_protocol: opts.allow_file_protocol,
+        allow_file_protocol,
         released: AtomicBool::new(false),
     }))
 }
@@ -1110,34 +1051,137 @@ pub async fn open_git_skill_snapshot(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn bounded_join_returns_prompt_value() {
-        let mut task = tokio::spawn(async { 42u8 });
-        assert_eq!(
-            join_pump_bounded(&mut task, Duration::from_secs(2)).await,
-            Some(42)
-        );
+    #[cfg(target_os = "linux")]
+    fn start_git_process_fixture(directory: &Path, exit_parent: bool) -> Child {
+        // The helper holds the Git pipes open and ignores TERM. Its
+        // finite sleep also bounds the fixture if a regression leaves it alive.
+        let script = r#"
+            /bin/sh -c 'trap "" TERM
+                printf "%s\n" "$$" > helper.pid
+                printf "Receiving objects: 0%%\n" >&2
+                exec sleep 10' &
+            if [ "$1" = wait ]; then wait; fi
+        "#;
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                script,
+                "fixture",
+                if exit_parent { "exit" } else { "wait" },
+            ])
+            .current_dir(directory)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start owned subprocess fixture")
     }
 
-    #[tokio::test]
-    async fn bounded_join_aborts_hung_pump_within_grace() {
-        let mut task = tokio::spawn(async { std::future::pending::<u8>().await });
-        let start = std::time::Instant::now();
-        let joined = join_pump_bounded(&mut task, Duration::from_millis(50)).await;
-        assert_eq!(joined, None);
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "bounded join must return promptly, took {:?}",
-            start.elapsed()
-        );
-        // The hung pump must have been aborted, not leaked:
-        // awaiting its handle now resolves promptly as an
-        // abort error instead of pending forever.
-        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
-            Ok(Ok(_)) => panic!("aborted pump must not produce a value"),
-            Ok(Err(_)) => {}
-            Err(_) => panic!("aborted pump did not finish"),
+    #[cfg(target_os = "linux")]
+    async fn wait_for_process_exit(pid: u32) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat) => {
+                        let (_, fields) = stat.rsplit_once(") ").expect("process stat fields");
+                        if fields.starts_with('Z') {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err) => panic!("read owned process state: {err}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("owned subprocess should exit");
+    }
+
+    #[cfg(target_os = "linux")]
+    enum Cleanup {
+        Drop,
+        Cancel,
+        #[cfg(not(target_env = "uclibc"))]
+        PipeDeadline,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_git_process_cleanup(cleanup: Cleanup) {
+        let exit_parent = !matches!(cleanup, Cleanup::Cancel);
+        let directory = TempDirGuard::create().unwrap();
+        let child = start_git_process_fixture(directory.path(), exit_parent);
+        let leader = child.id().unwrap();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let process_ready = Arc::clone(&ready);
+        let cancel = CancellationToken::new();
+        let process_cancel = cancel.clone();
+        let path = directory.path().to_owned();
+        let task = tokio::spawn(async move {
+            let on_download: DownloadCallback = Arc::new(move |_| process_ready.notify_one());
+            let opts = RunGit {
+                cancel: &process_cancel,
+                on_download: Some(&on_download),
+                token: None,
+                allow_file_protocol: false,
+                download: false,
+                max_output: MAX_TREE_BYTES,
+                input: None,
+            };
+            run_git_process(child, &path, opts).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), ready.notified())
+            .await
+            .expect("helper signaled readiness");
+        let helper: u32 = std::fs::read_to_string(directory.path().join("helper.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        if exit_parent {
+            wait_for_process_exit(leader).await;
         }
+        match cleanup {
+            Cleanup::Drop => {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            Cleanup::Cancel => {
+                cancel.cancel();
+                assert!(matches!(task.await.unwrap(), Err(ScanError::Cancelled)));
+            }
+            #[cfg(not(target_env = "uclibc"))]
+            Cleanup::PipeDeadline => {
+                let result = tokio::time::timeout(Duration::from_secs(6), task)
+                    .await
+                    .expect("inherited pipes get a short deadline")
+                    .unwrap();
+                assert!(matches!(
+                    result,
+                    Err(ScanError::Unprocessable(message)) if message == MSG_DOWNLOAD_INTERRUPTED
+                ));
+            }
+        }
+        wait_for_process_exit(helper).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropped_future_kills_git_group_even_if_leader_exited() {
+        assert_git_process_cleanup(Cleanup::Drop).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancellation_kills_git_helper_that_survives_its_parent() {
+        assert_git_process_cleanup(Cleanup::Cancel).await;
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[tokio::test]
+    async fn pipe_deadline_kills_git_helper_after_leader_exit() {
+        assert_git_process_cleanup(Cleanup::PipeDeadline).await;
     }
 
     #[cfg(unix)]
