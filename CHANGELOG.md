@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.48 — 2026-12-13
+
+Documentation only.
+
+- Corrected the 0.1.45 notes: connection grants can be stored
+  and used, but no route creates one yet.
+- Draft plan for connecting a GitHub account:
+  docs/plans/2026-12-13-github-sign-in-plan.md.
+
 ## 0.1.47 — 2026-12-13
 
 Pause, resume, cancel or restore an issue together with
@@ -111,8 +120,8 @@ Before you upgrade:
 
 ## 0.1.45 — 2026-12-13
 
-- Connection grants: an organization or a user can give a saved
-  GitHub credential to a connection (migration 0057), and a
+- Connection grants (migration 0057): storage and use only. No
+  route can create a grant yet (corrected in 0.1.48). A
   source pinned to a grant uses exactly that credential, or
   none. Background sync now refreshes grant-pinned sources.
 - Security: saved credentials need an active, non-viewer
