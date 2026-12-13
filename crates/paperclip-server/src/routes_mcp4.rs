@@ -1104,7 +1104,7 @@ async fn upsert_document(
     .map_err(trust_forbidden)?;
     let source_trust_text = write_trust.source_trust.as_ref().map(|v| v.to_string());
     let stamp = fmt_time(now());
-    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    let mut tx = state.store.begin_write().await?;
     let existing = fetch_document(&mut *tx, issue.company_id, issue.id, &key).await?;
     // Previous body for annotation remap (Phase 9 contract
     // 5.1); stays None on create, where remap is skipped.
@@ -1422,7 +1422,7 @@ async fn restore_document_revision(
     let stamp = fmt_time(now());
     let new_revision_id = new_id();
     let change_summary = format!("Restored from revision {}", source.revision_number);
-    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    let mut tx = state.store.begin_write().await?;
     // Re-read inside the tx: the pre-tx locked/latest checks can go
     // stale before this point, and the revision number must be
     // computed from the in-tx latest so a concurrent write loses
@@ -1610,7 +1610,7 @@ async fn delete_document(
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
     let key = normalize_key(&key)?;
     let stamp = fmt_time(now());
-    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    let mut tx = state.store.begin_write().await?;
     let document = fetch_document(&mut *tx, issue.company_id, issue.id, &key)
         .await?
         .ok_or_else(|| ApiError::not_found("document not found"))?;
@@ -3730,7 +3730,7 @@ async fn create_interaction(
         None => "[]".to_owned(),
     };
     let payload_text = prepared.payload.to_string();
-    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    let mut tx = state.store.begin_write().await?;
     if let Some(key) = &prepared.idempotency_key
         && let Some(existing) =
             fetch_interaction_by_idempotency(&mut *tx, issue.company_id, issue.id, key).await?
@@ -4631,7 +4631,7 @@ async fn respond_interaction(
     let stamp = fmt_time(now());
     // Claim + delivery row in ONE tx (contract 4.4); the delivery
     // consumer is deferred, so the row persists unconsumed.
-    let mut tx = state.store.pool().begin().await.map_err(db_err)?;
+    let mut tx = state.store.begin_write().await?;
     let claimed = paperclip_db::Store::claim_interaction_resolution_tx(
         &mut tx,
         issue.company_id,

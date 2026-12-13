@@ -583,7 +583,7 @@ fn interaction_claim_once_dismiss_and_atomic_delivery() {
 
         // Respond composition: claim + delivery in ONE tx.
         let second = seed_interaction(&store, company, issue).await;
-        let mut tx = store.pool().begin().await.expect("begin tx");
+        let mut tx = store.begin_write().await.expect("begin tx");
         let claimed = Store::claim_interaction_resolution_tx(
             &mut tx,
             company,
@@ -623,7 +623,7 @@ fn interaction_claim_once_dismiss_and_atomic_delivery() {
         // Rollback path: an uncommitted claim leaves the row pending.
         let third = seed_interaction(&store, company, issue).await;
         {
-            let mut tx = store.pool().begin().await.expect("begin rollback tx");
+            let mut tx = store.begin_write().await.expect("begin rollback tx");
             let rolled = Store::claim_interaction_resolution_tx(
                 &mut tx,
                 company,

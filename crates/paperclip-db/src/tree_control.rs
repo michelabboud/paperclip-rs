@@ -2047,7 +2047,7 @@ impl Store {
         company_id: Uuid,
     ) -> StoreResult<Transaction<'_, Any>> {
         if self.sqlite {
-            return Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?);
+            return self.begin_write().await;
         }
         let mut tx = self
             .pool
@@ -2608,7 +2608,7 @@ impl Store {
         Ok((current, interaction_comment))
     }
 
-    /// Settle a failed admission only while the claim remains unleased.
+    /// Settle a failed preparation or admission while the claim remains unleased.
     /// A commit can have succeeded even when the caller received an error.
     pub async fn fail_unadmitted_heartbeat_execution(
         &self,

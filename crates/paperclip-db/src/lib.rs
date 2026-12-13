@@ -709,12 +709,26 @@ impl Store {
             .max_connections(max_connections)
             .after_connect(|conn, _opts| {
                 Box::pin(async move {
-                    // SQLite-only pragmas; ignored on Postgres where they
-                    // are syntax errors. FK enforcement must be ON per
-                    // connection or the DDL's REFERENCES are dead code.
-                    let _ = conn.execute("PRAGMA foreign_keys=ON").await;
-                    let _ = conn.execute("PRAGMA busy_timeout=5000").await;
-                    let _ = conn.execute("PRAGMA journal_mode=WAL").await;
+                    if conn.backend_name() == <sqlx::Sqlite as sqlx::Database>::NAME {
+                        const BUSY_TIMEOUT_PRAGMA: &str = "PRAGMA busy_timeout=5000";
+
+                        conn.execute(BUSY_TIMEOUT_PRAGMA).await?;
+                        conn.execute("PRAGMA foreign_keys=ON").await?;
+                        // The journal-mode transition can return BUSY despite
+                        // the timeout. SQLx logs hook errors and retries the
+                        // connection within its acquisition budget.
+                        let mode: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
+                            .fetch_one(conn)
+                            .await?;
+                        if !matches!(mode.as_str(), "wal" | "memory") {
+                            // Some filesystems cannot share WAL memory. SQLite
+                            // stays correct there, with readers blocking writers.
+                            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+                            WARN_ONCE.call_once(|| {
+                                tracing::warn!(%mode, "SQLite write-ahead logging is unavailable; expect slower concurrent access");
+                            });
+                        }
+                    }
                     Ok(())
                 })
             })
@@ -743,6 +757,10 @@ impl Store {
     }
 
     /// Apply the embedded migration set once (idempotent DDL + ledger).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Preserve the existing DDL transaction"
+    )]
     pub async fn migrate(&self) -> StoreResult<()> {
         self.pool
             .execute(
@@ -772,6 +790,21 @@ impl Store {
             tx.commit().await?;
         }
         Ok(())
+    }
+
+    /// Reserve the SQLite write lock before taking a read snapshot.
+    /// A deferred read-to-write upgrade can return SQLITE_BUSY without
+    /// waiting for the busy timeout. Other drivers use their default BEGIN.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Use the driver's default BEGIN outside SQLite"
+    )]
+    pub async fn begin_write(&self) -> StoreResult<sqlx::Transaction<'static, sqlx::Any>> {
+        if self.sqlite {
+            Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+        } else {
+            Ok(self.pool.begin().await?)
+        }
     }
 
     pub fn pool(&self) -> &AnyPool {
@@ -1189,7 +1222,7 @@ impl Store {
         let id = new_id();
         let company_id = id.to_string();
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO companies (id, name, issue_prefix, default_responsible_user_id, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -1449,10 +1482,8 @@ impl Store {
                 "budget_monthly_cents must not be negative".to_owned(),
             ));
         }
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("sync_secret_refs:{company_id}"))
                 .execute(&mut *tx)
@@ -1461,8 +1492,7 @@ impl Store {
                 .bind(format!("sync_user_secret_declarations:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let id = new_id();
         let target_id = id.to_string();
         Self::create_agent_on(
@@ -1893,7 +1923,7 @@ impl Store {
             }
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let company = sqlx::query("SELECT id FROM companies WHERE id = ?")
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -3698,7 +3728,7 @@ impl Store {
             ));
         }
         let id = new_id();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         Self::create_issue_in_tx(conn, company_id, id, &new, None, None).await?;
         tx.commit().await?;
@@ -3730,7 +3760,7 @@ impl Store {
                 "issue can only have one assignee".to_owned(),
             ));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         Self::create_issue_in_tx(conn, company_id, id, new, None, source_trust).await?;
         tx.commit().await?;
@@ -4552,7 +4582,7 @@ impl Store {
         created_by_user_id: Option<String>,
     ) -> StoreResult<()> {
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let issue_company =
             sqlx::query_scalar::<_, String>("SELECT company_id FROM issues WHERE id = ?")
                 .bind(issue_id.to_string())
@@ -6510,10 +6540,9 @@ impl Store {
                 "budget_monthly_cents must not be negative".to_owned(),
             ));
         }
-        {
-            let mut conn = self.pool.acquire().await?;
-            Self::update_agent_on(&mut conn, id, upd).await?;
-        }
+        let mut tx = self.begin_write().await?;
+        Self::update_agent_on(&mut tx, id, upd).await?;
+        tx.commit().await?;
         self.get_agent(id).await
     }
 
@@ -6526,9 +6555,8 @@ impl Store {
     /// The negative-budget `Conflict` check stays OUT at the
     /// public wrappers' pre-transaction level (mirror the
     /// blank-ref check in `create_agent_with_bindings`). The
-    /// public `update_agent` wrapper above keeps its
-    /// signature and autocommit behavior via an acquired
-    /// connection (mirror `create_agent`).
+    /// public `update_agent` wrapper also reserves the SQLite
+    /// writer before reading so concurrent partial updates merge.
     async fn update_agent_on(
         conn: &mut sqlx::AnyConnection,
         id: Uuid,
@@ -6629,10 +6657,8 @@ impl Store {
                 return Err(p13_invalid("envKey", "envKey must be a non-empty string"));
             }
         }
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("sync_secret_refs:{company_id}"))
                 .execute(&mut *tx)
@@ -6641,8 +6667,7 @@ impl Store {
                 .bind(format!("sync_user_secret_declarations:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let target_id = agent_id.to_string();
         Self::update_agent_on(&mut tx, agent_id, upd).await?;
         Self::sync_secret_refs_on(&mut tx, company_id, "agent", &target_id, plain_refs, true)
@@ -9608,7 +9633,7 @@ impl Store {
             deduped.insert(key.clone(), scope.clone());
         }
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "DELETE FROM principal_permission_grants \
              WHERE company_id = ? AND principal_type = ? AND principal_id = ?",
@@ -9716,7 +9741,7 @@ impl Store {
             .unwrap_or_default()
             .to_owned();
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE company_memberships SET membership_role = ?, status = ?, updated_at = ? \
              WHERE company_id = ? AND id = ?",
@@ -9786,7 +9811,7 @@ impl Store {
             .unwrap_or_default()
             .to_owned();
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE company_memberships SET status = 'archived', updated_at = ? \
              WHERE company_id = ? AND id = ?",
@@ -9821,7 +9846,7 @@ impl Store {
         active: bool,
     ) -> StoreResult<bool> {
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if active {
             sqlx::query(
                 "INSERT INTO company_memberships (id, company_id, principal_type, principal_id, \
@@ -10261,7 +10286,7 @@ impl Store {
         let id = new_id();
         let stamp = fmt_time(now());
         let material = serde_json::json!({ "ciphertext": new.ciphertext }).to_string();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO company_secrets (id, company_id, name, scope, ciphertext, version, key, \
              provider, status, managed_mode, external_ref, provider_config_id, description, \
@@ -10332,7 +10357,7 @@ impl Store {
         created_by_user_id: Option<&str>,
         created_by_agent_id: Option<&str>,
     ) -> StoreResult<SecretRow> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
@@ -10597,7 +10622,7 @@ impl Store {
         let is_default = new.is_default && !p13_locked_status(&status);
         let id = new_id();
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if is_default {
             sqlx::query(
                 "UPDATE company_secret_provider_configs SET is_default = 0, updated_at = ? \
@@ -10651,7 +10676,7 @@ impl Store {
         id: Uuid,
         patch: &Value,
     ) -> StoreResult<Option<ProviderConfigRow>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let Some(row) = sqlx::query("SELECT id,company_id,provider,display_name,status,is_default,config,health_status,health_checked_at,health_message,health_details,disabled_at,created_by_agent_id,created_by_user_id,created_at,updated_at FROM company_secret_provider_configs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
@@ -10723,7 +10748,7 @@ impl Store {
     /// Nulled rows get a fresh `updated_at`. Returns the
     /// deleted row; `None` when absent.
     pub async fn delete_provider_config(&self, id: Uuid) -> StoreResult<Option<ProviderConfigRow>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let Some(row) = sqlx::query("SELECT id,company_id,provider,display_name,status,is_default,config,health_status,health_checked_at,health_message,health_details,disabled_at,created_by_agent_id,created_by_user_id,created_at,updated_at FROM company_secret_provider_configs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
@@ -10766,7 +10791,7 @@ impl Store {
         &self,
         id: Uuid,
     ) -> StoreResult<Option<ProviderConfigRow>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let Some(row) = sqlx::query("SELECT id,company_id,provider,display_name,status,is_default,config,health_status,health_checked_at,health_message,health_details,disabled_at,created_by_agent_id,created_by_user_id,created_at,updated_at FROM company_secret_provider_configs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
@@ -11092,7 +11117,7 @@ impl Store {
         updated_by_user_id: Option<&str>,
         updated_by_agent_id: Option<&str>,
     ) -> StoreResult<Option<UserSecretDefinitionRow>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let Some(row) = sqlx::query(
             "SELECT id,company_id,key,name,description,status,provider,managed_mode,provider_config_id,provider_metadata,usage_guidance,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,deleted_at,created_at,updated_at FROM user_secret_definitions \
@@ -11327,16 +11352,13 @@ impl Store {
                 return Err(p13_invalid("envKey", "envKey must be a non-empty string"));
             }
         }
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("sync_user_secret_declarations:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let normalized = Self::sync_user_secret_declarations_on(
             &mut tx,
             company_id,
@@ -11525,16 +11547,13 @@ impl Store {
         refs: &[SecretRef],
         replace_all: bool,
     ) -> StoreResult<Value> {
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("sync_secret_refs:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let normalized = Self::sync_secret_refs_on(
             &mut tx,
             company_id,
@@ -11784,10 +11803,8 @@ impl Store {
                 ));
             }
         }
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("sync_secret_refs:{company_id}"))
                 .execute(&mut *tx)
@@ -11796,8 +11813,7 @@ impl Store {
                 .bind(format!("sync_user_secret_declarations:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let row = sqlx::query(
             "SELECT credential_refs, credential_secret_refs \
              FROM tool_connections WHERE company_id = ? AND id = ?",
@@ -12299,7 +12315,7 @@ impl Store {
         new: &NewToolConnection,
     ) -> StoreResult<ToolConnectionRow> {
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if let Some(app) = &new.application_to_create {
             let name_taken = sqlx::query_scalar::<_, i64>(
                 "SELECT 1 FROM tool_applications \
@@ -12416,7 +12432,7 @@ impl Store {
             .agent_instructions
             .as_ref()
             .and_then(|value| value.clone());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let result = sqlx::query(
             "UPDATE tool_connections SET \
              name = COALESCE(?, name), \
@@ -12482,7 +12498,7 @@ impl Store {
         id: Uuid,
     ) -> StoreResult<Option<ToolConnectionRow>> {
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let result = sqlx::query(
             "UPDATE tool_connections SET status = 'archived', enabled = 0, \
              credential_refs = '[]', credential_secret_refs = '[]', \
@@ -12674,7 +12690,7 @@ impl Store {
         let read_stamp = fmt_time(parse_time("lastReadAt", last_read_at)?);
         self.p13_require_issue_company(company_id, issue_id).await?;
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         sqlx::query(
             "INSERT INTO issue_read_states \
@@ -12730,7 +12746,7 @@ impl Store {
         issue_id: Uuid,
         user_id: &str,
     ) -> StoreResult<Option<Value>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let Some(row) = sqlx::query(
             "SELECT id,company_id,issue_id,user_id,last_read_at,created_at,updated_at FROM issue_read_states \
@@ -12799,7 +12815,7 @@ impl Store {
         }
         self.p13_require_issue_company(company_id, issue_id).await?;
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         sqlx::query(
             "INSERT INTO issue_inbox_archives \
@@ -12863,7 +12879,7 @@ impl Store {
         issue_id: Uuid,
         user_id: &str,
     ) -> StoreResult<Option<Value>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let Some(row) = sqlx::query(
             "SELECT id,company_id,issue_id,user_id,archived_by_actor_type,archived_by_agent_id,archived_by_run_id,archived_at,created_at,updated_at FROM issue_inbox_archives \
@@ -13580,7 +13596,7 @@ impl Store {
         stamp: &str,
     ) -> StoreResult<Value> {
         let submitted = p13_parse_verdicts(verdicts)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let issue = sqlx::query("SELECT status FROM issues WHERE id = ? AND company_id = ?")
             .bind(issue_id.to_string())
@@ -13950,7 +13966,7 @@ impl Store {
         let approver = Uuid::parse_str(approver_user_id).map_err(|_| {
             p13_invalid("approverUserId", "approver must be a user uuid".to_owned())
         })?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let Some(row) = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_intent,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
             .bind(id.to_string())
@@ -14167,7 +14183,7 @@ impl Store {
         expected_updated_at: Option<&str>,
         activity_details: &Value,
     ) -> StoreResult<Value> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let decision = sqlx::query(
             "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
@@ -14449,7 +14465,7 @@ impl Store {
         {
             return Err(p10_invalid("assigneeUserId", "must be non-empty"));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let decision = sqlx::query(
             "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
@@ -14776,7 +14792,7 @@ impl Store {
         client_request_id: &str,
         activity_details: &Value,
     ) -> StoreResult<Value> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let decision = sqlx::query(
             "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
@@ -15131,16 +15147,13 @@ impl Store {
         access_source_id: Option<&str>,
     ) -> StoreResult<Value> {
         self.get_company(company_id).await?;
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("import_legacy_company_skill:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
@@ -15475,7 +15488,7 @@ impl Store {
         actor_id: &str,
     ) -> StoreResult<CompanySkillSourceDetailRow> {
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         // Unset bools bind NULL and COALESCE keeps the
         // stored value (the `Some`s land, E31-7).
         let result = sqlx::query(
@@ -15986,7 +15999,7 @@ impl Store {
         .ok_or_else(|| StoreError::NotFound(NOT_FOUND.to_owned()))?;
 
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let current = sqlx::query(
             "SELECT id,project_id,repo_url,repo_ref,default_ref \
              FROM project_workspaces WHERE id = ? AND company_id = ?",
@@ -16271,18 +16284,16 @@ impl Store {
         &self,
         company_id: Uuid,
     ) -> StoreResult<sqlx::Transaction<'_, sqlx::Any>> {
-        if self.sqlite {
-            Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!(
                     "process_pending_project_skill_sources:{company_id}"
                 ))
                 .execute(&mut *tx)
                 .await?;
-            Ok(tx)
         }
+        Ok(tx)
     }
 
     /// Reserve 128 MiB of initial-import work for one
@@ -17532,7 +17543,7 @@ impl Store {
             .map_err(|e| StoreError::InvalidData("metadata".to_owned(), e.to_string()))?;
         let id = new_id();
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let name_taken = sqlx::query_scalar::<_, i64>("SELECT 1 FROM environments WHERE name = ?")
             .bind(name)
             .fetch_optional(&mut *tx)
@@ -17652,7 +17663,7 @@ impl Store {
         // `metadata` encoding needs the stored row (null-clear
         // writes `{}`), so it resolves after `current` loads.
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let existing = sqlx::query("SELECT id,name,description,driver,status,config_json,env_vars_json,metadata_json,created_at,updated_at FROM environments WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
@@ -17831,7 +17842,7 @@ impl Store {
                 "must be a JSON object".to_owned(),
             ));
         };
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT experimental_json FROM instance_settings WHERE singleton_key = 'default'",
         )
@@ -17975,7 +17986,7 @@ impl Store {
     ) -> StoreResult<WorkspacePreferenceRow> {
         let stamp = fmt_time(now());
         let user_text = user_id.to_string();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let existing = sqlx::query("SELECT id,user_id,coordinator_workspace_enabled,classic_workspace_enabled,time_zone,created_at,updated_at FROM user_workspace_preferences WHERE user_id = ?")
             .bind(&user_text)
             .fetch_optional(&mut *tx)
@@ -18073,7 +18084,7 @@ impl Store {
         let stamp = fmt_time(now());
         let encoded = serde_json::to_string(value)
             .map_err(|e| StoreError::InvalidData("value".to_owned(), e.to_string()))?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let existing = sqlx::query_scalar::<_, i64>(
             "SELECT 1 FROM plugin_state \
              WHERE plugin_id = ? AND scope_kind = ? \
@@ -18165,7 +18176,7 @@ impl Store {
         let encoded = serde_json::to_string(data)
             .map_err(|e| StoreError::InvalidData("data".to_owned(), e.to_string()))?;
         let company_text = company_id.map(|id| id.to_string());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let existing = sqlx::query(
             "SELECT id,plugin_id,company_id,entity_type,scope_kind,scope_id,external_id,title,status,data_json,created_at,updated_at FROM plugin_entities \
              WHERE coalesce(company_id, '') = coalesce(?, '') \
@@ -20005,7 +20016,7 @@ impl Store {
         // Phase 11 S1.6: single tx, scoped to the running run of
         // this company+agent. Missing run -> NotFound; any scope
         // or status mismatch -> Conflict (inactive execution).
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT company_id, agent_id, status, context_snapshot \
              FROM heartbeat_runs WHERE id = ?",
@@ -20259,7 +20270,7 @@ impl Store {
         area_id: Uuid,
         move_to: Option<Uuid>,
     ) -> StoreResult<Option<Value>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query("SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE id = ? AND company_id = ?")
             .bind(area_id.to_string())
             .bind(company_id.to_string())
@@ -20953,7 +20964,7 @@ impl Store {
         }
         let stamp = fmt_time(now());
         let expires = fmt_time(parse_time("expires_at", expires_at)?);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let result = sqlx::query(
             "INSERT INTO decisions (id, company_id, bundle_id, origin_agent_id, origin_issue_id, \
              origin_run_id, rule_key, title, body, options_json, inputs_json, status, \
@@ -21602,7 +21613,7 @@ impl Store {
         expected_updated_at: Option<&str>,
         activity_details: &Value,
     ) -> StoreResult<Value> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let decision = sqlx::query(
             "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
@@ -21772,7 +21783,7 @@ impl Store {
         expected_updated_at: Option<&str>,
         activity_details: &Value,
     ) -> StoreResult<Value> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let decision = sqlx::query(
             "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
@@ -21994,7 +22005,7 @@ impl Store {
         {
             return Err(p10_invalid("assigneeUserId", "must be non-empty"));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let decision = sqlx::query(
             "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
@@ -22189,7 +22200,7 @@ impl Store {
         target_issue_id: Uuid,
         activity_details: &Value,
     ) -> StoreResult<Value> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let decision = sqlx::query(
             "SELECT company_id, origin_agent_id, origin_issue_id, origin_run_id, \
@@ -22260,7 +22271,7 @@ impl Store {
         result: &Value,
         activity_details: &Value,
     ) -> StoreResult<Value> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let decision = sqlx::query(
             "SELECT company_id, origin_agent_id, origin_issue_id, origin_run_id, \
@@ -22596,7 +22607,7 @@ impl Store {
         // Read the prefix before BEGIN: the in-memory pool has one
         // connection, so a pool query inside the tx would deadlock.
         let company = self.get_company(company_id).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let existing = sqlx::query(
             "SELECT id,company_id,project_id,case_number,identifier,case_type,key,title,summary,status,fields_json,parent_case_id,created_by_agent_id,created_by_user_id,completed_at,created_at,updated_at FROM cases WHERE company_id = ? AND case_type = ? \
              AND ((key = ? AND ? IS NOT NULL) OR (key IS NULL AND ? IS NULL))",
@@ -23006,7 +23017,7 @@ impl Store {
         } else {
             opt_text(&row, "completed_at")?
         };
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if let Some(desired) = &desired_labels {
             for label_id in desired {
                 let exists = sqlx::query_scalar::<_, i64>(
@@ -23244,7 +23255,7 @@ impl Store {
         self.case_row_in_company(company_id, case_id).await?;
         self.finance_belongs_to_company("issues", "Issue", Some(issue_id), company_id)
             .await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let stamp = fmt_time(now());
         let id = new_id();
         let inserted = sqlx::query(
@@ -23395,7 +23406,7 @@ impl Store {
         actor_agent_id: Option<Uuid>,
     ) -> StoreResult<Value> {
         self.case_row_in_company(company_id, case_id).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let stamp = fmt_time(now());
         let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
         let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -23618,7 +23629,7 @@ impl Store {
         actor_user_id: Option<&str>,
     ) -> StoreResult<Value> {
         self.case_row_in_company(company_id, case_id).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let stamp = fmt_time(now());
         let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
         let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -23741,7 +23752,7 @@ impl Store {
         actor_agent_id: Option<Uuid>,
     ) -> StoreResult<Value> {
         self.case_row_in_company(company_id, case_id).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let stamp = fmt_time(now());
         let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
         let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -23878,7 +23889,7 @@ impl Store {
         key: &str,
     ) -> StoreResult<bool> {
         self.case_row_in_company(company_id, case_id).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
         let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(company_id.to_string())
@@ -23964,7 +23975,7 @@ impl Store {
             return Ok(None);
         };
         let removed = label_from(&row)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM case_labels WHERE label_id = ? AND company_id = ?")
             .bind(id.to_string())
             .bind(company_id.to_string())
@@ -24043,7 +24054,7 @@ impl Store {
     ) -> StoreResult<()> {
         let stamp = fmt_time(now());
         let company_text = company_id.to_string();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "DELETE FROM company_secret_bindings WHERE company_id = ? \
              AND target_type = 'plugin' AND target_id = ?",
@@ -24728,7 +24739,9 @@ impl Store {
     /// Uuid, agent_id: Uuid) -> StoreResult<Vec<Uuid>>` —
     /// `reports_to` walk, nearest ancestor first, excluding
     /// the agent itself, cycle-guarded; `NotFound` when the
-    /// agent is absent in this company.
+    /// agent is absent in this company. The read-only walk
+    /// uses a deferred transaction for a consistent SQLite snapshot.
+    #[expect(clippy::disallowed_methods, reason = "Read-only ancestor snapshot")]
     pub async fn list_agent_ancestors(
         &self,
         company_id: Uuid,
@@ -24802,7 +24815,7 @@ impl Store {
                 format!("unsupported secret proposal transition {status:?}"),
             ));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         Self::transition_secret_proposal_on(
             &mut tx,
             company_id,
@@ -24918,7 +24931,7 @@ impl Store {
         created_secret_id: Option<Uuid>,
         applied_config_path: Option<&str>,
     ) -> StoreResult<SecretProposalRow> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let existing = sqlx::query(
             "SELECT id FROM company_secret_proposals \
@@ -25021,7 +25034,7 @@ impl Store {
         let secret_id = new_id();
         let stamp = fmt_time(now());
         let material = serde_json::json!({ "ciphertext": new_secret.ciphertext }).to_string();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let proposal_row = sqlx::query(
             "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
@@ -25205,16 +25218,13 @@ impl Store {
         // `rename_company_skill` house pattern): the
         // guard-then-write sequence below must not race a
         // concurrent apply on stale reads.
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("apply_secret_binding_approval:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let conn = &mut *tx;
         let proposal_row = sqlx::query(
             "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
@@ -25635,7 +25645,7 @@ impl Store {
         } else {
             None
         };
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if present {
             sqlx::query(
                 "INSERT INTO company_skill_stars (id, company_id, company_skill_id, agent_id, \
@@ -26191,10 +26201,8 @@ impl Store {
             | PublishSourceTarget::InsertForBinding { source: new, .. } => new.id,
             PublishSourceTarget::Existing { source_id, .. } => *source_id,
         };
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!(
                     "publish_skill_source_scan:{company_id}:{source_id}"
@@ -26204,8 +26212,7 @@ impl Store {
             sqlx::query("SET CONSTRAINTS paperclip_skill_runtime_changed DEFERRED")
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let now_dt = now();
         let stamp_ts = fmt_time(now_dt);
         // E38-3 source guard / insert.
@@ -26822,7 +26829,7 @@ impl Store {
         author_id: &str,
     ) -> StoreResult<Value> {
         let (author_agent_id, author_user_id) = Self::skill_version_author(author_kind, author_id)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
@@ -26993,7 +27000,7 @@ impl Store {
             }
         };
         let (author_agent_id, author_user_id) = Self::skill_version_author(author_kind, author_id)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
@@ -27204,7 +27211,7 @@ impl Store {
                 "a skill with this key already exists in this company".to_owned(),
             ));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let id = new_id();
         let stamp = fmt_time(now());
         let categories_json = serde_json::to_string(&Value::Array(
@@ -27451,7 +27458,7 @@ impl Store {
     /// delete the route may wire. Signature:
     /// `delete_company_skill_guarded(company_id, skill_id) ->
     /// StoreResult<Value>`, returning the pre-delete row in the
-    /// `get_company_skill` projection. ONE `pool.begin()`
+    /// `get_company_skill` projection. One write
     /// transaction, in this order: (1) SELECT the skill row
     /// in-company on the tx connection (absent/cross-company is
     /// `NotFound`; the pre-delete projection is captured here);
@@ -27470,20 +27477,15 @@ impl Store {
     /// are computed on the tx connection, never on pool reads:
     /// a handler-side precheck verdict computed before the tx
     /// would leave the usage-attach race in the handler-to-tx
-    /// gap. Recorded residual (contract section 5.1 pin 4):
-    /// sqlx `AnyPool` transactions are deferred on SQLite with
-    /// no BEGIN IMMEDIATE/advisory substrate in this crate, so a
-    /// narrow commit-window race remains on file stores (memory
-    /// stores serialize fully on one connection); any guard hit
-    /// is still a loud error with the row intact, never a fake
-    /// success. The DELETE itself is the row only — FK cascades
+    /// gap. On SQLite, the write lock covers both guard reads
+    /// through commit. The DELETE itself is the row only — FK cascades
     /// fire per migrations 0028/0023 exactly as the bare op.
     pub async fn delete_company_skill_guarded(
         &self,
         company_id: Uuid,
         skill_id: Uuid,
     ) -> StoreResult<Value> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
@@ -27573,7 +27575,7 @@ impl Store {
         name: &str,
         slug: &str,
     ) -> StoreResult<Value> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let source = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(source_skill_id.to_string())
             .bind(company_id.to_string())
@@ -27811,16 +27813,13 @@ impl Store {
         // SQLite `BEGIN IMMEDIATE` takes the write lock up
         // front; Postgres takes a per-company transaction
         // advisory lock serializing renames in this company.
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("rename_company_skill:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let conn = &mut *tx;
         let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
@@ -28172,7 +28171,7 @@ impl Store {
             Some(_) => return Err(p10_invalid("rules", "must be an array")),
         };
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let current = sqlx::query_scalar::<_, i64>(
             "SELECT revision FROM company_skill_policies WHERE company_id = ?",
         )
@@ -28863,7 +28862,7 @@ impl Store {
         company_id: Uuid,
         updates: &[(Uuid, Value)],
     ) -> StoreResult<Vec<Value>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let stamp = fmt_time(now());
         for (thread_id, update) in updates {
             let anchor = update
@@ -28953,7 +28952,7 @@ impl Store {
             }
         }
         let stamp = fmt_time(now());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "DELETE FROM issue_reference_mentions \
              WHERE company_id = ? AND source_issue_id = ? AND source_kind = ? \
@@ -30394,16 +30393,13 @@ impl Store {
         payload_json: &Value,
     ) -> StoreResult<(ChatPublicationRow, bool)> {
         let encoded = p10_encode(payload_json)?;
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("create_chat_publication:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let conn = &mut *tx;
         let existing = sqlx::query(
             "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND idempotency_key = ?",
@@ -30487,16 +30483,13 @@ impl Store {
         payload_json: &Value,
     ) -> StoreResult<(ChatPublicationRow, bool, Option<Uuid>)> {
         let encoded = p10_encode(payload_json)?;
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("create_chat_publication:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let conn = &mut *tx;
         let existing = sqlx::query(
             "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND idempotency_key = ?",
@@ -30794,16 +30787,13 @@ impl Store {
         endpoint_id: Uuid,
         updates: &[ChatEndpointResourceUpdate],
     ) -> StoreResult<Vec<ChatEndpointResourceRow>> {
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("replace_chat_endpoint_resources:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let conn = &mut *tx;
         // Validate every entry before any write (foreign id
         // or unavailable-enable aborts the whole tx).
@@ -30985,16 +30975,13 @@ impl Store {
         token_hash: &str,
         expires_at: &str,
     ) -> StoreResult<ChatIdentityLinkRow> {
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("create_link_intent:{company_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let conn = &mut *tx;
         let endpoint = sqlx::query("SELECT id FROM chat_endpoints WHERE company_id = ? AND id = ?")
             .bind(company_id.to_string())
@@ -31107,16 +31094,13 @@ impl Store {
         user_id: &str,
         now_stamp: &str,
     ) -> StoreResult<Option<ChatIdentityLinkRow>> {
-        let mut tx = if self.sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await?
-        } else {
-            let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("confirm_identity_link:{link_id}"))
                 .execute(&mut *tx)
                 .await?;
-            tx
-        };
+        }
         let conn = &mut *tx;
         let current = sqlx::query(
             "SELECT id,company_id,endpoint_id,principal_id,paperclip_user_id,status,confirmation_token_hash,expires_at,confirmed_at,revoked_at,created_at,updated_at FROM chat_identity_links WHERE id = ?",
@@ -31313,7 +31297,7 @@ mod phase14_unit_tests {
                 assignee_user_id: None,
                 blocked_by_issue_ids: vec![id],
             };
-            let mut tx = store.pool().begin().await.expect("begin");
+            let mut tx = store.begin_write().await.expect("begin");
             let conn = &mut *tx;
             let err = Store::create_issue_in_tx(conn, company.id, id, &new, Some("user-1"), None)
                 .await

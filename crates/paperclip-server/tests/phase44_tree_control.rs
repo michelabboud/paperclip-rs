@@ -2594,6 +2594,35 @@ async fn remote_cancel_fixture() -> (RemoteCancelDb, String, Fixture) {
     (scratch, db, f)
 }
 
+#[tokio::test]
+async fn sqlite_writer_contention_creates_issue_document() {
+    let (_scratch, db, f) = remote_cancel_fixture().await;
+    let issue = f.issue(None, IssueStatus::Todo, false).await;
+    let writer = Store::connect(&db).await.unwrap();
+    let lock = writer.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let path = format!("/api/issues/{issue}/documents/plan");
+    use tracing::instrument::WithSubscriber;
+
+    let subscriber = tracing_subscriber::fmt().with_test_writer().finish();
+    let mut put = std::pin::pin!(
+        f.send(
+            "PUT",
+            &path,
+            None,
+            Some(json!({"format": "markdown", "body": "A plan"})),
+        )
+        .with_subscriber(subscriber)
+    );
+    let early_response = tokio::time::timeout(Duration::from_millis(400), &mut put).await;
+    lock.commit().await.unwrap();
+    if let Ok((status, body)) = early_response {
+        panic!("document write completed while SQLite was locked: {status} {body}");
+    }
+    let (status, body) = put.await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["body"], "A plan");
+}
+
 async fn request_remote_cancel(db: &str, run: Uuid, test: &str) {
     let output = tokio::time::timeout(
         TEST_TIMEOUT,

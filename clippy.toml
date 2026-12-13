@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "sqlx::Pool::begin", reason = "Use Store::begin_write for transactions that can write on SQLite" },
+    { path = "sqlx::Acquire::begin", reason = "Use Store::begin_write for transactions that can write on SQLite" },
+    { path = "sqlx::Connection::begin", reason = "Use Store::begin_write for transactions that can write on SQLite" },
+]

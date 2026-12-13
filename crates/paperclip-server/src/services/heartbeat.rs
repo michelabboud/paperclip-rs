@@ -15,15 +15,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use paperclip_adapters::{
-    AdapterError, AdapterEvent, ExecCtx, LocalChild, LocalChildSpawn, LocalSpawnGuard, Registry,
-    terminate_group,
+    Adapter, AdapterError, AdapterEvent, ExecCtx, LocalChild, LocalChildSpawn, LocalSpawnGuard,
+    Registry, terminate_group,
 };
-use paperclip_db::tree_control::EXECUTION_LEASE_DURATION;
+use paperclip_db::tree_control::{EXECUTION_LEASE_DURATION, VerifiedComment};
 use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
 use paperclip_domain::{
     AgentStatus, ApprovalStatus, ApprovalType, CostEvent, CostStatus, HeartbeatRun,
@@ -1075,9 +1076,10 @@ async fn record_run_cost(store: &Store, run: &HeartbeatRun, usage: Option<&Value
 /// closed (`provider_unavailable`) instead of executing without
 /// the secret.
 ///
-/// Returns `Ok(None)` when no run is queued. Adapter results are settled
-/// while the executor owns its lease. The watchdog recovers expired
-/// leases and stale claims left by a setup or settlement failure.
+/// Returns `Ok(None)` when no run is queued. Preparation errors trigger
+/// bounded settlement of the unleased claim. Adapter results are settled
+/// while the executor owns its lease. The watchdog backs up settlement
+/// and recovers expired leases and claims abandoned by a server crash.
 pub async fn run_once(
     store: &Store,
     registry: &Registry,
@@ -1110,6 +1112,60 @@ pub async fn run_once_with_shutdown(
     let Some(run) = store.claim_next_run(agent_id).await? else {
         return Ok(None);
     };
+    match prepare_heartbeat_execution(store, registry, &run, run_auth, provider, shutdown).await {
+        Ok(ControlFlow::Continue(prepared)) => {
+            execute_heartbeat_run(store, &run, prepared, shutdown)
+                .await
+                .map(Some)
+        }
+        Ok(ControlFlow::Break(outcome)) => {
+            unregister_cancellation(run.id);
+            Ok(Some(outcome))
+        }
+        Err(err) => {
+            unregister_cancellation(run.id);
+            let message = format!("execution preparation failed: {err}");
+            // Unleased claims have no lease watcher to bound the retries.
+            let settlement = tokio::time::timeout(
+                EXECUTION_LEASE_DURATION,
+                retry_execution_settlement(run.id, || {
+                    store.fail_unadmitted_heartbeat_execution(&run, &message)
+                }),
+            )
+            .await;
+            match settlement {
+                Ok(Ok(())) => {}
+                Ok(Err(settlement_error)) => {
+                    tracing::error!(run_id = %run.id, %settlement_error, "could not settle failed execution preparation");
+                }
+                Err(_) => {
+                    tracing::error!(run_id = %run.id, "timed out settling failed execution preparation");
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+struct PreparedHeartbeatExecution {
+    adapter: Arc<dyn Adapter>,
+    ctx: ExecCtx,
+    issue: Option<Issue>,
+    snapshot: Option<Value>,
+    admitted: HeartbeatRun,
+    interaction_comment: Option<VerifiedComment>,
+    admitted_at: Instant,
+}
+
+async fn prepare_heartbeat_execution(
+    store: &Store,
+    registry: &Registry,
+    run: &HeartbeatRun,
+    run_auth: Option<RunAuthContext>,
+    provider: Option<Arc<dyn SecretProvider>>,
+    shutdown: &CancellationToken,
+) -> Result<ControlFlow<RunOutcome, PreparedHeartbeatExecution>, ServiceError> {
+    let agent_id = run.agent_id;
     let agent = store.get_agent(agent_id).await?;
 
     // Runnable gate: paused/terminated/pending-approval agents never execute.
@@ -1118,7 +1174,7 @@ pub async fn run_once_with_shutdown(
         AgentStatus::Paused | AgentStatus::Terminated | AgentStatus::PendingApproval
     ) {
         let settled = settle_cancelled(store, run.id, "agent not runnable").await?;
-        return Ok(Some(RunOutcome {
+        return Ok(ControlFlow::Break(RunOutcome {
             run: settled,
             budget_blocked: false,
         }));
@@ -1155,7 +1211,7 @@ pub async fn run_once_with_shutdown(
                     None,
                 )
                 .await?;
-            return Ok(Some(RunOutcome {
+            return Ok(ControlFlow::Break(RunOutcome {
                 run: settled,
                 budget_blocked: false,
             }));
@@ -1197,7 +1253,7 @@ pub async fn run_once_with_shutdown(
                 )
                 .await?;
         }
-        return Ok(Some(RunOutcome {
+        return Ok(ControlFlow::Break(RunOutcome {
             run: settled,
             budget_blocked: true,
         }));
@@ -1210,14 +1266,14 @@ pub async fn run_once_with_shutdown(
             Ok(checked_out) => issue = Some(checked_out),
             Err(StoreError::IssuePaused(_)) => {
                 let settled = store.get_run(run.id).await?;
-                return Ok(Some(RunOutcome {
+                return Ok(ControlFlow::Break(RunOutcome {
                     run: settled,
                     budget_blocked: false,
                 }));
             }
             Err(StoreError::Conflict(_)) => {
                 let settled = settle_cancelled(store, run.id, "checkout_conflict").await?;
-                return Ok(Some(RunOutcome {
+                return Ok(ControlFlow::Break(RunOutcome {
                     run: settled,
                     budget_blocked: false,
                 }));
@@ -1239,7 +1295,7 @@ pub async fn run_once_with_shutdown(
                         None,
                     )
                     .await?;
-                return Ok(Some(RunOutcome {
+                return Ok(ControlFlow::Break(RunOutcome {
                     run: settled,
                     budget_blocked: false,
                 }));
@@ -1267,7 +1323,7 @@ pub async fn run_once_with_shutdown(
                         None,
                     )
                     .await?;
-                return Ok(Some(RunOutcome {
+                return Ok(ControlFlow::Break(RunOutcome {
                     run: settled,
                     budget_blocked: false,
                 }));
@@ -1391,46 +1447,44 @@ pub async fn run_once_with_shutdown(
     }
     ctx.timeout = config_timeout(&agent.adapter_config);
     ctx.cancellation = cancellation.clone();
-    register_cancellation(run.id, cancellation.clone());
+    register_cancellation(run.id, cancellation);
     // Register first. A cancellation committed before registration is visible
     // in the admission check; a later commit can reach the token.
     let admitted_at = Instant::now();
-    let admission = store.admit_heartbeat_execution(&run).await;
-    let (admitted, interaction_comment) = match admission {
-        Ok((current, interaction_comment)) if current.status == HeartbeatRunStatus::Running => {
-            (current, interaction_comment)
-        }
-        Ok((current, _)) => {
-            unregister_cancellation(run.id);
-            return Ok(Some(RunOutcome {
-                run: current,
-                budget_blocked: false,
-            }));
-        }
-        Err(err) => {
-            unregister_cancellation(run.id);
-            let message = format!("execution admission failed: {err}");
-            // Unadmitted runs have no lease watcher to end the retries.
-            let settlement = tokio::time::timeout(
-                EXECUTION_LEASE_DURATION,
-                retry_execution_settlement(run.id, || {
-                    store.fail_unadmitted_heartbeat_execution(&run, &message)
-                }),
-            )
-            .await;
-            match settlement {
-                Ok(Ok(())) => {}
-                Ok(Err(settlement_error)) => {
-                    tracing::error!(run_id = %run.id, %settlement_error, "could not settle failed execution admission");
-                }
-                Err(_) => {
-                    tracing::error!(run_id = %run.id, "timed out settling failed execution admission");
-                }
-            }
-            return Err(err.into());
-        }
-    };
+    let (admitted, interaction_comment) = store.admit_heartbeat_execution(run).await?;
+    if admitted.status != HeartbeatRunStatus::Running {
+        return Ok(ControlFlow::Break(RunOutcome {
+            run: admitted,
+            budget_blocked: false,
+        }));
+    }
+    Ok(ControlFlow::Continue(PreparedHeartbeatExecution {
+        adapter,
+        ctx,
+        issue,
+        snapshot,
+        admitted,
+        interaction_comment,
+        admitted_at,
+    }))
+}
 
+async fn execute_heartbeat_run(
+    store: &Store,
+    run: &HeartbeatRun,
+    prepared: PreparedHeartbeatExecution,
+    shutdown: &CancellationToken,
+) -> Result<RunOutcome, ServiceError> {
+    let PreparedHeartbeatExecution {
+        adapter,
+        mut ctx,
+        issue,
+        snapshot,
+        admitted,
+        interaction_comment,
+        admitted_at,
+    } = prepared;
+    let cancellation = ctx.cancellation.clone();
     let lease_lost = CancellationToken::new();
     let lease_done = CancellationToken::new();
     let lease_guard = lease_done.clone().drop_guard();
@@ -1625,7 +1679,7 @@ pub async fn run_once_with_shutdown(
     };
     let settled = settle_execution(
         store,
-        &run,
+        run,
         status,
         &RunSettlement {
             exit_code,
@@ -1640,12 +1694,12 @@ pub async fn run_once_with_shutdown(
     )
     .await;
     drop(lease_guard);
-    record_run_cost(store, &run, usage.as_ref()).await;
+    record_run_cost(store, run, usage.as_ref()).await;
     unregister_cancellation(run_id);
-    Ok(Some(RunOutcome {
+    Ok(RunOutcome {
         run: settled?,
         budget_blocked: false,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -1691,6 +1745,85 @@ mod tests {
             assignee_user_id: None,
             blocked_by_issue_ids: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn store_error_during_preparation_fails_claim_and_unblocks_next_run() {
+        let (store, company_id, agent_id) = seeded(json!({})).await;
+        let issue = store
+            .create_issue(company_id, issue_for(agent_id))
+            .await
+            .unwrap();
+        store
+            .set_issue_execution_policy(
+                company_id,
+                issue.id,
+                &json!({
+                    "trustPreset": "low_trust_review",
+                    "authorizationPolicy": {"trustBoundary": {
+                        "mode": "low_trust_review",
+                        "companyId": company_id,
+                        "rootIssueId": issue.id,
+                    }},
+                }),
+            )
+            .await
+            .unwrap();
+        let run = wake(
+            &store,
+            company_id,
+            agent_id,
+            Some(issue.id),
+            "test",
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let next = wake(
+            &store,
+            company_id,
+            agent_id,
+            None,
+            "test",
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse_policy_stamp BEFORE UPDATE OF context_snapshot ON heartbeat_runs
+             WHEN NEW.id = OLD.id AND OLD.status = 'running'
+             BEGIN SELECT RAISE(ABORT, 'fixture policy stamp failed'); END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let error = run_once(&store, &Registry::new(), agent_id, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ServiceError::Store(_)), "{error}");
+        assert!(error.to_string().contains("fixture policy stamp failed"));
+        assert_eq!(
+            store.get_run(run.id).await.unwrap().status,
+            HeartbeatRunStatus::Failed
+        );
+        assert!(!store.get_issue(issue.id).await.unwrap().is_locked());
+        assert_eq!(
+            store.claim_next_run(agent_id).await.unwrap().unwrap().id,
+            next.id
+        );
+        assert!(
+            !cancellation_registry()
+                .lock()
+                .unwrap()
+                .contains_key(&run.id)
+        );
     }
 
     #[tokio::test]

@@ -2,11 +2,12 @@
 
 use std::future::Future;
 use std::sync::Barrier;
+use std::time::Duration;
 
 use paperclip_db::tree_control::{
     HoldOptions, HoldStatus, TreeControlActor, TreeHoldCreated, TreeMode,
 };
-use paperclip_db::{NewIssue, RunSettlement, Store, StoreError, StoreResult};
+use paperclip_db::{AgentUpdate, NewIssue, RunSettlement, Store, StoreError, StoreResult};
 use paperclip_domain::{
     AdapterType, AgentRole, HeartbeatRun, HeartbeatRunStatus, IssuePriority, IssueStatus,
 };
@@ -778,6 +779,189 @@ impl Drop for ScratchDb {
         }
         let _ = std::fs::remove_dir(&self.0);
     }
+}
+
+fn contended_stores() -> (ScratchDb, Fixture, Store) {
+    let scratch =
+        ScratchDb(std::env::temp_dir().join(format!("paperclip-phase44-{}", Uuid::new_v4())));
+    std::fs::create_dir(&scratch.0).unwrap();
+    let url = format!("sqlite://{}?mode=rwc", scratch.0.join("race.db").display());
+    let fixture = run(async { Fixture::new(Store::connect(&url).await.unwrap(), "RACE").await });
+    let writer = run(Store::connect(&url)).unwrap();
+    (scratch, fixture, writer)
+}
+
+fn behind_sqlite_writer<T: Send>(
+    writer: sqlx::Transaction<'_, sqlx::Any>,
+    operation: impl Future<Output = StoreResult<T>> + Send,
+) -> StoreResult<T> {
+    let started = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            run(async {
+                started.wait();
+                operation.await
+            })
+        });
+        started.wait();
+        std::thread::sleep(Duration::from_millis(400));
+        let finished_while_locked = task.is_finished();
+        run(writer.commit()).unwrap();
+        let result = task.join().unwrap()?;
+        assert!(!finished_while_locked, "writer did not wait for the lock");
+        Ok(result)
+    })
+}
+
+#[test]
+fn sqlite_writer_contention_accepts_interaction() {
+    let (_scratch, f, writer) = contended_stores();
+    let issue = run(f.issue(None, IssueStatus::Todo));
+    let interaction = Uuid::new_v4();
+    run(sqlx::query(
+        "INSERT INTO issue_thread_interactions
+         (id, company_id, issue_id, kind, payload, created_at, updated_at)
+         VALUES (?, ?, ?, 'request_item_verdicts', ?, ?, ?)",
+    )
+    .bind(interaction.to_string())
+    .bind(f.company.to_string())
+    .bind(issue.to_string())
+    .bind(json!({"items": [{"id": "a", "label": "A"}]}).to_string())
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(f.store.pool()))
+    .unwrap();
+    let lock = run(writer.pool().begin_with("BEGIN IMMEDIATE")).unwrap();
+    let result = behind_sqlite_writer(
+        lock,
+        f.store.apply_interaction_verdicts(
+            f.company,
+            issue,
+            interaction,
+            &json!({"verdicts": [{"id": "a", "verdict": "approve"}]}),
+            None,
+            None,
+            Some(ACTOR.into()),
+            STAMP,
+        ),
+    )
+    .unwrap();
+    assert_eq!(result["interaction"]["status"], "answered");
+}
+
+#[test]
+fn sqlite_writer_contention_merges_agent_update_after_waiting() {
+    let (_scratch, f, writer) = contended_stores();
+    let mut lock = run(writer.pool().begin_with("BEGIN IMMEDIATE")).unwrap();
+    run(
+        sqlx::query("UPDATE agents SET title = 'Concurrent title' WHERE id = ?")
+            .bind(f.agent.to_string())
+            .execute(&mut *lock),
+    )
+    .unwrap();
+    let updated = behind_sqlite_writer(
+        lock,
+        f.store.update_agent(
+            f.agent,
+            AgentUpdate {
+                name: Some("Updated name".into()),
+                ..Default::default()
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(updated.name, "Updated name");
+    assert_eq!(updated.title.as_deref(), Some("Concurrent title"));
+}
+
+#[test]
+fn sqlite_writer_contention_stamps_run_execution_policy() {
+    let (_scratch, f, writer) = contended_stores();
+    let issue = run(f.issue(None, IssueStatus::Todo));
+    let queued = run(f.enqueue(issue, None)).unwrap();
+    assert_eq!(run(f.claim()).unwrap().id, queued.id);
+    let lock = run(writer.pool().begin_with("BEGIN IMMEDIATE")).unwrap();
+    let policy = json!({"trustPreset": "low_trust_review"});
+    behind_sqlite_writer(
+        lock,
+        f.store
+            .stamp_run_execution_policy(f.company, f.agent, queued.id, &policy),
+    )
+    .unwrap();
+    let snapshot = run(f.store.get_run_context_snapshot(queued.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot["executionPolicy"], policy);
+}
+
+#[test]
+fn sqlite_writer_contention_creates_decision_then_records_effect() {
+    let (_scratch, f, writer) = contended_stores();
+    let issue = run(f.issue(None, IssueStatus::Todo));
+    let queued = run(f.enqueue(issue, None)).unwrap();
+    let decision = Uuid::new_v4();
+    let lock = run(writer.pool().begin_with("BEGIN IMMEDIATE")).unwrap();
+    let created = behind_sqlite_writer(
+        lock,
+        f.store.create_decision(
+            decision,
+            f.company,
+            None,
+            f.agent,
+            issue,
+            queued.id,
+            None,
+            "Choose",
+            "Decision body",
+            &json!([{"id": "approve", "label": "Approve", "effects": []}]),
+            None,
+            "2999-01-01T00:00:00Z",
+            None,
+            "decision-spec-v1.fixture",
+            &json!({}),
+            "none",
+            &json!({}),
+            &[issue],
+        ),
+    )
+    .unwrap();
+    assert_eq!(created["id"], decision.to_string());
+
+    let lock = run(writer.pool().begin_with("BEGIN IMMEDIATE")).unwrap();
+    let effect = behind_sqlite_writer(
+        lock,
+        f.store.record_denied_decision_effect(
+            decision,
+            0,
+            "assign_issue",
+            issue,
+            "denied",
+            &json!({}),
+            &json!({}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(effect["status"], "failed");
+}
+
+#[test]
+fn sqlite_writer_contention_waits_for_connection_to_enable_wal() {
+    let (scratch, f, writer) = contended_stores();
+    run(f.store.pool().close());
+    run(writer.pool().close());
+    let url = format!("sqlite://{}?mode=rwc", scratch.0.join("race.db").display());
+    let raw = run(sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&url))
+    .unwrap();
+    let journal: String =
+        run(sqlx::query_scalar("PRAGMA journal_mode=DELETE").fetch_one(&raw)).unwrap();
+    assert_eq!(journal, "delete");
+    let lock = run(raw.begin_with("BEGIN IMMEDIATE")).unwrap();
+    let connected = behind_sqlite_writer(lock, Store::connect(&url)).unwrap();
+    let journal: String =
+        run(sqlx::query_scalar("PRAGMA journal_mode").fetch_one(connected.pool())).unwrap();
+    assert_eq!(journal, "wal");
 }
 
 #[test]
