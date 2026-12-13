@@ -1562,6 +1562,106 @@ async fn managed_tree_url_longest_ref_probe_and_prefix_subset() {
 }
 
 #[tokio::test]
+async fn managed_tree_resolves_longest_slash_ref_before_shorter_ref() {
+    let mut rig = two_skill_rig();
+    let open_inputs = rig.open_inputs.clone();
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for path in [
+        "/repos/owner/repo/commits/release",
+        "/repos/owner/repo/commits/release%2Fv2",
+        "/repos/Owner/Repo/commits/release%2Fv2",
+    ] {
+        rig.read.api.insert(path.to_string(), json!({"sha": sha}));
+    }
+    let (router, store) = setup_with_rig(rig).await;
+    let company = store.create_company("Acme", "MIL").await.expect("company");
+    for suffix in ["release/v2/alpha", "release%2Fv2/alpha"] {
+        let (status, body) = import(
+            router.clone(),
+            company.id,
+            None,
+            json!(format!(
+                "https://www.github.com/Owner/Repo.git/tree/{suffix}"
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let imported = body["imported"].as_array().expect("imported array");
+        assert_eq!(imported.len(), 1, "{body}");
+        assert_eq!(imported[0]["metadata"]["skillSourcePath"], "alpha/SKILL.md");
+    }
+    assert_eq!(source_ids(&store, company.id).await.len(), 1);
+    let inputs = open_inputs.lock().unwrap();
+    assert_eq!(inputs.len(), 2);
+    assert!(
+        inputs
+            .iter()
+            .all(|input| input.ref_ == "release/v2" && input.commit_sha.as_deref() == Some(sha))
+    );
+}
+
+#[tokio::test]
+async fn managed_head_match_rescans_repository_and_keeps_previous_selection() {
+    let rig = two_skill_rig();
+    let open_inputs = rig.open_inputs.clone();
+    let snapshot_sha = rig.read.snapshot.commit.clone();
+    let (router, store) = setup_with_rig(rig).await;
+    let company = store.create_company("Acme", "MIH").await.expect("company");
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!("https://github.com/owner/repo/tree/main/beta"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let beta_id = body["imported"][0]["id"].clone();
+    assert!(beta_id.is_string(), "{body}");
+    let [source_id] = source_ids(&store, company.id).await[..] else {
+        panic!("expected one source");
+    };
+    sqlx::query("UPDATE company_skill_sources SET tracking_ref = 'HEAD', package_mode = 'repository' WHERE id = ?")
+        .bind(source_id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("seed HEAD-tracked repository source");
+
+    let (status, body) = import(
+        router,
+        company.id,
+        None,
+        json!("https://github.com/owner/repo/tree/main/alpha"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let imported = body["imported"].as_array().expect("imported array");
+    assert_eq!(imported.len(), 1, "{body}");
+    assert_eq!(imported[0]["metadata"]["skillSourcePath"], "alpha/SKILL.md");
+    assert_eq!(imported[0]["metadata"]["packageMode"], "repository");
+    assert_eq!(source_ids(&store, company.id).await, vec![source_id]);
+    let source = store
+        .get_company_skill_source_any_scope(company.id, source_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.tracking_ref.as_deref(), Some("HEAD"));
+    let entries = store
+        .list_skill_source_entries(company.id, source_id)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["path"], "alpha/SKILL.md");
+    assert_eq!(entries[0]["selection"], "selected");
+    assert_eq!(entries[1]["path"], "beta/SKILL.md");
+    assert_eq!(entries[1]["selection"], "selected");
+    assert_eq!(entries[1]["skillId"], beta_id);
+    let inputs = open_inputs.lock().unwrap();
+    assert_eq!(inputs.len(), 3);
+    assert_eq!(inputs[2].ref_, "main");
+    assert_eq!(inputs[2].commit_sha.as_deref(), Some(snapshot_sha.as_str()));
+}
+
+#[tokio::test]
 async fn managed_npx_slug_filter_uses_parent_segment() {
     let (router, store) = setup_with_rig(two_skill_rig()).await;
     let company = store.create_company("Acme", "MIU4").await.expect("company");
@@ -1578,6 +1678,35 @@ async fn managed_npx_slug_filter_uses_parent_segment() {
         json!("alpha/SKILL.md"),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn managed_npx_slug_uses_same_normalization_as_candidate_names() {
+    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let company = store.create_company("Acme", "MIS").await.expect("company");
+    let (status, body) = import(
+        router.clone(),
+        company.id,
+        None,
+        json!("npx skills add Owner/Repo --skill K"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"],
+        "No matching SKILL.md files were found in this repository."
+    );
+    assert!(source_ids(&store, company.id).await.is_empty());
+
+    let (status, body) = import(
+        router,
+        company.id,
+        None,
+        json!("npx skills add https://github.com/owner/repo --skill='Test SKill'"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["imported"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -1633,7 +1762,9 @@ async fn managed_empty_selection_and_bad_ref_422_zero_rows() {
 
 #[tokio::test]
 async fn managed_traversal_owner_422_zero_rows() {
-    let (router, store) = setup_with_rig(two_skill_rig()).await;
+    let rig = two_skill_rig();
+    let api_calls = rig.api_calls.clone();
+    let (router, store) = setup_with_rig(rig).await;
     let company = store.create_company("Acme", "MIU8").await.expect("company");
     // Percent-encoded traversal in the owner segment must
     // reject before any probe interpolation (Phase 39
@@ -1642,6 +1773,9 @@ async fn managed_traversal_owner_422_zero_rows() {
         "https://github.com/own%2Fer/repo",
         "https://github.com/%2e%2e/repo",
         "https://github.com/owner/re%2Fpo",
+        "https://github.com/owner/%2egit/tree/main",
+        "https://github.com/owner/%2e%2egit/tree/main",
+        "https://github.com/owner/%2e%2e%2egit/tree/main",
     ] {
         let (status, body) = import(router.clone(), company.id, None, json!(url)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url} {body}");
@@ -1651,6 +1785,7 @@ async fn managed_traversal_owner_422_zero_rows() {
             "{url}"
         );
     }
+    assert_eq!(api_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(source_ids(&store, company.id).await.is_empty());
 }
 

@@ -2208,14 +2208,12 @@ fn unwrap_npx_skills_add(trimmed: &str) -> Option<(String, Option<String>)> {
     while index < tokens.len() {
         let token = &tokens[index];
         if token == "--skill" {
-            requested = tokens
-                .get(index + 1)
-                .and_then(|text| paperclip_db::normalize_skill_slug_segment(text));
+            requested = tokens.get(index + 1).cloned();
             index += 2;
             continue;
         }
         if let Some(value) = token.strip_prefix("--skill=") {
-            requested = paperclip_db::normalize_skill_slug_segment(value);
+            requested = Some(value.to_owned());
         }
         index += 1;
     }
@@ -2235,7 +2233,7 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
     if trimmed.is_empty() {
         return Err(ApiError::validation("Skill source is required."));
     }
-    let (source, requested_slug) = match unwrap_npx_skills_add(trimmed) {
+    let (source, requested_skill) = match unwrap_npx_skills_add(trimmed) {
         Some((src, slug)) => (src, slug),
         None => (trimmed.to_owned(), None),
     };
@@ -2279,7 +2277,7 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
             }
             return Ok(ImportArm::ManagedGitHub {
                 resolved,
-                requested_slug,
+                requested_slug: requested_skill.as_deref().and_then(normalize_agent_url_key),
             });
         }
         return Ok(ImportArm::DeferredRemote);
@@ -2290,7 +2288,7 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
         // (E39-15); resolvedSource keeps the typed case.
         return Ok(ImportArm::ManagedGitHub {
             resolved: format!("https://github.com/{normalized}"),
-            requested_slug,
+            requested_slug: requested_skill.as_deref().and_then(normalize_agent_url_key),
         });
     }
     if segments.len() == 3 && segments.iter().all(|s| is_key_segment(s)) {
@@ -2299,7 +2297,9 @@ fn classify_import_source(raw: &str) -> Result<ImportArm, ApiError> {
     }
     Ok(ImportArm::Local {
         resolved: normalized,
-        requested_slug,
+        requested_slug: requested_skill
+            .as_deref()
+            .and_then(paperclip_db::normalize_skill_slug_segment),
     })
 }
 
@@ -3029,10 +3029,8 @@ async fn import_managed_github(
     if parts.len() < 2 {
         return Err(ApiError::validation("Invalid remote skill source URL."));
     }
-    // Decoded owner/repo must satisfy the scan charset
-    // BEFORE probe interpolation (Phase 39 MEDIUM):
-    // `%2F`/`%2E%2E` decode to traversal that would
-    // otherwise ride the probe path into the reader.
+    // Validate the exact decoded owner and stripped repo used in the probe.
+    let repo_segment = strip_git_suffix(&parts[1]);
     let valid_segment = |segment: &str| {
         !segment.is_empty()
             && segment
@@ -3041,10 +3039,9 @@ async fn import_managed_github(
             && segment != "."
             && segment != ".."
     };
-    if !valid_segment(&parts[0]) || !valid_segment(&parts[1]) {
+    if !valid_segment(&parts[0]) || !valid_segment(repo_segment) {
         return Err(ApiError::validation("Invalid remote skill source URL."));
     }
-    let repo_segment = strip_git_suffix(&parts[1]).to_string();
     let repository_url = format!("https://github.com/{}/{}", parts[0], repo_segment).to_lowercase();
     let options = ScanOptions::default();
     let mut tracking_ref: Option<String> = None;

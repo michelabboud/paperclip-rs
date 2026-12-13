@@ -674,7 +674,7 @@ fn parse_repo_path_array(
     field: &str,
     required: bool,
 ) -> Result<Vec<String>, ApiError> {
-    let Some(raw) = body.get(field).filter(|value| !value.is_null()) else {
+    let Some(raw) = body.get(field) else {
         return if required {
             Err(ApiError::validation(format!("{field} is required")))
         } else {
@@ -759,7 +759,7 @@ async fn create_skill_source(
         ));
     }
     // packageMode: skills | repository.
-    let package_mode = match body.get("packageMode").filter(|v| !v.is_null()) {
+    let package_mode = match body.get("packageMode") {
         None => None,
         Some(Value::String(text)) if text == "skills" => Some(PackageMode::Skills),
         Some(Value::String(text)) if text == "repository" => Some(PackageMode::Repository),
@@ -770,7 +770,7 @@ async fn create_skill_source(
         }
     };
     // trackingRef: trimmed, 1..=255 chars.
-    let tracking_ref = match body.get("trackingRef").filter(|v| !v.is_null()) {
+    let tracking_ref = match body.get("trackingRef") {
         None => None,
         Some(Value::String(text)) => {
             let trimmed = text.trim().to_string();

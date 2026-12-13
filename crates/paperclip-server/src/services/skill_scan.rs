@@ -1580,6 +1580,23 @@ struct OpenScan<'a> {
     progress: Arc<Mutex<ScanProgress>>,
 }
 
+fn skill_entrypoint_error(
+    markdown: Option<&InventoryFile>,
+    multiple_entrypoints: bool,
+) -> Option<String> {
+    let message = match markdown {
+        None => "SKILL.md couldn’t be included.",
+        Some(file) if file.encoding.as_deref() == Some("base64") => {
+            "SKILL.md must contain UTF-8 text."
+        }
+        Some(_) if multiple_entrypoints => {
+            "Multiple SKILL.md entrypoints share this package directory."
+        }
+        Some(_) => return None,
+    };
+    Some(message.to_string())
+}
+
 /// `scanRepository` (`:65-306`): ref resolution + snapshot
 /// open, then inner scan; `release()` exactly once.
 async fn scan_repository(
@@ -2139,11 +2156,6 @@ async fn scan_with_snapshot(
         report_progress(&ctx.progress, options)?;
         let mut files: Vec<InventoryFile> = Vec::new();
         let mut file_warnings: Vec<String> = Vec::new();
-        let mut error: Option<String> = if roots_by_directory.get(&dir).map_or(0, Vec::len) > 1 {
-            Some("Multiple SKILL.md entrypoints share this package directory.".to_string())
-        } else {
-            None
-        };
         for entry in &inventory {
             {
                 let mut p = ctx.progress.lock().unwrap();
@@ -2199,20 +2211,17 @@ async fn scan_with_snapshot(
                 entry.mode == "100755",
             ));
         }
-        let markdown = files.iter().find(|f| f.path == "SKILL.md").cloned();
-        if markdown.is_none() {
-            error = Some("SKILL.md couldn’t be included.".to_string());
-        }
-        let frontmatter = match &markdown {
+        let markdown = files.iter().find(|f| f.path == "SKILL.md");
+        let mut error = skill_entrypoint_error(
+            markdown,
+            roots_by_directory
+                .get(&dir)
+                .is_some_and(|roots| roots.len() > 1),
+        );
+        let frontmatter = match markdown {
             Some(m) if m.encoding.as_deref() != Some("base64") => parse_frontmatter(&m.content),
             _ => HashMap::new(),
         };
-        if markdown
-            .as_ref()
-            .is_some_and(|m| m.encoding.as_deref() == Some("base64"))
-        {
-            error = Some("SKILL.md must contain UTF-8 text.".to_string());
-        }
         let name = frontmatter
             .get("name")
             .map(|s| s.trim().to_string())
@@ -2432,29 +2441,29 @@ async fn scan_with_snapshot(
                         supported.push(copy);
                     }
                 }
-                let supported_markdown = supported.iter().find(|f| f.path == "SKILL.md").cloned();
-                let frontmatter = match &supported_markdown {
+                let supported_markdown = supported.iter().find(|f| f.path == "SKILL.md");
+                let frontmatter = match supported_markdown {
                     Some(m) if m.encoding.as_deref() != Some("base64") => {
                         parse_frontmatter(&m.content)
                     }
                     _ => HashMap::new(),
                 };
                 let remaining = ctx.audit.audit(&supported, true).await;
-                skill.error = if roots_by_directory.get(&dir).map_or(0, Vec::len) > 1 {
-                    Some("Multiple SKILL.md entrypoints share this package directory.".to_string())
-                } else {
+                let entrypoint_error = skill_entrypoint_error(
+                    supported_markdown,
+                    roots_by_directory
+                        .get(&dir)
+                        .is_some_and(|roots| roots.len() > 1),
+                );
+                skill.error = entrypoint_error.or_else(|| {
                     let joined = remaining
                         .iter()
                         .filter(|f| f.severity == AuditSeverity::Error)
                         .map(|f| format!("{}: {}", f.path.as_deref().unwrap_or("null"), f.message))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    if joined.is_empty() {
-                        None
-                    } else {
-                        Some(joined)
-                    }
-                };
+                    (!joined.is_empty()).then_some(joined)
+                });
                 let retained_warnings: Vec<String> = skill
                     .inspection
                     .warnings
@@ -3900,6 +3909,49 @@ Prose `[prose](references/prose.md)` end. Inline `scripts/run.sh` and `scripts/g
                 .warnings
                 .iter()
                 .any(|w| w == "a/evil.sh — remote fetch detected File not included.")
+        );
+    }
+
+    #[tokio::test]
+    async fn repo_mode_reinspection_rejects_missing_and_binary_entrypoints() {
+        let mut blobs = HashMap::new();
+        let entries = vec![
+            skill_md("omitted/SKILL.md", "Body", &mut blobs),
+            blob_entry("binary/SKILL.md", b"\x00", &mut blobs),
+            blob_entry("binary/support.sh", b"fixture", &mut blobs),
+            skill_md("good/SKILL.md", "Body", &mut blobs),
+        ];
+        let rig = make_rig(entries, blobs);
+        let audit = FakeAudit::new(
+            ["omitted/SKILL.md", "binary/support.sh"]
+                .into_iter()
+                .map(|path| {
+                    finding(
+                        "remote_fetch_exec",
+                        AuditSeverity::Error,
+                        "omitted",
+                        Some(path),
+                    )
+                })
+                .collect(),
+        );
+        let mut input = default_input();
+        input.package_mode = Some(PackageMode::Repository);
+        let result = scan_github_skills(&input, &rig.read, &audit, &ScanOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result
+                .candidates
+                .iter()
+                .map(|candidate| (candidate.path.as_str(), candidate.error.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("binary/SKILL.md", Some("SKILL.md must contain UTF-8 text.")),
+                ("good/SKILL.md", None),
+                ("omitted/SKILL.md", Some("SKILL.md couldn’t be included.")),
+            ],
         );
     }
 

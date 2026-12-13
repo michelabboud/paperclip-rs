@@ -258,6 +258,29 @@ async fn create_wire_hash_key_422_unknown_field_and_zero_rows() {
 }
 
 #[tokio::test]
+async fn create_optional_scan_fields_reject_null_except_connection_id() {
+    let rig = two_skill_rig();
+    let opens = rig.opens.clone();
+    let (router, store) = setup_with_rig(rig).await;
+    let company_id = make_company(&store, "MC39N").await;
+    let uri = sources_uri(company_id);
+    for field in ["packageMode", "trackingRef", "excludedFolders"] {
+        let mut body = create_body(vec!["alpha/SKILL.md"]);
+        body[field] = Value::Null;
+        let (status, value) = send(router.clone(), request(Method::POST, &uri, None, body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {value}");
+        assert!(value["error"].as_str().unwrap().contains(field));
+    }
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(source_count(&store, company_id).await, 0);
+
+    let mut body = create_body(vec!["alpha/SKILL.md"]);
+    body["connectionId"] = Value::Null;
+    let (status, value) = send(router, request(Method::POST, &uri, None, body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+}
+
+#[tokio::test]
 async fn create_duplicate_409_verbatim_and_row_count_unchanged() {
     let (router, store) = setup_with_rig(two_skill_rig()).await;
     let company_id = make_company(&store, "MC39C").await;
