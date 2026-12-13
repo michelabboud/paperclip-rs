@@ -298,6 +298,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   ops, checkCommit fast path; grants substrate deferred
   fail-closed to Phase 43). 1671 workspace tests;
   scenarios still 10/10.
+- **Phase 43 (done):** connection grants (migration 0057,
+  pinned-grant credentials, grant-pinned sources in the
+  background sync). 1725 workspace
+  tests; scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).
