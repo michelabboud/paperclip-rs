@@ -4867,7 +4867,7 @@ impl Store {
         result: &RunSettlement<'_>,
     ) -> StoreResult<HeartbeatRun> {
         let mut tx = self.begin_tree_write(run.company_id).await?;
-        let executor_exited = Self::record_heartbeat_executor_return(&mut tx, run).await?;
+        let executor_exited = Self::record_heartbeat_executor_return(&mut tx, run, status).await?;
         let settled = match Self::settle_run_on(
             &mut tx,
             run.id,

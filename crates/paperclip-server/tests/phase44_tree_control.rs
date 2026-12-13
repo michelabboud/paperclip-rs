@@ -1802,6 +1802,57 @@ async fn local_pause_waits_for_the_group_after_its_leader_exits() {
     );
 }
 
+// Upstream closes a finished run even when its command left a background
+// process. Only a run that was stopped waits for its group to empty.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_finished_run_releases_checkout_while_a_background_process_survives() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let (status, run) = f
+        .post(
+            &format!("/api/agents/{}/wakeup", f.agent),
+            json!({"issueId": issue}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    let id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(
+        paperclip_adapters::ProcessAdapter::new(json!({
+            "command": "/bin/sh",
+            "args": ["-c", r#"sleep 8 >/dev/null 2>&1 </dev/null &
+            printf "background %s\n" "$!""#],
+        }))
+        .unwrap(),
+    ));
+    let outcome = tokio::time::timeout(
+        TEST_TIMEOUT,
+        heartbeat::run_once(&f.store, &registry, f.agent, None, None),
+    )
+    .await
+    .expect("finished run settles without waiting for the background process")
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.run.status, HeartbeatRunStatus::Succeeded);
+    let background: u32 = f
+        .store
+        .list_run_events(id)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["message"].as_str())
+        .find_map(|message| message.trim().strip_prefix("background ")?.parse().ok())
+        .expect("background process id");
+    assert!(
+        std::path::Path::new(&format!("/proc/{background}")).exists(),
+        "the background process must still be alive for this check to mean anything"
+    );
+    let settled = f.store.get_issue(issue).await.unwrap();
+    assert_eq!(settled.checkout_run_id, None);
+    assert_eq!(settled.execution_run_id, None);
+}
+
 struct RemoteCancelDb(std::path::PathBuf);
 
 impl Drop for RemoteCancelDb {

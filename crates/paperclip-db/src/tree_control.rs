@@ -2834,14 +2834,18 @@ impl Store {
         Ok(result)
     }
 
-    /// Confirm local adapter return before releasing checkout. An unresolved
-    /// group leaves the terminal row owned for the watchdog or operator.
+    /// Confirm local adapter return before releasing checkout. A run that
+    /// finished on its own releases at once, as upstream does, even if its
+    /// command left a background process. A stopped run must also prove its
+    /// group empty. Otherwise the terminal row stays owned for the watchdog
+    /// or operator.
     pub(super) async fn record_heartbeat_executor_return(
         conn: &mut AnyConnection,
         run: &HeartbeatRun,
+        outcome: HeartbeatRunStatus,
     ) -> StoreResult<bool> {
         let row = sqlx::query(
-            "SELECT tree_executor_active, tree_executor_owner, tree_executor_group FROM heartbeat_runs \
+            "SELECT status, tree_executor_active, tree_executor_owner, tree_executor_group FROM heartbeat_runs \
              WHERE company_id = ? AND id = ?",
         )
         .bind(run.company_id.to_string())
@@ -2858,7 +2862,14 @@ impl Store {
                 run.id
             )));
         }
-        if execution_group_empty(owner.as_deref(), opt_int(&row, "tree_executor_group")?) {
+        let finished_on_its_own = text(&row, "status")? == HeartbeatRunStatus::Running.as_str()
+            && matches!(
+                outcome,
+                HeartbeatRunStatus::Succeeded | HeartbeatRunStatus::Failed
+            );
+        if finished_on_its_own
+            || execution_group_empty(owner.as_deref(), opt_int(&row, "tree_executor_group")?)
+        {
             return Ok(true);
         }
         sqlx::query(
