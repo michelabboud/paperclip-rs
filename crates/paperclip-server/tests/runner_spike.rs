@@ -552,7 +552,9 @@ async fn expired_ticket_closes_at_hello() {
         )
         .expect("prepare");
     let mut runner = FakeRunner::new(identity.clone(), &prepared.ticket_token);
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // Expiry uses wall-clock time. Some hosts (WSL) step it back by about
+    // a second while correcting drift, so leave room for one step.
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
     let mut client = connect_runner(addr, &identity).await;
     let error = runner
         .handshake(&mut client, 3, false)

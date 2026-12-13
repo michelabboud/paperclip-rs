@@ -1,14 +1,15 @@
 # Handoff
 
-Current seam: migration Phases 8-43 and access release 0.1.46 done + live scenarios 10/10.
+Current seam: migration Phases 8-44 and access release 0.1.46 done + live scenarios 10/10.
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.46 (see VERSION). 1782 workspace tests
+HEAD: checkpoint/0.1.47 (see VERSION). 1884 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …
-phase43-review.md, 2026-12-13-access-release-review.md;
+phase43-review.md, 2026-12-13-access-release-review.md,
+2026-12-13-phase44-review.md;
 scenarios: docs/reviews/2026-12-09-scenarios.md
 (script: scenarios/pc-scenarios.py, port 3100 troll-claimed).
 
@@ -16,6 +17,10 @@ Run gates: CARGO_HOME=/tmp/pl-cargo-home cargo test --workspace;
 cargo clippy --workspace --all-targets -- -D warnings;
 cargo fmt --all --check; cargo audit; python3 /tmp/pc-smoke.py;
 python3 /tmp/pc-smoke15.py (smokes live in /tmp, not committed).
+Then the real Ctrl-C test, which needs both binaries and a free
+loopback port: cargo build --workspace --bins, then
+cargo test -p paperclip-server --test cli_shutdown -- --ignored.
+Agent lanes cannot run it: their sandbox blocks signals and ports.
 
 Owner rules: never destructive commands; troll for ports;
 temp/in-memory SQLite only, never existing DBs; fake CLIs only
@@ -31,14 +36,11 @@ labeled gap-fix self-review. If the session model is
 switched to a catalogued muse-wonder id, routing resumes.
 Phase 22 reviews ran as independent session-model lanes.
 
-In flight on a local branch (not on main):
-Phase 44, issue tree control (migration 0059, contract in
-docs/plans/ on its branch): execution-lease review fixes.
 Development runs on Ari through hexe (owner direction
 2026-12-13); the coordinator commits, gates and releases.
 
-Next: Phase 44, then OAuth refresh for grants
-(E43-8), then the rest of BACKLOG.md in SMALLER chunks
+Next: OAuth refresh for grants (E43-8; needs a design
+first), then the rest of BACKLOG.md in SMALLER chunks
 (never API-billed profiles. Disk: coordinator cargo
 clean BEFORE gates whenever free disk < 30G, build
 BOTH binaries before scenarios. Workflow findings

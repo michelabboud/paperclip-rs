@@ -672,3 +672,14 @@
   1782 workspace tests; fmt/clippy clean, audit 1 allowed;
   smokes PASS; scenarios 10/10 at 0.1.46.
   See docs/reviews/2026-12-13-access-release-review.md.
+- 2026-12-13 — Phase 44 built (0.1.47, migration 0059): pause,
+  resume, cancel and restore for issue trees. Two review rounds
+  showed that proving every process had exited does not work;
+  a 60-second lease replaced it (ADR 0002). The lease review
+  found 11 points, and the review of its fixes blocked the
+  release on Ctrl-C handling; all were confirmed and fixed.
+  The release checks then exposed an older SQLite locking bug,
+  also fixed.
+  1884 workspace tests; fmt/clippy clean, audit 1 allowed;
+  smokes PASS; scenarios 10/10 at 0.1.47.
+  See docs/reviews/2026-12-13-phase44-review.md.

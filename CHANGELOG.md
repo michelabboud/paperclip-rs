@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.1.47 — 2026-12-13
+
+Pause, resume, cancel or restore an issue together with
+everything below it (migration 0059).
+
+- Six board-only routes under `/api/issues/{id}`:
+  `POST tree-control/preview`, `GET tree-control/state`,
+  `GET` and `POST tree-holds`, `GET tree-holds/{holdId}` and
+  `POST tree-holds/{holdId}/release`. Preview shows what a
+  change would touch before you make it.
+- A pause stops running work and keeps issue statuses. Work
+  interrupted by a pause is started again once, when the last
+  pause that covers it is released. Issues created or moved
+  under a paused issue are paused too.
+- Waking or checking out a paused issue answers 409
+  `issue_paused`. An agent can still answer a verified human
+  comment during a pause.
+- Cancel keeps a record of the earlier statuses, and restore
+  brings them back.
+- Runs may last longer than an hour. Before, they were marked
+  failed after 3,660 seconds while still working.
+- After a server crash, its issues are free again in about a
+  minute instead of an hour.
+- A run whose start fails frees its issue at once.
+- The cost of a run is recorded even when its result arrives
+  too late to be accepted.
+- Stopping or timing out a command stops everything it
+  started. Background processes of a command that ended
+  normally are left alone.
+- Server shutdown records "interrupted by server shutdown" on
+  running work and waits at most 135 seconds. A second signal,
+  sent more than two seconds after the first, kills running
+  agents and exits at once. Allow 150 seconds in service
+  managers (see RUNBOOK.md).
+- Fixed, also present in 0.1.46 and earlier: overlapping
+  writes to SQLite could fail at once with "database is
+  locked" and a server error. They now wait their turn. If
+  this hit a run that was being prepared, the run stayed
+  "running" and blocked its agent for up to an hour; such a
+  run now fails at once and the next one can start.
+- Fixed: two people editing different fields of the same
+  agent at the same moment could lose one of the edits.
+- 1884 workspace tests; scenarios 10/10.
+  Record: docs/reviews/2026-12-13-phase44-review.md.
+  Decision: docs/adr/0002-execution-lease.md.
+
+Good to know:
+
+- Issue force-release does not stop the running command, so a
+  new run can overlap it. Cancel the run first.
+- A server suspended for more than a minute, such as a
+  sleeping laptop, loses its running work.
+- The release policy "after active runs finish" can be
+  previewed, but using it answers 422.
+
 ## 0.1.46 — 2026-12-13
 
 Access rights. Read "Before you upgrade" first: some keys

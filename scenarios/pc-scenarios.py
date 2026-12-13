@@ -64,7 +64,7 @@ env = {**os.environ, "PORT": str(PORT), "HOST": "127.0.0.1", "PAPERCLIP_HOME": h
        "PAPERCLIP_SECRETS_MASTER_KEY": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
        "RUST_LOG": "warn", "CARGO_HOME": "/tmp/pl-cargo-home"}
 srv = subprocess.Popen(["./target/debug/paperclip-server"], env=env,
-                       stdout=subprocess.DEVNULL, stderr=open(home + ".log", "w"))
+                       stdout=open(home + ".log", "w"), stderr=subprocess.STDOUT)
 state = {}
 try:
     deadline = time.time() + 30

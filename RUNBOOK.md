@@ -200,22 +200,29 @@ curl http://127.0.0.1:3100/api/health
 
 Send Ctrl-C or SIGTERM to the foreground process (CLI or server).
 The server shuts down gracefully via axum's graceful shutdown: it
-stops accepting new work and drains in-flight requests. Do not reach
+stops accepting new work, drains in-flight requests, stops running
+agent commands and stores their results. That wait is limited to 135
+seconds. A second Ctrl-C or SIGTERM sent more than two seconds after
+the first kills the running agents and exits at once. Exit codes: 0
+after a clean stop, 1 when the 135 seconds ran out, 130 or 143 after
+a second signal. Interrupted runs are marked cancelled and are not
+started again; wake the agent to continue. Work cut off without a
+clean stop is recovered about a minute later by a running server. Do not reach
 for SIGKILL first — a killed process can leave the SQLite WAL
 uncheckpointed (recoverable, but avoidable).
 
 When wrapping the server in a container or service unit (packaging
 is Phase 2 — there is no `paperclipai service` command yet), allow
-up to 90 seconds for stop:
+up to 150 seconds for stop:
 
 ```yaml
 # docker compose
-stop_grace_period: 90s
+stop_grace_period: 150s
 ```
 
 ```ini
 # systemd unit (Phase 2 packaging)
-TimeoutStopSec=90s
+TimeoutStopSec=150s
 ```
 
 ## 4. Data directory layout

@@ -306,6 +306,10 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   owner's membership, administrator-only plugin management
   and company creation (migration 0058). 1782 workspace
   tests; scenarios still 10/10.
+- **Phase 44 (done):** pause, resume, cancel and restore
+  for whole issue trees, and crash recovery in about a
+  minute (migration 0059). 1884 workspace tests;
+  scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server
   (see docs/reviews/2026-12-09-scenarios.md).

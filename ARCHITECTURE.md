@@ -140,6 +140,8 @@ dispatcher claims → atomic checkout → prepare context (goal ancestry,
 instructions, env) → execute with `CancellationToken` → settle
 (status, usage, cost events, budget pause at hard stop with incident +
 `budget_override_required` approval) → release + promote next.
+The server holds a 60-second lease on each running execution; see
+[ADR 0002](docs/adr/0002-execution-lease.md).
 
 ## UI and CLI strategy
 
