@@ -27,16 +27,17 @@
 //!   divergences: D-W1 multi-fault precedence (setup-shape
 //!   rules 1-2 run before the platform arms; upstream
 //!   `importBinding` decides `project:read` first), D-W2
-//!   instance-admin non-member stored setups pass
+//!   instance-admin non-member binding setups pass
 //!   (upstream setup liveness would deny), E34-16 /
 //!   E42-11 403-deactivation deferred (every denial keeps
 //!   the retry/error-row shape; no `active=false`).
 //! - E42-12: binding scan uses the package fallback
 //!   (upstream sync `:210` body wins over the contract
 //!   R3 note); due-source scan is plain (upstream
-//!   `skill-sources.ts:307`). Provenance recheck is
-//!   SVC-side read-then-link (link token guard still
-//!   atomic). Linking and the initial-work refund commit together.
+//!   `skill-sources.ts:307`). Existing sources are checked
+//!   for provenance before linking. New sources publish
+//!   in the same transaction as the lease-guarded link
+//!   and initial-work refund.
 //! - E42-13: `assertSource` substituted by claim
 //!   company-scope + platform decide; `recoverSetup`
 //!   activity-log repair skipped (missing setups deny at
@@ -55,9 +56,10 @@ use std::time::Duration;
 
 use paperclip_db::{
     AuthorizationInputs, ClaimedCompanySkillSource, ClaimedSkillSourceBinding,
-    NewSkillSourceForPublish, PublishSourceTarget, SkillWorkReserveError, Store, StoreError,
+    NewSkillSourceForPublish, PublishSourceTarget, SkillSourceBindingSettlement,
+    SkillWorkReserveError, Store, StoreError,
 };
-use paperclip_domain::CompanyStatus;
+use paperclip_domain::{AgentStatus, CompanyStatus};
 use serde_json::{Value, json};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
@@ -78,8 +80,8 @@ use crate::services::skill_publish::{
     publish_skill_source_scan,
 };
 use crate::services::skill_scan::{
-    GitHubRead, PackageMode, ScanError, ScanInput, ScanOptions, SkillAudit, scan_github_skills,
-    scan_github_skills_with_package_fallback,
+    GitHubRead, PackageMode, ScanError, ScanInput, ScanOptions, ScannedSkillSource, SkillAudit,
+    scan_github_skills, scan_github_skills_with_package_fallback,
 };
 
 /// Claimed bindings per sweep across all companies
@@ -96,6 +98,9 @@ const AGENT_SETUP_DENY: &str =
     "Choose a GitHub connection to authorize this agent-created repository.";
 /// E33-6 rule 2 verbatim (upstream `skill-source-sync.ts:108`).
 const MISSING_SETUP_DENY: &str = "Choose a GitHub connection to enable automatic updates.";
+const SETUP_USER_UNAVAILABLE: &str = "The person who connected this source no longer has company access. Choose another GitHub connection.";
+const SETUP_AGENT_UNAVAILABLE: &str =
+    "The agent who connected this source is unavailable. Choose a GitHub connection.";
 /// E33-6 rule 3 verbatim (upstream `skill-source-sync.ts:143`).
 const POLICY_DENY: &str = "Automatic skill updates are denied by company policy.";
 /// E34-15 arm 3 verbatim (upstream `skill-source-sync.ts:204`).
@@ -660,13 +665,52 @@ async fn process_binding(
         }
     })
     .await;
-    let (scan, chosen_connection_id, chosen_grant_id) = match scanned {
-        Ok(result) => result,
+    let scanned = match scanned {
+        Ok(scanned) => scanned,
         Err(err) => {
             let delay = scan_delay(&err);
             fail!(scan_stamp_message(&err, BINDING_GENERIC_MSG), delay);
         }
     };
+    finish_binding_scan(store, policy, claimed, now, scanned).await
+}
+
+async fn finish_binding_scan(
+    store: &Store,
+    policy: &Value,
+    claimed: &ClaimedSkillSourceBinding,
+    now: OffsetDateTime,
+    (scan, chosen_connection_id, chosen_grant_id): (
+        ScannedSkillSource,
+        Option<String>,
+        Option<String>,
+    ),
+) -> bool {
+    let auth = &claimed.auth;
+    let token = claimed.lease_token.as_str();
+    macro_rules! fail {
+        ($message:expr, $delay:expr) => {{
+            stamp_binding_error(
+                store,
+                auth.company_id,
+                auth.binding_id,
+                token,
+                auth.failure_count,
+                now,
+                &$message,
+                $delay,
+            )
+            .await;
+            return false;
+        }};
+    }
+    // Refund only for a full repository scan (sync :243).
+    let (download, scanned_bytes) =
+        if scan.package_mode == Some(PackageMode::Skills) || scan.repository_subset == Some(true) {
+            (None, None)
+        } else {
+            (scan.download_bytes, Some(scan.scan_bytes))
+        };
     // 5/6. Existing-source lookup (E42-7 op 5); FOUND ->
     // re-authorize + link-only, NOT FOUND -> Insert
     // publish with conflict re-lookup fallback.
@@ -718,6 +762,7 @@ async fn process_binding(
         // 6. Insert publish (source id minted up front;
         // the connection and grant come from the winning reader).
         let source_id = Uuid::new_v4();
+        let actor = stored_http_actor(auth.refresh_user_id.as_deref(), auth.refresh_local_trusted);
         let (pub_actor, audit_actor_type, audit_actor_id) =
             match publish_actor(&actor, auth.company_id) {
                 Ok(parts) => parts,
@@ -764,35 +809,45 @@ async fn process_binding(
                 fail!(message, None);
             }
         }
-        let target = PublishSourceTarget::Insert(NewSkillSourceForPublish {
-            id: source_id,
-            repository_id: Some(scan.repository_id.clone()),
-            repository_url: scan.repository_url.clone(),
-            full_name: scan.full_name.clone(),
-            package_mode: package_mode_str(scan.package_mode).to_owned(),
-            // GAP-FIX C-F1 (upstream `skill-sources.ts:248`):
-            // a HEAD-tracked binding stores `HEAD`, not the
-            // resolved default branch name, so later default
-            // branch renames keep following HEAD.
-            tracking_ref: if auth.tracking_ref.as_deref() == Some("HEAD") {
-                "HEAD".to_owned()
-            } else {
-                scan.tracking_ref.clone()
+        let target = PublishSourceTarget::InsertForBinding {
+            source: NewSkillSourceForPublish {
+                id: source_id,
+                repository_id: Some(scan.repository_id.clone()),
+                repository_url: scan.repository_url.clone(),
+                full_name: scan.full_name.clone(),
+                package_mode: package_mode_str(scan.package_mode).to_owned(),
+                // GAP-FIX C-F1 (upstream `skill-sources.ts:248`):
+                // a HEAD-tracked binding stores `HEAD`, not the
+                // resolved default branch name, so later default
+                // branch renames keep following HEAD.
+                tracking_ref: if auth.tracking_ref.as_deref() == Some("HEAD") {
+                    "HEAD".to_owned()
+                } else {
+                    scan.tracking_ref.clone()
+                },
+                connection_id: chosen_connection_id,
+                access_scope: "projects".to_owned(),
+                import_new_skills: true,
+                refresh_user_id: auth.refresh_user_id.clone(),
+                refresh_agent_id: auth.refresh_agent_id.clone(),
+                refresh_local_trusted: auth.refresh_local_trusted,
+                refresh_grant_id: chosen_grant_id.clone(),
             },
-            connection_id: chosen_connection_id,
-            access_scope: "projects".to_owned(),
-            import_new_skills: true,
-            refresh_user_id: auth.refresh_user_id.clone(),
-            refresh_agent_id: auth.refresh_agent_id.clone(),
-            refresh_local_trusted: auth.refresh_local_trusted,
-            refresh_grant_id: chosen_grant_id.clone(),
-        });
+            settlement: SkillSourceBindingSettlement {
+                binding_id: auth.binding_id,
+                lease_token: token.to_owned(),
+                download_bytes: download,
+                scan_bytes: scanned_bytes,
+            },
+        };
+        let repository_url = scan.repository_url.clone();
+        let repository_id = scan.repository_id.clone();
         let published = publish_skill_source_scan(
             store,
             PublishServiceInput {
                 company_id: auth.company_id,
                 target,
-                scan: scan.clone(),
+                scan,
                 selected_paths,
                 excluded_folders: vec![],
                 selection_reviewed: true,
@@ -804,14 +859,15 @@ async fn process_binding(
         )
         .await;
         match published {
-            Ok(_) => source_id,
+            Ok(_) => return true,
+            Err(PublishServiceError::BindingClaimLost) => return false,
             Err(PublishServiceError::Conflict(conflict_message)) => {
                 // Concurrent creator won (sync `:223-228`):
                 // re-lookup, provenance-check, link-only.
                 let concurrent = match store
                     .get_company_skill_source_by_repository_ref(
                         auth.company_id,
-                        &scan.repository_url,
+                        &repository_url,
                         auth.tracking_ref.as_deref(),
                     )
                     .await
@@ -826,7 +882,7 @@ async fn process_binding(
                     Some(row) => {
                         if let Some(stored_id) = row.repository_id.as_deref()
                             && !stored_id.is_empty()
-                            && stored_id != scan.repository_id
+                            && stored_id != repository_id
                         {
                             fail!(PROVENANCE_MSG, None);
                         }
@@ -843,13 +899,6 @@ async fn process_binding(
             }
         }
     };
-    // 7. Link and refund only for a full repository scan (sync `:243`).
-    let (download, scanned_bytes) =
-        if scan.package_mode == Some(PackageMode::Skills) || scan.repository_subset == Some(true) {
-            (None, None)
-        } else {
-            (scan.download_bytes, Some(scan.scan_bytes))
-        };
     match store
         .link_claimed_skill_source_binding_and_settle(
             auth.company_id,
@@ -934,12 +983,14 @@ async fn process_source(
     // 1. Load inputs post-claim (agent shape mirrors the
     // claim loader: responsible filtered `local-board`),
     // then authorize on the source arm (`skills.update`).
-    let inputs = match &src.refresh_agent_id {
+    let setup_user = src.refresh_user_id.as_deref().filter(|id| !id.is_empty());
+    let setup_agent = src.refresh_agent_id.as_deref().filter(|id| !id.is_empty());
+    if !src.refresh_local_trusted && setup_user.is_none() {
+        fail!(MISSING_SETUP_DENY, None);
+    }
+    let inputs = match setup_agent {
         Some(agent_id) => {
-            let responsible = src
-                .refresh_user_id
-                .as_deref()
-                .filter(|user_id| *user_id != "local-board");
+            let responsible = setup_user.filter(|user_id| *user_id != "local-board");
             store
                 .load_authorization_inputs(src.company_id, "agent", agent_id, responsible, None)
                 .await
@@ -949,7 +1000,7 @@ async fn process_source(
                 .load_authorization_inputs(
                     src.company_id,
                     "user",
-                    src.refresh_user_id.as_deref().unwrap_or_default(),
+                    setup_user.unwrap_or_default(),
                     None,
                     None,
                 )
@@ -963,11 +1014,47 @@ async fn process_source(
             fail!(SOURCE_GENERIC_MSG, None);
         }
     };
+    // The trust of the setup identity is checked before selecting a reader.
+    if !src.refresh_local_trusted {
+        let active_user = if setup_agent.is_some() {
+            inputs.responsible.as_ref().is_some_and(|user| {
+                user.user_exists
+                    && user
+                        .membership
+                        .as_ref()
+                        .is_some_and(|row| row.status == "active")
+            })
+        } else {
+            inputs.principal_user_exists == Some(true)
+                && inputs
+                    .membership
+                    .as_ref()
+                    .is_some_and(|row| row.status == "active")
+        };
+        if !active_user {
+            fail!(SETUP_USER_UNAVAILABLE, None);
+        }
+    }
+    if let Some(agent_id) = setup_agent {
+        let Ok(id) = Uuid::parse_str(agent_id) else {
+            fail!(SETUP_AGENT_UNAVAILABLE, None);
+        };
+        match store.get_agent(id).await {
+            Ok(agent)
+                if agent.company_id == src.company_id
+                    && agent.status != AgentStatus::Terminated => {}
+            Ok(_) | Err(StoreError::NotFound(_)) => fail!(SETUP_AGENT_UNAVAILABLE, None),
+            Err(err) => {
+                tracing::error!(error = %err, "source setup agent load failed");
+                fail!(SOURCE_GENERIC_MSG, None);
+            }
+        }
+    }
     if let Err(message) = authorize_worker_setup(
         policy,
         src.company_id,
-        src.refresh_user_id.as_deref(),
-        src.refresh_agent_id.as_deref(),
+        setup_user,
+        setup_agent,
         src.refresh_local_trusted,
         src.connection_id.as_deref(),
         src.refresh_grant_id.as_deref(),
@@ -2006,6 +2093,127 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn p43_binding_claim_lost_after_scan_admission_publishes_nothing() {
+        use crate::services::skill_scan::test_fakes::{FakeAudit, make_rig, skill_md};
+        use paperclip_db::{
+            SKILL_WORK_CAPACITY_BYTES, SKILL_WORK_RESERVATION_BYTES, skill_work_refund,
+        };
+        use std::collections::HashMap;
+
+        let mut blobs = HashMap::new();
+        let entries = vec![skill_md("private/SKILL.md", "# Private", &mut blobs)];
+        let rig = make_rig(entries, blobs);
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+
+        for change in [
+            Some("lease_token = 'replacement', refresh_user_id = 'replacement-setup'"),
+            Some("active = 0"),
+            Some("lease_expires_at = '2000-01-01T00:00:00.000Z'"),
+            None,
+        ] {
+            let store = Store::connect_memory().await.unwrap();
+            let company_id = make_company(&store, "CLAIM").await;
+            let project_id = make_project(&store, company_id).await;
+            let input = ScanInput {
+                repository_url: "https://github.com/Owner/Repo".to_owned(),
+                tracking_ref: Some("main".to_owned()),
+                package_mode: Some(PackageMode::Repository),
+                ..ScanInput::default()
+            };
+            let binding_id = seed_binding_full(
+                &store,
+                company_id,
+                project_id,
+                &input.repository_url,
+                board_setup(),
+                None,
+                None,
+                Some("main"),
+            )
+            .await;
+            let now = OffsetDateTime::now_utc();
+            let claim = store
+                .claim_pending_skill_source_bindings(
+                    company_id,
+                    1,
+                    &fmt_stamp(now),
+                    &fmt_stamp(now + TimeDuration::minutes(10)),
+                )
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            store
+                .reserve_initial_skill_work(
+                    company_id,
+                    binding_id,
+                    &claim.lease_token,
+                    &fmt_stamp(now),
+                )
+                .await
+                .unwrap();
+            if let Some(change) = change {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE project_skill_sources SET {change} WHERE id = ?"
+                )))
+                .bind(binding_id.to_string())
+                .execute(store.pool())
+                .await
+                .unwrap();
+            }
+            let scan = scan_github_skills(
+                &input,
+                &rig.read,
+                &FakeAudit::empty(),
+                &ScanOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(scan.skills.len(), 1);
+            assert!(scan.skills[0].error.is_none(), "{:?}", scan.skills[0]);
+            let policy = store.get_skill_policy(company_id).await.unwrap();
+            let cost = SKILL_WORK_CAPACITY_BYTES - SKILL_WORK_RESERVATION_BYTES;
+            if change.is_none() {
+                let refund = skill_work_refund(scan.download_bytes, Some(scan.scan_bytes));
+                assert!(refund > 0);
+                expected.push((true, (1, 1, 1, 1, cost + refund)));
+            } else {
+                expected.push((false, (0, 0, 0, 0, cost)));
+            }
+            let linked =
+                finish_binding_scan(&store, &policy, &claim, now, (scan.clone(), None, None)).await;
+            if change.is_none() {
+                assert!(
+                    binding_row(&store, company_id, binding_id)
+                        .await
+                        .source_id
+                        .is_some()
+                );
+                assert!(
+                    !finish_binding_scan(&store, &policy, &claim, now, (scan, None, None)).await,
+                    "the same claim cannot link or refund again"
+                );
+            }
+            let state: (i64, i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM company_skill_sources),
+                 (SELECT COUNT(*) FROM company_skills),
+                 (SELECT COUNT(*) FROM company_skill_versions),
+                 (SELECT COUNT(*) FROM activity_log WHERE action = 'company.skill_source_refreshed'),
+                 (SELECT available_bytes FROM company_skill_import_budgets)",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            actual.push((linked, state));
+        }
+        assert_eq!(
+            actual, expected,
+            "only the unchanged live setup can publish, link and refund once"
+        );
     }
 
     #[tokio::test]

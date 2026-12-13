@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use paperclip_db::{
     PublishActor, PublishCandidateInput, PublishSkillSourceScanInput, PublishSourceStamp,
-    PublishSourceTarget, Store, StoreError,
+    PublishSourceTarget, SKILL_SOURCE_BINDING_CHANGED, Store, StoreError,
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -34,6 +34,7 @@ use crate::services::skill_scan::{
 pub enum PublishServiceError {
     Unprocessable(String),
     Conflict(String),
+    BindingClaimLost,
     NotFound(String),
     Store(String),
 }
@@ -45,6 +46,7 @@ impl std::fmt::Display for PublishServiceError {
             | PublishServiceError::Conflict(m)
             | PublishServiceError::NotFound(m)
             | PublishServiceError::Store(m) => write!(f, "{m}"),
+            PublishServiceError::BindingClaimLost => f.write_str(SKILL_SOURCE_BINDING_CHANGED),
         }
     }
 }
@@ -71,6 +73,9 @@ fn map_store_error(error: StoreError) -> PublishServiceError {
         {
             PublishServiceError::Unprocessable(msg)
         }
+        StoreError::Conflict(msg) if msg == SKILL_SOURCE_BINDING_CHANGED => {
+            PublishServiceError::BindingClaimLost
+        }
         StoreError::Conflict(msg) => PublishServiceError::Conflict(msg),
         StoreError::NotFound(msg) => PublishServiceError::NotFound(msg),
         other => PublishServiceError::Store(other.to_string()),
@@ -84,6 +89,9 @@ impl From<PublishServiceError> for ApiError {
         match err {
             PublishServiceError::Unprocessable(msg) => ApiError::validation(msg),
             PublishServiceError::Conflict(msg) => ApiError::conflict(msg),
+            PublishServiceError::BindingClaimLost => {
+                ApiError::conflict(SKILL_SOURCE_BINDING_CHANGED)
+            }
             PublishServiceError::NotFound(msg) => ApiError::not_found(msg),
             PublishServiceError::Store(msg) => ApiError::internal(msg),
         }
@@ -418,7 +426,10 @@ pub async fn publish_skill_source_scan(
     // guard re-checks revision/lease in-tx (E38-3), so a
     // stale pre-read can never persist writes.
     let (source_id, source_revision, access_from_source) = match &target {
-        PublishSourceTarget::Insert(new) => (new.id, 0_i64, new.access_scope == "projects"),
+        PublishSourceTarget::Insert(new)
+        | PublishSourceTarget::InsertForBinding { source: new, .. } => {
+            (new.id, 0_i64, new.access_scope == "projects")
+        }
         PublishSourceTarget::Existing { source_id, .. } => {
             let row = store
                 .get_company_skill_source_any_scope(company_id, *source_id)

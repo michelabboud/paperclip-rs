@@ -1504,12 +1504,203 @@ async fn provider_none_stamps_unavailable_and_sweep_continues() {
 }
 
 #[tokio::test]
+async fn p43_due_source_checks_setup_liveness_before_credentials() {
+    use paperclip_domain::{AdapterType, AgentRole, AgentStatus};
+    use paperclip_server::services::secrets::SecretResult;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingProvider {
+        inner: Arc<dyn SecretProvider>,
+        decrypts: AtomicUsize,
+    }
+
+    impl SecretProvider for CountingProvider {
+        fn encrypt(&self, company: &str, plaintext: &str) -> SecretResult<String> {
+            self.inner.encrypt(company, plaintext)
+        }
+        fn decrypt(&self, company: &str, stored: &str) -> SecretResult<String> {
+            self.decrypts.fetch_add(1, Ordering::Relaxed);
+            self.inner.decrypt(company, stored)
+        }
+    }
+
+    // Record provider request attempts at the HTTP transport boundary without
+    // permitting DNS traffic, socket binds or requests to any network.
+    #[derive(Default)]
+    struct ProviderRequests(AtomicUsize);
+
+    impl reqwest::dns::Resolve for ProviderRequests {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err(std::io::Error::other("fixture refuses network").into()) })
+        }
+    }
+
+    let store = Store::connect_memory().await.unwrap();
+    let company_id = make_company(&store, "LIVENESS").await;
+    let foreign_company_id = make_company(&store, "FOREIGN").await;
+    let (_, member) = make_member(&store, company_id, "source-setup", "member").await;
+    let create_agent = async |company_id, name| {
+        store
+            .create_agent(
+                company_id,
+                name,
+                AgentRole::Engineer,
+                &AdapterType::new("process").unwrap(),
+                &serde_json::json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap()
+            .id
+    };
+    let terminated = create_agent(company_id, "Terminated").await;
+    store
+        .set_agent_status(terminated, AgentStatus::Terminated)
+        .await
+        .unwrap();
+    store
+        .ensure_membership(company_id, "agent", &terminated.to_string(), Some("member"))
+        .await
+        .unwrap();
+    let foreign = create_agent(foreign_company_id, "Foreign").await;
+    let provider = test_provider();
+    let connection_id =
+        wired_connection(&store, &provider, company_id, "liveness", CONN_TOKEN).await;
+    let grant_secret = seed_user_grant_secret(
+        &store,
+        &provider,
+        company_id,
+        "user-grant-token",
+        "liveness-secret",
+        &member,
+        "liveness",
+    )
+    .await;
+    seed_grant(
+        &store,
+        company_id,
+        connection_id,
+        "setup-grant",
+        "user",
+        Some(&member),
+        None,
+        &grant_refs_json(grant_secret),
+        "active",
+    )
+    .await;
+
+    let agent_denial =
+        "The agent who connected this source is unavailable. Choose a GitHub connection.";
+    let member_denial = "The person who connected this source no longer has company access. Choose another GitHub connection.";
+    let mut sources = Vec::new();
+    let (_, nonmember) = make_member(&store, foreign_company_id, "foreign-user", "member").await;
+    for (url, repository_id, user, agent_id, expected) in [
+        (
+            "https://github.com/owner/terminated",
+            "4242",
+            &member,
+            Some(terminated),
+            agent_denial,
+        ),
+        (
+            "https://github.com/owner/missing",
+            "4243",
+            &member,
+            Some(Uuid::new_v4()),
+            agent_denial,
+        ),
+        (
+            "https://github.com/owner/foreign",
+            "4244",
+            &member,
+            Some(foreign),
+            agent_denial,
+        ),
+        (
+            "https://github.com/owner/nonmember",
+            "4245",
+            &nonmember,
+            None,
+            member_denial,
+        ),
+    ] {
+        let seed = SourceSeed {
+            repository_url: url,
+            repository_id: Some(repository_id),
+            last_scan_commit: Some("previous-commit".to_owned()),
+            last_scan_tree_sha: None,
+            refresh_user_id: Some(user.clone()),
+            refresh_agent_id: agent_id.map(|id| id.to_string()),
+            connection_id: Some(connection_id),
+            refresh_grant_id: Some("setup-grant"),
+            revision: 3,
+            automatic_budget_bytes: SKILL_WORK_CAPACITY_BYTES,
+        };
+        sources.push((seed_source(&store, company_id, &seed).await, expected));
+    }
+
+    let provider = Arc::new(CountingProvider {
+        inner: provider,
+        decrypts: AtomicUsize::new(0),
+    });
+    let requests = Arc::new(ProviderRequests::default());
+    let mut deps = make_deps(
+        "https://github-provider.test".to_owned(),
+        Some(provider.clone()),
+    );
+    deps.shared.client = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(requests.clone())
+        .build()
+        .unwrap();
+    assert_eq!(tick_once(&store, &deps).await.unwrap().checked, 0);
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (source_id, message) in sources {
+        let row = store
+            .get_company_skill_source_any_scope(company_id, source_id)
+            .await
+            .unwrap()
+            .unwrap();
+        actual.push((
+            row.last_error,
+            row.lease_token,
+            row.lease_expires_at,
+            row.revision,
+        ));
+        expected.push((Some(message.to_owned()), None, None, 3));
+    }
+    assert_eq!(
+        (
+            actual,
+            provider.decrypts.load(Ordering::Relaxed),
+            requests.0.load(Ordering::Relaxed)
+        ),
+        (expected, 0, 0),
+    );
+}
+
+#[tokio::test]
 async fn due_agent_setup_without_grant_denied_at_authorize() {
     let store = Store::connect_memory().await.expect("memory store");
     let company_id = make_company(&store, "E11").await;
     let (_user_id, user_id_text) = make_member(&store, company_id, "e11", "member").await;
     let mut seed = base_source_seed(user_id_text);
-    seed.refresh_agent_id = Some("55555555-5555-5555-5555-555555555555".to_owned());
+    let agent = store
+        .create_agent(
+            company_id,
+            "Grantless setup agent",
+            paperclip_domain::AgentRole::Engineer,
+            &paperclip_domain::AdapterType::new("process").unwrap(),
+            &serde_json::json!({}),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    seed.refresh_agent_id = Some(agent.id.to_string());
     // No connection pin, no grant pin: source-arm agent
     // setups deny at authorize (E42-11), before any probe.
     let source_id = seed_source(&store, company_id, &seed).await;

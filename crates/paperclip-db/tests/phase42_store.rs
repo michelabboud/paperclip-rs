@@ -918,7 +918,7 @@ fn link_token_guard_projects_stamp_scope_guard_and_failure_reset() {
         let skill_id = seed_skill(&store, company_id, "repo-skill").await;
 
         let claimed = store
-            .claim_pending_skill_source_bindings(company_id, 10, NOW, LEASE_EXP)
+            .claim_pending_skill_source_bindings(company_id, 10, NOW, FUTURE)
             .await
             .expect("claim");
         assert_eq!(claimed.len(), 1);
@@ -966,7 +966,7 @@ fn link_token_guard_projects_stamp_scope_guard_and_failure_reset() {
         let company_src = seed_source(&store, company_id, &company_seed).await;
         let skill2 = seed_skill(&store, company_id, "second-skill").await;
         let claimed2 = store
-            .claim_pending_skill_source_bindings(company_id, 10, NOW, LEASE_EXP)
+            .claim_pending_skill_source_bindings(company_id, 10, NOW, FUTURE)
             .await
             .expect("claim second");
         assert_eq!(claimed2.len(), 1);
