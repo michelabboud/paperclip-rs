@@ -1315,7 +1315,10 @@ mod tests {
 
         #[async_trait::async_trait]
         impl crate::LocalSpawnGuard for RefuseSpawn {
-            async fn spawn(&self, _spawn: crate::LocalChildSpawn) -> Result<Child, AdapterError> {
+            async fn spawn(
+                &self,
+                _spawn: crate::LocalChildSpawn,
+            ) -> Result<crate::LocalChild, AdapterError> {
                 Err(AdapterError::Cancelled)
             }
 

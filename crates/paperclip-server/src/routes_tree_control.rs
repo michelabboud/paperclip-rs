@@ -132,7 +132,10 @@ async fn root_issue(
         })?;
     actor
         .require_company(root.company_id)
-        .map_err(|_| concealed())?;
+        .map_err(|err| match err {
+            ApiError::NotFound(_) => concealed(),
+            other => other,
+        })?;
 
     let board =
         tree_board_actor(actor).ok_or_else(|| ApiError::forbidden("board access required"))?;

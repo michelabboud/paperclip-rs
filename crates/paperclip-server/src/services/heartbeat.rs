@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use paperclip_adapters::{
-    AdapterError, AdapterEvent, ExecCtx, LocalChildSpawn, LocalSpawnGuard, Registry,
+    AdapterError, AdapterEvent, ExecCtx, LocalChild, LocalChildSpawn, LocalSpawnGuard, Registry,
     terminate_group,
 };
 use paperclip_db::tree_control::EXECUTION_LEASE_DURATION;
@@ -30,7 +30,7 @@ use paperclip_domain::{
     HeartbeatRunStatus, Issue, budget_exceeded, new_id, now,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -70,9 +70,10 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 const DURABLE_CANCEL_INTERVAL: Duration = Duration::from_secs(1);
 const EXECUTION_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 const LAUNCH_RECORD_FAILURE_GRACE: Duration = Duration::from_millis(250);
+const SERVER_SHUTDOWN_ERROR: &str = "interrupted by server shutdown";
 
 /// Live cancellation tokens by run id: [`run_once`] registers its token
-/// before executing and removes it once execution ends, so a cancel
+/// before executing and removes it after settlement, so a cancel
 /// request ([`signal_cancel`]) reaches exactly the running execution.
 static CANCELLATION_REGISTRY: OnceLock<StdMutex<HashMap<Uuid, CancellationToken>>> =
     OnceLock::new();
@@ -93,6 +94,16 @@ fn unregister_cancellation(run_id: Uuid) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&run_id);
+}
+
+/// Run IDs with locally registered cancellation tokens, for shutdown diagnostics.
+pub fn registered_run_ids() -> Vec<Uuid> {
+    cancellation_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .keys()
+        .copied()
+        .collect()
 }
 
 /// Cancel the in-flight execution of `run_id`, if one is registered.
@@ -237,13 +248,24 @@ async fn accept_durable_cancel(
     Ok(outcome?)
 }
 
-async fn check_durable_cancel(store: &Store, run_id: Uuid, cancellation: &CancellationToken) {
+/// Returns whether the durable state was read. A failed read leaves it unknown.
+async fn check_durable_cancel(
+    store: &Store,
+    run_id: Uuid,
+    cancellation: &CancellationToken,
+) -> bool {
     match store.get_run(run_id).await {
-        Ok(run) if run.status == HeartbeatRunStatus::Running => return,
-        Ok(_) => {}
-        Err(err) => tracing::warn!(%run_id, %err, "could not verify continued run admission"),
+        Ok(run) => {
+            if run.status != HeartbeatRunStatus::Running {
+                cancellation.cancel();
+            }
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%run_id, %err, "could not verify continued run admission");
+            false
+        }
     }
-    cancellation.cancel();
 }
 
 async fn watch_durable_cancel(
@@ -252,18 +274,24 @@ async fn watch_durable_cancel(
     cancellation: &CancellationToken,
     execution_done: &CancellationToken,
     launched: &Notify,
+    first_read: oneshot::Sender<()>,
 ) {
+    let mut first_read = Some(first_read);
     let mut poll = tokio::time::interval(DURABLE_CANCEL_INTERVAL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            biased;
             _ = cancellation.cancelled() => return,
             _ = execution_done.cancelled() => return,
-            _ = poll.tick() => {}
             _ = launched.notified() => {}
+            _ = poll.tick() => {}
         }
-        check_durable_cancel(store, run_id, cancellation).await;
-        if cancellation.is_cancelled() {
-            return;
+        // Let the pool finish an in-flight read when execution stops.
+        if check_durable_cancel(store, run_id, cancellation).await
+            && let Some(first_read) = first_read.take()
+        {
+            let _ = first_read.send(());
         }
     }
 }
@@ -275,6 +303,7 @@ struct HeartbeatSpawnGuard {
     prepared_comment: Option<paperclip_db::tree_control::VerifiedComment>,
     cancellation: CancellationToken,
     launched: Arc<Notify>,
+    panic_children: mpsc::UnboundedSender<tokio::process::Child>,
 }
 
 impl std::fmt::Debug for HeartbeatSpawnGuard {
@@ -287,9 +316,9 @@ impl std::fmt::Debug for HeartbeatSpawnGuard {
 
 #[async_trait::async_trait]
 impl LocalSpawnGuard for HeartbeatSpawnGuard {
-    async fn spawn(&self, spawn: LocalChildSpawn) -> Result<tokio::process::Child, AdapterError> {
+    async fn spawn(&self, spawn: LocalChildSpawn) -> Result<LocalChild, AdapterError> {
         let guard = self.clone();
-        let mut child = tokio::task::spawn_blocking(move || {
+        let spawned = tokio::task::spawn_blocking(move || {
             let admitted = tokio::runtime::Handle::current().block_on(
                 guard.store.check_heartbeat_spawn(&guard.run, guard.prepared_comment.as_ref()),
             );
@@ -304,6 +333,7 @@ impl LocalSpawnGuard for HeartbeatSpawnGuard {
         })
         .await
         .map_err(|err| AdapterError::Spawn(format!("local spawn task failed: {err}")))??;
+        let mut child = LocalChild::from(spawned).recover_on_unwind(self.panic_children.clone());
 
         if let Some(pid) = child.id() {
             let recorded = tokio::select! {
@@ -1030,10 +1060,9 @@ async fn record_run_cost(store: &Store, run: &HeartbeatRun, usage: Option<&Value
 /// closed (`provider_unavailable`) instead of executing without
 /// the secret.
 ///
-/// Returns `Ok(None)` when no run is queued. A claimed run always ends
-/// settled (succeeded/failed/cancelled/timed_out) on every path below
-/// except a non-conflict store error during checkout, which propagates
-/// and leaves the run `running` for the caller's watchdog.
+/// Returns `Ok(None)` when no run is queued. Adapter results are settled
+/// while the executor owns its lease. The watchdog recovers expired
+/// leases and stale claims left by a setup or settlement failure.
 pub async fn run_once(
     store: &Store,
     registry: &Registry,
@@ -1365,6 +1394,26 @@ pub async fn run_once_with_shutdown(
         }
         Err(err) => {
             unregister_cancellation(run.id);
+            let message = format!("execution admission failed: {err}");
+            let settled = store
+                .settle_run(
+                    run.id,
+                    HeartbeatRunStatus::Failed,
+                    None,
+                    None,
+                    Some(&message),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            // If admission committed before its error reached us, the
+            // lease still owns the checkout until the watchdog recovers it.
+            if let Err(settlement_error) = accept_durable_cancel(store, run.id, settled).await {
+                tracing::error!(run_id = %run.id, %settlement_error, "could not settle failed execution admission");
+            }
             return Err(err.into());
         }
     };
@@ -1408,16 +1457,38 @@ pub async fn run_once_with_shutdown(
         ctx.prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
     }
     let launched = Arc::new(Notify::new());
+    let (panic_children, mut abandoned_children) = mpsc::unbounded_channel();
     ctx.local_spawn_guard = Some(Arc::new(HeartbeatSpawnGuard {
         store: store.clone(),
         run: admitted,
         prepared_comment: interaction_comment,
         cancellation: cancellation.clone(),
         launched: launched.clone(),
+        panic_children,
     }));
     // Complete a durable check before polling any adapter. Local commands
     // also recheck just before launch and see stops committed during launch.
-    check_durable_cancel(store, run.id, &cancellation).await;
+    let run_id = run.id;
+    let done = CancellationToken::new();
+    let stop_watching = done.clone().drop_guard();
+    let (first_read, verified) = oneshot::channel();
+    let (watch_store, watch_cancel) = (store.clone(), cancellation.clone());
+    tokio::spawn(async move {
+        watch_durable_cancel(
+            &watch_store,
+            run_id,
+            &watch_cancel,
+            &done,
+            &launched,
+            first_read,
+        )
+        .await;
+    });
+    let can_poll_adapter = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => false,
+        result = verified => result.is_ok(),
+    };
 
     // Event pump: stream adapter events into heartbeat_run_events and
     // capture the last Usage payload for settle.
@@ -1425,7 +1496,6 @@ pub async fn run_once_with_shutdown(
     let last_usage: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
     let pump_usage = Arc::clone(&last_usage);
     let pump_store = store.clone();
-    let run_id = run.id;
     let drain_events = async move {
         while let Some(event) = rx.recv().await {
             let (event_type, stream, message, payload) = match event {
@@ -1469,15 +1539,11 @@ pub async fn run_once_with_shutdown(
     // settle the run Failed below.
     let mut panic_message: Option<String> = None;
     let executed = {
-        let outcome = if cancellation.is_cancelled() {
+        let outcome = if !can_poll_adapter || cancellation.is_cancelled() {
+            // No adapter will take the sender on this path.
+            drop(tx);
             Ok(Err(AdapterError::Cancelled))
         } else {
-            let done = CancellationToken::new();
-            let _stop_watching = done.clone().drop_guard();
-            let (watch_store, watch_cancel) = (store.clone(), cancellation.clone());
-            tokio::spawn(async move {
-                watch_durable_cancel(&watch_store, run_id, &watch_cancel, &done, &launched).await;
-            });
             futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
                 adapter.execute(&ctx, tx),
             ))
@@ -1491,10 +1557,16 @@ pub async fn run_once_with_shutdown(
             }
         }
     };
+    drop(stop_watching);
+    while let Ok(mut child) = abandoned_children.try_recv() {
+        if let Err(error) = terminate_group(&mut child, LAUNCH_RECORD_FAILURE_GRACE).await {
+            tracing::warn!(%run_id, %error, "could not reap local child after adapter panic");
+        }
+    }
+    let interrupted_by_shutdown = shutdown.is_cancelled();
     // All senders are dropped once execute returns; drain the pump so
     // events (and the captured usage) land before settle.
     let _ = pump.await;
-    unregister_cancellation(run_id);
     let usage = last_usage.lock().ok().and_then(|slot| slot.clone());
     let (stdout_excerpt, stderr_excerpt) = match &executed {
         Ok(result) => (
@@ -1533,6 +1605,11 @@ pub async fn run_once_with_shutdown(
             Err(e) => (HeartbeatRunStatus::Failed, None, None, Some(e.to_string())),
         }
     };
+    let error = if interrupted_by_shutdown && status == HeartbeatRunStatus::Cancelled {
+        Some(SERVER_SHUTDOWN_ERROR.to_owned())
+    } else {
+        error
+    };
     let settled = settle_execution(
         store,
         &run,
@@ -1548,11 +1625,12 @@ pub async fn run_once_with_shutdown(
         },
         &lease_lost,
     )
-    .await?;
+    .await;
     drop(lease_guard);
     record_run_cost(store, &run, usage.as_ref()).await;
+    unregister_cancellation(run_id);
     Ok(Some(RunOutcome {
-        run: settled,
+        run: settled?,
         budget_blocked: false,
     }))
 }
@@ -1628,6 +1706,7 @@ mod tests {
                 &token,
                 &CancellationToken::new(),
                 &Notify::new(),
+                oneshot::channel().0,
             ),
         )
         .await

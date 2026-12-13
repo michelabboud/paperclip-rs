@@ -62,8 +62,11 @@ ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_boot_id TEXT;
 ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_lease_until BIGINT;
 ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_scope TEXT;
 ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_group INTEGER;
+ALTER TABLE heartbeat_runs ADD COLUMN tree_executor_group_start_time BIGINT;
 ALTER TABLE heartbeat_runs ADD COLUMN tree_reply_only INTEGER NOT NULL DEFAULT 0
   CHECK (tree_reply_only IN (0, 1));
+ALTER TABLE issues ADD COLUMN tree_released_execution_run_id TEXT
+  REFERENCES heartbeat_runs (id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS agent_wakeup_requests_company_run_idx
   ON agent_wakeup_requests (company_id, run_id);
 CREATE INDEX IF NOT EXISTS heartbeat_runs_tree_pause_idx
@@ -82,3 +85,5 @@ CREATE INDEX IF NOT EXISTS issues_tree_checkout_owner_idx
   ON issues (company_id, checkout_run_id, created_at, id) WHERE checkout_run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS issues_tree_execution_owner_idx
   ON issues (company_id, execution_run_id, created_at, id) WHERE execution_run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS issues_tree_released_execution_owner_idx
+  ON issues (company_id, tree_released_execution_run_id) WHERE tree_released_execution_run_id IS NOT NULL;

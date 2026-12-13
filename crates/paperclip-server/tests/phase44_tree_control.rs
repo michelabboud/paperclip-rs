@@ -284,6 +284,54 @@ async fn every_route_requires_board_and_conceals_foreign_or_private_roots() {
 }
 
 #[tokio::test]
+async fn viewer_can_read_tree_state_but_gets_a_read_only_refusal_for_preview_and_pause() {
+    let f = Fixture::new(true).await;
+    let root = f.issue(None, IssueStatus::Todo, true).await;
+    let viewer = f
+        .store
+        .create_user("Viewer", "tree-viewer@example.test", None)
+        .await
+        .unwrap();
+    f.store
+        .ensure_membership(f.company, "user", &viewer.id.to_string(), Some("viewer"))
+        .await
+        .unwrap();
+    f.store
+        .create_board_key(
+            viewer.id,
+            Some(f.company),
+            "viewer test",
+            &hash_agent_key(BOARD_KEY),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let state = f
+        .send(
+            "GET",
+            &format!("/api/issues/{root}/tree-control/state"),
+            Some(BOARD_KEY),
+            None,
+        )
+        .await;
+    assert_eq!(state.0, StatusCode::OK, "{}", state.1);
+    for route in ["tree-control/preview", "tree-holds"] {
+        let (status, body) = f
+            .send(
+                "POST",
+                &format!("/api/issues/{root}/{route}"),
+                Some(BOARD_KEY),
+                Some(json!({"mode": "pause"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "Viewer access is read-only");
+    }
+}
+
+#[tokio::test]
 async fn preview_pause_list_detail_and_release_expose_the_snapshot() {
     let f = Fixture::new(false).await;
     let root = f.issue(None, IssueStatus::Todo, false).await;
@@ -653,6 +701,10 @@ async fn start_waiting_adapter(
     f: &Fixture,
     issue: Uuid,
 ) -> (Uuid, CancellationToken, tokio::task::JoinHandle<RunOutcome>) {
+    start_waiting_adapter_with_shutdown(f, issue, CancellationToken::new()).await
+}
+
+async fn wake_issue(f: &Fixture, issue: Uuid) -> Uuid {
     let queued = heartbeat::wake(
         &f.store,
         f.company,
@@ -666,6 +718,15 @@ async fn start_waiting_adapter(
     )
     .await
     .unwrap();
+    queued.id
+}
+
+async fn start_waiting_adapter_with_shutdown(
+    f: &Fixture,
+    issue: Uuid,
+    shutdown: CancellationToken,
+) -> (Uuid, CancellationToken, tokio::task::JoinHandle<RunOutcome>) {
+    let queued = wake_issue(f, issue).await;
     let (started, receive) = oneshot::channel();
     let mut registry = Registry::new();
     registry.register(Arc::new(WaitingAdapter {
@@ -674,7 +735,7 @@ async fn start_waiting_adapter(
     let store = f.store.clone();
     let agent_id = f.agent;
     let runner = tokio::spawn(async move {
-        heartbeat::run_once(&store, &registry, agent_id, None, None)
+        heartbeat::run_once_with_shutdown(&store, &registry, agent_id, None, None, &shutdown)
             .await
             .unwrap()
             .unwrap()
@@ -683,8 +744,582 @@ async fn start_waiting_adapter(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(run, queued.id);
+    assert_eq!(run, queued);
     (run, token, runner)
+}
+
+#[tokio::test]
+async fn ordinary_self_release_still_allows_pause_and_direct_cancel() {
+    for pause in [true, false] {
+        let f = Fixture::new(false).await;
+        let issue = f.issue(None, IssueStatus::InProgress, true).await;
+        let (run, token, runner) = start_waiting_adapter(&f, issue).await;
+        let (status, body) = f
+            .send(
+                "POST",
+                &format!("/api/issues/{issue}/release"),
+                Some(AGENT_KEY),
+                Some(json!({"runId": run})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+        assert!(!token.is_cancelled());
+        let next = wake_issue(&f, issue).await;
+        assert_ne!(next, run);
+        assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+        if pause {
+            let hold = f.hold(issue, "pause", StatusCode::CREATED).await;
+            assert!(token.is_cancelled());
+            let result = tokio::time::timeout(TEST_TIMEOUT, runner)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.run.status, HeartbeatRunStatus::Cancelled);
+            let hold_id = hold["hold"]["id"].as_str().unwrap();
+            assert_eq!(
+                f.post(
+                    &format!("/api/issues/{issue}/tree-holds/{hold_id}/release"),
+                    json!({}),
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                f.store
+                    .claim_next_run(f.agent)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .issue_id,
+                Some(issue)
+            );
+        } else {
+            f.store.cancel_run(run).await.unwrap();
+            let result = tokio::time::timeout(TEST_TIMEOUT, runner)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(token.is_cancelled());
+            assert_eq!(result.run.status, HeartbeatRunStatus::Cancelled);
+            assert_eq!(
+                f.store.claim_next_run(f.agent).await.unwrap().unwrap().id,
+                next
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn force_release_can_start_a_second_run_without_stopping_the_first() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let (first, first_token, first_runner) = start_waiting_adapter(&f, issue).await;
+    let (status, body) = f
+        .post(
+            &format!("/api/issues/{issue}/admin/force-release"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (second, second_token, second_runner) = start_waiting_adapter(&f, issue).await;
+    assert_ne!(first, second);
+    assert!(!first_token.is_cancelled());
+    assert!(!second_token.is_cancelled());
+    assert_eq!(
+        f.store.get_run(first).await.unwrap().status,
+        HeartbeatRunStatus::Running
+    );
+    assert_eq!(
+        f.store.get_run(second).await.unwrap().status,
+        HeartbeatRunStatus::Running
+    );
+    f.store.cancel_run(first).await.unwrap();
+    assert!(heartbeat::signal_cancel(&first));
+    tokio::time::timeout(TEST_TIMEOUT, first_runner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.store.get_issue(issue).await.unwrap().checkout_run_id,
+        Some(second)
+    );
+    f.store.cancel_run(second).await.unwrap();
+    assert!(heartbeat::signal_cancel(&second));
+    tokio::time::timeout(TEST_TIMEOUT, second_runner)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_records_an_interruption_and_preserves_an_earlier_operator_cancel() {
+    for operator_first in [true, false] {
+        let f = Fixture::new(false).await;
+        let issue = f.issue(None, IssueStatus::Todo, true).await;
+        let stop = CancellationToken::new();
+        let (run, token, runner) =
+            start_waiting_adapter_with_shutdown(&f, issue, stop.clone()).await;
+        let expected = if operator_first {
+            f.store.cancel_run(run).await.unwrap().error
+        } else {
+            Some("interrupted by server shutdown".to_owned())
+        };
+        stop.cancel();
+        assert!(token.is_cancelled());
+        let result = tokio::time::timeout(TEST_TIMEOUT, runner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.run.status, HeartbeatRunStatus::Cancelled);
+        assert_eq!(result.run.error, expected);
+        assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+        assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+    }
+}
+
+struct GatedAdapter {
+    started: Mutex<Option<oneshot::Sender<CancellationToken>>>,
+    finish: Mutex<Option<oneshot::Receiver<()>>>,
+    report_cost: bool,
+}
+
+#[async_trait::async_trait]
+impl Adapter for GatedAdapter {
+    fn type_id(&self) -> &str {
+        "process"
+    }
+
+    async fn probe(&self, _: &ExecCtx) -> Result<ProbeOk, AdapterError> {
+        panic!("unexpected probe")
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ExecCtx,
+        events: mpsc::Sender<AdapterEvent>,
+    ) -> Result<ExecResult, AdapterError> {
+        self.started
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(ctx.cancellation.clone())
+            .unwrap();
+        if self.report_cost {
+            events
+                .send(AdapterEvent::Usage(
+                    json!({"input_tokens": 3, "costUsd": 0.25}),
+                ))
+                .await
+                .unwrap();
+        }
+        let finish = self.finish.lock().unwrap().take().unwrap();
+        tokio::select! {
+            biased;
+            _ = ctx.cancellation.cancelled() => Err(AdapterError::Cancelled),
+            _ = finish => Ok(ExecResult {
+                exit_code: Some(0), signal: None, timed_out: false, error: None,
+                stdout_tail: String::new(), stderr_tail: String::new(),
+            }),
+        }
+    }
+}
+
+fn gated_adapter(
+    report_cost: bool,
+) -> (
+    Registry,
+    oneshot::Receiver<CancellationToken>,
+    oneshot::Sender<()>,
+) {
+    let (started, receive) = oneshot::channel();
+    let (finish, signal) = oneshot::channel();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(GatedAdapter {
+        started: Mutex::new(Some(started)),
+        finish: Mutex::new(Some(signal)),
+        report_cost,
+    }));
+    (registry, receive, finish)
+}
+
+async fn set_run_created_at(f: &Fixture, run: Uuid, created: &str) {
+    sqlx::query("UPDATE heartbeat_runs SET created_at = ? WHERE id = ?")
+        .bind(created)
+        .bind(run.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+}
+
+async fn run_created_at(f: &Fixture, run: Uuid) -> String {
+    sqlx::query_scalar("SELECT created_at FROM heartbeat_runs WHERE id = ?")
+        .bind(run.to_string())
+        .fetch_one(f.store.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_unreadable_status_poll_does_not_cancel_healthy_execution() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let run = wake_issue(&f, issue).await;
+    let (registry, started, finish) = gated_adapter(false);
+    let store = f.store.clone();
+    let agent = f.agent;
+    let task =
+        tokio::spawn(
+            async move { heartbeat::run_once(&store, &registry, agent, None, None).await },
+        );
+    let token = tokio::time::timeout(TEST_TIMEOUT, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let created = run_created_at(&f, run).await;
+    set_run_created_at(&f, run, "unreadable").await;
+    assert!(f.store.get_run(run).await.is_err());
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    set_run_created_at(&f, run, &created).await;
+    assert!(
+        !token.is_cancelled(),
+        "a failed status read cancelled a healthy run"
+    );
+    finish.send(()).unwrap();
+    let result = tokio::time::timeout(TEST_TIMEOUT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.run.status, HeartbeatRunStatus::Succeeded);
+}
+
+async fn make_admission_unreadable(f: &Fixture) {
+    sqlx::query(
+        "CREATE TRIGGER unreadable_on_admission AFTER UPDATE OF tree_executor_boot_id ON heartbeat_runs
+         WHEN NEW.tree_executor_boot_id IS NOT NULL BEGIN
+           UPDATE heartbeat_runs SET created_at = 'unreadable' WHERE id = NEW.id;
+         END",
+    ).execute(f.store.pool()).await.unwrap();
+}
+
+async fn wait_for_unreadable_admission(f: &Fixture, run: Uuid) {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while run_created_at(f, run).await != "unreadable" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_unreadable_status_delays_the_first_adapter_poll_until_readable() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let run = wake_issue(&f, issue).await;
+    let created = run_created_at(&f, run).await;
+    make_admission_unreadable(&f).await;
+    let (registry, mut started, finish) = gated_adapter(false);
+    let store = f.store.clone();
+    let agent = f.agent;
+    let task =
+        tokio::spawn(
+            async move { heartbeat::run_once(&store, &registry, agent, None, None).await },
+        );
+    wait_for_unreadable_admission(&f, run).await;
+    let premature = tokio::time::timeout(Duration::from_millis(100), &mut started).await;
+    set_run_created_at(&f, run, &created).await;
+    assert!(
+        premature.is_err(),
+        "adapter did not wait for a readable state: {premature:?}"
+    );
+    tokio::time::timeout(TEST_TIMEOUT, started)
+        .await
+        .unwrap()
+        .unwrap();
+    finish.send(()).unwrap();
+    let result = tokio::time::timeout(TEST_TIMEOUT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.run.status, HeartbeatRunStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn shutdown_before_the_first_adapter_poll_settles_the_run() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let run = wake_issue(&f, issue).await;
+    let created = run_created_at(&f, run).await;
+    make_admission_unreadable(&f).await;
+    let (registry, mut started, _finish) = gated_adapter(false);
+    let shutdown = CancellationToken::new();
+    let run_shutdown = shutdown.clone();
+    let store = f.store.clone();
+    let agent = f.agent;
+    let task = tokio::spawn(async move {
+        heartbeat::run_once_with_shutdown(&store, &registry, agent, None, None, &run_shutdown).await
+    });
+    wait_for_unreadable_admission(&f, run).await;
+    // Restore the fixture before settlement can access the only connection.
+    let mut connection = f.store.pool().acquire().await.unwrap();
+    shutdown.cancel();
+    sqlx::query("UPDATE heartbeat_runs SET created_at = ? WHERE id = ?")
+        .bind(created)
+        .bind(run.to_string())
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    drop(connection);
+    let result = tokio::time::timeout(TEST_TIMEOUT, task)
+        .await
+        .expect("a run stopped before adapter execution must settle")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(started.try_recv().is_err());
+    assert_eq!(result.run.status, HeartbeatRunStatus::Cancelled);
+    assert_eq!(
+        result.run.error.as_deref(),
+        Some("interrupted by server shutdown")
+    );
+    assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+}
+
+#[tokio::test]
+async fn failed_admission_settles_and_frees_the_checkout_without_another_dispatch_tick() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let run = wake_issue(&f, issue).await;
+    sqlx::query(
+        "CREATE TRIGGER refuse_admission BEFORE UPDATE OF tree_executor_boot_id ON heartbeat_runs
+         WHEN NEW.tree_executor_boot_id IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'fixture admission write failed'); END",
+    )
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    let (registry, mut started, _finish) = gated_adapter(false);
+    let failure = tokio::time::timeout(
+        TEST_TIMEOUT,
+        heartbeat::run_once(&f.store, &registry, f.agent, None, None),
+    )
+    .await
+    .expect("failed admission must return without starting the adapter")
+    .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("fixture admission write failed")
+    );
+    assert!(matches!(
+        started.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        f.store.get_run(run).await.unwrap().status,
+        HeartbeatRunStatus::Failed
+    );
+    assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+    assert_ne!(wake_issue(&f, issue).await, run);
+    assert!(f.store.claim_next_run(f.agent).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn failed_admission_with_a_committed_lease_keeps_the_fence_until_recovery() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let run = wake_issue(&f, issue).await;
+    // Install the same durable state as a committed admission whose caller
+    // saw an error. The next admission actually fails on that lease.
+    sqlx::query(
+        "CREATE TRIGGER previously_committed_admission AFTER UPDATE OF status ON heartbeat_runs
+         WHEN NEW.status = 'running' BEGIN
+           UPDATE heartbeat_runs SET tree_executor_boot_id = 'committed-executor',
+             tree_executor_lease_until = CAST(unixepoch('subsec') * 1000 AS BIGINT) + 60000
+           WHERE id = NEW.id;
+         END",
+    )
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    let (registry, mut started, _finish) = gated_adapter(false);
+    let failure = tokio::time::timeout(
+        TEST_TIMEOUT,
+        heartbeat::run_once(&f.store, &registry, f.agent, None, None),
+    )
+    .await
+    .expect("failed admission must return without starting the adapter")
+    .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("cannot acquire executor ownership")
+    );
+    assert!(matches!(
+        started.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        f.store.get_run(run).await.unwrap().status,
+        HeartbeatRunStatus::Failed
+    );
+    assert_eq!(
+        f.store.get_issue(issue).await.unwrap().checkout_run_id,
+        Some(run)
+    );
+    assert_eq!(f.store.reap_stuck_runs(3660).await.unwrap(), 0);
+    sqlx::query("UPDATE heartbeat_runs SET tree_executor_lease_until = 0 WHERE id = ?")
+        .bind(run.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(f.store.reap_stuck_runs(3660).await.unwrap(), 1);
+    assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+}
+
+#[tokio::test]
+async fn run_once_stops_on_lease_loss_and_records_reported_cost_without_settling() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let run = wake_issue(&f, issue).await;
+    let (registry, started, _finish) = gated_adapter(true);
+    let store = f.store.clone();
+    let agent = f.agent;
+    let task =
+        tokio::spawn(
+            async move { heartbeat::run_once(&store, &registry, agent, None, None).await },
+        );
+    let token = tokio::time::timeout(TEST_TIMEOUT, started)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while !f
+            .store
+            .list_run_events(run)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e["eventType"] == "usage")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query("UPDATE heartbeat_runs SET tree_executor_lease_until = 0 WHERE id = ?")
+        .bind(run.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    let failure = tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(failure.to_string().contains("execution lease lost"));
+    assert!(
+        token.is_cancelled(),
+        "run_once must signal the adapter when its lease is lost"
+    );
+    assert_eq!(
+        f.store.get_run(run).await.unwrap().status,
+        HeartbeatRunStatus::Running
+    );
+    assert_eq!(
+        f.store.get_issue(issue).await.unwrap().checkout_run_id,
+        Some(run)
+    );
+    let costs: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT amount_sub_cents, idempotency_key FROM cost_events WHERE heartbeat_run_id = ?",
+    )
+    .bind(run.to_string())
+    .fetch_all(f.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(costs, vec![(250_000_000, format!("run:{run}"))]);
+    assert_eq!(f.store.reap_stuck_runs(3660).await.unwrap(), 1);
+    assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+}
+
+#[tokio::test]
+async fn run_once_recovers_after_one_failed_renewal() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let run = wake_issue(&f, issue).await;
+    sqlx::query("CREATE TABLE renewal_failure (run_id TEXT PRIMARY KEY)")
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_first_renewal BEFORE UPDATE OF tree_executor_lease_until ON heartbeat_runs
+         WHEN OLD.tree_executor_lease_until IS NOT NULL AND NEW.tree_executor_lease_until IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM renewal_failure WHERE run_id = NEW.id) BEGIN
+           INSERT INTO renewal_failure (run_id) VALUES (NEW.id);
+           SELECT RAISE(FAIL, 'first fixture renewal failed');
+         END",
+    ).execute(f.store.pool()).await.unwrap();
+    let (registry, started, finish) = gated_adapter(false);
+    let store = f.store.clone();
+    let agent = f.agent;
+    let task =
+        tokio::spawn(
+            async move { heartbeat::run_once(&store, &registry, agent, None, None).await },
+        );
+    let token = tokio::time::timeout(TEST_TIMEOUT, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let deadline = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT tree_executor_lease_until FROM heartbeat_runs WHERE id = ?",
+        )
+        .bind(run.to_string())
+        .fetch_one(f.store.pool())
+        .await
+        .unwrap()
+    };
+    let initial = deadline().await;
+    tokio::time::timeout(Duration::from_secs(16), async {
+        loop {
+            let failures: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM renewal_failure")
+                .fetch_one(f.store.pool())
+                .await
+                .unwrap();
+            if failures == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the first renewal never failed");
+    assert_eq!(deadline().await, initial);
+    assert!(!token.is_cancelled());
+    tokio::time::timeout(Duration::from_secs(16), async {
+        while deadline().await == initial {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the next renewal never restored the lease");
+    assert!(!token.is_cancelled());
+    finish.send(()).unwrap();
+    let result = tokio::time::timeout(TEST_TIMEOUT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.run.status, HeartbeatRunStatus::Succeeded);
+    assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
 }
 
 #[tokio::test]
@@ -2205,15 +2840,25 @@ impl Adapter for FixtureLaunch {
         _: mpsc::Sender<AdapterEvent>,
     ) -> Result<ExecResult, AdapterError> {
         let spawn = self.0.lock().unwrap().take().unwrap();
-        let mut child = ctx.local_spawn_guard.as_ref().unwrap().spawn(spawn).await?;
-        child.wait().await.unwrap();
-        panic!("fixture launch was expected to fail")
+        let _child = ctx.local_spawn_guard.as_ref().unwrap().spawn(spawn).await?;
+        panic!("fixture panic after recorded launch")
     }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn failed_launch_record_stops_the_spawned_descendant() {
+    verify_descendant_stopped_after_launch_failure(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn adapter_panic_stops_the_recorded_group_before_unlocking_the_issue() {
+    verify_descendant_stopped_after_launch_failure(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_descendant_stopped_after_launch_failure(panic_after_record: bool) {
     let f = Fixture::new(false).await;
     let issue = f.issue(None, IssueStatus::Todo, true).await;
     let temp =
@@ -2242,9 +2887,11 @@ async fn failed_launch_record_stops_the_spawned_descendant() {
             Ok(child)
         },
     ))))));
-    sqlx::query("CREATE TRIGGER phase44_fail_group BEFORE UPDATE OF tree_executor_group ON heartbeat_runs
-        WHEN NEW.tree_executor_group > 1 BEGIN SELECT RAISE(ABORT, 'failed fixture launch record'); END")
-        .execute(f.store.pool()).await.unwrap();
+    if !panic_after_record {
+        sqlx::query("CREATE TRIGGER phase44_fail_group BEFORE UPDATE OF tree_executor_group ON heartbeat_runs
+            WHEN NEW.tree_executor_group > 1 BEGIN SELECT RAISE(ABORT, 'failed fixture launch record'); END")
+            .execute(f.store.pool()).await.unwrap();
+    }
     let queued = heartbeat::wake(
         &f.store,
         f.company,
@@ -2272,9 +2919,15 @@ async fn failed_launch_record_stops_the_spawned_descendant() {
         .parse()
         .unwrap();
     assert_eq!(result.run.status, HeartbeatRunStatus::Failed);
+    if panic_after_record {
+        assert_eq!(
+            result.run.error.as_deref(),
+            Some("adapter panicked: fixture panic after recorded launch")
+        );
+    }
     assert!(
         !running_fixture_pid(pid),
-        "descendant {pid} survived a failed launch record"
+        "descendant {pid} survived execution failure after launch"
     );
     assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
     assert_eq!(

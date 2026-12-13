@@ -78,10 +78,66 @@ impl ProbeOk {
 /// A synchronous local launch, prepared by the adapter.
 pub type LocalChildSpawn = Box<dyn FnOnce() -> Result<tokio::process::Child, AdapterError> + Send>;
 
+/// A local child whose unreaped handle can return to the dispatcher during unwinding.
+pub struct LocalChild {
+    child: Option<tokio::process::Child>,
+    on_unwind: Option<mpsc::UnboundedSender<tokio::process::Child>>,
+}
+
+impl LocalChild {
+    pub fn recover_on_unwind(
+        mut self,
+        sender: mpsc::UnboundedSender<tokio::process::Child>,
+    ) -> Self {
+        self.on_unwind = Some(sender);
+        self
+    }
+}
+
+impl From<tokio::process::Child> for LocalChild {
+    fn from(child: tokio::process::Child) -> Self {
+        Self {
+            child: Some(child),
+            on_unwind: None,
+        }
+    }
+}
+
+impl std::ops::Deref for LocalChild {
+    type Target = tokio::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        self.child
+            .as_ref()
+            .expect("local child is present until drop")
+    }
+}
+
+impl std::ops::DerefMut for LocalChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.child
+            .as_mut()
+            .expect("local child is present until drop")
+    }
+}
+
+impl Drop for LocalChild {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(sender) = &self.on_unwind
+            && let Some(child) = self.child.take()
+        {
+            // Keep the leader unreaped so the dispatcher can safely signal
+            // its process group before releasing execution ownership.
+            let _ = sender.send(child);
+        }
+    }
+}
+
 /// Optional dispatcher admission and recording for a local launch.
 #[async_trait]
 pub trait LocalSpawnGuard: std::fmt::Debug + Send + Sync {
-    async fn spawn(&self, spawn: LocalChildSpawn) -> Result<tokio::process::Child, AdapterError>;
+    async fn spawn(&self, spawn: LocalChildSpawn) -> Result<LocalChild, AdapterError>;
     async fn finish_probe(&self, pid: u32) -> Result<(), AdapterError>;
 }
 
@@ -130,7 +186,7 @@ impl ExecCtx {
         &self,
         mut command: tokio::process::Command,
         label: &str,
-    ) -> Result<tokio::process::Child, AdapterError> {
+    ) -> Result<LocalChild, AdapterError> {
         // A private session gives this run a process group that unrelated
         // commands cannot join. Its group ID is the PID returned by spawn.
         #[cfg(unix)]
@@ -156,7 +212,7 @@ impl ExecCtx {
         if let Some(guard) = &self.local_spawn_guard {
             guard.spawn(Box::new(spawn)).await
         } else {
-            spawn()
+            spawn().map(LocalChild::from)
         }
     }
 
@@ -861,14 +917,13 @@ pub(crate) fn local_exit_status(
 pub(crate) async fn drain_reader<T>(
     mut reader: tokio::task::JoinHandle<T>,
     deadline: tokio::time::Instant,
-) -> Option<T> {
-    match tokio::time::timeout_at(deadline, &mut reader).await {
-        Ok(result) => result.ok(),
-        Err(_) => {
-            reader.abort();
-            let _ = reader.await;
-            None
-        }
+) {
+    if tokio::time::timeout_at(deadline, &mut reader)
+        .await
+        .is_err()
+    {
+        reader.abort();
+        let _ = reader.await;
     }
 }
 

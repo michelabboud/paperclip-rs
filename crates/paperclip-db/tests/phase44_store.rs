@@ -846,7 +846,10 @@ fn ordinary_release_preserves_a_stopping_executor_checkout() {
         let (issue, running) = admitted_issue(&f).await;
         let hold = f.hold(issue, TreeMode::Pause).await;
         f.release(issue, hold.hold.id).await;
-        let _ = f.store.release_issue(issue, running.id).await;
+        assert!(matches!(
+            f.store.release_issue(issue, running.id).await,
+            Err(StoreError::Conflict(message)) if message.contains("still shutting down")
+        ));
         assert_eq!(
             f.store.get_issue(issue).await.unwrap().checkout_run_id,
             Some(running.id)
@@ -854,6 +857,74 @@ fn ordinary_release_preserves_a_stopping_executor_checkout() {
         assert!(f.claim().await.is_none());
         f.store.force_release_issue(issue).await.unwrap();
         assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+    });
+}
+
+#[test]
+fn self_release_keeps_a_live_execution_fenced_until_settlement() {
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, running) = admitted_issue(&f).await;
+        f.store.release_issue(issue, running.id).await.unwrap();
+        // The executor that gave the issue back may take it again.
+        f.store
+            .checkout_issue(issue, running.agent_id, running.id)
+            .await
+            .unwrap();
+        f.store.release_issue(issue, running.id).await.unwrap();
+        assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+        assert!(!f.store.check_heartbeat_spawn(&running, None).await.unwrap());
+        let next = f.enqueue(issue, Some("after-release")).await.unwrap();
+        assert_ne!(next.id, running.id);
+        assert!(f.claim().await.is_none());
+        assert!(
+            f.store
+                .checkout_issue(issue, f.agent, next.id)
+                .await
+                .is_err()
+        );
+        let outcome = f
+            .store
+            .settle_heartbeat_execution(
+                &running,
+                HeartbeatRunStatus::Succeeded,
+                &RunSettlement::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, HeartbeatRunStatus::Succeeded);
+        assert_eq!(f.claim().await.unwrap().id, next.id);
+    });
+}
+
+#[test]
+fn watchdog_distinguishes_an_expired_lease_from_an_unadmitted_claim() {
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, leased) = admitted_issue(&f).await;
+        sqlx::query("UPDATE heartbeat_runs SET tree_executor_lease_until = 0 WHERE id = ?")
+            .bind(leased.id.to_string())
+            .execute(f.store.pool())
+            .await
+            .unwrap();
+        let other = f.issue(None, IssueStatus::Todo).await;
+        let unadmitted = f.enqueue(other, None).await.unwrap();
+        assert_eq!(f.claim().await.unwrap().id, unadmitted.id);
+        sqlx::query("UPDATE heartbeat_runs SET started_at = ? WHERE id = ?")
+            .bind(OLD_STAMP)
+            .bind(unadmitted.id.to_string())
+            .execute(f.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(f.store.reap_stuck_runs(3660).await.unwrap(), 2);
+        assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+        let leased = f.store.get_run(leased.id).await.unwrap();
+        let unadmitted = f.store.get_run(unadmitted.id).await.unwrap();
+        assert_eq!(leased.error.as_deref(), Some("execution lease expired"));
+        assert_eq!(
+            unadmitted.error.as_deref(),
+            Some("orphaned: server restarted during run")
+        );
     });
 }
 
@@ -1535,6 +1606,105 @@ fn watchdog_keeps_same_scope_live_group_but_releases_zombie_only_group() {
         let recovered = f.store.reap_stuck_runs(3660).await.unwrap();
         child.wait().unwrap();
         assert_eq!(recovered, 1, "zombie-only group must not pin checkout");
+        assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchdog_recovers_after_group_leader_exits_with_a_live_helper() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, execution) = admitted_issue(&f).await;
+        let mut leader = Command::new("/bin/sh")
+            .args(["-c", "sleep 8 & echo $!; read -r command"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut helper = String::new();
+        BufReader::new(leader.stdout.take().unwrap())
+            .read_line(&mut helper)
+            .unwrap();
+        assert!(
+            f.store
+                .record_heartbeat_process(&execution, leader.id())
+                .await
+                .unwrap()
+        );
+        drop(leader.stdin.take());
+        leader.wait().unwrap();
+        let helper_stat = format!("/proc/{}/stat", helper.trim());
+        let state = std::fs::read_to_string(helper_stat).unwrap();
+        assert!(
+            !state
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .trim_start()
+                .starts_with('Z')
+        );
+        sqlx::query("UPDATE heartbeat_runs SET tree_executor_lease_until = 0 WHERE id = ?")
+            .bind(execution.id.to_string())
+            .execute(f.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(f.store.reap_stuck_runs(3660).await.unwrap(), 1);
+        assert_eq!(f.store.reap_stuck_runs(3660).await.unwrap(), 0);
+        assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchdog_recovers_a_group_from_another_scope() {
+    watchdog_recovers_mismatched_process_identity("tree_executor_scope = 'another-scope'");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchdog_recovers_a_live_group_with_a_different_start_time() {
+    watchdog_recovers_mismatched_process_identity("tree_executor_group_start_time = -1");
+}
+
+#[cfg(target_os = "linux")]
+fn watchdog_recovers_mismatched_process_identity(mismatch: &'static str) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, execution) = admitted_issue(&f).await;
+        let mut leader = Command::new("/bin/sh")
+            .args(["-c", "read -r command"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(
+            f.store
+                .record_heartbeat_process(&execution, leader.id())
+                .await
+                .unwrap()
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE heartbeat_runs SET {mismatch}, tree_executor_lease_until = 0 WHERE id = ?",
+        )))
+        .bind(execution.id.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+        let recovered = f.store.reap_stuck_runs(3660).await.unwrap();
+        let still_running = leader.try_wait().unwrap().is_none();
+        drop(leader.stdin.take());
+        leader.wait().unwrap();
+        assert!(still_running);
+        assert_eq!(recovered, 1);
         assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
     });
 }

@@ -17,6 +17,7 @@
 pub mod tree_control;
 
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 use paperclip_domain::{
     AdapterType, Agent, AgentRole, AgentStatus, Approval, ApprovalStatus, ApprovalType,
@@ -620,6 +621,7 @@ pub struct Store {
     pool: AnyPool,
     /// True when the URL named SQLite (embedded dev mode).
     pub sqlite: bool,
+    watchdog_delayed_runs: Arc<Mutex<std::collections::HashSet<Uuid>>>,
 }
 
 const MAX_QUEUED_RUNS_PER_AGENT: i64 = 100;
@@ -679,7 +681,7 @@ impl Store {
         let pool = Self::pool_options(if sqlite { 4 } else { 16 })
             .connect(url)
             .await?;
-        let store = Self { pool, sqlite };
+        let store = Self::from_pool(pool, sqlite);
         store.migrate().await?;
         Ok(store)
     }
@@ -689,7 +691,7 @@ impl Store {
     pub async fn connect_memory() -> StoreResult<Self> {
         sqlx::any::install_default_drivers();
         let pool = Self::pool_options(1).connect("sqlite::memory:").await?;
-        let store = Self { pool, sqlite: true };
+        let store = Self::from_pool(pool, true);
         store.migrate().await?;
         Ok(store)
     }
@@ -737,7 +739,11 @@ impl Store {
     /// applies the remaining migrations to the same file.
     /// Callers own migration state; `migrate` is NOT run here.
     pub fn from_pool(pool: AnyPool, sqlite: bool) -> Self {
-        Self { pool, sqlite }
+        Self {
+            pool,
+            sqlite,
+            watchdog_delayed_runs: Default::default(),
+        }
     }
 
     /// Same-company guard for an optional FK reference: when present, the
@@ -3816,10 +3822,12 @@ impl Store {
         }
         let stamp = fmt_time(now());
         let result = sqlx::query(
-            "UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, execution_locked_at = ?, \
+            "UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, \
+             tree_released_execution_run_id = NULL, execution_locked_at = ?, \
              started_at = COALESCE(started_at, ?), updated_at = ? \
              WHERE id = ? AND company_id = ? AND assignee_agent_id = ? AND assignee_user_id IS NULL \
              AND checkout_run_id IS NULL AND execution_run_id IS NULL \
+             AND (tree_released_execution_run_id IS NULL OR tree_released_execution_run_id = ?) \
              AND (status IN ('backlog', 'todo', 'blocked', 'in_progress') OR (status = 'in_review' AND ? = 1)) \
              AND EXISTS (SELECT 1 FROM heartbeat_runs WHERE id = ? AND company_id = ? AND agent_id = ? \
                          AND status IN ('queued', 'running', 'scheduled_retry'))",
@@ -3832,6 +3840,7 @@ impl Store {
         .bind(issue_id.to_string())
         .bind(issue.company_id.to_string())
         .bind(agent_id.to_string())
+        .bind(run.id.to_string())
         .bind(i32::from(review_continuation))
         .bind(run.id.to_string())
         .bind(issue.company_id.to_string())
@@ -3860,17 +3869,34 @@ impl Store {
         let mut tx = self
             .begin_tree_write(parse_uuid("company_id", &company_id)?)
             .await?;
+        let leased_status: Option<String> = sqlx::query_scalar(
+            "SELECT r.status FROM issues i JOIN heartbeat_runs r ON r.company_id = i.company_id \
+             AND (r.id = i.checkout_run_id OR r.id = i.execution_run_id) \
+             WHERE i.company_id = ? AND i.id = ? AND r.id = ? AND r.tree_executor_boot_id IS NOT NULL",
+        )
+        .bind(&company_id)
+        .bind(issue_id.to_string())
+        .bind(run_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if leased_status
+            .as_deref()
+            .is_some_and(|status| status != "running")
+        {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} cannot be released while stopped run {run_id} is still shutting down"
+            )));
+        }
+        // Release the checkout while keeping the live executor's dispatch fence.
         let result = sqlx::query(
             "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
-             execution_locked_at = NULL, updated_at = ? \
-             WHERE company_id = ? AND id = ? AND (checkout_run_id = ? OR execution_run_id = ?) \
-             AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = issues.company_id \
-                             AND r.id = ? AND r.tree_executor_boot_id IS NOT NULL)",
+             tree_released_execution_run_id = ?, execution_locked_at = NULL, updated_at = ? \
+             WHERE company_id = ? AND id = ? AND (checkout_run_id = ? OR execution_run_id = ?)",
         )
+        .bind(leased_status.map(|_| run_id.to_string()))
         .bind(fmt_time(now()))
         .bind(company_id)
         .bind(issue_id.to_string())
-        .bind(run_id.to_string())
         .bind(run_id.to_string())
         .bind(run_id.to_string())
         .execute(&mut *tx)
@@ -3882,13 +3908,13 @@ impl Store {
         Ok(())
     }
 
-    /// Board override: clear the checkout/execution locks regardless of
-    /// holder. NotFound when the issue does not exist.
+    /// Board override: clear the checkout and execution fence regardless
+    /// of holder. A live adapter may continue executing.
     pub async fn force_release_issue(&self, issue_id: Uuid) -> StoreResult<()> {
         self.get_issue(issue_id).await?;
         sqlx::query(
             "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
-             execution_locked_at = NULL, updated_at = ? WHERE id = ?",
+             tree_released_execution_run_id = NULL, execution_locked_at = NULL, updated_at = ? WHERE id = ?",
         )
         .bind(fmt_time(now()))
         .bind(issue_id.to_string())
@@ -4930,9 +4956,11 @@ impl Store {
             let issue_id = tree_control::run_issue_id(&mut tx, &run).await?;
             if let Some(issue_id) = issue_id {
                 let fenced = sqlx::query_scalar::<_, i32>(
-                    "SELECT 1 FROM issues i JOIN heartbeat_runs r ON r.company_id = i.company_id \
-                     AND (r.id = i.checkout_run_id OR r.id = i.execution_run_id) \
-                     WHERE i.company_id = ? AND i.id = ? AND r.tree_executor_boot_id IS NOT NULL LIMIT 1",
+                    "SELECT 1 FROM issues i WHERE i.company_id = ? AND i.id = ? AND ( \
+                       i.tree_released_execution_run_id IS NOT NULL OR EXISTS ( \
+                         SELECT 1 FROM heartbeat_runs r WHERE r.company_id = i.company_id \
+                         AND (r.id = i.checkout_run_id OR r.id = i.execution_run_id) \
+                         AND r.tree_executor_boot_id IS NOT NULL))",
                 )
                 .bind(&company)
                 .bind(issue_id.to_string())

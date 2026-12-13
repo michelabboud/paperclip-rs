@@ -27,7 +27,7 @@ const RESTORE_REASON: &str = "issue_tree_restored";
 
 pub const EXECUTION_LEASE_DURATION: Duration = Duration::from_secs(60);
 const CLEAR_EXECUTION_LEASE: &str = "UPDATE heartbeat_runs SET tree_executor_boot_id = NULL, tree_executor_lease_until = NULL, \
-     tree_executor_scope = NULL, tree_executor_group = NULL \
+     tree_executor_scope = NULL, tree_executor_group = NULL, tree_executor_group_start_time = NULL \
      WHERE company_id = ? AND id = ?";
 
 fn execution_boot_id() -> &'static str {
@@ -888,13 +888,17 @@ pub(super) async fn clear_stopped_run_locks(
     stamp: &str,
 ) -> StoreResult<()> {
     sqlx::query(
-        "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, execution_locked_at = NULL, updated_at = ? \
+        "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
+         tree_released_execution_run_id = NULL, execution_locked_at = NULL, updated_at = ? \
          WHERE id IN (SELECT id FROM issues WHERE company_id = ? AND checkout_run_id = ? \
-                      UNION ALL SELECT id FROM issues WHERE company_id = ? AND execution_run_id = ?) \
+                      UNION ALL SELECT id FROM issues WHERE company_id = ? AND execution_run_id = ? \
+                      UNION ALL SELECT id FROM issues WHERE company_id = ? AND tree_released_execution_run_id = ?) \
            AND EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.id = ? AND r.company_id = ? \
                        AND r.status NOT IN ('queued', 'running', 'scheduled_retry') AND r.tree_executor_boot_id IS NULL)",
     )
     .bind(stamp)
+    .bind(company_id.to_string())
+    .bind(run_id.to_string())
     .bind(company_id.to_string())
     .bind(run_id.to_string())
     .bind(company_id.to_string())
@@ -929,37 +933,30 @@ fn process_scope() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn live_process_group(group: i64) -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        if entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-            .is_none()
-        {
-            return false;
-        }
-        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
-            return false;
-        };
-        let Some(close) = stat.iter().rposition(|&byte| byte == b')') else {
-            return false;
-        };
-        let Ok(fields) = std::str::from_utf8(&stat[close + 1..]) else {
-            return false;
-        };
-        let mut fields = fields.split_whitespace();
-        !matches!(fields.next(), None | Some("Z" | "X" | "x"))
-            && fields.nth(1).and_then(|pgrp| pgrp.parse().ok()) == Some(group)
-    })
+fn process_group_leader(group: i64) -> Option<(bool, i64)> {
+    let path = format!("/proc/{group}");
+    if std::fs::read_link(format!("{path}/ns/pid")).ok()?
+        != std::fs::read_link("/proc/self/ns/pid").ok()?
+    {
+        return None;
+    }
+    let stat = std::fs::read(format!("{path}/stat")).ok()?;
+    let close = stat.iter().rposition(|&byte| byte == b')')?;
+    let mut fields = std::str::from_utf8(&stat[close + 1..])
+        .ok()?
+        .split_whitespace();
+    let alive = !matches!(fields.next()?, "Z" | "X" | "x");
+    // The fields following comm start at 3 (state). Process group is 5,
+    // and the process start time, in ticks since kernel boot, is 22.
+    if fields.nth(1)?.parse::<i64>().ok()? != group {
+        return None;
+    }
+    Some((alive, fields.nth(16)?.parse().ok()?))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn live_process_group(_group: i64) -> bool {
-    false
+fn process_group_leader(_group: i64) -> Option<(bool, i64)> {
+    None
 }
 
 async fn load_members(
@@ -2663,13 +2660,19 @@ impl Store {
         pid: u32,
     ) -> StoreResult<bool> {
         let clock = self.lease_clock();
+        let scope = process_scope();
+        let start_time = scope
+            .as_ref()
+            .and_then(|_| process_group_leader(i64::from(pid)).map(|(_, start_time)| start_time));
         Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE heartbeat_runs SET tree_executor_scope = ?, tree_executor_group = ? \
+            "UPDATE heartbeat_runs SET tree_executor_scope = ?, tree_executor_group = ?, \
+                 tree_executor_group_start_time = ? \
              WHERE company_id = ? AND id = ? AND tree_executor_boot_id = ? \
              AND tree_executor_lease_until > {clock}",
         )))
-        .bind(process_scope())
+        .bind(scope)
         .bind(i32::try_from(pid).ok())
+        .bind(start_time)
         .bind(run.company_id.to_string())
         .bind(run.id.to_string())
         .bind(execution_boot_id())
@@ -2681,7 +2684,8 @@ impl Store {
 
     pub async fn forget_heartbeat_process(&self, run: &HeartbeatRun, pid: u32) -> StoreResult<()> {
         sqlx::query(
-            "UPDATE heartbeat_runs SET tree_executor_scope = NULL, tree_executor_group = NULL \
+            "UPDATE heartbeat_runs SET tree_executor_scope = NULL, tree_executor_group = NULL, \
+                 tree_executor_group_start_time = NULL \
              WHERE company_id = ? AND id = ? AND tree_executor_boot_id = ? AND tree_executor_group = ?",
         )
         .bind(run.company_id.to_string())
@@ -2761,36 +2765,49 @@ impl Store {
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT id, company_id, tree_executor_boot_id, tree_executor_lease_until, \
-                    tree_executor_scope, tree_executor_group FROM heartbeat_runs WHERE {reapable}",
+                    tree_executor_scope, tree_executor_group, tree_executor_group_start_time \
+             FROM heartbeat_runs WHERE {reapable}",
         )))
         .bind(&cutoff)
         .fetch_all(&self.pool)
         .await?;
         let mut reaped = 0;
+        let mut delayed = HashSet::new();
         for row in rows {
+            let run_id = parse_uuid("id", &text(&row, "id")?)?;
             let group = opt_int(&row, "tree_executor_group")?;
+            let start_time = opt_int(&row, "tree_executor_group_start_time")?;
             let recorded_scope = opt_text(&row, "tree_executor_scope")?;
             if recorded_scope.is_some()
                 && recorded_scope == scope
-                && group.is_some_and(live_process_group)
+                && let (Some(group), Some(start_time)) = (group, start_time)
+                && process_group_leader(group) == Some((true, start_time))
             {
+                delayed.insert(run_id);
                 continue;
             }
             let company_id = parse_uuid("company_id", &text(&row, "company_id")?)?;
-            let run_id = parse_uuid("id", &text(&row, "id")?)?;
+            let boot_id = opt_text(&row, "tree_executor_boot_id")?;
+            let reason = if boot_id.is_some() {
+                "execution lease expired"
+            } else {
+                "orphaned: server restarted during run"
+            };
             let mut tx = self.begin_tree_write(company_id).await?;
             let released = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{CLEAR_EXECUTION_LEASE} AND {reapable} AND COALESCE(tree_executor_boot_id, '') = ? \
                  AND COALESCE(tree_executor_lease_until, 0) = ? AND COALESCE(tree_executor_group, 0) = ? \
-                 AND COALESCE(tree_executor_scope, '') = ?",
+                 AND COALESCE(tree_executor_scope, '') = ? \
+                 AND COALESCE(tree_executor_group_start_time, -1) = ?",
             )))
             .bind(company_id.to_string())
             .bind(run_id.to_string())
             .bind(&cutoff)
-            .bind(opt_text(&row, "tree_executor_boot_id")?.unwrap_or_default())
+            .bind(boot_id.unwrap_or_default())
             .bind(opt_int(&row, "tree_executor_lease_until")?.unwrap_or(0))
             .bind(group.unwrap_or(0))
             .bind(recorded_scope.unwrap_or_default())
+            .bind(start_time.unwrap_or(-1))
             .execute(&mut *tx)
             .await?;
             if released.rows_affected() == 0 {
@@ -2802,7 +2819,7 @@ impl Store {
                 company_id,
                 HeartbeatRunStatus::Failed,
                 &RunSettlement {
-                    error: Some("orphaned: server restarted during run"),
+                    error: Some(reason),
                     ..Default::default()
                 },
                 true,
@@ -2811,6 +2828,14 @@ impl Store {
             tx.commit().await?;
             reaped += 1;
         }
+        let mut previous = self
+            .watchdog_delayed_runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for run_id in delayed.difference(&previous) {
+            tracing::warn!(%run_id, "expired execution lease is still held by a live local process leader");
+        }
+        *previous = delayed;
         Ok(reaped)
     }
 }
