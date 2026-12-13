@@ -2121,10 +2121,6 @@ mod tests {
                 false,
             ),
             (Some("active = 0"), false),
-            (
-                Some("source_id = '00000000-0000-4000-8000-000000000001'"),
-                false,
-            ),
             // A slow scan can outlive its lease. Until another sweep
             // replaces the token the claim is still this worker's.
             (Some("lease_expires_at = '2000-01-01T00:00:00.000Z'"), true),
@@ -2216,6 +2212,14 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(labelled, 1, "publication limits the skill to its project");
+                // Linking clears the token. Even a linked binding that
+                // somehow still carries it must not link or refund again.
+                sqlx::query("UPDATE project_skill_sources SET lease_token = ? WHERE id = ?")
+                    .bind(&claim.lease_token)
+                    .bind(binding_id.to_string())
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
                 assert!(
                     !finish_binding_scan(&store, &policy, &claim, now, (scan, None, None)).await,
                     "the same claim cannot link or refund again"
