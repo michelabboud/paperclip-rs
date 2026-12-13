@@ -300,7 +300,9 @@ fn board_user(user_id: Uuid) -> Actor {
         company_scope: None,
         instance_admin: true,
         memberships: Vec::new(),
+        read_only_companies: Vec::new(),
         read_only: false,
+        restricted_key: false,
     }
 }
 
@@ -322,7 +324,9 @@ fn board_nil(source: BoardSource) -> Actor {
         company_scope: None,
         instance_admin: true,
         memberships: Vec::new(),
+        read_only_companies: Vec::new(),
         read_only: false,
+        restricted_key: false,
     }
 }
 

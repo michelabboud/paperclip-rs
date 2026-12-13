@@ -152,7 +152,7 @@ async fn make_member_session(
 ) -> (Uuid, String) {
     let user = store.create_user(name, email, None).await.expect("user");
     store
-        .ensure_membership(cid, "user", &user.id.to_string(), Some("viewer"))
+        .ensure_membership(cid, "user", &user.id.to_string(), Some("operator"))
         .await
         .expect("membership");
     let raw = format!("test-session-{}", Uuid::new_v4());

@@ -15,8 +15,9 @@
 //!   `heartbeat_runs` row (company/agent match, live status, hash and
 //!   expiry) before it can act as that agent.
 //! - Other bearer keys: SHA-256 hex hash lookup against `agent_api_keys`
-//!   first, then `board_api_keys` (company-scoped when the key carries a
-//!   company). Unknown/revoked/expired keys answer 401.
+//!   first, then `board_api_keys`. Board keys use the owner's active
+//!   memberships, narrowed by any company scope. Unknown, revoked,
+//!   expired or orphaned keys answer 401.
 //!   `pending_approval` and `terminated` agents answer 403 even with a
 //!   live key.
 //! - Cross-tenant company access answers 404, never 403: no existence
@@ -25,7 +26,8 @@
 use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts};
-use axum::http::request::Parts;
+use axum::http::{Method, request::Parts};
+use paperclip_db::{Store, User};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -89,15 +91,18 @@ pub enum Actor {
         /// only reach that company (anything else answers 404). `None`
         /// is unscoped (session, local implicit, unscoped board key).
         company_scope: Option<Uuid>,
-        /// Instance-admin (session user flag, or local implicit). Being
-        /// a signed-in board user alone no longer reaches every company.
+        /// Effective administrator flag after applying key restrictions.
         instance_admin: bool,
-        /// Companies the session user belongs to (board keys and the
-        /// local implicit board carry none; their scope/admin governs).
+        /// The user's active memberships, narrowed to the key's company
+        /// when it has one. The local implicit board has no memberships.
         memberships: Vec<Uuid>,
+        /// Companies where this request is a mutation by a viewer.
+        read_only_companies: Vec<Uuid>,
         /// Read-only board key (scopes present, none granting write):
         /// mutating methods are refused at extraction.
         read_only: bool,
+        /// The board key has a profile lock or explicit action scopes.
+        restricted_key: bool,
     },
     Agent {
         agent_id: Uuid,
@@ -139,45 +144,100 @@ impl Actor {
         }
     }
 
-    /// Company-scope gate. A company-scoped board key reaches only its
-    /// company (else 404); an instance admin reaches any company; a
-    /// session board reaches companies it is a member of; an unscoped
-    /// board key (no scope, no memberships minted for keys) reaches any
-    /// company. Everyone else answers 404 (no existence oracle);
-    /// agents only their own company.
-    pub fn require_company(&self, company_id: Uuid) -> Result<(), ApiError> {
+    pub fn browser_user_id(&self) -> Option<Uuid> {
         match self {
             Self::Board {
-                company_scope: Some(scope),
+                user_id,
+                source: BoardSource::Session,
                 ..
-            } if *scope != company_id => Err(ApiError::not_found(format!(
-                "company {company_id} not found"
-            ))),
+            } if !user_id.is_nil() => Some(*user_id),
+            _ => None,
+        }
+    }
+
+    /// The trusted local board or an effective instance administrator.
+    pub fn require_instance_admin(&self) -> Result<(), ApiError> {
+        self.require_board()?;
+        match self {
             Self::Board {
-                company_scope: Some(_),
+                source: BoardSource::LocalImplicit,
                 ..
-            } => Ok(()),
-            Self::Board {
+            }
+            | Self::Board {
                 instance_admin: true,
                 ..
             } => Ok(()),
-            Self::Board { memberships, .. } if memberships.contains(&company_id) => Ok(()),
+            _ => Err(ApiError::forbidden("Instance admin required")),
+        }
+    }
+
+    pub fn require_board_org_access(&self) -> Result<(), ApiError> {
+        self.require_board()?;
+        if self.require_instance_admin().is_ok()
+            || matches!(self, Self::Board { memberships, .. } if !memberships.is_empty())
+        {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden(
+                "Company membership or instance admin access required",
+            ))
+        }
+    }
+
+    /// Directory navigation and company-scoped issuance require membership,
+    /// even for an instance administrator. The implicit local board remains trusted.
+    pub fn has_company_membership(&self, company_id: Uuid) -> bool {
+        match self {
             Self::Board {
-                source: BoardSource::BoardKey,
-                company_scope: None,
+                source: BoardSource::LocalImplicit,
                 ..
-            } => Ok(()),
-            Self::Board { .. } => Err(ApiError::not_found(format!(
-                "company {company_id} not found"
-            ))),
+            } => true,
+            Self::Board { memberships, .. } => memberships.contains(&company_id),
+            _ => false,
+        }
+    }
+
+    /// Company visibility without a method-specific write restriction.
+    pub fn can_access_company(&self, company_id: Uuid) -> bool {
+        match self {
+            Self::Board {
+                source,
+                company_scope,
+                instance_admin,
+                memberships,
+                ..
+            } => match company_scope {
+                Some(scope) => *scope == company_id && memberships.contains(&company_id),
+                None => {
+                    *source == BoardSource::LocalImplicit
+                        || *instance_admin
+                        || memberships.contains(&company_id)
+                }
+            },
             Self::Agent {
                 company_id: own, ..
-            } if *own == company_id => Ok(()),
-            Self::Agent { .. } => Err(ApiError::not_found(format!(
-                "company {company_id} not found"
-            ))),
-            Self::None => Err(ApiError::unauthorized("authentication required")),
+            } => *own == company_id,
+            Self::None => false,
         }
+    }
+
+    /// Hide inaccessible companies before checking write permissions.
+    pub fn require_company(&self, company_id: Uuid) -> Result<(), ApiError> {
+        if matches!(self, Self::None) {
+            return Err(ApiError::unauthorized("authentication required"));
+        }
+        if !self.can_access_company(company_id) {
+            return Err(ApiError::resource_not_found());
+        }
+        if let Self::Board {
+            read_only_companies,
+            ..
+        } = self
+            && read_only_companies.contains(&company_id)
+        {
+            return Err(ApiError::forbidden("Viewer access is read-only"));
+        }
+        Ok(())
     }
 }
 
@@ -217,39 +277,102 @@ where
             .await
             .map_err(ApiError::from)?
         {
+            require_agent_key_delegation(
+                &app.store,
+                company_id,
+                &responsible_user_id,
+                &parts.method,
+            )
+            .await?;
             return agent_actor(&app, parts, agent_id, company_id, responsible_user_id, None).await;
         }
 
-        if let Some((user_id, company_id, scopes)) = app
-            .store
-            .get_board_key_by_hash(&key_hash)
-            .await
-            .map_err(ApiError::from)?
-        {
-            let scope_list = parse_board_scopes(scopes.as_deref());
-            let read_only = !scope_list.is_empty()
-                && !scope_list
-                    .iter()
-                    .any(|s| matches!(s.as_str(), "write" | "admin" | "*"));
-            if read_only && is_mutating(&parts.method) {
-                return Err(ApiError::forbidden("read-only board key"));
-            }
-            return Ok(Self::Board {
-                user_id,
-                source: BoardSource::BoardKey,
-                company_scope: company_id,
-                instance_admin: false,
-                memberships: Vec::new(),
-                read_only,
-            });
-        }
-
-        Err(ApiError::unauthorized("invalid key"))
+        board_key_actor(&app.store, &key_hash, &parts.method)
+            .await?
+            .ok_or_else(|| ApiError::unauthorized("invalid key"))
     }
 }
 
-fn is_mutating(method: &axum::http::Method) -> bool {
-    !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
+fn is_mutating(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+pub(crate) async fn board_key_actor(
+    store: &Store,
+    key_hash: &str,
+    method: &Method,
+) -> Result<Option<Actor>, ApiError> {
+    let Some(key) = store.get_board_key_by_hash(key_hash).await? else {
+        return Ok(None);
+    };
+    let owner_is_admin = key
+        .owner_is_instance_admin
+        .ok_or_else(|| ApiError::unauthorized("invalid key"))?;
+    let restricted_key = key.locked_profile.is_some() || key.scopes.is_some();
+    let instance_admin = owner_is_admin && key.company_id.is_none() && !restricted_key;
+
+    let scopes = parse_board_scopes(key.scopes.as_deref());
+    let read_only = !scopes.is_empty()
+        && !scopes
+            .iter()
+            .any(|s| matches!(s.as_str(), "write" | "admin" | "*"));
+    if read_only && is_mutating(method) {
+        return Err(ApiError::forbidden("read-only board key"));
+    }
+
+    let (memberships, read_only_companies) =
+        board_memberships(store, key.user_id, key.company_id, instance_admin, method).await?;
+    Ok(Some(Actor::Board {
+        user_id: key.user_id,
+        source: BoardSource::BoardKey,
+        company_scope: key.company_id,
+        instance_admin,
+        memberships,
+        read_only_companies,
+        read_only,
+        restricted_key,
+    }))
+}
+
+pub(crate) async fn session_board_actor(
+    store: &Store,
+    user: &User,
+    method: &Method,
+) -> Result<Actor, ApiError> {
+    let (memberships, read_only_companies) =
+        board_memberships(store, user.id, None, user.is_instance_admin, method).await?;
+    Ok(Actor::Board {
+        user_id: user.id,
+        source: BoardSource::Session,
+        company_scope: None,
+        instance_admin: user.is_instance_admin,
+        memberships,
+        read_only_companies,
+        read_only: false,
+        restricted_key: false,
+    })
+}
+
+async fn board_memberships(
+    store: &Store,
+    user_id: Uuid,
+    company_scope: Option<Uuid>,
+    instance_admin: bool,
+    method: &Method,
+) -> Result<(Vec<Uuid>, Vec<Uuid>), ApiError> {
+    let roles = store.list_user_company_roles(user_id).await?;
+    let check_viewer = !instance_admin && is_mutating(method);
+    let mut memberships = Vec::with_capacity(roles.len());
+    let mut read_only_companies = Vec::new();
+    for (company_id, role) in roles {
+        if company_scope.is_none_or(|scope| scope == company_id) {
+            memberships.push(company_id);
+            if check_viewer && role.as_deref() == Some("viewer") {
+                read_only_companies.push(company_id);
+            }
+        }
+    }
+    Ok((memberships, read_only_companies))
 }
 
 /// Board-key scopes column: a JSON array (`["read"]`) in practice, but
@@ -284,22 +407,7 @@ async fn session_or_local_actor(app: &AppState, parts: &Parts) -> Result<Actor, 
             .await
             .map_err(ApiError::from)?;
         if let Some((_session_id, user, _expires_at)) = session_user {
-            // Fail closed: without a membership load we cannot prove
-            // which companies this user may reach, so 500 rather than
-            // widening to every company.
-            let memberships = app
-                .store
-                .list_user_company_ids(user.id)
-                .await
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            return Ok(Actor::Board {
-                user_id: user.id,
-                source: BoardSource::Session,
-                company_scope: None,
-                instance_admin: user.is_instance_admin,
-                memberships,
-                read_only: false,
-            });
+            return session_board_actor(&app.store, &user, &parts.method).await;
         }
     }
     Ok(no_credentials_actor(app, parts))
@@ -324,9 +432,34 @@ fn no_credentials_actor(app: &AppState, parts: &Parts) -> Actor {
             company_scope: None,
             instance_admin: true,
             memberships: Vec::new(),
+            read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         },
         _ => Actor::None,
+    }
+}
+
+/// The port's human principals are UUID users. Older keys may carry a
+/// free-form attribution label, including the trusted "local-board" identity.
+pub(crate) async fn require_agent_key_delegation(
+    store: &Store,
+    company_id: Uuid,
+    responsible_user_id: &str,
+    method: &Method,
+) -> Result<(), ApiError> {
+    let Ok(user_id) = Uuid::parse_str(responsible_user_id.trim()) else {
+        return Ok(());
+    };
+    let roles = store.list_user_company_roles(user_id).await?;
+    match roles.iter().find(|(id, _)| *id == company_id) {
+        None => Err(ApiError::forbidden(
+            "Responsible user is unavailable for this company",
+        )),
+        Some((_, role)) if is_mutating(method) && role.as_deref() == Some("viewer") => Err(
+            ApiError::forbidden("Responsible user is not authorized for write access"),
+        ),
+        Some(_) => Ok(()),
     }
 }
 
@@ -349,6 +482,10 @@ async fn agent_actor(
             paperclip_db::StoreError::NotFound(_) => ApiError::unauthorized("invalid agent key"),
             other => ApiError::from(other),
         })?;
+
+    if agent.company_id != company_id {
+        return Err(ApiError::unauthorized("invalid agent credential"));
+    }
 
     if matches!(
         agent.status,
@@ -474,4 +611,87 @@ async fn run_token_actor(
         Some(run_id),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::response::IntoResponse;
+
+    #[tokio::test]
+    async fn delegated_agent_key_access_tracks_the_responsible_users_membership() {
+        let store = Store::connect_memory().await.unwrap();
+        let company = store.create_company("Delegation", "DEL").await.unwrap();
+        let user = store
+            .create_user("Issuer", "issuer@example.test", None)
+            .await
+            .unwrap();
+        let responsible = user.id.to_string();
+        store
+            .ensure_membership(company.id, "user", &responsible, Some("operator"))
+            .await
+            .unwrap();
+        assert!(
+            require_agent_key_delegation(&store, company.id, &responsible, &Method::POST)
+                .await
+                .is_ok()
+        );
+
+        store
+            .ensure_membership(company.id, "user", &responsible, Some("viewer"))
+            .await
+            .unwrap();
+        assert!(
+            require_agent_key_delegation(&store, company.id, &responsible, &Method::GET)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            require_agent_key_delegation(&store, company.id, &responsible, &Method::POST)
+                .await
+                .unwrap_err()
+                .status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+
+        store
+            .set_user_company_access_tx(user.id, company.id, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            require_agent_key_delegation(&store, company.id, &responsible, &Method::GET)
+                .await
+                .unwrap_err()
+                .status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert!(
+            require_agent_key_delegation(&store, company.id, "local-board", &Method::POST)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn company_denial_has_the_same_public_shape_as_a_store_miss() {
+        let actor = Actor::Board {
+            user_id: Uuid::new_v4(),
+            source: BoardSource::Session,
+            company_scope: None,
+            instance_admin: false,
+            memberships: Vec::new(),
+            read_only_companies: Vec::new(),
+            read_only: false,
+            restricted_key: false,
+        };
+        let denial = actor.require_company(Uuid::new_v4()).unwrap_err();
+        let missing = ApiError::from(paperclip_db::StoreError::NotFound("issue".to_owned()));
+        for error in [denial, missing] {
+            let response = error.into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body, r#"{"error":"resource not found"}"#);
+        }
+    }
 }

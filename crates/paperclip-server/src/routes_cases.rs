@@ -148,17 +148,16 @@ pub(crate) async fn load_case(
     }
     .map_err(|e| ApiError::from(paperclip_db::StoreError::Database(e)))?;
     let Some(found) = found else {
-        return Err(ApiError::not_found("Case not found"));
+        return Err(ApiError::resource_not_found());
     };
     let company_raw: String = sqlx::Row::try_get(&found, "company_id").unwrap_or_default();
-    let company_id =
-        Uuid::parse_str(&company_raw).map_err(|_| ApiError::not_found("Case not found"))?;
+    let company_id = Uuid::parse_str(&company_raw).map_err(|_| ApiError::resource_not_found())?;
     actor.require_company(company_id)?;
     let row = state
         .store
         .get_case_by_ref(company_id, trimmed)
         .await?
-        .ok_or_else(|| ApiError::not_found("Case not found"))?;
+        .ok_or_else(ApiError::resource_not_found)?;
     let case_id = row_str(&row, "id")
         .and_then(|s| Uuid::parse_str(&s).ok())
         .ok_or_else(|| ApiError::internal("case row missing id"))?;
@@ -1102,15 +1101,7 @@ async fn list_cases_for_issue(
     Query(_params): Query<HashMap<String, String>>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    let issue = state
-        .store
-        .get_issue_by_ref(issue_id.trim())
-        .await
-        .map_err(|err| match err {
-            paperclip_db::StoreError::NotFound(_) => ApiError::not_found("Issue not found"),
-            other => ApiError::from(other),
-        })?;
-    actor.require_company(issue.company_id)?;
+    let issue = crate::routes_issues::load_issue_by_ref(&state, &actor, issue_id.trim()).await?;
     assert_case_read_trusted(
         &state,
         &actor,
@@ -1214,24 +1205,23 @@ async fn delete_label_handler(
     actor: Actor,
     Path(id): Path<String>,
 ) -> HandlerResult {
-    let label_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found("Label not found"))?;
+    let label_id = Uuid::parse_str(&id).map_err(|_| ApiError::resource_not_found())?;
     let found = sqlx::query("SELECT company_id FROM labels WHERE id = ? LIMIT 1")
         .bind(label_id.to_string())
         .fetch_optional(state.store.pool())
         .await
         .map_err(|e| ApiError::from(paperclip_db::StoreError::Database(e)))?;
     let Some(found) = found else {
-        return Err(ApiError::not_found("Label not found"));
+        return Err(ApiError::resource_not_found());
     };
     let company_raw: String = sqlx::Row::try_get(&found, "company_id").unwrap_or_default();
-    let company_id =
-        Uuid::parse_str(&company_raw).map_err(|_| ApiError::not_found("Label not found"))?;
+    let company_id = Uuid::parse_str(&company_raw).map_err(|_| ApiError::resource_not_found())?;
     actor.require_company(company_id)?;
     let removed = state
         .store
         .delete_label(company_id, label_id)
         .await?
-        .ok_or_else(|| ApiError::not_found("Label not found"))?;
+        .ok_or_else(ApiError::resource_not_found)?;
     log_label_activity(&state, &actor, company_id, "label.deleted", &removed).await;
     json_response(StatusCode::OK, removed)
 }

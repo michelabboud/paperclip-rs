@@ -1059,6 +1059,17 @@ async fn r7_confirm_lifecycle_preview_replay_expiry_and_gates() {
     assert_eq!(preview["externalDetail"], "@alice");
     assert!(preview["expiresAt"].as_str().is_some());
 
+    let (viewer_token, viewer_id) =
+        session_user(&store, company_id, "Viewer", "viewer@example.com", false).await;
+    store
+        .ensure_membership(company_id, "user", &viewer_id.to_string(), Some("viewer"))
+        .await
+        .expect("viewer membership");
+    let (status, preview) =
+        send_session(app_router.clone(), "GET", &preview_uri, &viewer_token, None).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["canConfirm"], false);
+
     // Preview as non-member: same 404 as an invalid token.
     let (status, body) = send_session(
         app_router.clone(),
@@ -1071,7 +1082,7 @@ async fn r7_confirm_lifecycle_preview_replay_expiry_and_gates() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"], "Identity-link request not found");
 
-    // Confirm as non-member: 403 exact, link untouched.
+    // Confirm as non-member: same result as an invalid token.
     let (status, body) = send_session(
         app_router.clone(),
         "POST",
@@ -1080,10 +1091,10 @@ async fn r7_confirm_lifecycle_preview_replay_expiry_and_gates() {
         Some(json!({ "token": token })),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(
         body["error"],
-        "The signed-in Paperclip account is not a member of this company"
+        "This identity-link request is invalid or expired"
     );
 
     // Confirm as agent actor: 403.

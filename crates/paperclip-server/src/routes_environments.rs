@@ -12,8 +12,8 @@
 //! 2. Writes (POST/PATCH/DELETE) require instance admin
 //!    (`LocalImplicit` or `instance_admin`, else 403); reads keep
 //!    the item-3 org-access gate.
-//! 3. Reads require full access, non-empty memberships, or a
-//!    company-scoped key, else 403.
+//! 3. Instance reads require full access or an active company
+//!    membership within the actor's scope.
 //! 4. Enums + strict bodies: `driver` required on create and in
 //!    {local, ssh, sandbox, plugin}; `status` in {active,
 //!    archived} (default active); unknown top-level keys -> 422.
@@ -160,14 +160,10 @@ fn require_instance_admin(actor: &Actor) -> Result<(), ApiError> {
 }
 
 /// Item 3 read gate (board already required by the caller):
-/// full, or memberships non-empty, or a company-scoped key.
+/// full access or an active membership within the actor's scope.
 fn require_read_access(actor: &Actor) -> Result<(), ApiError> {
     let allowed = match actor {
-        Actor::Board {
-            memberships,
-            company_scope,
-            ..
-        } => is_full_reader(actor) || !memberships.is_empty() || company_scope.is_some(),
+        Actor::Board { memberships, .. } => is_full_reader(actor) || !memberships.is_empty(),
         _ => false,
     };
     if allowed {

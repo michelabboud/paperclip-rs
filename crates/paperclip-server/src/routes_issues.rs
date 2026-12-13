@@ -195,7 +195,7 @@ async fn load_issue(state: &AppState, actor: &Actor, id: Uuid) -> Result<Issue, 
     Ok(issue)
 }
 
-async fn load_issue_by_ref(
+pub(crate) async fn load_issue_by_ref(
     state: &AppState,
     actor: &Actor,
     reference: &str,
@@ -500,11 +500,8 @@ async fn create_issue_inner(
     if let Some(target) = assignee_agent_id {
         match state.store.get_agent(target).await {
             Ok(assignee) if assignee.company_id == company_id => {}
-            Ok(_) => {
-                return Err(validation("assigneeAgentId belongs to another company"));
-            }
-            Err(paperclip_db::StoreError::NotFound(_)) => {
-                return Err(validation("assigneeAgentId not found"));
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(ApiError::validation("assigneeAgentId not found"));
             }
             Err(err) => return Err(ApiError::from(err)),
         }
@@ -1313,9 +1310,8 @@ async fn create_cost_event(
     if let Some(target) = agent_id {
         match state.store.get_agent(target).await {
             Ok(found) if found.company_id == cid => {}
-            Ok(_) => return Err(validation("agentId belongs to another company")),
-            Err(paperclip_db::StoreError::NotFound(_)) => {
-                return Err(validation("agentId not found"));
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(ApiError::validation("agentId not found"));
             }
             Err(err) => return Err(ApiError::from(err)),
         }
@@ -1323,9 +1319,8 @@ async fn create_cost_event(
     if let Some(target) = issue_id {
         match state.store.get_issue(target).await {
             Ok(found) if found.company_id == cid => {}
-            Ok(_) => return Err(validation("issueId belongs to another company")),
-            Err(paperclip_db::StoreError::NotFound(_)) => {
-                return Err(validation("issueId not found"));
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(ApiError::validation("issueId not found"));
             }
             Err(err) => return Err(ApiError::from(err)),
         }
@@ -1333,9 +1328,8 @@ async fn create_cost_event(
     if let Some(target) = project_id {
         match state.store.get_project(target).await {
             Ok(found) if found.company_id == cid => {}
-            Ok(_) => return Err(validation("projectId belongs to another company")),
-            Err(paperclip_db::StoreError::NotFound(_)) => {
-                return Err(validation("projectId not found"));
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
+                return Err(ApiError::validation("projectId not found"));
             }
             Err(err) => return Err(ApiError::from(err)),
         }
@@ -2140,22 +2134,19 @@ fn p13_bad_request(message: impl Into<String>) -> Response {
     json_response(StatusCode::BAD_REQUEST, json!({ "error": message.into() }))
 }
 
-/// Upstream `includeInternalIds`: Board && (instance-admin ||
-/// LocalImplicit || unscoped BoardKey); agents false.
+/// Internal diagnostic IDs are reserved for the local board and
+/// actors with effective instance-administrator access.
 fn p13_include_internal_ids(actor: &Actor) -> bool {
-    match actor {
+    matches!(
+        actor,
         Actor::Board {
-            source,
-            company_scope,
-            instance_admin,
+            instance_admin: true,
             ..
-        } => {
-            *instance_admin
-                || matches!(source, crate::auth::BoardSource::LocalImplicit)
-                || (matches!(source, crate::auth::BoardSource::BoardKey) && company_scope.is_none())
+        } | Actor::Board {
+            source: crate::auth::BoardSource::LocalImplicit,
+            ..
         }
-        _ => false,
-    }
+    )
 }
 
 /// Diagnostic summary shape (`toIssueBlockerDiagnosticSummary`).
@@ -3773,5 +3764,59 @@ mod budget_range_tests {
         assert!(parse_cost_limit(&query(&[("limit", "0")])).is_err());
         assert!(parse_cost_limit(&query(&[("limit", "501")])).is_err());
         assert!(parse_cost_limit(&query(&[("limit", "abc")])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod issue_visibility_tests {
+    use super::*;
+    use crate::auth::BoardSource;
+
+    #[tokio::test]
+    async fn hidden_issue_reference_and_missing_reference_have_the_same_response() {
+        let store = paperclip_db::Store::connect_memory().await.unwrap();
+        let company = store
+            .create_company("Reference fixture", "PAP")
+            .await
+            .unwrap();
+        let issue = store
+            .create_issue(
+                company.id,
+                paperclip_db::NewIssue {
+                    project_id: None,
+                    goal_id: None,
+                    parent_id: None,
+                    title: "Reference fixture".to_owned(),
+                    description: None,
+                    priority: IssuePriority::Medium,
+                    assignee_agent_id: None,
+                    assignee_user_id: None,
+                    blocked_by_issue_ids: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let state = AppState::new(store, crate::config::Config::from_getter(|_| None).unwrap());
+        let actor = Actor::Board {
+            user_id: Uuid::new_v4(),
+            source: BoardSource::Session,
+            company_scope: None,
+            instance_admin: false,
+            memberships: vec![],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        };
+        for reference in [issue.identifier.as_deref().unwrap(), "PAP-999"] {
+            let response = load_issue_by_ref(&state, &actor, reference)
+                .await
+                .unwrap_err()
+                .into_response();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(bytes, r#"{"error":"resource not found"}"#);
+        }
     }
 }

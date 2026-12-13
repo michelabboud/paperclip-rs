@@ -145,9 +145,7 @@ pub fn publish_actor(
             "agent".to_string(),
             agent_id.to_string(),
         )),
-        Actor::Agent { .. } => Err(ApiError::not_found(format!(
-            "company {company_id} not found"
-        ))),
+        Actor::Agent { .. } => Err(ApiError::resource_not_found()),
         Actor::None => Err(ApiError::unauthorized("authentication required")),
     }
 }
@@ -1497,7 +1495,9 @@ mod tests {
             company_scope: None,
             instance_admin: false,
             memberships: Vec::new(),
+            read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         }
     }
 
@@ -1537,7 +1537,7 @@ mod tests {
         // Agent cross-company -> 404 mask.
         match publish_actor(&agent, other_company) {
             Err(ApiError::NotFound(msg)) => {
-                assert_eq!(msg, format!("company {other_company} not found"));
+                assert_eq!(msg, "resource not found");
             }
             Err(other) => panic!("expected NotFound, got {other:?}"),
             Ok(_) => panic!("expected NotFound, got Ok"),

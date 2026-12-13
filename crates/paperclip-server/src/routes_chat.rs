@@ -1064,23 +1064,14 @@ async fn list_chat_conversations(
     Ok(Json(Value::Array(conversations)))
 }
 
-/// `GET /api/issues/{id}/chat-binding`: the newest conversation
-/// summary for an issue, or JSON null. A missing issue answers
-/// null (never 404), mirroring upstream `getIssueBinding`.
+/// `GET /api/issues/{id}/chat-binding`: return the newest
+/// conversation summary, or null for a visible issue without a binding.
 async fn get_issue_chat_binding(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if matches!(actor, Actor::None) {
-        return Err(ApiError::unauthorized("authentication required"));
-    }
-    let issue_id = Uuid::parse_str(&id).map_err(|_| validation("Task ID must be a UUID"))?;
-    let issue = match state.store.get_issue(issue_id).await {
-        Ok(issue) => issue,
-        Err(paperclip_db::StoreError::NotFound(_)) => return Ok(Json(Value::Null)),
-        Err(err) => return Err(ApiError::from(err)),
-    };
+    let issue = crate::routes_issues::load_issue_by_ref(&state, &actor, &id).await?;
     let Some(conversation) = state
         .store
         .get_chat_conversation_for_issue(issue.id)
@@ -1096,7 +1087,9 @@ async fn get_issue_chat_binding(
     let endpoint_id = Uuid::parse_str(&endpoint_id_text)
         .map_err(|_| ApiError::internal("chat conversation row missing endpointId"))?;
     let endpoint = state.store.get_chat_endpoint(endpoint_id).await?;
-    actor.require_company(endpoint.company_id)?;
+    if endpoint.company_id != issue.company_id {
+        return Err(ApiError::resource_not_found());
+    }
     Ok(Json(json!({
         "endpointId": endpoint.id.to_string(),
         "provider": endpoint.provider,
@@ -1136,16 +1129,13 @@ fn now_stamp() -> String {
     fmt_stamp(time::OffsetDateTime::now_utc())
 }
 
-/// Board actor carrying a signed-in user id (upstream
-/// `assertIdentityLinkAccess`): agents answer 403, anonymous
-/// 401, and a board actor without a user identity (local
-/// implicit) 401 — never a link write under a shared identity.
+/// Identity links require a real browser session for the account being linked.
 fn signed_in_board_user_id(actor: &Actor) -> Result<String, ApiError> {
     match actor {
-        Actor::Board { user_id, .. } if *user_id != Uuid::nil() => Ok(user_id.to_string()),
-        Actor::Board { .. } => Err(ApiError::unauthorized(
-            "User identity required for identity links",
-        )),
+        Actor::Board { .. } => actor
+            .browser_user_id()
+            .map(|user_id| user_id.to_string())
+            .ok_or_else(|| ApiError::unauthorized("User identity required for identity links")),
         Actor::Agent { .. } => Err(ApiError::forbidden("board access required")),
         Actor::None => Err(ApiError::unauthorized("authentication required")),
     }
@@ -1434,19 +1424,18 @@ async fn delete_identity_link(
 
 /// Active company membership for a user principal (`None` row or
 /// any non-`active` status reads as not a member).
-async fn has_active_membership(
+async fn identity_link_membership(
     state: &AppState,
+    actor: &Actor,
     company_id: Uuid,
     user_id: &str,
-) -> Result<bool, ApiError> {
-    let membership = state
+) -> Result<Option<Value>, ApiError> {
+    actor.require_company(company_id)?;
+    Ok(state
         .store
         .find_membership(company_id, "user", user_id)
-        .await?;
-    Ok(membership
-        .and_then(|row| row.get("status").and_then(Value::as_str).map(str::to_owned))
-        .as_deref()
-        == Some("active"))
+        .await?
+        .filter(|row| row.get("status").and_then(Value::as_str) == Some("active")))
 }
 
 fn link_expired(link_expires_at: Option<&str>, now: &str) -> bool {
@@ -1471,14 +1460,22 @@ async fn confirm_identity_link_route(
         .await?
         .filter(|row| !link_expired(row.expires_at.as_deref(), &now))
         .ok_or_else(|| validation("This identity-link request is invalid or expired"))?;
-    let endpoint = state.store.get_chat_endpoint(link.endpoint_id).await?;
-    if !matches!(endpoint.status.as_str(), "active" | "verifying") {
-        return Err(validation("This connection is not available"));
+    let invalid_link = || validation("This identity-link request is invalid or expired");
+    let membership = identity_link_membership(&state, &actor, link.company_id, &user_id)
+        .await
+        .map_err(|err| match err {
+            ApiError::NotFound(_) => invalid_link(),
+            other => other,
+        })?
+        .ok_or_else(invalid_link)?;
+    if membership.get("membershipRole").and_then(Value::as_str) == Some("viewer") {
+        return Err(ApiError::forbidden("Viewer access is read-only"));
     }
-    if !has_active_membership(&state, link.company_id, &user_id).await? {
-        return Err(ApiError::forbidden(
-            "The signed-in Paperclip account is not a member of this company",
-        ));
+    let endpoint = state.store.get_chat_endpoint(link.endpoint_id).await?;
+    if endpoint.company_id != link.company_id
+        || !matches!(endpoint.status.as_str(), "active" | "verifying")
+    {
+        return Err(validation("This connection is not available"));
     }
     // Different-account pre-check (upstream tx read): any
     // linked row for (company, principal) under another user
@@ -1534,23 +1531,27 @@ async fn preview_identity_link(
         .await?
         .filter(|row| !link_expired(row.expires_at.as_deref(), &now))
         .ok_or_else(not_found)?;
+    let membership = identity_link_membership(&state, &actor, link.company_id, &user_id)
+        .await
+        .map_err(|err| match err {
+            ApiError::NotFound(_) => not_found(),
+            other => other,
+        })?
+        .ok_or_else(not_found)?;
     let endpoint = state.store.get_chat_endpoint(link.endpoint_id).await?;
-    if !matches!(endpoint.status.as_str(), "active" | "verifying") {
+    if endpoint.company_id != link.company_id
+        || !matches!(endpoint.status.as_str(), "active" | "verifying")
+    {
         return Err(not_found());
     }
-    // No Slack self-service bypass in the bounded core: a user
-    // without an active membership in the link company gets the
-    // same 404 as an invalid token (no existence oracle).
-    if !has_active_membership(&state, link.company_id, &user_id).await? {
-        return Err(not_found());
-    }
+    let can_confirm = membership.get("membershipRole").and_then(Value::as_str) != Some("viewer");
     let principal = find_endpoint_principal(&state, &endpoint, link.principal_id)
         .await?
         .ok_or_else(not_found)?;
     let company = state.store.get_company(link.company_id).await?;
     let mut response = Json(json!({
         "selfService": false,
-        "canConfirm": true,
+        "canConfirm": can_confirm,
         "endpointId": endpoint.id.to_string(),
         "companyId": link.company_id.to_string(),
         "companyName": company.name,
@@ -4204,6 +4205,31 @@ mod tests {
         RateLimiter {
             last_sweep: start,
             buckets: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn identity_link_account_requires_browser_session_provenance() {
+        use crate::auth::BoardSource;
+
+        let user_id = Uuid::new_v4();
+        let company_id = Uuid::new_v4();
+        for (source, accepted) in [(BoardSource::Session, true), (BoardSource::BoardKey, false)] {
+            let actor = Actor::Board {
+                user_id,
+                source,
+                company_scope: (source == BoardSource::BoardKey).then_some(company_id),
+                instance_admin: false,
+                memberships: vec![company_id],
+                read_only_companies: vec![],
+                read_only: false,
+                restricted_key: false,
+            };
+            let identity = signed_in_board_user_id(&actor);
+            assert_eq!(identity.is_ok(), accepted, "{source:?}");
+            if let Ok(identity) = identity {
+                assert_eq!(identity, user_id.to_string());
+            }
         }
     }
 

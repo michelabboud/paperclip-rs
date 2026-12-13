@@ -258,6 +258,42 @@ fn skill_keys(body: &Value) -> HashSet<String> {
         .collect()
 }
 
+#[tokio::test]
+async fn restricted_admin_board_key_cannot_read_private_project_skill() {
+    let (state, store) = setup().await;
+    let router = routes_mcp5::routes().with_state(state);
+    let company_id = make_company(&store, "V35K").await;
+    let (user_id, _) = seed_member_session(&store, company_id, "admin@v35.test").await;
+    assert!(store.claim_first_admin(user_id).await.expect("claim admin"));
+
+    let project_id = seed_project(&store, company_id, "Private", true).await;
+    let source_id = seed_source(&store, company_id, "projects", "owner/private", None).await;
+    seed_binding(&store, company_id, project_id, source_id).await;
+    seed_skill(&store, company_id, "private-skill", Some(source_id), &[]).await;
+
+    let uri = format!("/api/companies/{company_id}/skills");
+    for (raw, scope, visible) in [
+        ("unrestricted-admin", None, true),
+        ("restricted-admin", Some(company_id), false),
+    ] {
+        store
+            .create_board_key(user_id, scope, "test", &sha256_hex(raw), None, None, None)
+            .await
+            .expect("board key");
+        let (status, body) = send(
+            router.clone(),
+            request(Method::GET, &uri, Some(raw), Value::Null),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            skill_keys(&body).contains("private-skill"),
+            visible,
+            "{raw}: {body}"
+        );
+    }
+}
+
 /// E35-5.1: the skills list shows a projects-scope skill
 /// only with a readable binding (open project, or private
 /// project with an access row for the session board);
@@ -369,11 +405,9 @@ async fn skills_list_visibility_and_binding_mutations() {
     );
 }
 
-/// E35-5.1 agent arm: a same-company agent with a live
-/// responsible user sees open + subject-granted private
-/// bound skills; deactivating the responsible user's
-/// membership (responsible intersection) hides every
-/// projects-scope skill while company/NULL stay visible.
+/// A delegated agent key can see open and subject-granted private
+/// skills while the responsible user has active company membership.
+/// Deactivating that membership disables the key.
 #[tokio::test]
 async fn skills_list_agent_responsible_intersection() {
     let (state, store) = setup().await;
@@ -443,8 +477,7 @@ async fn skills_list_agent_responsible_intersection() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(skill_keys(&body).contains("private-skill"), "{body}");
 
-    // Deactivate the responsible user's membership:
-    // the intersection denies every projects read.
+    // Deactivating the responsible user's membership disables this delegated key.
     sqlx::query(
         "UPDATE company_memberships SET status = 'suspended' \
          WHERE company_id = ? AND principal_type = 'user' AND principal_id = ?",
@@ -459,11 +492,10 @@ async fn skills_list_agent_responsible_intersection() {
         request(Method::GET, &uri, Some("agent-live"), json!(null)),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(
-        skill_keys(&body),
-        HashSet::from(["null-skill".to_owned(), "company-skill".to_owned(),]),
-        "{body}"
+        body["error"],
+        "Responsible user is unavailable for this company"
     );
 }
 

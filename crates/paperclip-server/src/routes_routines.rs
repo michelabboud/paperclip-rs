@@ -173,12 +173,7 @@ async fn create_routine(
     if let Some(target) = assignee_agent_id {
         match state.store.get_agent(target).await {
             Ok(found) if found.company_id == cid => {}
-            Ok(_) => {
-                return Err(ApiError::validation(
-                    "assigneeAgentId belongs to another company",
-                ));
-            }
-            Err(paperclip_db::StoreError::NotFound(_)) => {
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
                 return Err(ApiError::validation("assigneeAgentId not found"));
             }
             Err(err) => return Err(ApiError::from(err)),
@@ -386,10 +381,7 @@ async fn create_trigger(
                 .ok_or_else(|| ApiError::validation("secretId is required for webhook triggers"))?;
             match state.store.get_secret(secret_id).await? {
                 Some(secret) if secret.company_id == company_id => {}
-                Some(_) => {
-                    return Err(ApiError::validation("secretId belongs to another company"));
-                }
-                None => {
+                Some(_) | None => {
                     return Err(ApiError::validation("secretId not found"));
                 }
             }

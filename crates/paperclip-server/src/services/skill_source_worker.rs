@@ -26,9 +26,7 @@
 //!   then the skill-policy evaluate. Recorded
 //!   divergences: D-W1 multi-fault precedence (setup-shape
 //!   rules 1-2 run before the platform arms; upstream
-//!   `importBinding` decides `project:read` first), D-W2
-//!   instance-admin non-member binding setups pass
-//!   (upstream setup liveness would deny), E34-16 /
+//!   `importBinding` decides `project:read` first), E34-16 /
 //!   E42-11 403-deactivation deferred (every denial keeps
 //!   the retry/error-row shape; no `active=false`).
 //! - E42-12: binding scan uses the package fallback
@@ -66,7 +64,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::services::authorization::{
-    DecideAction, DecideResource, decide, stored_http_actor, stored_setup_decide_actor,
+    DecideAction, DecideResource, decide, project_adoption_actor, stored_http_actor,
+    stored_setup_decide_actor,
 };
 use crate::services::secrets::SecretProvider;
 use crate::services::skill_github_auth::{
@@ -390,12 +389,16 @@ fn authorize_worker_setup(
     {
         return Err(PLATFORM_DENY.to_owned());
     }
-    let actor = stored_setup_decide_actor(
-        company_id,
-        refresh_user_id,
-        refresh_agent_id,
-        refresh_local_trusted,
-    );
+    let actor = if project.is_some() {
+        project_adoption_actor(refresh_user_id, refresh_local_trusted)
+    } else {
+        stored_setup_decide_actor(
+            company_id,
+            refresh_user_id,
+            refresh_agent_id,
+            refresh_local_trusted,
+        )
+    };
     if let Some(project_id) = project {
         let project_decision = decide(
             &actor,
@@ -727,25 +730,42 @@ async fn finish_binding_scan(
             fail!(BINDING_GENERIC_MSG, None);
         }
     };
-    let source_id = if let Some(row) = existing {
-        // Only the pre-publish lookup re-authorizes (upstream
-        // sync `:215`). The link below checks provenance under
-        // the source lock for this row and a concurrent one.
-        if let Err(message) = authorize_worker_setup(
-            policy,
+    let inputs = match store
+        .load_authorization_inputs(
             auth.company_id,
-            auth.refresh_user_id.as_deref(),
-            auth.refresh_agent_id.as_deref(),
-            auth.refresh_local_trusted,
-            auth.connection_id.as_deref(),
-            auth.refresh_grant_id.as_deref(),
-            &auth.inputs,
+            "user",
+            auth.refresh_user_id.as_deref().unwrap_or_default(),
+            None,
             Some(auth.project_id),
-            "skills.import",
-            row.repository_url.as_deref().unwrap_or(&repository_url),
-        ) {
-            fail!(message, None);
+        )
+        .await
+    {
+        Ok(inputs) => inputs,
+        Err(err) => {
+            tracing::error!(error = %err, "binding authorization inputs load failed");
+            fail!(BINDING_GENERIC_MSG, None);
         }
+    };
+    let locator = existing
+        .as_ref()
+        .and_then(|row| row.repository_url.as_deref())
+        .unwrap_or(&repository_url);
+    if let Err(message) = authorize_worker_setup(
+        policy,
+        auth.company_id,
+        auth.refresh_user_id.as_deref(),
+        auth.refresh_agent_id.as_deref(),
+        auth.refresh_local_trusted,
+        auth.connection_id.as_deref(),
+        auth.refresh_grant_id.as_deref(),
+        &inputs,
+        Some(auth.project_id),
+        "skills.import",
+        locator,
+    ) {
+        fail!(message, None);
+    }
+    let source_id = if let Some(row) = existing {
         row.id
     } else {
         // 6. Insert publish (source id minted up front;
@@ -2224,6 +2244,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn binding_does_not_link_or_publish_after_project_membership_changes() {
+        use crate::services::skill_scan::test_fakes::{FakeAudit, make_rig, skill_md};
+        use std::collections::HashMap;
+
+        let store = Store::connect_memory().await.unwrap();
+        let company_id = make_company(&store, "REV").await;
+        let project_id = make_project(&store, company_id).await;
+        let (user_id, user) = make_member(&store, company_id, "rev", "operator").await;
+        store.set_user_instance_admin(user_id, true).await.unwrap();
+        sqlx::query("UPDATE projects SET visibility = 'private' WHERE id = ?")
+            .bind(project_id.to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store
+            .insert_project_access_member(company_id, project_id, "user", &user)
+            .await
+            .unwrap();
+        let input = ScanInput {
+            repository_url: "https://github.com/Owner/Repo".to_owned(),
+            tracking_ref: Some("main".to_owned()),
+            package_mode: Some(PackageMode::Repository),
+            ..ScanInput::default()
+        };
+        let binding_id = seed_binding_full(
+            &store,
+            company_id,
+            project_id,
+            &input.repository_url,
+            real_setup(&user),
+            None,
+            None,
+            Some("main"),
+        )
+        .await;
+        let now = OffsetDateTime::now_utc();
+        let claim = store
+            .claim_pending_skill_source_bindings(
+                company_id,
+                1,
+                &fmt_stamp(now),
+                &fmt_stamp(now + TimeDuration::minutes(10)),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut blobs = HashMap::new();
+        let entries = vec![skill_md("one/SKILL.md", "# One", &mut blobs)];
+        let rig = make_rig(entries, blobs);
+        let scan = scan_github_skills(
+            &input,
+            &rig.read,
+            &FakeAudit::empty(),
+            &ScanOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(scan.skills.len(), 1);
+
+        store
+            .set_user_company_access_tx(user_id, company_id, false)
+            .await
+            .unwrap();
+        let policy = store.get_skill_policy(company_id).await.unwrap();
+        assert!(!finish_binding_scan(&store, &policy, &claim, now, (scan, None, None)).await);
+        let row = binding_row(&store, company_id, binding_id).await;
+        assert_eq!(row.source_id, None);
+        assert_eq!(row.last_error.as_deref(), Some(PROJECT_ACCESS_DENY));
+        assert_eq!(source_count(&store, company_id).await, 0);
+        let skills: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM company_skills")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(skills, 0);
+    }
+
+    #[tokio::test]
     async fn p43_binding_reports_a_repository_that_changed_identity() {
         use crate::services::skill_scan::test_fakes::{FakeAudit, make_rig, skill_md};
         use std::collections::HashMap;
@@ -2923,33 +3021,32 @@ mod tests {
         assert_eq!(source_count(&store, company_id).await, 1);
     }
 
-    #[tokio::test]
-    async fn tick_instance_admin_nonmember_setup_links_d_w2() {
-        let _guard = SCAN_SERIAL.lock().await;
-        let store = Store::connect_memory().await.unwrap();
-        let company_id = make_company(&store, "W10").await;
-        let project_id = make_project(&store, company_id).await;
-        let (user_id, user_id_text) = make_user(&store, "w10").await;
-        store.set_user_instance_admin(user_id, true).await.unwrap();
-        let binding_id = seed_binding(
-            &store,
-            company_id,
-            project_id,
-            "https://github.com/owner/repo",
-            real_setup(&user_id_text),
-        )
-        .await;
-        let (deps, _recorded) = scan_deps().await;
-
-        // D-W2 pin: an instance-admin stored user without
-        // company membership passes both platform arms
-        // (allow_instance_admin) and links; upstream setup
-        // liveness would deny. Recorded, not hidden.
-        assert_eq!(tick_once(&store, &deps).await.unwrap().imported, 1);
-        let row = binding_row(&store, company_id, binding_id).await;
-        assert!(row.source_id.is_some());
-        assert_eq!(row.status, "ready");
-        assert_eq!(source_count(&store, company_id).await, 1);
+    #[test]
+    fn binding_setup_does_not_restore_instance_admin_authority() {
+        let company_id = Uuid::now_v7();
+        let project_id = Uuid::now_v7();
+        let inputs = AuthorizationInputs {
+            principal_user_exists: Some(true),
+            is_instance_admin: true,
+            project_visibility: Some("private".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            authorize_worker_setup(
+                &json!({}),
+                company_id,
+                Some("test-user"),
+                None,
+                false,
+                None,
+                None,
+                &inputs,
+                Some(project_id),
+                "skills.import",
+                "https://example.test/org/repo",
+            ),
+            Err(PROJECT_ACCESS_DENY.to_owned())
+        );
     }
 
     #[tokio::test]

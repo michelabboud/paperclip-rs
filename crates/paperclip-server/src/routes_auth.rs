@@ -578,43 +578,31 @@ fn claim_attempts(claim: &Value) -> i64 {
 
 const MAX_CLAIM_ATTEMPTS: i64 = 10;
 
-async fn create_board_claim(
-    State(state): State<AppState>,
-    actor: Actor,
-    body: Option<Json<CreateClaimBody>>,
-) -> Result<Response, ApiError> {
-    actor.require_board()?;
-    // Minting a claim creates a future instance admin, so it is gated
-    // tightly: the loopback local board, a session instance admin, or
-    // any unscoped writable board actor while no instance admin exists
-    // yet (bootstrap). Everyone else is refused.
-    let allowed = match &actor {
+async fn board_claim_allowed(store: &paperclip_db::Store, actor: &Actor) -> Result<bool, ApiError> {
+    // Minting a claim creates a future instance admin. A browser
+    // session can bootstrap only while the instance has no admins.
+    Ok(match actor {
         Actor::Board {
             source: BoardSource::LocalImplicit,
             ..
         } => true,
         Actor::Board {
             source: BoardSource::Session,
-            instance_admin: true,
+            user_id,
+            instance_admin,
             ..
-        } => true,
-        Actor::Board {
-            read_only,
-            company_scope,
-            ..
-        } => {
-            !*read_only
-                && company_scope.is_none()
-                && state
-                    .store
-                    .count_instance_admins()
-                    .await
-                    .map_err(ApiError::from)?
-                    == 0
-        }
+        } if !user_id.is_nil() => *instance_admin || store.count_instance_admins().await? == 0,
         _ => false,
-    };
-    if !allowed {
+    })
+}
+
+async fn create_board_claim(
+    State(state): State<AppState>,
+    actor: Actor,
+    body: Option<Json<CreateClaimBody>>,
+) -> Result<Response, ApiError> {
+    actor.require_board()?;
+    if !board_claim_allowed(&state.store, &actor).await? {
         return Err(ApiError::forbidden("board claim unavailable"));
     }
     let hours = body
@@ -769,4 +757,39 @@ async fn claim_board_claim(
         Some(&cookie),
         &state,
     ))
+}
+
+#[cfg(test)]
+mod board_claim_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn claim_bootstrap_accepts_a_browser_or_trusted_local_board() {
+        let store = paperclip_db::Store::connect_memory().await.unwrap();
+        for (source, allowed) in [
+            (BoardSource::BoardKey, false),
+            (BoardSource::Session, true),
+            (BoardSource::LocalImplicit, true),
+        ] {
+            let actor = Actor::Board {
+                user_id: if source == BoardSource::LocalImplicit {
+                    Uuid::nil()
+                } else {
+                    Uuid::new_v4()
+                },
+                source,
+                company_scope: None,
+                instance_admin: false,
+                memberships: Vec::new(),
+                read_only_companies: Vec::new(),
+                read_only: false,
+                restricted_key: source == BoardSource::BoardKey,
+            };
+            assert_eq!(
+                board_claim_allowed(&store, &actor).await.unwrap(),
+                allowed,
+                "{source:?}"
+            );
+        }
+    }
 }

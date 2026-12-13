@@ -230,9 +230,7 @@ fn migration_0052_roundtrip_defaults_and_ledger() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        // Phase 43: 0057 is now the latest ledger row
-        // (0052 round-trip below unchanged).
-        assert_eq!(latest, "0057_connection_grants");
+        assert_eq!(latest, "0059_issue_tree_control");
 
         let company_id = make_company(&store, "P32M").await;
         let id = Uuid::new_v4();
@@ -994,8 +992,8 @@ async fn seed_binding_raw(
         "INSERT INTO project_skill_sources (id, company_id, project_id, \
          workspace_id, source_id, repository_url, tracking_ref, active, \
          status, next_sync_at, lease_token, lease_expires_at, last_error, \
-         created_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'pending', \
-         ?, ?, ?, ?, ?)",
+         created_at, refresh_user_id, refresh_local_trusted)
+         VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, 'local-board', 1)",
     )
     .bind(id.to_string())
     .bind(company_id.to_string())

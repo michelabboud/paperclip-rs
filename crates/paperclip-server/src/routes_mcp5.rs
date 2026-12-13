@@ -345,12 +345,12 @@ async fn get_execution_workspace(
         .get_execution_workspace(workspace_id, true)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::not_found("execution workspace not found"))?;
+        .ok_or_else(ApiError::resource_not_found)?;
     let company_id = workspace
         .get("companyId")
         .and_then(Value::as_str)
         .and_then(|text| Uuid::parse_str(text).ok())
-        .ok_or_else(|| ApiError::not_found("execution workspace not found"))?;
+        .ok_or_else(ApiError::resource_not_found)?;
     actor.require_company(company_id)?;
     ok(workspace)
 }

@@ -236,14 +236,14 @@ fn board_claim_lifecycle_and_board_key_lookup() {
         .execute(store.pool())
         .await
         .expect("insert board key");
-        let (key_user, key_company, scopes) = store
+        let key = store
             .get_board_key_by_hash("board-key-hash")
             .await
             .expect("board key lookup")
             .expect("live board key");
-        assert_eq!(key_user, user.id);
-        assert_eq!(key_company, Some(company.id));
-        assert_eq!(scopes.as_deref(), Some("[\"read\"]"));
+        assert_eq!(key.user_id, user.id);
+        assert_eq!(key.company_id, Some(company.id));
+        assert_eq!(key.scopes.as_deref(), Some("[\"read\"]"));
 
         sqlx::query(
             "UPDATE board_api_keys SET revoked_at = '2026-01-02T00:00:00.000Z' WHERE key_hash = 'board-key-hash'",

@@ -147,7 +147,7 @@ impl Fixture {
 }
 
 #[test]
-fn migration_0058_and_company_scoping() {
+fn migration_0059_and_company_scoping() {
     run(async {
         let a = Fixture::memory().await;
         let b = Fixture::new(a.store.clone(), "OTHR").await;
@@ -197,7 +197,7 @@ fn migration_0058_and_company_scoping() {
             .fetch_one(a.store.pool())
             .await
             .unwrap();
-        assert_eq!(version, "0058_issue_tree_control");
+        assert_eq!(version, "0059_issue_tree_control");
     });
 }
 
@@ -1248,7 +1248,7 @@ fn replay_and_run_owner_queries_use_scoped_indexes() {
 }
 
 #[test]
-fn migration_0058_primary_keys_reject_null_ids() {
+fn migration_0059_primary_keys_reject_null_ids() {
     run(async {
         let f = Fixture::memory().await;
         for pragma in [

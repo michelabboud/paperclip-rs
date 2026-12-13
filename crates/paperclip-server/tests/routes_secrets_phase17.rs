@@ -919,8 +919,8 @@ async fn binding_create_validation_matrix() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(error_text(&body), "Agent not found");
-    // Cross-company target is likewise "Agent not found".
+    assert_eq!(error_text(&body), "resource not found");
+    // The cross-company target has the same response as the missing target.
     let (status, body) = create_binding_proposal(
         &router,
         &seed.token_a,
@@ -932,7 +932,7 @@ async fn binding_create_validation_matrix() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(error_text(&body), "Agent not found");
+    assert_eq!(error_text(&body), "resource not found");
     // Oversized justification (> 20000 chars) -> 422.
     let (status, body) = send(
         &router,

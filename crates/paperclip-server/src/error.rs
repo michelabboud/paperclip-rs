@@ -44,6 +44,10 @@ impl ApiError {
         Self::NotFound(message.into())
     }
 
+    pub fn resource_not_found() -> Self {
+        Self::not_found("resource not found")
+    }
+
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::Conflict(message.into())
     }
@@ -119,7 +123,7 @@ impl ApiError {
 impl From<paperclip_db::StoreError> for ApiError {
     fn from(err: paperclip_db::StoreError) -> Self {
         match err {
-            paperclip_db::StoreError::NotFound(msg) => Self::NotFound(msg),
+            paperclip_db::StoreError::NotFound(_) => Self::resource_not_found(),
             paperclip_db::StoreError::Conflict(msg) => Self::Conflict(msg),
             paperclip_db::StoreError::IssuePaused(gate) => Self::IssuePaused {
                 gate,

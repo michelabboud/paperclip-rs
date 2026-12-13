@@ -790,6 +790,24 @@ pub fn stored_setup_decide_actor(
     }
 }
 
+/// A binding stores a principal, so old and new queued work both
+/// re-authorize using current membership and explicit project access.
+pub(crate) fn project_adoption_actor(
+    refresh_user_id: Option<&str>,
+    refresh_local_trusted: bool,
+) -> DecideActor {
+    DecideActor::Board {
+        user_id: refresh_user_id.map(str::to_owned),
+        source: if refresh_local_trusted {
+            BoardSource::LocalImplicit
+        } else {
+            BoardSource::Session
+        },
+        is_instance_admin: false,
+        ignore_instance_admin: true,
+    }
+}
+
 /// Stored-setup HTTP actor (Phase 42 E42-10): ALWAYS the
 /// board reader projection (upstream `readerActor`,
 /// `skill-source-sync.ts:121-122` — board even for agent
@@ -811,7 +829,9 @@ pub fn stored_http_actor(refresh_user_id: Option<&str>, refresh_local_trusted: b
         company_scope: None,
         instance_admin: false,
         memberships: vec![],
+        read_only_companies: Vec::new(),
         read_only: false,
+        restricted_key: false,
     }
 }
 
@@ -829,7 +849,8 @@ pub fn http_actor(actor: &Actor) -> DecideActor {
             user_id: Some(user_id.to_string()),
             source: *source,
             is_instance_admin: *instance_admin,
-            ignore_instance_admin: false,
+            // The key extractor has already applied credential restrictions.
+            ignore_instance_admin: *source == BoardSource::BoardKey && !*instance_admin,
         },
         Actor::Agent {
             agent_id,
@@ -840,7 +861,7 @@ pub fn http_actor(actor: &Actor) -> DecideActor {
             agent_id: agent_id.to_string(),
             company_id: *company_id,
             on_behalf_of_user_id: Some(responsible_user_id.trim())
-                .filter(|id| !id.is_empty())
+                .filter(|id| !id.is_empty() && *id != "local-board")
                 .map(ToOwned::to_owned),
         },
         Actor::None => DecideActor::None,
@@ -1525,7 +1546,9 @@ mod tests {
             company_scope: None,
             instance_admin: true,
             memberships: vec![],
+            read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         assert_eq!(
             http_actor(&board_http),
@@ -1590,7 +1613,9 @@ mod tests {
                 company_scope: None,
                 instance_admin: false,
                 memberships: vec![],
+                read_only_companies: Vec::new(),
                 read_only: false,
+                restricted_key: false,
             }
         );
         // Trusted nil board.
@@ -1602,7 +1627,9 @@ mod tests {
                 company_scope: None,
                 instance_admin: false,
                 memberships: vec![],
+                read_only_companies: Vec::new(),
                 read_only: false,
+                restricted_key: false,
             }
         );
         // Non-UUID stored id collapses to nil (limiter-only
@@ -1783,7 +1810,9 @@ mod tests {
             company_scope: None,
             instance_admin: false,
             memberships: Vec::new(),
+            read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         }
     }
 

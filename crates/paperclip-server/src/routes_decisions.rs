@@ -194,7 +194,7 @@ fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
 }
 
 fn parse_decision_id(raw: &str) -> Result<Uuid, ApiError> {
-    Uuid::parse_str(raw).map_err(|_| ApiError::not_found("Decision not found"))
+    Uuid::parse_str(raw).map_err(|_| ApiError::resource_not_found())
 }
 
 fn row_company_id(row: &Value) -> Option<Uuid> {
@@ -209,14 +209,7 @@ async fn load_decision(
     raw_id: &str,
 ) -> Result<(Value, Uuid, Uuid), ApiError> {
     let id = parse_decision_id(raw_id)?;
-    let row = state
-        .store
-        .get_decision(id)
-        .await
-        .map_err(|err| match err {
-            paperclip_db::StoreError::NotFound(_) => ApiError::not_found("Decision not found"),
-            other => ApiError::from(other),
-        })?;
+    let row = state.store.get_decision(id).await?;
     let company_id =
         row_company_id(&row).ok_or_else(|| ApiError::internal("decision row missing company"))?;
     actor.require_company(company_id)?;

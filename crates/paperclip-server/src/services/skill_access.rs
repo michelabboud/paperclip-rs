@@ -22,7 +22,7 @@ use paperclip_db::Store;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::auth::{Actor, BoardSource};
+use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::services::authorization::{DecideResource, decide_reads, http_actor};
 
@@ -42,41 +42,10 @@ pub enum SkillVisibility {
     VisibleIds(HashSet<Uuid>),
 }
 
-/// `canReadCompany` (E35-1; upstream `skill-access.ts:19-23`)
-/// over Rust `Actor`. Visibility pre-filter ONLY: handlers
-/// keep their `require_company` gates first, so the
-/// scoped-key and membership arms mirror that gate's
-/// precedence (company scope before instance-admin).
+/// Company visibility for skill sources, using the same scope and
+/// membership check as the HTTP company gate.
 pub fn can_read_company(actor: &Actor, company_id: Uuid) -> bool {
-    match actor {
-        Actor::None => false,
-        Actor::Agent {
-            company_id: own, ..
-        } => *own == company_id,
-        Actor::Board {
-            source,
-            company_scope,
-            instance_admin,
-            memberships,
-            ..
-        } => {
-            if *source == BoardSource::LocalImplicit {
-                return true;
-            }
-            if let Some(scope) = company_scope {
-                return *scope == company_id;
-            }
-            if *instance_admin {
-                return true;
-            }
-            if memberships.contains(&company_id) {
-                return true;
-            }
-            // Unscoped board key reaches any company
-            // (`auth.rs` `require_company` precedent).
-            *source == BoardSource::BoardKey && memberships.is_empty()
-        }
-    }
+    actor.can_access_company(company_id)
 }
 
 /// Principal derivation mirroring the adopt handler
@@ -308,7 +277,9 @@ mod tests {
             company_scope,
             instance_admin,
             memberships,
+            read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         }
     }
 
@@ -335,19 +306,23 @@ mod tests {
             &board(BoardSource::Session, None, true, vec![]),
             other
         ));
-        // Scoped board key reaches only its scope.
-        let scoped = board(BoardSource::BoardKey, Some(company), false, vec![]);
+        // The key's scope narrows the owner's memberships.
+        let scoped = board(BoardSource::BoardKey, Some(company), false, vec![company]);
         assert!(can_read_company(&scoped, company));
         assert!(!can_read_company(&scoped, other));
+        let suspended = board(BoardSource::BoardKey, Some(company), false, vec![]);
+        assert!(!can_read_company(&suspended, company));
         // Session board: membership list governs.
         let member = board(BoardSource::Session, None, false, vec![company]);
         assert!(can_read_company(&member, company));
         assert!(!can_read_company(&member, other));
         let non_member = board(BoardSource::Session, None, false, vec![other]);
         assert!(!can_read_company(&non_member, company));
-        // Unscoped board key reaches any company; a session
-        // board with empty memberships reaches none.
-        assert!(can_read_company(
+        // An unscoped board key follows the owner's memberships.
+        let unscoped = board(BoardSource::BoardKey, None, false, vec![company]);
+        assert!(can_read_company(&unscoped, company));
+        assert!(!can_read_company(&unscoped, other));
+        assert!(!can_read_company(
             &board(BoardSource::BoardKey, None, false, vec![]),
             other
         ));

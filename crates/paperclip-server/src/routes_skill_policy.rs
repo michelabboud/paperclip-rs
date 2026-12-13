@@ -361,7 +361,9 @@ mod tests {
             company_scope: None,
             instance_admin: false,
             memberships: vec![company.id],
+            read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         let err = put_skill_policy(
             State(state.clone()),

@@ -1017,7 +1017,7 @@ async fn seed_decider_key(
     store: &paperclip_db::Store,
     company_id: Uuid,
     email: &str,
-    role: &str,
+    role: Option<&str>,
     token: &str,
 ) -> String {
     let user = store
@@ -1025,7 +1025,7 @@ async fn seed_decider_key(
         .await
         .expect("decider user");
     store
-        .ensure_membership(company_id, "user", &user.id.to_string(), Some(role))
+        .ensure_membership(company_id, "user", &user.id.to_string(), role)
         .await
         .expect("decider membership");
     sqlx::query(
@@ -1057,25 +1057,25 @@ async fn decider_tasks_assign_guard_create_and_assign() {
     let (router, _state, store, seed) = setup().await;
     let target = make_issue(&store, seed.company_a, "Guard target", Some(seed.agent_a)).await;
     let before = issue_count(&store, seed.company_a).await;
-    let viewer_token = seed_decider_key(
+    let member_token = seed_decider_key(
         &store,
         seed.company_a,
-        "viewer@example.com",
-        "viewer",
-        "viewer-key-u2",
+        "member@example.com",
+        None,
+        "member-key-u2",
     )
     .await;
     let operator_token = seed_decider_key(
         &store,
         seed.company_a,
         "operator@example.com",
-        "operator",
+        Some("operator"),
         "operator-key-u2",
     )
     .await;
 
-    // Assignee-bearing create decided by a viewer (no
-    // `tasks:assign`): loud deny, no issue created.
+    // Assignee-bearing create decided by a member without
+    // `tasks:assign`: loud deny, no issue created.
     let draft = json!({
         "title": "Guarded child",
         "assigneeAgentId": seed.agent_a.to_string(),
@@ -1088,7 +1088,7 @@ async fn decider_tasks_assign_guard_create_and_assign() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let decision_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
-    let (status, decided) = decide_with_token(&router, decision_id, &viewer_token).await;
+    let (status, decided) = decide_with_token(&router, decision_id, &member_token).await;
     assert_eq!(status, StatusCode::OK, "{decided}");
     assert_eq!(
         decided["executions"][0]["status"],
@@ -1125,19 +1125,19 @@ async fn decider_tasks_assign_guard_create_and_assign() {
     );
     assert_eq!(issue_count(&store, seed.company_a).await, before + 1);
 
-    // No-assignee create decided by the viewer executes
+    // No-assignee create decided by the member without default grants executes
     // (board-direct branch: no assign scope needed).
     let draft = json!({ "title": "Unguarded child" });
     let (status, created) =
         create_decision_http(&router, &seed, create_effect(target, "lenient", draft)).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let decision_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
-    let (status, decided) = decide_with_token(&router, decision_id, &viewer_token).await;
+    let (status, decided) = decide_with_token(&router, decision_id, &member_token).await;
     assert_eq!(status, StatusCode::OK, "{decided}");
     let _unguarded_id = executed_issue_id(&decided);
     assert_eq!(issue_count(&store, seed.company_a).await, before + 2);
 
-    // `assign_issue` decided by the viewer: same deny, target
+    // `assign_issue` decided by the member without default grants: same deny, target
     // assignee untouched.
     let assign_effect = json!({
         "type": "assign_issue",
@@ -1148,7 +1148,7 @@ async fn decider_tasks_assign_guard_create_and_assign() {
     let (status, created) = create_decision_http(&router, &seed, assign_effect.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let decision_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
-    let (status, decided) = decide_with_token(&router, decision_id, &viewer_token).await;
+    let (status, decided) = decide_with_token(&router, decision_id, &member_token).await;
     assert_eq!(status, StatusCode::OK, "{decided}");
     assert_eq!(
         decided["executions"][0]["status"],

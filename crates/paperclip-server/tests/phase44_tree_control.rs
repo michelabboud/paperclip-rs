@@ -220,6 +220,10 @@ async fn every_route_requires_board_and_conceals_foreign_or_private_roots() {
         .await
         .unwrap();
     f.store
+        .ensure_membership(f.company, "user", &user.id.to_string(), Some("member"))
+        .await
+        .unwrap();
+    f.store
         .create_board_key(
             user.id,
             Some(f.company),
@@ -758,6 +762,10 @@ async fn non_admin_board(f: &Fixture) -> Uuid {
         .await
         .unwrap();
     f.store
+        .ensure_membership(f.company, "user", &user.id.to_string(), Some("member"))
+        .await
+        .unwrap();
+    f.store
         .create_board_key(
             user.id,
             Some(f.company),
@@ -1140,11 +1148,6 @@ async fn private_project_and_issue_principals_use_the_root_readability_rule() {
         .insert_project_access_member(f.company, project.id, "user", &user.to_string())
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO company_memberships (id, company_id, principal_type, principal_id, status, membership_role, created_at, updated_at) \
-         VALUES (?, ?, 'user', ?, 'active', 'member', '2026-12-13T00:00:00Z', '2026-12-13T00:00:00Z')",
-    ).bind(Uuid::new_v4().to_string()).bind(f.company.to_string()).bind(user.to_string())
-    .execute(f.store.pool()).await.unwrap();
     for path in [&child_path, &root_path] {
         let (status, value) = f
             .send("POST", path, Some(BOARD_KEY), Some(body.clone()))

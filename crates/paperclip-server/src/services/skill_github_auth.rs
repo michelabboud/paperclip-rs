@@ -871,6 +871,10 @@ async fn load_board_access(
 
 fn check_caller(caller: &SkillScanCaller, actor: &Actor) -> Result<(), ScanError> {
     let outside_scope = match actor {
+        Actor::Board {
+            source: crate::auth::BoardSource::BoardKey,
+            ..
+        } => !actor.can_access_company(caller.company_id),
         Actor::Board { company_scope, .. } => {
             company_scope.is_some_and(|company| company != caller.company_id)
         }
@@ -1298,7 +1302,9 @@ pub(super) mod tests {
             company_scope: None,
             instance_admin: true,
             memberships: vec![],
+            read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         }
     }
 
@@ -1378,8 +1384,12 @@ pub(super) mod tests {
             source: BoardSource::BoardKey,
             company_scope: Some(company.id),
             instance_admin: false,
-            memberships: vec![],
+            // Access was present at extraction; the store recheck below
+            // sees the membership has since disappeared.
+            memberships: vec![company.id],
+            read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         let caller = scan_caller(&actor, company.id);
         assert_eq!(
@@ -1397,6 +1407,32 @@ pub(super) mod tests {
         let wrong_scope = scan_caller(&actor, Uuid::new_v4());
         assert!(
             resolve_candidate_descriptors(&store, &wrong_scope, &actor, None, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn board_key_scan_rejects_company_outside_owners_access() {
+        let store = Store::connect_memory().await.unwrap();
+        let company = store.create_company("Alpha", "ALP").await.unwrap();
+        let user = store
+            .create_user("Ada", "ada@example.com", None)
+            .await
+            .unwrap();
+        let actor = Actor::Board {
+            user_id: user.id,
+            source: BoardSource::BoardKey,
+            company_scope: None,
+            instance_admin: false,
+            memberships: Vec::new(),
+            read_only_companies: Vec::new(),
+            read_only: false,
+            restricted_key: false,
+        };
+        let caller = scan_caller(&actor, company.id);
+        assert!(
+            resolve_candidate_descriptors(&store, &caller, &actor, None, None)
                 .await
                 .is_err()
         );

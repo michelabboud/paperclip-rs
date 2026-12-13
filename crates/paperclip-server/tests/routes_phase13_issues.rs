@@ -374,6 +374,38 @@ async fn wake_diagnostics_merge_window_and_internal_ids() {
     let events = body["events"].as_array().expect("events");
     assert_eq!(events[0]["agentId"], Value::Null);
     assert_eq!(events[0]["runId"], Value::Null);
+    // An unscoped key for a non-admin member gets the same redacted diagnostics.
+    let user = seed
+        .store
+        .create_user("Ada", "ada@example.com", None)
+        .await
+        .unwrap();
+    seed.store
+        .ensure_membership(
+            seed.company_a,
+            "user",
+            &user.id.to_string(),
+            Some("operator"),
+        )
+        .await
+        .unwrap();
+    let raw_key = "diagnostics-key";
+    seed.store
+        .create_board_key(
+            user.id,
+            None,
+            "diagnostics",
+            &sha256_hex(raw_key),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let (status, body) = send(seed.auth.clone(), "GET", &uri, Some(raw_key), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["events"][0]["agentId"], Value::Null, "{body}");
+    assert_eq!(body["events"][0]["runId"], Value::Null, "{body}");
     // Cross-company agent: 404.
     let (status, _) = send(seed.auth.clone(), "GET", &uri, Some("key-b"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

@@ -512,7 +512,7 @@ async fn agent_join_approve_and_claim_flow() {
     assert!(joined.get("claimSecretHash").is_none());
     let join_id = joined["id"].as_str().expect("join id").to_owned();
 
-    // Claim before approval refuses.
+    // A pending request exposes no state before the secret is proved.
     let (status, body) = send_json(
         router(seed.state.clone()),
         "POST",
@@ -520,7 +520,8 @@ async fn agent_join_approve_and_claim_flow() {
         json!({ "claimSecret": "pcp_claim_whatever_0123456789" }),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "Join request not found");
 
     let (status, approved) = send_json(
         router(seed.state.clone()),
@@ -552,7 +553,7 @@ async fn agent_join_approve_and_claim_flow() {
     assert_eq!(agent.name, "Rob");
     assert_eq!(agent.reports_to, Some(seed.ceo_id));
 
-    // Wrong claim secret refuses timing-safe path (403).
+    // An unverified secret gets the same response as a missing request.
     let (status, body) = send_json(
         router(seed.state.clone()),
         "POST",
@@ -560,7 +561,8 @@ async fn agent_join_approve_and_claim_flow() {
         json!({ "claimSecret": "pcp_claim_wrong_wrong_wrong_0123" }),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "Join request not found");
 
     let (status, claimed) = send_json(
         router(seed.state.clone()),
@@ -1175,17 +1177,11 @@ async fn invite_validation_expiry_and_viewer_gate_negatives() {
 #[tokio::test]
 async fn agent_invite_defaults_clamped_to_creator() {
     let seed = seeded().await;
-    // Creator holds only users:invite (viewer role defaults are
-    // commentary:view; the invite power comes from an explicit
-    // null-scope row) — the classic smuggling setup.
+    // The creator has no default role grants and holds only the
+    // explicit users:invite grant.
     let creator = make_user(&seed.store, "Ivy", "ivy@example.com").await;
     seed.store
-        .ensure_membership(
-            seed.company_id,
-            "user",
-            &creator.id.to_string(),
-            Some("viewer"),
-        )
+        .ensure_membership(seed.company_id, "user", &creator.id.to_string(), None)
         .await
         .expect("creator membership");
     seed.store
@@ -1282,15 +1278,10 @@ async fn agent_approve_filters_grants_to_approver_holdings() {
     assert_eq!(status, StatusCode::ACCEPTED, "{joined}");
     let join_id = joined["id"].as_str().expect("join id").to_owned();
 
-    // Approver holds joins:approve only (viewer + explicit row).
+    // The approver holds only the explicit joins:approve grant.
     let approver = make_user(&seed.store, "Ann", "ann@example.com").await;
     seed.store
-        .ensure_membership(
-            seed.company_id,
-            "user",
-            &approver.id.to_string(),
-            Some("viewer"),
-        )
+        .ensure_membership(seed.company_id, "user", &approver.id.to_string(), None)
         .await
         .expect("approver membership");
     seed.store

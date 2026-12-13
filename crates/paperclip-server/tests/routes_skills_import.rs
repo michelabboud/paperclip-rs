@@ -534,11 +534,7 @@ async fn body_validation_and_gates() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(
-        body,
-        json!({ "error": format!("company {} not found", other.id) }),
-        "{body}"
-    );
+    assert_eq!(body, json!({ "error": "resource not found" }), "{body}");
 }
 
 #[tokio::test]

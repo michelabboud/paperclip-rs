@@ -8,8 +8,9 @@
 //! forwards to the running worker's `handleApiRequest` — only
 //! when the manifest declared `apiRoutes` and the worker
 //! advertised the method, never a host-synthesized response. All
-//! handlers are board-gated via [`Actor::require_board`]; there is
-//! no auth exemption for these paths.
+//! Discovery requires organization access. Instance management and
+//! assets require instance administration, while company workers
+//! use the actor's effective company access.
 
 use std::collections::HashMap;
 use std::time::UNIX_EPOCH;
@@ -71,7 +72,7 @@ async fn list_plugins(
     State(state): State<AppState>,
     actor: Actor,
 ) -> Result<Json<Value>, ApiError> {
-    actor.require_board()?;
+    actor.require_board_org_access()?;
     let manifests = state.plugins.discover().await.map_err(plugin_error)?;
     let mut entries = Vec::with_capacity(manifests.len());
     for manifest in manifests {
@@ -95,7 +96,7 @@ async fn lifecycle(
     id: &str,
     action: &str,
 ) -> Result<Json<Value>, ApiError> {
-    actor.require_board()?;
+    actor.require_instance_admin()?;
     let result = match action {
         "start" => state.plugins.start(id).await,
         "stop" => state.plugins.stop(id).await,
@@ -150,6 +151,7 @@ async fn lifecycle_for_company(
     let company_id =
         uuid::Uuid::parse_str(cid).map_err(|_| ApiError::not_found("resource not found"))?;
     actor.require_company(company_id)?;
+    state.store.get_company(company_id).await?;
     let result = match action {
         "start" => state.plugins.start_for_company(id, company_id).await,
         "stop" => state.plugins.stop_for_company(id, company_id).await,
@@ -203,11 +205,6 @@ async fn set_plugin_config(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     actor.require_board()?;
-    let manifests = state.plugins.discover().await.map_err(plugin_error)?;
-    let Some(manifest) = manifests.iter().find(|manifest| manifest.id == id) else {
-        return Err(ApiError::not_found(format!("plugin {id} not found")));
-    };
-    let manifest = manifest.clone();
     if !body.is_object() {
         return Err(ApiError::validation("request body must be a JSON object"));
     }
@@ -221,6 +218,12 @@ async fn set_plugin_config(
         .cloned()
         .ok_or_else(|| ApiError::validation("config is required"))?;
     actor.require_company(company_id)?;
+    state.store.get_company(company_id).await?;
+    let manifests = state.plugins.discover().await.map_err(plugin_error)?;
+    let Some(manifest) = manifests.iter().find(|manifest| manifest.id == id) else {
+        return Err(ApiError::not_found(format!("plugin {id} not found")));
+    };
+    let manifest = manifest.clone();
     // Phase 10 S5.2: extract secret bindings BEFORE persist and
     // validate every distinct secret against this company;
     // missing/cross-company refuses the whole PUT (config not
@@ -397,6 +400,30 @@ struct ProxyArgs {
     body: axum::body::Bytes,
 }
 
+/// Company workers have a fixed host scope. Resolve the request
+/// selection before contacting a worker, including the instance fallback.
+fn authorize_plugin_proxy(
+    actor: &Actor,
+    requested_company: Option<&str>,
+) -> Result<Option<uuid::Uuid>, ApiError> {
+    actor.require_board()?;
+    let requested_company = requested_company
+        .map(str::parse::<uuid::Uuid>)
+        .transpose()
+        .map_err(|_| ApiError::validation("companyId must be a UUID"))?;
+    let company_scope = match actor {
+        Actor::Board { company_scope, .. } => *company_scope,
+        _ => None,
+    };
+    let company_id = requested_company.or(company_scope);
+    if let Some(company_id) = company_id {
+        actor.require_company(company_id)?;
+    } else {
+        actor.require_instance_admin()?;
+    }
+    Ok(company_id)
+}
+
 async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
     let ProxyArgs {
         state,
@@ -408,7 +435,10 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
         headers,
         body,
     } = args;
-    actor.require_board()?;
+    let company_id = authorize_plugin_proxy(&actor, query.get("companyId").map(String::as_str))?;
+    if let Some(company_id) = company_id {
+        state.store.get_company(company_id).await?;
+    }
     let parsed_body = if method == "GET" || body.is_empty() {
         Value::Null
     } else {
@@ -429,14 +459,6 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
                 .map(|value| (name.as_str().to_owned(), value.to_owned()))
         })
         .collect();
-    // Host-sourced company scope for the worker params (Phase 7
-    // S4 groundwork): a company-scoped board key supplies its
-    // company; unscoped actors supply none. This never binds
-    // the worker's later worker-to-host calls.
-    let company_id = match &actor {
-        Actor::Board { company_scope, .. } => *company_scope,
-        _ => None,
-    };
     let response = state
         .plugins
         .call_api(
@@ -476,15 +498,14 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
 /// `GET /_plugins/{id}/ui/{*path}` (Phase 5 section 6C): serve a
 /// declared plugin UI asset after per-request canonical containment
 /// inside the canonical ui dir (symlinks included), so any escape
-/// is refused and outside bytes are never served. Board-gated like
-/// every sibling; no auth exemption.
+/// is refused and outside bytes are never served. Instance-admin only.
 async fn serve_plugin_ui(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    actor.require_board()?;
+    actor.require_instance_admin()?;
     let Some(ui_dir) = state.plugins.ui_dir(&id).await.map_err(plugin_error)? else {
         return Err(ApiError::not_found(format!(
             "plugin {id} has no UI entrypoint"
@@ -729,6 +750,65 @@ for line in sys.stdin:
         dir
     }
 
+    #[test]
+    fn plugin_scope_requires_the_matching_company_or_instance_authority() {
+        let company_id = uuid::Uuid::new_v4();
+        let selected = company_id.to_string();
+        let member = Actor::Board {
+            user_id: uuid::Uuid::new_v4(),
+            source: crate::auth::BoardSource::Session,
+            company_scope: None,
+            instance_admin: false,
+            memberships: vec![company_id],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        };
+        assert!(member.require_board_org_access().is_ok());
+        assert_eq!(
+            authorize_plugin_proxy(&member, None).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            authorize_plugin_proxy(&member, Some(&selected)).unwrap(),
+            Some(company_id)
+        );
+
+        let mut viewer = member.clone();
+        if let Actor::Board {
+            read_only_companies,
+            ..
+        } = &mut viewer
+        {
+            read_only_companies.push(company_id);
+        }
+        assert_eq!(
+            authorize_plugin_proxy(&viewer, Some(&selected))
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut scoped = member.clone();
+        if let Actor::Board { company_scope, .. } = &mut scoped {
+            *company_scope = Some(company_id);
+        }
+        assert_eq!(
+            authorize_plugin_proxy(&scoped, None).unwrap(),
+            Some(company_id)
+        );
+
+        let mut admin = member;
+        if let Actor::Board { memberships, .. } = &mut admin {
+            memberships.clear();
+        }
+        assert!(admin.require_board_org_access().is_err());
+        if let Actor::Board { instance_admin, .. } = &mut admin {
+            *instance_admin = true;
+        }
+        assert_eq!(authorize_plugin_proxy(&admin, None).unwrap(), None);
+    }
+
     /// Phase 9 section 3.1 (public path): the per-company HTTP
     /// routes spawn/stop/restart ONLY that company's bound
     /// incarnation; unknown plugin and malformed company answer
@@ -915,6 +995,22 @@ for line in sys.stdin:
             .expect("call A");
         assert_eq!(resp.body["initConfig"], json!({ "theme": "a" }));
         assert_eq!(resp.body["initCompanyId"], json!(company_a.id.to_string()));
+        let (status, proxied) = send(
+            router.clone(),
+            peered(
+                Request::builder()
+                    .uri(format!(
+                        "/api/plugins/acme.good/api/echo?companyId={}",
+                        company_a.id
+                    ))
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{proxied}");
+        assert_eq!(proxied["initCompanyId"], json!(company_a.id));
 
         // Record present + Running: notify path delivers
         // configChanged to the same incarnation.

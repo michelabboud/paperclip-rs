@@ -279,9 +279,34 @@ async fn fetch_agent(store: &Store, id: Uuid) -> Result<paperclip_domain::Agent,
 
 // -- companies -------------------------------------------------------------
 
-async fn list_companies(State(state): State<AppState>, actor: Actor) -> JsonResult {
+#[derive(serde::Deserialize)]
+struct CompanyDirectoryQuery {
+    scope: Option<String>,
+}
+
+async fn list_companies(
+    State(state): State<AppState>,
+    actor: Actor,
+    Query(query): Query<CompanyDirectoryQuery>,
+) -> JsonResult {
     actor.require_board()?;
-    let companies = state.store.list_companies().await?;
+    let accessible = match query.scope.as_deref() {
+        None => false,
+        Some("accessible") => true,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "scope must be a single accessible value when provided",
+            ));
+        }
+    };
+    let mut companies = state.store.list_companies().await?;
+    companies.retain(|company| {
+        if accessible {
+            actor.has_company_membership(company.id)
+        } else {
+            actor.can_access_company(company.id)
+        }
+    });
     ok(to_json(&companies)?)
 }
 
@@ -290,11 +315,16 @@ async fn create_company(
     actor: Actor,
     Json(body): Json<Value>,
 ) -> JsonResult {
-    actor.require_board()?;
+    actor.require_instance_admin()?;
     object(&body)?;
     let name = required_str(&body, "name")?;
     let prefix = opt_str(&body, "issuePrefix")?.unwrap_or_else(|| DEFAULT_ISSUE_PREFIX.to_owned());
-    let company = state.store.create_company(&name, &prefix).await?;
+    let owner = board_user_id(&actor);
+    let grants = crate::routes_access::grants_for_human_role("owner");
+    let company = state
+        .store
+        .create_company_with_owner(&name, &prefix, &owner, &grants)
+        .await?;
     created(to_json(&company)?)
 }
 
@@ -304,8 +334,8 @@ async fn get_company(
     Path(cid): Path<String>,
 ) -> JsonResult {
     let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
     let company = fetch_company(&state.store, cid).await?;
-    actor.require_company(company.id)?;
     ok(to_json(&company)?)
 }
 
@@ -316,8 +346,8 @@ async fn patch_company(
     Json(body): Json<Value>,
 ) -> JsonResult {
     let cid = path_uuid(&cid)?;
-    let company = fetch_company(&state.store, cid).await?;
     actor.require_company(cid)?;
+    fetch_company(&state.store, cid).await?;
     if !actor.is_board() {
         // Agent actor: only the same-company CEO may patch the company.
         let (agent_id, _) = require_agent_actor(&actor)?;
@@ -365,7 +395,6 @@ async fn patch_company(
             require_board,
         )
         .await?;
-    let _ = company;
     ok(to_json(&updated)?)
 }
 
@@ -375,8 +404,8 @@ async fn delete_company(
     Path(cid): Path<String>,
 ) -> JsonResult {
     let cid = path_uuid(&cid)?;
-    let company = fetch_company(&state.store, cid).await?;
-    require_company_board(&actor, company.id)?;
+    require_company_board(&actor, cid)?;
+    fetch_company(&state.store, cid).await?;
     let archived = state.store.archive_company(cid).await?;
     ok(to_json(&archived)?)
 }
@@ -1578,14 +1607,31 @@ async fn agent_wakeup(
     Ok((StatusCode::ACCEPTED, Json(to_json(&run)?)))
 }
 
+fn require_agent_key_access(actor: &Actor) -> Result<(), ApiError> {
+    actor.require_board()?;
+    if matches!(
+        actor,
+        Actor::Board {
+            restricted_key: true,
+            ..
+        }
+    ) {
+        return Err(ApiError::forbidden(
+            "Scoped or profile-locked board API keys cannot manage agent API keys",
+        ));
+    }
+    Ok(())
+}
+
 async fn list_agent_keys(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
 ) -> JsonResult {
+    require_agent_key_access(&actor)?;
     let id = path_uuid(&id)?;
     let agent = fetch_agent(&state.store, id).await?;
-    require_company_board(&actor, agent.company_id)?;
+    actor.require_company(agent.company_id)?;
     let keys = state.store.list_agent_keys(id).await?;
     ok(Value::Array(keys))
 }
@@ -1596,12 +1642,20 @@ async fn create_agent_key(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> JsonResult {
+    require_agent_key_access(&actor)?;
     let id = path_uuid(&id)?;
     let agent = fetch_agent(&state.store, id).await?;
-    require_company_board(&actor, agent.company_id)?;
+    actor.require_company(agent.company_id)?;
     object(&body)?;
     let name = required_str(&body, "name")?;
-    let responsible = required_str(&body, "responsibleUserId")?;
+    let responsible = board_user_id(&actor);
+    crate::auth::require_agent_key_delegation(
+        &state.store,
+        agent.company_id,
+        &responsible,
+        &axum::http::Method::POST,
+    )
+    .await?;
     // Phase 1 entropy: two v4 UUIDs (122 random bits each from
     // getrandom), hex-encoded — 256 bits of key material behind the
     // "pc_" prefix. Only the SHA-256 hash is stored; the plaintext is
@@ -1624,10 +1678,11 @@ async fn revoke_agent_key(
     actor: Actor,
     Path((id, key_id)): Path<(String, String)>,
 ) -> JsonResult {
+    require_agent_key_access(&actor)?;
     let id = path_uuid(&id)?;
     let key_id = path_uuid(&key_id)?;
     let agent = fetch_agent(&state.store, id).await?;
-    require_company_board(&actor, agent.company_id)?;
+    actor.require_company(agent.company_id)?;
     let keys = state.store.list_agent_keys(id).await?;
     let owned = keys
         .iter()
@@ -1947,12 +2002,7 @@ async fn create_approval(
             .ok_or_else(|| ApiError::validation("payload.agentId must be a UUID"))?;
         match state.store.get_agent(agent_ref).await {
             Ok(target) if target.company_id == cid => {}
-            Ok(_) => {
-                return Err(ApiError::validation(
-                    "payload.agentId belongs to another company",
-                ));
-            }
-            Err(paperclip_db::StoreError::NotFound(_)) => {
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
                 return Err(ApiError::validation("payload.agentId not found"));
             }
             Err(err) => return Err(ApiError::from(err)),
@@ -1965,12 +2015,7 @@ async fn create_approval(
             .ok_or_else(|| ApiError::validation("payload.issueId must be a UUID"))?;
         match state.store.get_issue(issue_ref).await {
             Ok(target) if target.company_id == cid => {}
-            Ok(_) => {
-                return Err(ApiError::validation(
-                    "payload.issueId belongs to another company",
-                ));
-            }
-            Err(paperclip_db::StoreError::NotFound(_)) => {
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
                 return Err(ApiError::validation("payload.issueId not found"));
             }
             Err(err) => return Err(ApiError::from(err)),
@@ -1984,6 +2029,16 @@ async fn create_approval(
             return Err(ApiError::unauthorized("authentication required"));
         }
     };
+    let requester_not_found = || ApiError::validation("requestedByAgentId not found");
+    if let Some(agent_id) = requested_by_agent {
+        match state.store.get_agent(agent_id).await {
+            Ok(agent) if agent.company_id == cid => {}
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => return Err(requester_not_found()),
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    } else if approval_type == ApprovalType::BudgetOverrideRequired {
+        return Err(requester_not_found());
+    }
     let approval = state
         .store
         .create_approval(
@@ -2063,16 +2118,13 @@ async fn decide(
     if decided.approval_type == ApprovalType::BudgetOverrideRequired
         && decided.status == ApprovalStatus::Approved
         && let Some(agent_id) = decided.requested_by_agent_id
+        && let Err(err) = state
+            .store
+            .resume_budget_paused_agent(decided.company_id, agent_id)
+            .await
     {
-        let upd = AgentUpdate {
-            status: Some(AgentStatus::Idle),
-            ..Default::default()
-        };
-        if let Err(err) = state.store.update_agent(agent_id, upd).await {
-            tracing::error!(%err, %agent_id, "budget override approved but agent resume failed");
-        }
+        tracing::error!(%err, %agent_id, "budget override approved but agent resume failed");
     }
-    let _ = approval;
     ok(to_json(&decided)?)
 }
 
@@ -2091,32 +2143,16 @@ async fn apply_hire_hook(state: &AppState, approval: &paperclip_domain::Approval
     else {
         return;
     };
-    let current_status = match state.store.get_agent(agent_id).await {
-        Ok(agent) => agent.status,
-        Err(err) => {
-            tracing::error!(%err, %agent_id, "hire approval hook: agent fetch failed");
-            return;
-        }
+    let approved = match approval.status {
+        ApprovalStatus::Approved => true,
+        ApprovalStatus::Rejected => false,
+        _ => return,
     };
-    let (needed, target) = match approval.status {
-        ApprovalStatus::Approved => (
-            current_status == AgentStatus::PendingApproval,
-            AgentStatus::Idle,
-        ),
-        ApprovalStatus::Rejected => (
-            current_status != AgentStatus::Terminated,
-            AgentStatus::Terminated,
-        ),
-        _ => (false, AgentStatus::Idle),
-    };
-    if !needed {
-        return;
-    }
-    let upd = AgentUpdate {
-        status: Some(target),
-        ..Default::default()
-    };
-    if let Err(err) = state.store.update_agent(agent_id, upd).await {
+    if let Err(err) = state
+        .store
+        .apply_hire_approval(approval.company_id, agent_id, approved)
+        .await
+    {
         tracing::error!(%err, %agent_id, "hire approval decided but agent activation failed");
     }
 }
@@ -2231,4 +2267,33 @@ async fn cancel_heartbeat_run(
     let cancelled = state.store.cancel_run(run_id).await?;
     crate::services::heartbeat::signal_cancel(&run_id);
     ok(to_json(&cancelled)?)
+}
+
+#[cfg(test)]
+mod agent_key_policy_tests {
+    use super::*;
+    use crate::auth::BoardSource;
+
+    #[test]
+    fn restricted_board_keys_cannot_manage_agent_credentials() {
+        let company_id = Uuid::new_v4();
+        let mut actor = Actor::Board {
+            user_id: Uuid::new_v4(),
+            source: BoardSource::BoardKey,
+            company_scope: Some(company_id),
+            instance_admin: false,
+            memberships: vec![company_id],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: true,
+        };
+        assert_eq!(
+            require_agent_key_access(&actor).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+        if let Actor::Board { restricted_key, .. } = &mut actor {
+            *restricted_key = false;
+        }
+        assert!(require_agent_key_access(&actor).is_ok());
+    }
 }
