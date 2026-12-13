@@ -694,3 +694,45 @@ async fn removed_membership_closes_live_connection() {
     expect_server_close(&mut client, "issue.after_removal").await;
     server.abort();
 }
+
+#[tokio::test]
+async fn suspended_board_key_owner_closes_live_connection() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (cid, user_id, _) = seed_session_member(&store).await;
+    let raw_key = "live-board-key";
+    store
+        .create_board_key(
+            user_id,
+            Some(cid),
+            "live test",
+            &sha256_hex(raw_key),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("board key");
+    log_marker(&store, cid, None, "issue.before_suspension").await;
+
+    let (addr, server) = serve(store.clone()).await;
+    let path = format!("/api/companies/{cid}/events/ws?token={raw_key}");
+    let mut client = connect_and_say_hello(addr, &path, None).await;
+    require_flow(&mut client, "issue.before_suspension").await;
+
+    sqlx::query(
+        "UPDATE company_memberships SET status = 'suspended' \
+         WHERE principal_type = 'user' AND principal_id = ? AND company_id = ?",
+    )
+    .bind(user_id.to_string())
+    .bind(cid.to_string())
+    .execute(store.pool())
+    .await
+    .expect("suspend membership");
+    settle_polls().await;
+    log_marker(&store, cid, None, "issue.after_suspension").await;
+
+    expect_server_close(&mut client, "issue.after_suspension").await;
+    server.abort();
+}

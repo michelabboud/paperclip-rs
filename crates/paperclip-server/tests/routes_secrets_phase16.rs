@@ -550,6 +550,15 @@ async fn access_events_gates_answer_identical_404s() {
         .await
         .expect("board user");
     store
+        .ensure_membership(
+            seed.company_a,
+            "user",
+            &user.id.to_string(),
+            Some("operator"),
+        )
+        .await
+        .expect("key owner's membership");
+    store
         .create_board_key(
             user.id,
             Some(seed.company_a),

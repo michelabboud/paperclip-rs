@@ -26,7 +26,7 @@ use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRef, FromRequestParts, Path, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderValue, Method, header};
 use axum::response::Response;
 use axum::routing::get;
 use futures::{SinkExt, StreamExt};
@@ -39,7 +39,10 @@ use uuid::Uuid;
 use paperclip_domain::HeartbeatRun;
 
 use crate::AppState;
-use crate::auth::{Actor, BoardSource, session_token_from_headers, sha256_hex};
+use crate::auth::{
+    Actor, BoardSource, board_key_actor, session_board_actor, session_token_from_headers,
+    sha256_hex,
+};
 use crate::error::ApiError;
 use crate::services::run_token::peek_run_id;
 
@@ -168,49 +171,26 @@ impl LiveCredential {
                     && agent_still_readable(store, *agent_id, company_id).await
             }
             Self::BoardKey { key_hash, user_id } => {
-                let Ok(Some((uid, scope, _scopes))) = store.get_board_key_by_hash(key_hash).await
+                let Ok(Some(actor @ Actor::Board { user_id: uid, .. })) =
+                    board_key_actor(store, key_hash, &Method::GET).await
                 else {
                     return false;
                 };
-                uid == *user_id
-                    && Actor::Board {
-                        user_id: uid,
-                        source: BoardSource::BoardKey,
-                        company_scope: scope,
-                        instance_admin: false,
-                        memberships: Vec::new(),
-                        read_only: false,
-                    }
-                    .require_company(company_id)
-                    .is_ok()
+                uid == *user_id && actor.can_access_company(company_id)
             }
             Self::Session {
                 token_hash,
                 user_id,
             } => {
-                // `get_session_user` filters expired sessions and
-                // missing users; memberships are re-read fresh.
                 let Ok(Some((_session_id, user, _expires_at))) =
                     store.get_session_user(token_hash).await
                 else {
                     return false;
                 };
-                if user.id != *user_id {
-                    return false;
-                }
-                let Ok(memberships) = store.list_user_company_ids(user.id).await else {
-                    return false;
-                };
-                Actor::Board {
-                    user_id: user.id,
-                    source: BoardSource::Session,
-                    company_scope: None,
-                    instance_admin: user.is_instance_admin,
-                    memberships,
-                    read_only: false,
-                }
-                .require_company(company_id)
-                .is_ok()
+                user.id == *user_id
+                    && session_board_actor(store, &user, &Method::GET)
+                        .await
+                        .is_ok_and(|actor| actor.can_access_company(company_id))
             }
             Self::RunToken {
                 token_hash,
@@ -912,6 +892,48 @@ mod tests {
         builder.body(()).expect("request").into_parts().0
     }
 
+    #[tokio::test]
+    async fn board_key_revalidation_reloads_owner_membership() {
+        let store = paperclip_db::Store::connect_memory().await.unwrap();
+        let company = store.create_company("Alpha", "ALP").await.unwrap();
+        let user = store
+            .create_user("Ada", "ada@example.com", None)
+            .await
+            .unwrap();
+        let key_hash = sha256_hex("board-key");
+        store
+            .ensure_membership(company.id, "user", &user.id.to_string(), Some("operator"))
+            .await
+            .unwrap();
+        store
+            .create_board_key(
+                user.id,
+                Some(company.id),
+                "live",
+                &key_hash,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let credential = LiveCredential::BoardKey {
+            key_hash,
+            user_id: user.id,
+        };
+        assert!(credential.still_valid(&store, company.id).await);
+        sqlx::query(
+            "UPDATE company_memberships SET status = 'suspended' \
+             WHERE company_id = ? AND principal_type = 'user' AND principal_id = ?",
+        )
+        .bind(company.id.to_string())
+        .bind(user.id.to_string())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(!credential.still_valid(&store, company.id).await);
+    }
+
     #[test]
     fn credential_classification_mirrors_extractor_precedence() {
         let agent_id = Uuid::new_v4();
@@ -964,6 +986,7 @@ mod tests {
             company_scope: None,
             instance_admin: false,
             memberships: vec![cid],
+            read_only_companies: Vec::new(),
             read_only: false,
         };
         let parts = parts_with(&[("cookie", "pc_session=tok123")]);
@@ -980,6 +1003,7 @@ mod tests {
             company_scope: None,
             instance_admin: true,
             memberships: Vec::new(),
+            read_only_companies: Vec::new(),
             read_only: false,
         };
         let parts = parts_with(&[]);

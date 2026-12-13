@@ -101,10 +101,17 @@ fn strip_markdown_code(markdown: &str) -> String {
     output.iter().collect()
 }
 
+/// Compares lazily: a long fence costs nothing on lines that do not start it.
 fn string_starts_with(chars: &[char], start: usize, prefix: &str) -> bool {
-    let prefix_chars: Vec<char> = prefix.chars().collect();
-    start + prefix_chars.len() <= chars.len()
-        && chars[start..start + prefix_chars.len()] == prefix_chars[..]
+    let mut rest = chars.iter().skip(start);
+    prefix.chars().all(|want| rest.next() == Some(&want))
+}
+
+fn starts_with_ignore_ascii_case(chars: &[char], start: usize, prefix: &str) -> bool {
+    let mut rest = chars.iter().skip(start);
+    prefix
+        .chars()
+        .all(|want| rest.next().is_some_and(|c| c.eq_ignore_ascii_case(&want)))
 }
 
 fn find_substring(chars: &[char], from: usize, needle: &str) -> Option<usize> {
@@ -119,24 +126,23 @@ fn find_substring(chars: &[char], from: usize, needle: &str) -> Option<usize> {
 /// Trim trailing punctuation and unbalanced closers (upstream
 /// `trimTrailingPunctuation`).
 fn trim_trailing_punctuation(token: &str) -> &str {
+    let excess = |open: char, close: char| {
+        token
+            .matches(close)
+            .count()
+            .saturating_sub(token.matches(open).count())
+    };
+    // Closers beyond their openers may go; counted once so that a long
+    // run of them stays linear.
+    let mut parens = excess('(', ')');
+    let mut brackets = excess('[', ']');
     let mut trimmed = token;
     while let Some(last) = trimmed.chars().last() {
-        if !matches!(last, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']') {
-            break;
-        }
-        if last == ')' {
-            let opens = trimmed.matches('(').count();
-            let closes = trimmed.matches(')').count();
-            if opens >= closes {
-                break;
-            }
-        }
-        if last == ']' {
-            let opens = trimmed.matches('[').count();
-            let closes = trimmed.matches(']').count();
-            if opens >= closes {
-                break;
-            }
+        match last {
+            '.' | ',' | '!' | '?' | ';' | ':' => {}
+            ')' if parens > 0 => parens -= 1,
+            ']' if brackets > 0 => brackets -= 1,
+            _ => break,
         }
         trimmed = &trimmed[..trimmed.len() - last.len_utf8()];
     }
@@ -208,24 +214,31 @@ fn is_token_break(char: char) -> bool {
 }
 
 /// Scan one token `[A-Za-z][A-Za-z0-9]*-\d+` starting at `start`
-/// (case-insensitive upstream regex). Returns the exclusive end.
-fn scan_identifier_token(chars: &[char], start: usize) -> Option<usize> {
+/// (case-insensitive upstream regex). Returns the exclusive end, or on a
+/// miss where the letters and digits stop: no later start inside that run
+/// can match either, so the caller never rescans it.
+fn scan_identifier_token(chars: &[char], start: usize) -> Result<usize, usize> {
     if start >= chars.len() || !chars[start].is_ascii_alphabetic() {
-        return None;
+        return Err(start);
     }
     let mut index = start + 1;
     while index < chars.len() && chars[index].is_ascii_alphanumeric() {
         index += 1;
     }
+    let run_end = index;
     if index >= chars.len() || chars[index] != '-' {
-        return None;
+        return Err(run_end);
     }
     index += 1;
     let digits_start = index;
     while index < chars.len() && chars[index].is_ascii_digit() {
         index += 1;
     }
-    (index > digits_start).then_some(index)
+    if index > digits_start {
+        Ok(index)
+    } else {
+        Err(run_end)
+    }
 }
 
 /// All reference matches in already-scrubbed text, in scan order
@@ -233,13 +246,15 @@ fn scan_identifier_token(chars: &[char], start: usize) -> Option<usize> {
 /// URL | absolute path | identifier).
 fn find_issue_reference_matches(text: &str) -> Vec<ReferenceMatch> {
     let chars: Vec<char> = text.chars().collect();
-    let lowered: Vec<char> = text.to_lowercase().chars().collect();
     let mut matches = Vec::new();
     let mut index = 0usize;
+    // Identifier scans below this index are known to miss. URLs can still
+    // start there (`xhttps://…`), so the walk itself stays per character.
+    let mut no_identifier_before = 0usize;
     while index < chars.len() {
         // URL token: http:// or https:// (case-insensitive).
-        let is_url = string_starts_with(&lowered, index, "http://")
-            || string_starts_with(&lowered, index, "https://");
+        let is_url = starts_with_ignore_ascii_case(&chars, index, "http://")
+            || starts_with_ignore_ascii_case(&chars, index, "https://");
         let token_end = if is_url {
             let mut end = index;
             while end < chars.len() && !is_token_break(chars[end]) {
@@ -253,8 +268,16 @@ fn find_issue_reference_matches(text: &str) -> Vec<ReferenceMatch> {
                 end += 1;
             }
             (end > index + 1).then_some(end)
+        } else if index < no_identifier_before {
+            None
         } else {
-            scan_identifier_token(&chars, index)
+            match scan_identifier_token(&chars, index) {
+                Ok(end) => Some(end),
+                Err(run_end) => {
+                    no_identifier_before = run_end;
+                    None
+                }
+            }
         };
         let Some(end) = token_end else {
             index += 1;
@@ -372,5 +395,41 @@ mod tests {
         let targets =
             extract_reference_targets("PAP-1 refers to PAP-2 and PAP-99 misses", &company, source);
         assert_eq!(targets, vec![(other, "PAP-2".to_owned())]);
+    }
+
+    #[test]
+    fn skipped_runs_keep_every_match_the_grammar_allows() {
+        assert_eq!(
+            identifiers(
+                "xhttps://h.test/issues/PAP-1 7PAP-2 ABC-DEF-3 İ HTTP://h.test/issues/pap-4 \
+                 [PAP-5]] /issues/PAP-6]. noise- PAP-7"
+            ),
+            [
+                "PAP-1", "PAP-2", "DEF-3", "PAP-4", "PAP-5", "PAP-6", "PAP-7"
+            ]
+        );
+    }
+
+    /// Any member can save a document this large, so no shape of it may
+    /// cost more than a linear scan (quadratic scans took minutes).
+    #[test]
+    fn large_hostile_documents_scan_in_linear_time() {
+        const CAP: usize = 524_288;
+        for (name, document) in [
+            ("one word", "x".repeat(CAP)),
+            ("closers", format!("/{}", "]".repeat(CAP - 1))),
+            (
+                "open fence over blank lines",
+                format!("{}{}", "`".repeat(CAP / 2), "\n".repeat(CAP / 2)),
+            ),
+        ] {
+            let started = std::time::Instant::now();
+            assert!(identifiers(&document).is_empty(), "{name}");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(10),
+                "{name}: {elapsed:?}"
+            );
+        }
     }
 }

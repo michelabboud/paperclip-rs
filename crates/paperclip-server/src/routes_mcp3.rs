@@ -839,6 +839,15 @@ mod tests {
             .create_user("Scoped", "scoped@example.com", Some("hash"))
             .await
             .expect("user");
+        store
+            .ensure_membership(
+                seed.company_a,
+                "user",
+                &user.id.to_string(),
+                Some("operator"),
+            )
+            .await
+            .expect("key owner's membership");
         let raw_key = "scoped-board-key-mcp3";
         sqlx::query(
             "INSERT INTO board_api_keys (id, user_id, company_id, name, key_hash, created_at) \

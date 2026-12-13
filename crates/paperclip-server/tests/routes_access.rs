@@ -1175,17 +1175,11 @@ async fn invite_validation_expiry_and_viewer_gate_negatives() {
 #[tokio::test]
 async fn agent_invite_defaults_clamped_to_creator() {
     let seed = seeded().await;
-    // Creator holds only users:invite (viewer role defaults are
-    // commentary:view; the invite power comes from an explicit
-    // null-scope row) — the classic smuggling setup.
+    // The creator has no default role grants and holds only the
+    // explicit users:invite grant.
     let creator = make_user(&seed.store, "Ivy", "ivy@example.com").await;
     seed.store
-        .ensure_membership(
-            seed.company_id,
-            "user",
-            &creator.id.to_string(),
-            Some("viewer"),
-        )
+        .ensure_membership(seed.company_id, "user", &creator.id.to_string(), None)
         .await
         .expect("creator membership");
     seed.store
@@ -1282,15 +1276,10 @@ async fn agent_approve_filters_grants_to_approver_holdings() {
     assert_eq!(status, StatusCode::ACCEPTED, "{joined}");
     let join_id = joined["id"].as_str().expect("join id").to_owned();
 
-    // Approver holds joins:approve only (viewer + explicit row).
+    // The approver holds only the explicit joins:approve grant.
     let approver = make_user(&seed.store, "Ann", "ann@example.com").await;
     seed.store
-        .ensure_membership(
-            seed.company_id,
-            "user",
-            &approver.id.to_string(),
-            Some("viewer"),
-        )
+        .ensure_membership(seed.company_id, "user", &approver.id.to_string(), None)
         .await
         .expect("approver membership");
     seed.store

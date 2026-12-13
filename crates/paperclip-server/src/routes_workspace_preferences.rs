@@ -5,18 +5,9 @@
 //! (migration 0012 shape, contract section 8.1). The row carries
 //! no company scope — `companyId` on PUT is audit context only.
 //!
-//! Auth (contract 8.2, pinned): `require_board` first (agent 403,
-//! anonymous 401). PUT then answers 404 for an unknown company
-//! and for a company-scoped board key naming another company
-//! (`require_company` semantics, no cross-tenant oracle), and
-//! 403 for a board user with no access to an existing company:
-//! access is local-implicit, instance-admin, a company-scoped
-//! key for that company, an unscoped board key (the
-//! `require_company` arm), or an ACTIVE `company_memberships`
-//! row re-checked in the store (`Actor::memberships` carries no
-//! status). The 403-vs-404 split is deliberate and recorded in
-//! the contract. Read-only board keys are refused on PUT at
-//! extraction (existing behavior).
+//! PUT requires a board actor who can reach the company. That company
+//! supplies audit context for a personal setting, so viewers can update
+//! their own preferences. Read-only board keys are refused at extraction.
 //!
 //! Validation answers 400 with the upstream route shape as a
 //! raw response (the `routes_environments` bad-company precedent)
@@ -29,21 +20,19 @@
 //! (`get_workspace_preference` / `set_workspace_preference`:
 //! supplied-fields-only upsert, `classic = !coordinator`
 //! mirrored, `updated_at` bump; GET never creates a row). The
-//! active-membership re-check is a direct pool read (no pinned
-//! op covers it). Wiring (`pub mod`, `app()` merge,
-//! `ROUTE_CATALOG` rows) is INT's.
+//! company access snapshot is loaded by the actor extractor.
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
-use paperclip_db::{StoreError, WorkspacePreferenceRow};
+use paperclip_db::WorkspacePreferenceRow;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Actor, BoardSource};
+use crate::auth::Actor;
 use crate::error::ApiError;
 
 const MAX_TIME_ZONE_CHARS: usize = 64;
@@ -77,10 +66,6 @@ fn default_preference(user_id: Uuid) -> Value {
     })
 }
 
-fn db_err(err: sqlx::Error) -> ApiError {
-    ApiError::from(StoreError::Database(err))
-}
-
 type HandlerResult = Result<Response, ApiError>;
 
 fn pref_response(status: StatusCode, value: Value) -> HandlerResult {
@@ -104,28 +89,6 @@ fn board_user_id(actor: &Actor) -> Result<Uuid, ApiError> {
         Actor::Agent { .. } => Err(ApiError::forbidden("board access required")),
         Actor::None => Err(ApiError::unauthorized("authentication required")),
     }
-}
-
-// -- data helpers ------------------------------------------------------------
-// Lane D's pinned ops (contract 8.1) do the preference reads and
-// writes; only the membership re-check below runs pool SQL.
-
-async fn has_active_membership(
-    state: &AppState,
-    user_id: Uuid,
-    company_id: Uuid,
-) -> Result<bool, ApiError> {
-    let row = sqlx::query(
-        "SELECT id FROM company_memberships \
-         WHERE company_id = ? AND principal_type = 'user' \
-           AND principal_id = ? AND status = 'active' LIMIT 1",
-    )
-    .bind(company_id.to_string())
-    .bind(user_id.to_string())
-    .fetch_optional(state.store.pool())
-    .await
-    .map_err(db_err)?;
-    Ok(row.is_some())
 }
 
 // -- validation --------------------------------------------------------------
@@ -210,47 +173,12 @@ async fn set_preference(
     actor.require_board()?;
     let user_id = board_user_id(&actor)?;
     let company_id = Uuid::parse_str(&cid).map_err(|_| ApiError::not_found("company not found"))?;
-    // Company must exist (404), then scoped-key mismatch (404),
-    // then access (403) — the contract 8.2 split.
-    state
-        .store
-        .get_company(company_id)
-        .await
-        .map_err(ApiError::from)?;
-    if let Actor::Board {
-        company_scope: Some(scope),
-        ..
-    } = &actor
-        && *scope != company_id
-    {
+    if !actor.can_access_company(company_id) {
         return Err(ApiError::not_found(format!(
             "company {company_id} not found"
         )));
     }
-    let granted = match &actor {
-        Actor::Board {
-            source: BoardSource::LocalImplicit,
-            ..
-        }
-        | Actor::Board {
-            instance_admin: true,
-            ..
-        }
-        | Actor::Board {
-            company_scope: Some(_),
-            ..
-        }
-        | Actor::Board {
-            source: BoardSource::BoardKey,
-            company_scope: None,
-            ..
-        } => true,
-        Actor::Board { .. } => has_active_membership(&state, user_id, company_id).await?,
-        _ => false,
-    };
-    if !granted {
-        return Err(ApiError::forbidden("no active membership in this company"));
-    }
+    state.store.get_company(company_id).await?;
     let (coordinator, time_zone) = match parse_put_body(&body) {
         Ok(parsed) => parsed,
         Err(response) => return Ok(response),
@@ -290,6 +218,7 @@ async fn set_preference(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::BoardSource;
     use std::net::{IpAddr, SocketAddr};
 
     use axum::Router;
@@ -674,23 +603,9 @@ mod tests {
             company_scope: None,
             instance_admin: false,
             memberships,
+            read_only_companies: Vec::new(),
             read_only: false,
         }
-    }
-
-    async fn insert_membership(state: &AppState, cid: Uuid, user_id: Uuid, status: &str) {
-        sqlx::query(
-            "INSERT INTO company_memberships \
-             (id, company_id, principal_type, principal_id, status, created_at, updated_at) \
-             VALUES (?, ?, 'user', ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(cid.to_string())
-        .bind(user_id.to_string())
-        .bind(status)
-        .execute(state.store.pool())
-        .await
-        .expect("membership row");
     }
 
     async fn put_status(state: &AppState, actor: Actor, cid: Uuid) -> StatusCode {
@@ -707,14 +622,9 @@ mod tests {
         }
     }
 
-    /// Contract 8.2 gate matrix exercised at the handler with
-    /// fabricated actors: unknown company 404, scoped-key
-    /// mismatch 404, non-member 403, inactive member 403 (store
-    /// re-check beats a stale Actor membership list), active
-    /// member / instance admin / scoped own-company / unscoped
-    /// board key admitted.
+    /// The personal preference's audit context must be visible to the actor.
     #[tokio::test]
-    async fn put_gate_matrix_404_403_admissions() {
+    async fn put_gate_matrix_requires_company_visibility() {
         let (_router, state) = local_router().await;
         let company_a = state
             .store
@@ -730,29 +640,13 @@ mod tests {
         let non_member = Uuid::new_v4();
         assert_eq!(
             put_status(&state, session_board(non_member, vec![]), company_a.id).await,
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
             "non-member session"
         );
-
-        let inactive = Uuid::new_v4();
-        insert_membership(&state, company_a.id, inactive, "suspended").await;
         assert_eq!(
             put_status(
                 &state,
-                session_board(inactive, vec![company_a.id]),
-                company_a.id
-            )
-            .await,
-            StatusCode::FORBIDDEN,
-            "inactive membership re-checked in store"
-        );
-
-        let active = Uuid::new_v4();
-        insert_membership(&state, company_a.id, active, "active").await;
-        assert_eq!(
-            put_status(
-                &state,
-                session_board(active, vec![company_a.id]),
+                session_board(Uuid::new_v4(), vec![company_a.id]),
                 company_a.id
             )
             .await,
@@ -775,7 +669,8 @@ mod tests {
             source: BoardSource::BoardKey,
             company_scope: Some(company_a.id),
             instance_admin: false,
-            memberships: Vec::new(),
+            memberships: vec![company_a.id],
+            read_only_companies: Vec::new(),
             read_only: false,
         };
         assert_eq!(
@@ -795,12 +690,13 @@ mod tests {
             company_scope: None,
             instance_admin: false,
             memberships: Vec::new(),
+            read_only_companies: Vec::new(),
             read_only: false,
         };
         assert_eq!(
             put_status(&state, unscoped_key, company_a.id).await,
-            StatusCode::OK,
-            "unscoped board key (require_company arm)"
+            StatusCode::NOT_FOUND,
+            "unscoped key without an active membership"
         );
     }
 }

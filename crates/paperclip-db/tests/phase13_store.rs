@@ -1762,8 +1762,8 @@ fn cli_auth_challenge_lifecycle_cas_and_board_access() {
             .await
             .expect("key by hash")
             .expect("live key");
-        assert_eq!(key_row.0, approver.id);
-        assert_eq!(key_row.1, Some(company.id));
+        assert_eq!(key_row.user_id, approver.id);
+        assert_eq!(key_row.company_id, Some(company.id));
         // Same-user replay: same key id, no second key.
         let replay = store
             .approve_cli_auth_challenge(

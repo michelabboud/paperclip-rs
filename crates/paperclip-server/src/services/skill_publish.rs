@@ -1497,6 +1497,7 @@ mod tests {
             company_scope: None,
             instance_admin: false,
             memberships: Vec::new(),
+            read_only_companies: Vec::new(),
             read_only: false,
         }
     }

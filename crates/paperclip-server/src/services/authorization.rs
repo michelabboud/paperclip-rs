@@ -811,6 +811,7 @@ pub fn stored_http_actor(refresh_user_id: Option<&str>, refresh_local_trusted: b
         company_scope: None,
         instance_admin: false,
         memberships: vec![],
+        read_only_companies: Vec::new(),
         read_only: false,
     }
 }
@@ -829,7 +830,8 @@ pub fn http_actor(actor: &Actor) -> DecideActor {
             user_id: Some(user_id.to_string()),
             source: *source,
             is_instance_admin: *instance_admin,
-            ignore_instance_admin: false,
+            // The key extractor has already applied credential restrictions.
+            ignore_instance_admin: *source == BoardSource::BoardKey && !*instance_admin,
         },
         Actor::Agent {
             agent_id,
@@ -1525,6 +1527,7 @@ mod tests {
             company_scope: None,
             instance_admin: true,
             memberships: vec![],
+            read_only_companies: Vec::new(),
             read_only: false,
         };
         assert_eq!(
@@ -1590,6 +1593,7 @@ mod tests {
                 company_scope: None,
                 instance_admin: false,
                 memberships: vec![],
+                read_only_companies: Vec::new(),
                 read_only: false,
             }
         );
@@ -1602,6 +1606,7 @@ mod tests {
                 company_scope: None,
                 instance_admin: false,
                 memberships: vec![],
+                read_only_companies: Vec::new(),
                 read_only: false,
             }
         );
@@ -1783,6 +1788,7 @@ mod tests {
             company_scope: None,
             instance_admin: false,
             memberships: Vec::new(),
+            read_only_companies: Vec::new(),
             read_only: false,
         }
     }

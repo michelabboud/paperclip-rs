@@ -2141,22 +2141,19 @@ fn p13_bad_request(message: impl Into<String>) -> Response {
     json_response(StatusCode::BAD_REQUEST, json!({ "error": message.into() }))
 }
 
-/// Upstream `includeInternalIds`: Board && (instance-admin ||
-/// LocalImplicit || unscoped BoardKey); agents false.
+/// Internal diagnostic IDs are reserved for the local board and
+/// actors with effective instance-administrator access.
 fn p13_include_internal_ids(actor: &Actor) -> bool {
-    match actor {
+    matches!(
+        actor,
         Actor::Board {
-            source,
-            company_scope,
-            instance_admin,
+            instance_admin: true,
             ..
-        } => {
-            *instance_admin
-                || matches!(source, crate::auth::BoardSource::LocalImplicit)
-                || (matches!(source, crate::auth::BoardSource::BoardKey) && company_scope.is_none())
+        } | Actor::Board {
+            source: crate::auth::BoardSource::LocalImplicit,
+            ..
         }
-        _ => false,
-    }
+    )
 }
 
 /// Diagnostic summary shape (`toIssueBlockerDiagnosticSummary`).

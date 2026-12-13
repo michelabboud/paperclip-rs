@@ -6520,6 +6520,16 @@ pub struct User {
     pub updated_at: OffsetDateTime,
 }
 
+/// Authentication fields for a live board API key and its current owner.
+pub struct BoardKeyAuth {
+    pub user_id: Uuid,
+    pub company_id: Option<Uuid>,
+    pub scopes: Option<String>,
+    pub locked_profile: Option<String>,
+    /// The owner may be absent in stores with an orphaned key.
+    pub owner_is_instance_admin: Option<bool>,
+}
+
 /// A company secret row. Contains `ciphertext` — deliberately no
 /// `Serialize` derive, so API layers must pick safe fields explicitly
 /// and can never leak the ciphertext by serializing this struct.
@@ -8472,6 +8482,29 @@ impl Store {
             .collect()
     }
 
+    /// Active company memberships and their roles for a board user.
+    pub async fn list_user_company_roles(
+        &self,
+        user_id: Uuid,
+    ) -> StoreResult<Vec<(Uuid, Option<String>)>> {
+        let rows = sqlx::query(
+            "SELECT company_id, membership_role FROM company_memberships \
+             WHERE principal_type = 'user' AND principal_id = ? AND status = 'active' \
+             ORDER BY company_id",
+        )
+        .bind(user_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    parse_uuid("company_id", &text(row, "company_id")?)?,
+                    opt_text(row, "membership_role")?,
+                ))
+            })
+            .collect()
+    }
+
     /// Atomically claim the first-admin slot: succeeds (true) only for
     /// the single user that transitions when no admin exists yet.
     pub async fn claim_first_admin(&self, user_id: Uuid) -> StoreResult<bool> {
@@ -8686,29 +8719,31 @@ impl Store {
         }
     }
 
-    /// (user_id, company_id, scopes_json) for a live board key hash;
-    /// revoked and expired keys read as `None` (same filter as
-    /// `agent_by_key_hash`).
-    pub async fn get_board_key_by_hash(
-        &self,
-        hash: &str,
-    ) -> StoreResult<Option<(Uuid, Option<Uuid>, Option<String>)>> {
+    /// Live key and owner authority by hash. Revoked and expired keys
+    /// read as `None`, as with `agent_by_key_hash`.
+    pub async fn get_board_key_by_hash(&self, hash: &str) -> StoreResult<Option<BoardKeyAuth>> {
         let row = sqlx::query(
-            "SELECT user_id, company_id, scopes FROM board_api_keys \
-             WHERE key_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            "SELECT k.user_id, k.company_id, k.scopes, k.locked_profile, \
+             u.is_instance_admin AS owner_is_instance_admin \
+             FROM board_api_keys k LEFT JOIN \"user\" u ON u.id = k.user_id \
+             WHERE k.key_hash = ? AND k.revoked_at IS NULL \
+             AND (k.expires_at IS NULL OR k.expires_at > ?)",
         )
         .bind(hash)
         .bind(fmt_time(now()))
         .fetch_optional(&self.pool)
         .await?;
-        match row {
-            Some(row) => Ok(Some((
-                parse_uuid("user_id", &text(&row, "user_id")?)?,
-                opt_uuid(&row, "company_id")?,
-                opt_text(&row, "scopes")?,
-            ))),
-            None => Ok(None),
-        }
+        row.map(|row| {
+            Ok(BoardKeyAuth {
+                user_id: parse_uuid("user_id", &text(&row, "user_id")?)?,
+                company_id: opt_uuid(&row, "company_id")?,
+                scopes: opt_text(&row, "scopes")?,
+                locked_profile: opt_text(&row, "locked_profile")?,
+                owner_is_instance_admin: opt_int(&row, "owner_is_instance_admin")?
+                    .map(|value| value != 0),
+            })
+        })
+        .transpose()
     }
 
     // -- access management (Phase 12 S2, migration 0035) ----------------

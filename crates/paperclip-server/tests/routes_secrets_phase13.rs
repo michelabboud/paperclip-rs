@@ -1118,7 +1118,7 @@ async fn definition_crud_coverage_and_cascade() {
         cid_uuid,
         "Uma One",
         "uma@example.com",
-        Some("viewer"),
+        Some("operator"),
         false,
     )
     .await;
@@ -1127,7 +1127,7 @@ async fn definition_crud_coverage_and_cascade() {
         cid_uuid,
         "Ulf Two",
         "ulf@example.com",
-        Some("viewer"),
+        Some("operator"),
         false,
     )
     .await;
@@ -1303,7 +1303,7 @@ async fn me_user_secrets_lifecycle_and_cross_user_404() {
         cid_uuid,
         "Me One",
         "me1@example.com",
-        Some("viewer"),
+        Some("operator"),
         false,
     )
     .await;
@@ -1312,7 +1312,7 @@ async fn me_user_secrets_lifecycle_and_cross_user_404() {
         cid_uuid,
         "Me Two",
         "me2@example.com",
-        Some("viewer"),
+        Some("operator"),
         false,
     )
     .await;
@@ -1529,7 +1529,7 @@ async fn me_create_refusals_external_and_inactive() {
         cid_uuid,
         "Ref One",
         "ref1@example.com",
-        Some("viewer"),
+        Some("operator"),
         false,
     )
     .await;
@@ -1666,7 +1666,7 @@ async fn rotate_only_local_for_seeded_external_value() {
         cid_uuid,
         "Rot One",
         "rot1@example.com",
-        Some("viewer"),
+        Some("operator"),
         false,
     )
     .await;

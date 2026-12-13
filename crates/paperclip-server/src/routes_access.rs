@@ -4272,59 +4272,20 @@ async fn poll_cli_challenge(
     };
     let row = load_cli_challenge_verified(&state, id, token).await?;
     let signed_in = cli_actor_signed_in(&actor);
-    let local_implicit = is_local_implicit(&actor);
     let requested_company = row
         .get("requestedCompanyId")
         .and_then(Value::as_str)
         .and_then(|text| Uuid::parse_str(text).ok());
-    // Company name only when the viewer may read that company
-    // (upstream describe: instance admin or member; the Rust
-    // local-implicit board reads as admin-equivalent).
-    let mut requested_company_name: Option<String> = None;
-    if let Some(cid) = requested_company {
-        let viewer_can_read = if local_implicit {
-            true
-        } else if let Some(viewer) = board_user_id(&actor) {
-            state
-                .store
-                .resolve_board_access(viewer)
-                .await
-                .map(|access| {
-                    access
-                        .get("isInstanceAdmin")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        || access
-                            .get("companyIds")
-                            .and_then(Value::as_array)
-                            .is_some_and(|ids| {
-                                ids.iter().any(|v| v.as_str() == Some(&cid.to_string()))
-                            })
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if viewer_can_read {
-            requested_company_name = state.store.get_company(cid).await.ok().map(|c| c.name);
+    let company_ok = requested_company.is_none_or(|cid| actor.can_access_company(cid));
+    let requested_company_name = match requested_company {
+        Some(cid) if actor.is_board() && company_ok => {
+            state.store.get_company(cid).await.ok().map(|c| c.name)
         }
-    }
-    let (actor_is_admin, actor_memberships): (bool, Vec<Uuid>) = match &actor {
-        Actor::Board {
-            instance_admin,
-            memberships,
-            ..
-        } => (*instance_admin, memberships.clone()),
-        _ => (false, Vec::new()),
+        _ => None,
     };
-    let company_ok = requested_company.is_none()
-        || local_implicit
-        || actor_is_admin
-        || requested_company.is_some_and(|cid| actor_memberships.contains(&cid));
     let access_ok = row.get("requestedAccess").and_then(Value::as_str)
         != Some("instance_admin_required")
-        || local_implicit
-        || actor_is_admin;
+        || is_instance_admin_actor(&actor);
     let can_approve = signed_in && company_ok && access_ok;
     let response = Json(json!({
         "id": row.get("id").cloned().unwrap_or(Value::Null),
@@ -4547,15 +4508,8 @@ async fn cancel_cli_challenge(
     Ok(cli_no_store(response))
 }
 
-/// `GET /api/cli-auth/me`: board user snapshot over
-/// `resolve_board_access`. BoardKey callers narrow
-/// instance-admin to false and — when the calling key is
-/// restricted (company scope / locked profile / scopes) —
-/// filter companies/memberships to the key's company scope
-/// (upstream `access.ts:2908-2920`, contract T4 pin; the Rust
-/// actor carries no key id, so it is resolved from the bearer
-/// hash like `revoke-current`). `lockedProfile`/`scopes`
-/// narrowing beyond that stays deferred (module header).
+/// `GET /api/cli-auth/me`: project the current board actor's effective
+/// authority, retaining detailed membership rows and the calling key ID.
 async fn cli_auth_me(
     State(state): State<AppState>,
     actor: Actor,
@@ -4578,36 +4532,37 @@ async fn cli_auth_me(
         }
         Err(err) => return Err(ApiError::from(err)),
     };
-    let mut is_instance_admin = access
-        .get("isInstanceAdmin")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut company_ids: Vec<String> = access
+    let Actor::Board {
+        source,
+        instance_admin,
+        memberships: actor_memberships,
+        ..
+    } = &actor
+    else {
+        unreachable!("board_user_id implies a board actor");
+    };
+    let mut company_ids = access
         .get("companyIds")
         .and_then(Value::as_array)
-        .map(|ids| {
-            ids.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
+        .cloned()
         .unwrap_or_default();
-    let mut memberships: Vec<Value> = access
+    let mut memberships = access
         .get("memberships")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let (source, company_scope) = match &actor {
-        Actor::Board {
-            source,
-            company_scope,
-            ..
-        } => (*source, *company_scope),
-        _ => unreachable!("board_user_id implies a board actor"),
-    };
-    let mut key_id: Option<String> = None;
-    if source == BoardSource::BoardKey {
-        let mut restricted = company_scope.is_some();
+
+    let mut key_id = None;
+    if *source == BoardSource::BoardKey {
+        let within_key_access = |value: &Value| {
+            value
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_some_and(|id| actor_memberships.contains(&id))
+        };
+        company_ids.retain(within_key_access);
+        memberships.retain(|row| row.get("companyId").is_some_and(within_key_access));
+
         if let Some(raw_key) = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -4616,54 +4571,20 @@ async fn cli_auth_me(
                     .strip_prefix("Bearer ")
                     .or_else(|| header.strip_prefix("bearer "))
                     .map(str::trim)
-                    .filter(|key| !key.is_empty())
             })
-            && let Some((resolved_id, owner)) = state
+            && let Some((id, owner)) = state
                 .store
                 .get_board_key_id_by_hash(&sha256_hex(raw_key))
                 .await?
             && owner == user_id
         {
-            key_id = Some(resolved_id.to_string());
-            let keys = state
-                .store
-                .list_board_keys(Some(user_id), None, true)
-                .await?;
-            if let Some(key_row) = keys
-                .iter()
-                .find(|row| row.get("id").and_then(Value::as_str) == Some(&resolved_id.to_string()))
-            {
-                let has_locked = key_row
-                    .get("lockedProfile")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| !text.trim().is_empty());
-                let has_scopes = match key_row.get("scopes") {
-                    Some(Value::Array(items)) => !items.is_empty(),
-                    Some(Value::String(text)) => !text.trim().is_empty() && text.trim() != "[]",
-                    Some(Value::Null) | None => false,
-                    Some(_) => true,
-                };
-                restricted = restricted
-                    || key_row.get("companyId").is_some_and(Value::is_string)
-                    || has_locked
-                    || has_scopes;
-            }
-        }
-        if restricted {
-            is_instance_admin = false;
-        }
-        if let Some(scope) = company_scope {
-            let scope_text = scope.to_string();
-            company_ids.retain(|cid| cid == &scope_text);
-            memberships.retain(|row| {
-                row.get("companyId").and_then(Value::as_str) == Some(scope_text.as_str())
-            });
+            key_id = Some(id);
         }
     }
     Ok(Json(json!({
         "user": user_profile(&user),
         "userId": user_id.to_string(),
-        "isInstanceAdmin": is_instance_admin,
+        "isInstanceAdmin": instance_admin,
         "companyIds": company_ids,
         "memberships": memberships,
         "source": source.as_str(),

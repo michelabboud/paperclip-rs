@@ -258,6 +258,42 @@ fn skill_keys(body: &Value) -> HashSet<String> {
         .collect()
 }
 
+#[tokio::test]
+async fn restricted_admin_board_key_cannot_read_private_project_skill() {
+    let (state, store) = setup().await;
+    let router = routes_mcp5::routes().with_state(state);
+    let company_id = make_company(&store, "V35K").await;
+    let (user_id, _) = seed_member_session(&store, company_id, "admin@v35.test").await;
+    assert!(store.claim_first_admin(user_id).await.expect("claim admin"));
+
+    let project_id = seed_project(&store, company_id, "Private", true).await;
+    let source_id = seed_source(&store, company_id, "projects", "owner/private", None).await;
+    seed_binding(&store, company_id, project_id, source_id).await;
+    seed_skill(&store, company_id, "private-skill", Some(source_id), &[]).await;
+
+    let uri = format!("/api/companies/{company_id}/skills");
+    for (raw, scope, visible) in [
+        ("unrestricted-admin", None, true),
+        ("restricted-admin", Some(company_id), false),
+    ] {
+        store
+            .create_board_key(user_id, scope, "test", &sha256_hex(raw), None, None, None)
+            .await
+            .expect("board key");
+        let (status, body) = send(
+            router.clone(),
+            request(Method::GET, &uri, Some(raw), Value::Null),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            skill_keys(&body).contains("private-skill"),
+            visible,
+            "{raw}: {body}"
+        );
+    }
+}
+
 /// E35-5.1: the skills list shows a projects-scope skill
 /// only with a readable binding (open project, or private
 /// project with an access row for the session board);

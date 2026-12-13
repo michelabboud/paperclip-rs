@@ -281,7 +281,8 @@ async fn fetch_agent(store: &Store, id: Uuid) -> Result<paperclip_domain::Agent,
 
 async fn list_companies(State(state): State<AppState>, actor: Actor) -> JsonResult {
     actor.require_board()?;
-    let companies = state.store.list_companies().await?;
+    let mut companies = state.store.list_companies().await?;
+    companies.retain(|company| actor.can_access_company(company.id));
     ok(to_json(&companies)?)
 }
 
@@ -290,7 +291,7 @@ async fn create_company(
     actor: Actor,
     Json(body): Json<Value>,
 ) -> JsonResult {
-    actor.require_board()?;
+    actor.require_instance_admin()?;
     object(&body)?;
     let name = required_str(&body, "name")?;
     let prefix = opt_str(&body, "issuePrefix")?.unwrap_or_else(|| DEFAULT_ISSUE_PREFIX.to_owned());
@@ -304,8 +305,8 @@ async fn get_company(
     Path(cid): Path<String>,
 ) -> JsonResult {
     let cid = path_uuid(&cid)?;
+    actor.require_company(cid)?;
     let company = fetch_company(&state.store, cid).await?;
-    actor.require_company(company.id)?;
     ok(to_json(&company)?)
 }
 
@@ -316,8 +317,8 @@ async fn patch_company(
     Json(body): Json<Value>,
 ) -> JsonResult {
     let cid = path_uuid(&cid)?;
-    let company = fetch_company(&state.store, cid).await?;
     actor.require_company(cid)?;
+    fetch_company(&state.store, cid).await?;
     if !actor.is_board() {
         // Agent actor: only the same-company CEO may patch the company.
         let (agent_id, _) = require_agent_actor(&actor)?;
@@ -365,7 +366,6 @@ async fn patch_company(
             require_board,
         )
         .await?;
-    let _ = company;
     ok(to_json(&updated)?)
 }
 
@@ -375,8 +375,8 @@ async fn delete_company(
     Path(cid): Path<String>,
 ) -> JsonResult {
     let cid = path_uuid(&cid)?;
-    let company = fetch_company(&state.store, cid).await?;
-    require_company_board(&actor, company.id)?;
+    require_company_board(&actor, cid)?;
+    fetch_company(&state.store, cid).await?;
     let archived = state.store.archive_company(cid).await?;
     ok(to_json(&archived)?)
 }

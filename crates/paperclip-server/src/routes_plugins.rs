@@ -409,6 +409,17 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
         body,
     } = args;
     actor.require_board()?;
+    // Host-sourced company scope for the worker params (Phase 7
+    // S4 groundwork): a company-scoped board key supplies its
+    // company; unscoped actors supply none. This never binds
+    // the worker's later worker-to-host calls.
+    let company_id = match &actor {
+        Actor::Board { company_scope, .. } => *company_scope,
+        _ => None,
+    };
+    if let Some(company_id) = company_id {
+        actor.require_company(company_id)?;
+    }
     let parsed_body = if method == "GET" || body.is_empty() {
         Value::Null
     } else {
@@ -429,14 +440,6 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
                 .map(|value| (name.as_str().to_owned(), value.to_owned()))
         })
         .collect();
-    // Host-sourced company scope for the worker params (Phase 7
-    // S4 groundwork): a company-scoped board key supplies its
-    // company; unscoped actors supply none. This never binds
-    // the worker's later worker-to-host calls.
-    let company_id = match &actor {
-        Actor::Board { company_scope, .. } => *company_scope,
-        _ => None,
-    };
     let response = state
         .plugins
         .call_api(

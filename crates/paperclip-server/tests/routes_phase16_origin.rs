@@ -234,7 +234,7 @@ async fn seed_decider_key(
     store: &paperclip_db::Store,
     company_id: Uuid,
     email: &str,
-    role: &str,
+    role: Option<&str>,
     token: &str,
 ) -> String {
     let user = store
@@ -242,7 +242,7 @@ async fn seed_decider_key(
         .await
         .expect("decider user");
     store
-        .ensure_membership(company_id, "user", &user.id.to_string(), Some(role))
+        .ensure_membership(company_id, "user", &user.id.to_string(), role)
         .await
         .expect("decider membership");
     sqlx::query(
@@ -756,30 +756,30 @@ async fn resolve_foreign_and_missing_remove_ids_stay_noop_executed() {
 #[tokio::test]
 async fn assign_combined_deny_is_decider_first_then_operator_origin_deny() {
     let (router, store, seed) = setup().await;
-    let viewer_token = seed_decider_key(
+    let member_token = seed_decider_key(
         &store,
         seed.company_a,
-        "viewer@example.com",
-        "viewer",
-        "viewer-key-x1",
+        "member@example.com",
+        None,
+        "member-key-x1",
     )
     .await;
     let operator_token = seed_decider_key(
         &store,
         seed.company_a,
         "operator@example.com",
-        "operator",
+        Some("operator"),
         "operator-key-x1",
     )
     .await;
 
-    // Viewer (no `tasks:assign`) + drifted origin: the
+    // Member without `tasks:assign` + drifted origin: the
     // executor decider half answers first (`userReason`
     // only, X16-9 executor-first recording).
     let target = make_issue(
         &store,
         seed.company_a,
-        "Combined viewer",
+        "Combined member",
         Some(seed.agent_a),
         None,
     )
@@ -793,7 +793,7 @@ async fn assign_combined_deny_is_decider_first_then_operator_origin_deny() {
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let decision_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
     set_assignee(&store, target, None, None).await;
-    let (status, decided) = decide_with_token(&router, decision_id, &viewer_token).await;
+    let (status, decided) = decide_with_token(&router, decision_id, &member_token).await;
     assert_eq!(status, StatusCode::OK, "{decided}");
     assert_eq!(decided["executionStatus"], json!("failed"), "{decided}");
     assert_eq!(

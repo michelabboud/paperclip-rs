@@ -618,6 +618,10 @@ async fn scoped_board_key_company_gate_404() {
         .await
         .expect("company b");
 
+    store
+        .ensure_membership(company_a.id, "user", &user_id, Some("operator"))
+        .await
+        .expect("key owner's membership");
     let raw_key = "env-scope-test-key";
     sqlx::query(
         "INSERT INTO board_api_keys (id, user_id, company_id, name, key_hash, created_at) \
@@ -650,8 +654,8 @@ async fn scoped_board_key_company_gate_404() {
         req
     };
 
-    // Own company: list works through the company gate (item 3
-    // read access via the company scope), but create now 403s:
+    // A scoped key with an active membership can list environments,
+    // but create still answers 403:
     // writes require instance admin (item 2 flip, contract 11.1).
     let (status, body) = send(
         router.clone(),
@@ -835,28 +839,13 @@ async fn restricted_read_redaction_plugin_driver_and_probe_strip() {
 }
 
 #[tokio::test]
-async fn read_gate_rejects_unscoped_board_key() {
+async fn read_gate_rejects_board_key_without_active_membership() {
     let (router, store) = auth_router().await;
-    // Signed-up user (authenticated mode), then an unscoped board
-    // key: no company scope, no memberships, not instance admin.
-    let mut req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/auth/sign-up")
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "name": "Ula",
-                "email": "ula@example.com",
-                "password": "password-1",
-            })
-            .to_string(),
-        ))
-        .expect("request");
-    req.extensions_mut().insert(ConnectInfo(peer(51)));
-    let (status, body) = send(router.clone(), req).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let user_id = body["user"]["id"].as_str().expect("user id").to_owned();
+    let user = store
+        .create_user("Ula", "ula@example.com", None)
+        .await
+        .expect("user");
+    let user_id = user.id.to_string();
     let company = store
         .create_company("GateCo", "GAT")
         .await
@@ -893,7 +882,7 @@ async fn read_gate_rejects_unscoped_board_key() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     let (status, body) = send(
         router.clone(),
         unscoped(Method::GET, format!("/api/environments/{env_id}")),
