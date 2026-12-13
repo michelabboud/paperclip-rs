@@ -4,7 +4,7 @@ Current seam: migration Phases 8-44 and access release 0.1.46 done + live scenar
 
 Repo: /home/michel/projects/paperclip-rs — Rust rewrite of
 /home/michel/projects/paperclip (read-only reference).
-HEAD: checkpoint/0.1.48 (see VERSION). 1884 workspace tests
+HEAD: checkpoint/0.1.49 (see VERSION). 1890 workspace tests
 enumerated (known ETXTBSY flakes isolated-green; SELECT*
 class fully closed in Phase 20 — grep zero in all forms).
 Phase records: docs/reviews/2026-12-09-phase8-review.md …

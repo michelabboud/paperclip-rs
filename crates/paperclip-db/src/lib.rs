@@ -4020,7 +4020,51 @@ impl Store {
         status: IssueStatus,
         stamp_field: Option<OffsetDateTime>,
     ) -> StoreResult<Issue> {
-        let stamp = fmt_time(now());
+        Self::write_issue_status(&self.pool, issue_id, status, stamp_field, &fmt_time(now()))
+            .await?;
+        self.get_issue(issue_id).await
+    }
+
+    /// An issue PATCH to cancelled stops the target's active run. The caller
+    /// signals the executor after the status and run stop commit together.
+    pub async fn cancel_issue_from_patch(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        previous_assignee: Option<Uuid>,
+    ) -> StoreResult<Option<Uuid>> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let issue = Self::get_issue_on(&mut *tx, issue_id).await?;
+        if issue.company_id != company_id {
+            return Err(StoreError::NotFound(format!("issue {issue_id}")));
+        }
+        let now = now();
+        let stamp = fmt_time(now);
+        let interrupted = if issue.status == IssueStatus::Cancelled {
+            None
+        } else {
+            tree_control::interrupt_running_issue(&mut tx, &issue, previous_assignee, &stamp)
+                .await?
+        };
+        Self::write_issue_status(
+            &mut *tx,
+            issue_id,
+            IssueStatus::Cancelled,
+            Some(now),
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(interrupted)
+    }
+
+    async fn write_issue_status<'e>(
+        executor: impl Executor<'e, Database = sqlx::Any>,
+        issue_id: Uuid,
+        status: IssueStatus,
+        stamp_field: Option<OffsetDateTime>,
+        stamp: &str,
+    ) -> StoreResult<()> {
         let (completed, cancelled) = match status {
             IssueStatus::Done => (stamp_field.map(fmt_time), None),
             IssueStatus::Cancelled => (None, stamp_field.map(fmt_time)),
@@ -4032,11 +4076,11 @@ impl Store {
         .bind(status.as_str())
         .bind(completed)
         .bind(cancelled)
-        .bind(&stamp)
+        .bind(stamp)
         .bind(issue_id.to_string())
-        .execute(&self.pool)
+        .execute(executor)
         .await?;
-        self.get_issue(issue_id).await
+        Ok(())
     }
 
     // -- comments ----------------------------------------------------------
@@ -14736,8 +14780,8 @@ impl Store {
     /// signed_descendant_ids: Option<&[Uuid]>, reason_comment,
     /// decided_by_user_id, origin_run_id,
     /// expected_target_updated_at: Option<&str>,
-    /// client_request_id, activity_details) -> StoreResult<Value>`,
-    /// returning the execution row exactly like sibling arms.
+    /// client_request_id, activity_details)`, returning the execution row
+    /// and the IDs newly stopped by this commit for local signaling.
     /// ONE tx, in this order: load the decision in-company
     /// (absent/cross-company `NotFound`, before the tx claim) ->
     /// claim `cancel_issue_tree` (terminal replay returns the
@@ -14767,7 +14811,7 @@ impl Store {
     /// `target_changed`) -> UPDATE each issue in
     /// `reverse([target, ...signed])` order (`status =
     /// 'cancelled'`, `cancelled_at = stamp`, `updated_at =
-    /// stamp` WHERE id + company) ->
+    /// stamp` WHERE id + company) -> stop runs and wakes for those issues ->
     /// `decision_effect_insert_comment` on the TARGET only ->
     /// finish `executed` with result exactly
     /// `{cancelledIssueIds: [<reversed ids>]}`. Existence
@@ -14791,8 +14835,8 @@ impl Store {
         expected_target_updated_at: Option<&str>,
         client_request_id: &str,
         activity_details: &Value,
-    ) -> StoreResult<Value> {
-        let mut tx = self.begin_write().await?;
+    ) -> StoreResult<(Value, Vec<Uuid>)> {
+        let mut tx = self.begin_tree_write(company_id).await?;
         let conn = &mut *tx;
         let decision = sqlx::query(
             "SELECT origin_agent_id, origin_issue_id, chosen_option_id \
@@ -14817,7 +14861,7 @@ impl Store {
         .await?
         {
             Ok(id) => id,
-            Err(terminal) => return Ok(terminal),
+            Err(terminal) => return Ok((terminal, Vec::new())),
         };
         // Every terminal finish below lands in this tx and
         // commits (the claim row itself is the replay guard),
@@ -14843,7 +14887,7 @@ impl Store {
                 )
                 .await?;
                 tx.commit().await?;
-                return Ok(row);
+                return Ok((row, Vec::new()));
             }};
         }
         let Some(signed) = signed_descendant_ids else {
@@ -14956,6 +15000,15 @@ impl Store {
             .execute(&mut *conn)
             .await?;
         }
+        let interrupted = tree_control::interrupt_decision_tree(
+            conn,
+            company_id,
+            decision_id,
+            target_issue_id,
+            &cancelled,
+            &stamp,
+        )
+        .await?;
         Self::decision_effect_insert_comment(
             conn,
             company_id,
@@ -14973,6 +15026,11 @@ impl Store {
                 .map(|id| id.to_string())
                 .collect::<Vec<_>>(),
         });
+        let mut details = activity_details.as_object().cloned().unwrap_or_default();
+        details.insert(
+            "interruptedRunIds".to_owned(),
+            serde_json::json!(interrupted),
+        );
         let row = Self::decision_effect_finish(
             conn,
             &exec_id,
@@ -14987,12 +15045,12 @@ impl Store {
             origin_run_id,
             "cancel_issue_tree",
             target_issue_id,
-            activity_details,
+            &Value::Object(details),
             &stamp,
         )
         .await?;
         tx.commit().await?;
-        Ok(row)
+        Ok((row, interrupted))
     }
 
     // -- run tokens ------------------------------------------------------------

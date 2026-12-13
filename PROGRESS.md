@@ -683,3 +683,9 @@
   1884 workspace tests; fmt/clippy clean, audit 1 allowed;
   smokes PASS; scenarios 10/10 at 0.1.47.
   See docs/reviews/2026-12-13-phase44-review.md.
+- 2026-12-13 — 0.1.49: cancelling an issue, or a tree through a
+  signed decision, stops its running work. Stopping on a signed
+  decision goes beyond upstream, which changes only statuses
+  there. Developed by `gpt-6.2-sol` via hexe, reviewed by the
+  coordinator against source and upstream; no separate review
+  session. 1890 workspace tests; scenarios 10/10.

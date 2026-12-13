@@ -14,9 +14,10 @@ use paperclip_adapters::{
 use paperclip_db::tree_control::{HoldOptions, TreeControlActor, TreeMode};
 use paperclip_db::{NewIssue, Store, StoreError};
 use paperclip_domain::{AdapterType, AgentRole, HeartbeatRunStatus, IssuePriority, IssueStatus};
-use paperclip_server::auth::hash_agent_key;
+use paperclip_server::auth::{hash_agent_key, sha256_hex};
 use paperclip_server::config::Config;
 use paperclip_server::services::heartbeat::{self, RunOutcome};
+use paperclip_server::services::run_token::mint_run_token;
 use paperclip_server::{AppState, app};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -26,6 +27,7 @@ use uuid::Uuid;
 
 const AGENT_KEY: &str = "phase44-agent-fixture";
 const BOARD_KEY: &str = "phase44-board-fixture";
+const RUN_SECRET: &str = "phase44-test-signing-secret-0123456789";
 const TEST_TIMEOUT: Duration = Duration::from_secs(6);
 
 struct Fixture {
@@ -38,9 +40,7 @@ struct Fixture {
 fn fixture_config(authenticated: bool) -> Config {
     Config::from_getter(|key| match key {
         "PAPERCLIP_DEPLOYMENT_MODE" if authenticated => Some("authenticated".into()),
-        "PAPERCLIP_SIGNING_SECRET" if authenticated => {
-            Some("phase44-test-signing-secret-0123456789".into())
-        }
+        "PAPERCLIP_SIGNING_SECRET" => Some(RUN_SECRET.into()),
         // Neither the router nor its providers should inspect a real application's home.
         "PAPERCLIP_HOME" => Some(
             std::env::temp_dir()
@@ -1396,6 +1396,179 @@ async fn pause_route_interrupts_the_live_adapter_and_release_resumes_once() {
     assert_eq!(resumed.issue_id, Some(child));
     assert_ne!(resumed.id, run_id);
     assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
+}
+
+async fn create_cancel_decision(f: &Fixture, issue: Uuid, origin_run: Uuid) -> Value {
+    let token = mint_run_token(
+        RUN_SECRET.as_bytes(),
+        "default",
+        f.agent,
+        f.company,
+        origin_run,
+        "operator",
+    );
+    f.store
+        .set_run_token(
+            origin_run,
+            &sha256_hex(&token),
+            paperclip_domain::now() + time::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+    let (status, decision) = f.send(
+        "POST",
+        &format!("/api/companies/{}/decisions", f.company),
+        Some(&token),
+        Some(json!({
+            "title": "Cancel tree?",
+            "body": "Work is obsolete.",
+            "options": [{"id": "cancel", "label": "Cancel", "style": "destructive", "effects": [{
+                "type": "cancel_issue_tree", "targetIssueId": issue, "staleness": "strict", "reasonComment": "Obsolete"
+            }]}]
+        })),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{decision}");
+    decision
+}
+
+#[tokio::test]
+async fn decision_cancel_route_signals_the_live_origin_executor() {
+    let f = Fixture::new(false).await;
+    let root = f.issue(None, IssueStatus::Todo, true).await;
+    let origin = f.issue(Some(root), IssueStatus::Todo, true).await;
+    let (run, token, runner) = start_waiting_adapter(&f, origin).await;
+    let decision = create_cancel_decision(&f, root, run).await;
+    let id = decision["id"].as_str().unwrap();
+    let (status, outcome) = f
+        .post(
+            &format!("/api/decisions/{id}/decide"),
+            json!({"optionId": "cancel"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{outcome}");
+    assert_eq!(outcome["executionStatus"], "succeeded", "{outcome}");
+    assert!(
+        token.is_cancelled(),
+        "decision route must signal the registered origin executor"
+    );
+    let stopped = tokio::time::timeout(TEST_TIMEOUT, runner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.run.status, HeartbeatRunStatus::Cancelled);
+    assert!(!f.store.get_issue(origin).await.unwrap().is_locked());
+}
+
+#[tokio::test]
+async fn decision_cancel_committed_elsewhere_stops_through_the_status_watch() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let (run, token, runner) = start_waiting_adapter(&f, issue).await;
+    let decision = create_cancel_decision(&f, issue, run).await;
+    let id = decision["id"].as_str().unwrap().parse().unwrap();
+    let stamp = decision["targetSnapshots"][issue.to_string()]["updatedAt"]
+        .as_str()
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER require_execution_fence BEFORE INSERT ON issue_comments
+         WHEN (SELECT execution_run_id FROM issues WHERE id = NEW.issue_id) IS NULL
+         BEGIN SELECT RAISE(ABORT, 'lease must fence checkout until settlement'); END",
+    )
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    // The store call can only publish the stop through the durable run row.
+    f.store
+        .execute_decision_cancel_tree_effect(
+            id,
+            0,
+            f.company,
+            issue,
+            Some(&[]),
+            "Obsolete",
+            "operator",
+            run,
+            Some(stamp),
+            "fixture-remote-stop",
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store.get_run(run).await.unwrap().status,
+        HeartbeatRunStatus::Cancelled
+    );
+    let stopped = tokio::time::timeout(TEST_TIMEOUT, runner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(token.is_cancelled());
+    assert_eq!(stopped.run.status, HeartbeatRunStatus::Cancelled);
+    assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
+}
+
+#[tokio::test]
+async fn patch_to_cancelled_stops_the_active_executor_on_the_target_only() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let child = f.issue(Some(issue), IssueStatus::Todo, true).await;
+    let (run, token, runner) = start_waiting_adapter(&f, issue).await;
+    let child_run = wake_issue(&f, child).await;
+    let (status, updated) = f
+        .send(
+            "PATCH",
+            &format!("/api/issues/{issue}"),
+            None,
+            Some(json!({"status": "cancelled"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["status"], "cancelled");
+    assert!(
+        token.is_cancelled(),
+        "issue PATCH must signal the active executor"
+    );
+    let stopped = tokio::time::timeout(TEST_TIMEOUT, runner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.run.id, run);
+    assert_eq!(stopped.run.status, HeartbeatRunStatus::Cancelled);
+    assert_eq!(
+        f.store.get_issue(child).await.unwrap().status,
+        IssueStatus::Todo
+    );
+    assert_eq!(
+        f.store.get_run(child_run).await.unwrap().status,
+        HeartbeatRunStatus::Queued
+    );
+}
+
+#[tokio::test]
+async fn patch_to_cancelled_and_reassigned_stops_the_previous_assignees_released_run() {
+    let f = Fixture::new(false).await;
+    let issue = f.issue(None, IssueStatus::Todo, true).await;
+    let (run, token, runner) = start_waiting_adapter(&f, issue).await;
+    f.store.release_issue(issue, run).await.unwrap();
+    let (status, updated) = f
+        .send(
+            "PATCH",
+            &format!("/api/issues/{issue}"),
+            None,
+            Some(json!({"status": "cancelled", "assigneeUserId": "operator"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["assigneeUserId"], "operator");
+    assert!(
+        token.is_cancelled(),
+        "cancelling and reassigning together must stop the prior executor"
+    );
+    let stopped = tokio::time::timeout(TEST_TIMEOUT, runner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.run.status, HeartbeatRunStatus::Cancelled);
 }
 
 #[tokio::test]

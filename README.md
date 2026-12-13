@@ -308,7 +308,7 @@ Design docs: [ARCHITECTURE.md](ARCHITECTURE.md) ·
   tests; scenarios still 10/10.
 - **Phase 44 (done):** pause, resume, cancel and restore
   for whole issue trees, and crash recovery in about a
-  minute (migration 0059). 1884 workspace tests;
+  minute (migration 0059). 1890 workspace tests;
   scenarios still 10/10.
 - **Live scenarios (done):** `scenarios/pc-scenarios.py` passes
   10/10 simple→complex end-to-end flows against the Rust server

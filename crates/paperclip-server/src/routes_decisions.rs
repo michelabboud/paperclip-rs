@@ -2122,7 +2122,7 @@ async fn execute_decision_effects(
                         )
                         .await?
                 } else {
-                    state
+                    let (row, interrupted) = state
                         .store
                         .execute_decision_cancel_tree_effect(
                             decision_id,
@@ -2137,7 +2137,11 @@ async fn execute_decision_effects(
                             &client_request_id,
                             &activity_details,
                         )
-                        .await?
+                        .await?;
+                    for run_id in &interrupted {
+                        crate::services::heartbeat::signal_cancel(run_id);
+                    }
+                    row
                 }
             }
             other => {

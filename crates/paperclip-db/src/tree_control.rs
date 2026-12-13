@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use paperclip_domain::{HeartbeatRun, HeartbeatRunStatus, IssueStatus, new_id, now};
+use paperclip_domain::{HeartbeatRun, HeartbeatRunStatus, Issue, IssueStatus, new_id, now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::any::AnyRow;
@@ -21,6 +21,8 @@ use super::{
 pub const ISSUE_PAUSED: &str = "issue_paused";
 const PAUSE_CANCEL_REASON: &str = "Cancelled because issue is held by an active subtree pause hold";
 const TREE_CANCEL_REASON: &str = "Cancelled by a board operator's subtree cancel";
+const DECISION_CANCEL_REASON: &str = "Cancelled by a signed issue-tree decision";
+const ISSUE_CANCEL_REASON: &str = "Cancelled because the issue was set to cancelled";
 const WAKE_DEFERRED_ACTION: &str = "issue.tree_hold_wakeup_deferred";
 const RESUME_REASON: &str = "issue_tree_resumed";
 const RESTORE_REASON: &str = "issue_tree_restored";
@@ -320,8 +322,6 @@ struct TreeIssue {
     depth: i64,
     assignee_agent_id: Option<Uuid>,
     assignee_user_id: Option<String>,
-    checkout_run_id: Option<Uuid>,
-    execution_run_id: Option<Uuid>,
     conversation_agent_id: Option<Uuid>,
 }
 
@@ -449,7 +449,7 @@ async fn tree_issues(
 ) -> StoreResult<Vec<TreeIssue>> {
     let query = subtree_query!(
         "SELECT i.id, p.id AS parent_id, i.identifier, i.title, i.status, a.id AS assignee_agent_id, \
-         i.assignee_user_id, i.checkout_run_id, i.execution_run_id, i.conversation_agent_id \
+         i.assignee_user_id, i.conversation_agent_id \
          FROM issues i JOIN subtree s ON i.id = s.id \
          LEFT JOIN issues p ON p.id = i.parent_id AND p.company_id = i.company_id \
          LEFT JOIN agents a ON a.id = i.assignee_agent_id AND a.company_id = i.company_id \
@@ -480,8 +480,6 @@ async fn tree_issues(
                 depth: 0,
                 assignee_agent_id: opt_uuid(&row, "assignee_agent_id")?,
                 assignee_user_id: opt_text(&row, "assignee_user_id")?,
-                checkout_run_id: opt_uuid(&row, "checkout_run_id")?,
-                execution_run_id: opt_uuid(&row, "execution_run_id")?,
                 conversation_agent_id: opt_uuid(&row, "conversation_agent_id")?,
             },
         );
@@ -819,6 +817,7 @@ pub(super) async fn suppress_run(
         run.id,
         Some(gate.hold_id),
         PAUSE_CANCEL_REASON,
+        Some(ISSUE_PAUSED),
         &fmt_time(now()),
     )
     .await?;
@@ -843,6 +842,7 @@ async fn interrupt_run(
     run_id: Uuid,
     pause_id: Option<Uuid>,
     reason: &str,
+    error_code: Option<&str>,
     stamp: &str,
 ) -> StoreResult<bool> {
     let outcome = sqlx::query(
@@ -851,7 +851,7 @@ async fn interrupt_run(
          WHERE company_id = ? AND id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
     )
     .bind(reason)
-    .bind(pause_id.map(|_| ISSUE_PAUSED))
+    .bind(error_code)
     .bind(pause_id.map(|id| id.to_string()))
     .bind(stamp)
     .bind(stamp)
@@ -1016,32 +1016,35 @@ async fn list_holds_on(
 async fn active_runs(
     conn: &mut AnyConnection,
     company_id: Uuid,
-    root_id: Uuid,
-    tree: &[TreeIssue],
+    issue_ids: &HashSet<Uuid>,
 ) -> StoreResult<Vec<PreviewRun>> {
-    let lock_owner: HashMap<_, _> = tree
-        .iter()
-        .flat_map(|issue| {
-            [issue.checkout_run_id, issue.execution_run_id]
-                .into_iter()
-                .flatten()
-                .map(|id| (id, issue.id))
-        })
-        .collect();
-    let issue_ids: HashSet<_> = tree.iter().map(|issue| issue.id).collect();
-    let query = subtree_query!(
-        "SELECT r.id, r.agent_id, r.issue_id, r.context_snapshot, r.scope_kind, \
-         r.status, r.started_at, r.created_at FROM heartbeat_runs r WHERE r.company_id = ? \
+    // Bind the exact issue set in one parameter, including large trees.
+    let scope = if conn.backend_name() == "SQLite" {
+        "SELECT value FROM json_each(?)"
+    } else {
+        "SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb))"
+    };
+    let query = format!(
+        "WITH scope(id) AS ({scope}), scoped_issues AS ( \
+             SELECT i.id, i.checkout_run_id, i.execution_run_id, i.tree_released_execution_run_id \
+             FROM issues i JOIN scope s ON s.id = i.id WHERE i.company_id = ? \
+         ), lock_owners(run_id, issue_id) AS ( \
+             SELECT checkout_run_id, id FROM scoped_issues WHERE checkout_run_id IS NOT NULL \
+             UNION ALL SELECT execution_run_id, id FROM scoped_issues WHERE execution_run_id IS NOT NULL \
+             UNION ALL SELECT tree_released_execution_run_id, id FROM scoped_issues WHERE tree_released_execution_run_id IS NOT NULL \
+         ) \
+         SELECT r.id, r.agent_id, r.issue_id, r.context_snapshot, r.scope_kind, \
+         r.status, r.started_at, r.created_at, \
+         (SELECT MIN(o.issue_id) FROM lock_owners o WHERE o.run_id = r.id) AS locked_issue_id \
+         FROM heartbeat_runs r WHERE r.company_id = ? \
          AND r.status IN ('queued', 'running', 'scheduled_retry') AND ( \
-         r.issue_id IN (SELECT id FROM subtree) \
-         OR r.id IN (SELECT i.checkout_run_id FROM issues i JOIN subtree s ON i.id = s.id) \
-         OR r.id IN (SELECT i.execution_run_id FROM issues i JOIN subtree s ON i.id = s.id) \
+         r.issue_id IN (SELECT id FROM scoped_issues) \
+         OR r.id IN (SELECT run_id FROM lock_owners) \
          OR (r.issue_id IS NULL AND r.scope_kind = 'issue') \
          ) ORDER BY r.created_at, r.id"
     );
-    let rows = sqlx::query(query)
-        .bind(company_id.to_string())
-        .bind(root_id.to_string())
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(json!(issue_ids).to_string())
         .bind(company_id.to_string())
         .bind(company_id.to_string())
         .fetch_all(conn)
@@ -1053,7 +1056,7 @@ async fn active_runs(
         let issue_id = canonical
             .or(legacy_issue_id(&row, canonical)?)
             .filter(|id| issue_ids.contains(id))
-            .or_else(|| lock_owner.get(&id).copied());
+            .or(opt_uuid(&row, "locked_issue_id")?);
         if let Some(issue_id) = issue_id {
             runs.push(PreviewRun {
                 id,
@@ -1448,7 +1451,8 @@ async fn preview_on(
     let readable = readable_tree_issues_on(conn, company_id, actor, &referenced).await?;
     require_readable_scope(&required, &readable, root_id)?;
 
-    let mut active_runs = active_runs(conn, company_id, root_id, &operation.tree).await?;
+    let issue_ids = operation.tree.iter().map(|issue| issue.id).collect();
+    let mut active_runs = active_runs(conn, company_id, &issue_ids).await?;
     let mut first_run_by_issue = HashMap::new();
     for run in &active_runs {
         first_run_by_issue
@@ -1621,16 +1625,36 @@ async fn insert_snapshot(
     Ok(())
 }
 
+enum WakeCancellation {
+    Hold { hold_id: Uuid, root_id: Uuid },
+    Decision { decision_id: Uuid, root_id: Uuid },
+}
+
 async fn cancel_unclaimed_wakes(
     conn: &mut AnyConnection,
     company_id: Uuid,
-    hold_id: Uuid,
-    root_id: Uuid,
-    tree: &[TreeIssue],
+    issue_ids: &HashSet<Uuid>,
+    source: WakeCancellation,
     reason: &str,
     stamp: &str,
 ) -> StoreResult<()> {
-    let issue_ids: HashSet<_> = tree.iter().map(|issue| issue.id).collect();
+    let (action, audit_scope) = match source {
+        WakeCancellation::Hold { hold_id, root_id } => (
+            if reason == PAUSE_CANCEL_REASON {
+                WAKE_DEFERRED_ACTION
+            } else {
+                "issue.tree_cancel_wakeup_cancelled"
+            },
+            json!({"holdId": hold_id, "rootIssueId": root_id}),
+        ),
+        WakeCancellation::Decision {
+            decision_id,
+            root_id,
+        } => (
+            "issue.decision_cancel_wakeup_cancelled",
+            json!({"decisionId": decision_id, "rootIssueId": root_id}),
+        ),
+    };
     let unclaimed = sqlx::query(
         "SELECT w.id, w.agent_id, w.payload, w.reason FROM agent_wakeup_requests w \
          WHERE w.company_id = ? AND w.status IN ('queued', 'deferred_issue_execution') \
@@ -1660,27 +1684,94 @@ async fn cancel_unclaimed_wakes(
         .execute(&mut *conn)
         .await?;
         if updated.rows_affected() != 0 {
+            let mut details = audit_scope.clone();
+            details["wakeupRequestId"] = json!(wake_id);
+            details["agentId"] = json!(text(&row, "agent_id")?);
+            details["previousReason"] = json!(opt_text(&row, "reason")?);
             audit(
-                conn,
-                company_id,
-                issue_id,
-                "system",
-                "system",
-                if reason == PAUSE_CANCEL_REASON {
-                    WAKE_DEFERRED_ACTION
-                } else {
-                    "issue.tree_cancel_wakeup_cancelled"
-                },
-                &json!({
-                    "holdId": hold_id, "rootIssueId": root_id, "wakeupRequestId": wake_id,
-                    "agentId": text(&row, "agent_id")?, "previousReason": opt_text(&row, "reason")?,
-                }),
-                stamp,
+                conn, company_id, issue_id, "system", "system", action, &details, stamp,
             )
             .await?;
         }
     }
     Ok(())
+}
+
+/// Stop work for the issues already validated against the signed decision.
+/// The caller owns the tree transaction and signals executors after commit.
+pub(super) async fn interrupt_decision_tree(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    decision_id: Uuid,
+    root_id: Uuid,
+    issue_ids: &[Uuid],
+    stamp: &str,
+) -> StoreResult<Vec<Uuid>> {
+    let issue_ids = issue_ids.iter().copied().collect();
+    let mut interrupted = Vec::new();
+    for run in active_runs(conn, company_id, &issue_ids).await? {
+        if interrupt_run(
+            conn,
+            company_id,
+            run.id,
+            None,
+            DECISION_CANCEL_REASON,
+            None,
+            stamp,
+        )
+        .await?
+        {
+            interrupted.push(run.id);
+        }
+    }
+    cancel_unclaimed_wakes(
+        conn,
+        company_id,
+        &issue_ids,
+        WakeCancellation::Decision {
+            decision_id,
+            root_id,
+        },
+        DECISION_CANCEL_REASON,
+        stamp,
+    )
+    .await?;
+    Ok(interrupted)
+}
+
+pub(super) async fn interrupt_running_issue(
+    conn: &mut AnyConnection,
+    issue: &Issue,
+    previous_assignee: Option<Uuid>,
+    stamp: &str,
+) -> StoreResult<Option<Uuid>> {
+    let runs = active_runs(conn, issue.company_id, &HashSet::from([issue.id])).await?;
+    let running = runs
+        .iter()
+        .filter(|run| run.status == HeartbeatRunStatus::Running);
+    let run = running
+        .clone()
+        .find(|run| Some(run.id) == issue.execution_run_id)
+        .or_else(|| {
+            running
+                .rev()
+                .find(|run| Some(run.agent_id) == previous_assignee)
+        });
+    if let Some(run) = run
+        && interrupt_run(
+            conn,
+            issue.company_id,
+            run.id,
+            None,
+            ISSUE_CANCEL_REASON,
+            Some("issue_cancelled"),
+            stamp,
+        )
+        .await?
+    {
+        return Ok(Some(run.id));
+    }
+    Ok(None)
 }
 
 async fn cancel_statuses(
@@ -2242,19 +2333,29 @@ impl Store {
                     TREE_CANCEL_REASON
                 };
                 for run in &preview.active_runs {
-                    if interrupt_run(&mut tx, company_id, run.id, pause_id, reason, &stamp).await? {
+                    if interrupt_run(
+                        &mut tx,
+                        company_id,
+                        run.id,
+                        pause_id,
+                        reason,
+                        pause_id.map(|_| ISSUE_PAUSED),
+                        &stamp,
+                    )
+                    .await?
+                    {
                         interrupted_run_ids.push(run.id);
                         audit(&mut tx, company_id, run.issue_id, "user", user_id, "issue.tree_hold_run_interrupted", &json!({
                             "holdId": hold_id, "rootIssueId": root_id, "runId": run.id, "mode": mode,
                         }), &stamp).await?;
                     }
                 }
+                let issue_ids = operation.tree.iter().map(|issue| issue.id).collect();
                 cancel_unclaimed_wakes(
                     &mut tx,
                     company_id,
-                    hold_id,
-                    root_id,
-                    &operation.tree,
+                    &issue_ids,
+                    WakeCancellation::Hold { hold_id, root_id },
                     reason,
                     &stamp,
                 )

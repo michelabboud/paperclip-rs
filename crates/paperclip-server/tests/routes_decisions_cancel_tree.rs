@@ -14,12 +14,13 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, StatusCode};
-use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
+use paperclip_domain::{AdapterType, AgentRole, HeartbeatRunStatus, IssuePriority};
 use paperclip_server::AppState;
 use paperclip_server::auth::{hash_agent_key, sha256_hex};
 use paperclip_server::config::Config;
 use paperclip_server::routes_decisions::routes as decision_routes;
 use paperclip_server::services::decision_signing::sign_decision_spec;
+use paperclip_server::services::heartbeat;
 use paperclip_server::services::run_token::mint_run_token;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -366,6 +367,201 @@ async fn comment_bodies(store: &paperclip_db::Store, issue_id: Uuid) -> Vec<Stri
 }
 
 // -- tests ----------------------------------------------------------------
+
+async fn unclaimed_wake(store: &paperclip_db::Store, seed: &Seed, issue: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, payload, status, \
+         requested_at, created_at, updated_at) VALUES (?, ?, ?, 'assignment', ?, \
+         'deferred_issue_execution', ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(seed.company_a.to_string())
+    .bind(seed.agent_a.to_string())
+    .bind(json!({"taskId": issue}).to_string())
+    .bind(STAMP)
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    id
+}
+
+async fn wake_status(store: &paperclip_db::Store, wake_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM agent_wakeup_requests WHERE id = ?")
+        .bind(wake_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn decision_cancel_tree_stops_only_signed_work() {
+    let (router, _state, store, seed) = setup().await;
+    let root = seed.origin_issue;
+    let child = make_issue(
+        &store,
+        seed.company_a,
+        "Child",
+        Some(root),
+        Some(seed.agent_a),
+    )
+    .await;
+    let outside = make_issue(&store, seed.company_a, "Outside", None, Some(seed.agent_a)).await;
+    store
+        .checkout_issue(root, seed.agent_a, seed.run_a)
+        .await
+        .unwrap();
+    let mut queued = Vec::new();
+    for issue in [child, outside] {
+        queued.push(
+            heartbeat::wake(
+                &store,
+                seed.company_a,
+                seed.agent_a,
+                Some(issue),
+                "assignment",
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let (child_run, outside_run) = (&queued[0], &queued[1]);
+    let retry = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, context_snapshot, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'issue', ?, 'scheduled_retry', ?, ?)",
+    )
+    .bind(retry.to_string())
+    .bind(seed.company_a.to_string())
+    .bind(seed.agent_a.to_string())
+    .bind(json!({"issueId": child}).to_string())
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let child_wake = unclaimed_wake(&store, &seed, child).await;
+    let outside_wake = unclaimed_wake(&store, &seed, outside).await;
+
+    let (status, created) = create_cancel_http(
+        &router,
+        &seed,
+        cancel_effect(root, "strict", "Obsolete"),
+        "destructive",
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, decided) = decide_go(&router, created_id(&created)).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["executionStatus"], "succeeded", "{decided}");
+    assert_cancelled(&store, root).await;
+    assert_cancelled(&store, child).await;
+    assert_not_cancelled(&store, outside).await;
+    for run in [seed.run_a, child_run.id, retry] {
+        assert_eq!(
+            store.get_run(run).await.unwrap().status,
+            HeartbeatRunStatus::Cancelled,
+            "signed issue run {run}"
+        );
+    }
+    assert!(store.get_run_token_row(seed.run_a).await.unwrap().is_none());
+    assert!(!store.get_issue(root).await.unwrap().is_locked());
+    let linked_wake_status: String =
+        sqlx::query_scalar("SELECT status FROM agent_wakeup_requests WHERE run_id = ?")
+            .bind(child_run.id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(linked_wake_status, "cancelled");
+    assert_eq!(wake_status(&store, child_wake).await, "cancelled");
+    assert_eq!(
+        store.get_run(outside_run.id).await.unwrap().status,
+        HeartbeatRunStatus::Queued
+    );
+    assert_eq!(
+        wake_status(&store, outside_wake).await,
+        "deferred_issue_execution"
+    );
+}
+
+#[tokio::test]
+async fn decision_cancel_tree_rolls_back_the_run_stop_with_the_effect() {
+    let (router, _state, store, seed) = setup().await;
+    let root = seed.origin_issue;
+    store
+        .checkout_issue(root, seed.agent_a, seed.run_a)
+        .await
+        .unwrap();
+    let unclaimed = unclaimed_wake(&store, &seed, root).await;
+    let (status, created) = create_cancel_http(
+        &router,
+        &seed,
+        cancel_effect(root, "strict", "Obsolete"),
+        "destructive",
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    sqlx::query(
+        "CREATE TRIGGER fail_reason_comment BEFORE INSERT ON issue_comments
+         BEGIN
+           SELECT CASE WHEN (SELECT status FROM issues WHERE id = NEW.issue_id) = 'cancelled'
+                        AND (SELECT status FROM heartbeat_runs WHERE issue_id = NEW.issue_id) = 'cancelled'
+                        AND (SELECT status FROM agent_wakeup_requests WHERE company_id = NEW.company_id) = 'cancelled'
+             THEN RAISE(ABORT, 'fixture abort after atomic cancellation')
+             ELSE RAISE(ABORT, 'fixture saw cancellation writes missing from transaction') END;
+         END",
+    ).execute(store.pool()).await.unwrap();
+    let decision = created_id(&created);
+    let stamp = current_stamp(&store, root).await;
+    let error = store
+        .execute_decision_cancel_tree_effect(
+            decision,
+            0,
+            seed.company_a,
+            root,
+            Some(&[]),
+            "Obsolete",
+            "board",
+            seed.run_a,
+            Some(&stamp),
+            "cancel-fixture",
+            &json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert_not_cancelled(&store, root).await;
+    assert!(store.get_issue(root).await.unwrap().is_locked());
+    assert_eq!(
+        store.get_run(seed.run_a).await.unwrap().status,
+        HeartbeatRunStatus::Running
+    );
+    assert!(store.get_run_token_row(seed.run_a).await.unwrap().is_some());
+    assert_eq!(
+        wake_status(&store, unclaimed).await,
+        "deferred_issue_execution"
+    );
+    assert!(
+        store
+            .list_decision_effect_executions(decision)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("fixture abort after atomic cancellation"),
+        "{error}"
+    );
+}
 
 #[tokio::test]
 async fn cancel_tree_happy_path_signs_bfs_and_executes_with_replay() {

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.49 — 2026-12-13
+
+- Fixed: cancelling a task tree through a signed decision now
+  stops the work in it. Running jobs are stopped, queued jobs
+  and pending wakes are cancelled. Before, only the statuses
+  changed and agents kept working and spending.
+- Fixed: setting an issue to cancelled stops its running job.
+- In both cases this includes the job of the agent that asked
+  for the cancellation, if it works on a cancelled issue.
+- 1890 workspace tests; scenarios 10/10.
+
 ## 0.1.48 — 2026-12-13
 
 Documentation only.

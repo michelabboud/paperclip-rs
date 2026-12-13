@@ -314,6 +314,7 @@ async fn run_cancel(
         )
         .await
         .expect("cancel effect")
+        .0
 }
 
 async fn status_and_cancelled_at(store: &Store, issue_id: Uuid) -> (String, Option<String>) {

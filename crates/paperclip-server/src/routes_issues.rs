@@ -689,7 +689,16 @@ async fn patch_issue(
             .await
             .map_err(ApiError::from)?;
     }
-    if let Some(new_status) = status {
+    if status == Some(IssueStatus::Cancelled) {
+        // The outgoing assignee can still be running after releasing checkout.
+        if let Some(run_id) = state
+            .store
+            .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id)
+            .await?
+        {
+            crate::services::heartbeat::signal_cancel(&run_id);
+        }
+    } else if let Some(new_status) = status {
         let stamp = if new_status.is_terminal() {
             Some(now())
         } else {
