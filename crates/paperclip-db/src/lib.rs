@@ -249,8 +249,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0057_connection_grants.sql"),
     ),
     (
-        "0059_cli_auth_company_intent",
-        include_str!("../migrations/0059_cli_auth_company_intent.sql"),
+        "0058_cli_auth_company_intent",
+        include_str!("../migrations/0058_cli_auth_company_intent.sql"),
     ),
 ];
 

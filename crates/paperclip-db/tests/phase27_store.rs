@@ -107,7 +107,7 @@ fn migration_0050_ledger_and_tables_roundtrip() {
         .fetch_one(store.pool())
         .await
         .expect("latest migration");
-        assert_eq!(latest, "0059_cli_auth_company_intent");
+        assert_eq!(latest, "0058_cli_auth_company_intent");
 
         let company_id = make_company(&store, "P27A").await;
         let project = store

@@ -230,7 +230,7 @@ fn migration_0052_roundtrip_defaults_and_ledger() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0059_cli_auth_company_intent");
+        assert_eq!(latest, "0058_cli_auth_company_intent");
 
         let company_id = make_company(&store, "P32M").await;
         let id = Uuid::new_v4();

@@ -304,7 +304,7 @@ fn fresh_migrate_applies_registered_versions_in_order() {
         assert_eq!(versions[54], "0055_skill_source_entries");
         assert_eq!(versions[55], "0056_skill_import_budgets");
         assert_eq!(versions[56], "0057_connection_grants");
-        assert_eq!(versions[57], "0059_cli_auth_company_intent");
+        assert_eq!(versions[57], "0058_cli_auth_company_intent");
     });
 }
 

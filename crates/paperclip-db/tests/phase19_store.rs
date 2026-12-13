@@ -173,7 +173,7 @@ fn explicit_lists_survive_0043_to_0044_upgrade_on_same_connection() {
         .fetch_one(store_b.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0059_cli_auth_company_intent");
+        assert_eq!(latest, "0058_cli_auth_company_intent");
         // Pool A re-runs the same reads on the same pinned
         // connection: they MUST succeed now.
         let company = store_a

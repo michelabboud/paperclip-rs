@@ -225,7 +225,7 @@ fn migration_0051_defaults_on_0050_upgraded_db_and_constraints() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0059_cli_auth_company_intent");
+        assert_eq!(latest, "0058_cli_auth_company_intent");
 
         // 0051 defaults materialize on the 0050 rows.
         let detail = store
