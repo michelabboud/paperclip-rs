@@ -57,7 +57,7 @@ use std::time::Duration;
 use paperclip_db::{
     AuthorizationInputs, ClaimedCompanySkillSource, ClaimedSkillSourceBinding,
     NewSkillSourceForPublish, PublishSourceTarget, SkillSourceBindingSettlement,
-    SkillWorkReserveError, Store, StoreError,
+    SkillSourceProvenance, SkillWorkReserveError, Store, StoreError,
 };
 use paperclip_domain::{AgentStatus, CompanyStatus};
 use serde_json::{Value, json};
@@ -119,9 +119,6 @@ const AUTOMATIC_LIMITED_MSG: &str = "Automatic refresh is temporarily limited. U
 /// (`skill-sources.ts:282,310`).
 const IDENTITY_MSG: &str =
     "The repository at this URL has changed identity. Add it as a new source.";
-/// Provenance conflict verbatim (`skill-source-sync.ts:238`).
-const PROVENANCE_MSG: &str =
-    "Source repository or branch changed during import. Retry from Skills.";
 /// Binding catch-all verbatim (`skill-source-sync.ts:247`).
 const BINDING_GENERIC_MSG: &str = "Skill import failed. Retry from Skills.";
 /// Source catch-all verbatim (`skill-sources.ts:348`).
@@ -714,10 +711,12 @@ async fn finish_binding_scan(
     // 5/6. Existing-source lookup (E42-7 op 5); FOUND ->
     // re-authorize + link-only, NOT FOUND -> Insert
     // publish with conflict re-lookup fallback.
+    let repository_url = scan.repository_url.clone();
+    let repository_id = scan.repository_id.clone();
     let existing = match store
         .get_company_skill_source_by_repository_ref(
             auth.company_id,
-            &scan.repository_url,
+            &repository_url,
             auth.tracking_ref.as_deref(),
         )
         .await
@@ -729,11 +728,9 @@ async fn finish_binding_scan(
         }
     };
     let source_id = if let Some(row) = existing {
-        // Reaches here only via the FOUND arm; the
-        // conflict-fallback arm below re-runs provenance
-        // without re-authorizing (upstream sync `:215`
-        // authorizes the pre-publish lookup; the `:225`
-        // concurrent row is link-checked only).
+        // Only the pre-publish lookup re-authorizes (upstream
+        // sync `:215`). The link below checks provenance under
+        // the source lock for this row and a concurrent one.
         if let Err(message) = authorize_worker_setup(
             policy,
             auth.company_id,
@@ -745,17 +742,9 @@ async fn finish_binding_scan(
             &auth.inputs,
             Some(auth.project_id),
             "skills.import",
-            row.repository_url
-                .as_deref()
-                .unwrap_or(&scan.repository_url),
+            row.repository_url.as_deref().unwrap_or(&repository_url),
         ) {
             fail!(message, None);
-        }
-        if let Some(stored_id) = row.repository_id.as_deref()
-            && !stored_id.is_empty()
-            && stored_id != scan.repository_id
-        {
-            fail!(PROVENANCE_MSG, None);
         }
         row.id
     } else {
@@ -840,8 +829,6 @@ async fn finish_binding_scan(
                 scan_bytes: scanned_bytes,
             },
         };
-        let repository_url = scan.repository_url.clone();
-        let repository_id = scan.repository_id.clone();
         let published = publish_skill_source_scan(
             store,
             PublishServiceInput {
@@ -863,7 +850,7 @@ async fn finish_binding_scan(
             Err(PublishServiceError::BindingClaimLost) => return false,
             Err(PublishServiceError::Conflict(conflict_message)) => {
                 // Concurrent creator won (sync `:223-228`):
-                // re-lookup, provenance-check, link-only.
+                // re-lookup, then link-only below.
                 let concurrent = match store
                     .get_company_skill_source_by_repository_ref(
                         auth.company_id,
@@ -879,15 +866,7 @@ async fn finish_binding_scan(
                     }
                 };
                 match concurrent {
-                    Some(row) => {
-                        if let Some(stored_id) = row.repository_id.as_deref()
-                            && !stored_id.is_empty()
-                            && stored_id != repository_id
-                        {
-                            fail!(PROVENANCE_MSG, None);
-                        }
-                        row.id
-                    }
+                    Some(row) => row.id,
                     None => {
                         fail!(conflict_message, None);
                     }
@@ -905,12 +884,19 @@ async fn finish_binding_scan(
             auth.binding_id,
             token,
             source_id,
+            Some(&SkillSourceProvenance {
+                repository_url: &repository_url,
+                tracking_ref: auth.tracking_ref.as_deref(),
+                repository_id: &repository_id,
+            }),
             download,
             scanned_bytes,
         )
         .await
     {
         Ok(linked) => linked,
+        // A removed or changed source tells the user why (upstream `:247`).
+        Err(StoreError::Conflict(message)) => fail!(message, None),
         Err(err) => {
             tracing::error!(error = %err, "binding link failed");
             // The lease may still be ours: stamp the
@@ -2109,11 +2095,16 @@ mod tests {
         let mut actual = Vec::new();
         let mut expected = Vec::new();
 
-        for change in [
-            Some("lease_token = 'replacement', refresh_user_id = 'replacement-setup'"),
-            Some("active = 0"),
-            Some("lease_expires_at = '2000-01-01T00:00:00.000Z'"),
-            None,
+        for (change, links) in [
+            (
+                Some("lease_token = 'replacement', refresh_user_id = 'replacement-setup'"),
+                false,
+            ),
+            (Some("active = 0"), false),
+            // A slow scan can outlive its lease. Until another sweep
+            // replaces the token the claim is still this worker's.
+            (Some("lease_expires_at = '2000-01-01T00:00:00.000Z'"), true),
+            (None, true),
         ] {
             let store = Store::connect_memory().await.unwrap();
             let company_id = make_company(&store, "CLAIM").await;
@@ -2177,7 +2168,7 @@ mod tests {
             assert!(scan.skills[0].error.is_none(), "{:?}", scan.skills[0]);
             let policy = store.get_skill_policy(company_id).await.unwrap();
             let cost = SKILL_WORK_CAPACITY_BYTES - SKILL_WORK_RESERVATION_BYTES;
-            if change.is_none() {
+            if links {
                 let refund = skill_work_refund(scan.download_bytes, Some(scan.scan_bytes));
                 assert!(refund > 0);
                 expected.push((true, (1, 1, 1, 1, cost + refund)));
@@ -2186,13 +2177,21 @@ mod tests {
             }
             let linked =
                 finish_binding_scan(&store, &policy, &claim, now, (scan.clone(), None, None)).await;
-            if change.is_none() {
+            if links {
                 assert!(
                     binding_row(&store, company_id, binding_id)
                         .await
                         .source_id
                         .is_some()
                 );
+                let labelled: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM company_skills s \
+                     JOIN company_skill_sources c ON c.id = s.access_source_id",
+                )
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+                assert_eq!(labelled, 1, "publication limits the skill to its project");
                 assert!(
                     !finish_binding_scan(&store, &policy, &claim, now, (scan, None, None)).await,
                     "the same claim cannot link or refund again"
@@ -2212,7 +2211,7 @@ mod tests {
         }
         assert_eq!(
             actual, expected,
-            "only the unchanged live setup can publish, link and refund once"
+            "only the claim holder can publish, link and refund, and only once"
         );
     }
 
