@@ -17,8 +17,8 @@ use std::future::Future;
 
 use paperclip_db::{NewIssue, Store, StoreError};
 use paperclip_domain::{
-    AdapterType, Agent, AgentRole, ApprovalStatus, ApprovalType, Company, CostEvent, CostStatus,
-    HeartbeatRunStatus, Issue, IssuePriority, now,
+    AdapterType, Agent, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, Company, CostEvent,
+    CostStatus, HeartbeatRunStatus, Issue, IssuePriority, now,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -661,6 +661,110 @@ fn costs_are_idempotent_by_key_and_counted_once() {
 // -- (9) agent API keys ---------------------------------------------------------
 
 #[test]
+fn issue_assignee_update_masks_missing_and_out_of_company_references() {
+    run(async {
+        let store = Store::connect_memory().await.unwrap();
+        let company = make_company(&store, "REF").await;
+        let neighbor = make_company(&store, "ALT").await;
+        let outside_agent = make_agent(&store, neighbor.id, "Other").await;
+        let issue = make_issue(&store, company.id, "Fixture issue", None).await;
+        let mut denials = Vec::new();
+        for agent_id in [outside_agent.id, Uuid::new_v4()] {
+            let err = store
+                .update_issue(
+                    issue.id,
+                    paperclip_db::IssueUpdate {
+                        assignee_agent_id: Some(Some(agent_id)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+            denials.push(err.to_string());
+        }
+        assert_eq!(denials[0], denials[1]);
+        assert_eq!(
+            store.get_issue(issue.id).await.unwrap().assignee_agent_id,
+            None
+        );
+    });
+}
+
+#[test]
+fn approval_transitions_respect_company_and_lifecycle_state() {
+    run(async {
+        let store = Store::connect_memory().await.unwrap();
+        let company = make_company(&store, "APR").await;
+        let neighbor = make_company(&store, "NEI").await;
+        let agent = make_agent(&store, company.id, "Engineer").await;
+        store
+            .pause_agent_for_budget(company.id, agent.id)
+            .await
+            .unwrap();
+
+        store
+            .resume_budget_paused_agent(neighbor.id, agent.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_agent(agent.id).await.unwrap().status,
+            AgentStatus::Paused
+        );
+        store
+            .resume_budget_paused_agent(company.id, agent.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_agent(agent.id).await.unwrap().status,
+            AgentStatus::Idle
+        );
+
+        for status in [
+            AgentStatus::Paused,
+            AgentStatus::PendingApproval,
+            AgentStatus::Terminated,
+        ] {
+            store.set_agent_status(agent.id, status).await.unwrap();
+            store
+                .resume_budget_paused_agent(company.id, agent.id)
+                .await
+                .unwrap();
+            assert_eq!(store.get_agent(agent.id).await.unwrap().status, status);
+        }
+
+        store
+            .set_agent_status(agent.id, AgentStatus::PendingApproval)
+            .await
+            .unwrap();
+        store
+            .apply_hire_approval(neighbor.id, agent.id, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_agent(agent.id).await.unwrap().status,
+            AgentStatus::PendingApproval
+        );
+        store
+            .apply_hire_approval(company.id, agent.id, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_agent(agent.id).await.unwrap().status,
+            AgentStatus::Idle
+        );
+        store
+            .apply_hire_approval(neighbor.id, agent.id, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_agent(agent.id).await.unwrap().status,
+            AgentStatus::Idle
+        );
+    });
+}
+
+#[test]
 fn agent_keys_lookup_by_hash_and_revoke_hides_key() {
     run(async {
         let store = Store::connect_memory().await.expect("connect memory");
@@ -961,7 +1065,7 @@ async fn seed_document(store: &Store, company_id: Uuid, issue_id: Uuid) -> Uuid 
 }
 
 #[test]
-fn fresh_migrate_applies_0001_through_0057() {
+fn fresh_migrate_includes_cli_company_intent() {
     run(async {
         let store = Store::connect_memory().await.expect("connect memory");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
@@ -1006,7 +1110,7 @@ fn fresh_migrate_applies_0001_through_0057() {
         // (phase42 contract E42-2 ledger).
         // Phase 43: 0057 connection grants
         // (phase43 contract E43-1 ledger).
-        assert_eq!(count, 57);
+        assert_eq!(count, 58);
         let latest: String =
             sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version LIKE '0057%'")
                 .fetch_one(store.pool())

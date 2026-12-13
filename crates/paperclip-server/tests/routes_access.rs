@@ -512,7 +512,7 @@ async fn agent_join_approve_and_claim_flow() {
     assert!(joined.get("claimSecretHash").is_none());
     let join_id = joined["id"].as_str().expect("join id").to_owned();
 
-    // Claim before approval refuses.
+    // A pending request exposes no state before the secret is proved.
     let (status, body) = send_json(
         router(seed.state.clone()),
         "POST",
@@ -520,7 +520,8 @@ async fn agent_join_approve_and_claim_flow() {
         json!({ "claimSecret": "pcp_claim_whatever_0123456789" }),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "Join request not found");
 
     let (status, approved) = send_json(
         router(seed.state.clone()),
@@ -552,7 +553,7 @@ async fn agent_join_approve_and_claim_flow() {
     assert_eq!(agent.name, "Rob");
     assert_eq!(agent.reports_to, Some(seed.ceo_id));
 
-    // Wrong claim secret refuses timing-safe path (403).
+    // An unverified secret gets the same response as a missing request.
     let (status, body) = send_json(
         router(seed.state.clone()),
         "POST",
@@ -560,7 +561,8 @@ async fn agent_join_approve_and_claim_flow() {
         json!({ "claimSecret": "pcp_claim_wrong_wrong_wrong_0123" }),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "Join request not found");
 
     let (status, claimed) = send_json(
         router(seed.state.clone()),

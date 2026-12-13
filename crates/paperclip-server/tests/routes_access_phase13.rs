@@ -902,7 +902,6 @@ async fn cli_auth_cancel_expiry_and_gates() {
         json!({
             "command": "paperclip login",
             "requestedAccess": "instance_admin_required",
-            "requestedCompanyId": seed.company_id.to_string(),
         }),
     )
     .await;
@@ -936,7 +935,61 @@ async fn cli_auth_cancel_expiry_and_gates() {
     let (status, approved) = send(seed.state.clone(), peer, req).await;
     assert_eq!(status, StatusCode::OK, "admin approve: {approved}");
     assert_eq!(approved["approved"], true);
-    assert_eq!(approved["companyId"], seed.company_id.to_string());
+    assert_eq!(approved["companyId"], Value::Null);
+    let board_token = created["boardApiToken"]
+        .as_str()
+        .expect("preissued board token");
+    let req = with_bearer(
+        json_req("PATCH", "/api/instance/settings", json!({})),
+        board_token,
+    );
+    let response = paperclip_server::routes_environments::routes()
+        .with_state(seed.state.clone())
+        .oneshot(with_peer(req, peer))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "issued key can administer the instance"
+    );
+
+    // A company-scoped key cannot satisfy an instance-admin challenge.
+    let (status, incompatible) = create_challenge(
+        &seed,
+        peer,
+        json!({
+            "command": "paperclip login",
+            "requestedAccess": "instance_admin_required",
+            "requestedCompanyId": seed.company_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let incompatible_id = incompatible["id"].as_str().unwrap();
+    let incompatible_token = incompatible["token"].as_str().unwrap();
+    let req = with_session(
+        base(
+            "GET",
+            &format!("/api/cli-auth/challenges/{incompatible_id}?token={incompatible_token}"),
+        )
+        .body(Body::empty())
+        .unwrap(),
+        &admin_session,
+    );
+    let (status, poll) = send(seed.state.clone(), peer, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(poll["canApprove"], false);
+    let req = with_session(
+        json_req(
+            "POST",
+            &format!("/api/cli-auth/challenges/{incompatible_id}/approve"),
+            json!({ "token": incompatible_token }),
+        ),
+        &admin_session,
+    );
+    let (status, body) = send(seed.state.clone(), peer, req).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
     // Unauthenticated approve (non-loopback peer) is 401; the
     // loopback implicit board has no DB user to own a key (403).

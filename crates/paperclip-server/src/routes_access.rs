@@ -225,7 +225,7 @@ const PERMISSION_KEYS: [&str; 23] = [
 /// Verbatim port of upstream `grantsForHumanRole`
 /// (`server/src/services/company-member-roles.ts`): null-scope
 /// permission keys per human membership role.
-fn grants_for_human_role(role: &str) -> Vec<&'static str> {
+pub(crate) fn grants_for_human_role(role: &str) -> Vec<&'static str> {
     match role {
         "owner" => vec![
             "agents:create",
@@ -1394,13 +1394,16 @@ async fn revoke_invite(
         .store
         .get_invite_by_id(id)
         .await?
-        .ok_or_else(|| ApiError::not_found("Invite not found"))?;
+        .ok_or_else(ApiError::resource_not_found)?;
     let company_id_text = invite.get("companyId").cloned().unwrap_or(Value::Null);
     let company_id = company_id_text
         .as_str()
         .and_then(|text| Uuid::parse_str(text).ok());
     if invite.get("inviteType").and_then(Value::as_str) == Some("bootstrap_ceo") {
-        assert_instance_admin(&actor)?;
+        assert_instance_admin(&actor).map_err(|err| match err {
+            ApiError::Forbidden(_) => ApiError::resource_not_found(),
+            other => other,
+        })?;
     } else {
         let Some(company_id) = company_id else {
             return Err(ApiError::conflict("Invite is missing company scope"));
@@ -1693,6 +1696,11 @@ async fn accept_invite(
     if !["human", "agent"].contains(&request_type.as_str()) {
         return Err(validation("requestType must be one of human, agent"));
     }
+    if request_type == "human" && actor.browser_user_id().is_none() && !is_local_implicit(&actor) {
+        return Err(ApiError::unauthorized(
+            "Human invite acceptance requires a browser session",
+        ));
+    }
     let token = token.trim();
     if token.is_empty() {
         return Err(ApiError::not_found("Invite not found"));
@@ -1718,7 +1726,7 @@ async fn accept_invite(
         if request_type != "human" {
             return Err(validation("Bootstrap invite requires human request type"));
         }
-        let Some(user_id) = board_user_id(&actor) else {
+        let Some(user_id) = actor.browser_user_id() else {
             if is_local_implicit(&actor) {
                 return Err(ApiError::conflict(
                     "Someone else has already claimed this instance",
@@ -1766,15 +1774,9 @@ async fn accept_invite(
     }
 
     if request_type == "human" {
-        let stamp = match &actor {
-            Actor::Board { user_id, .. } if *user_id != Uuid::nil() => user_id.to_string(),
-            Actor::Board { .. } => "local-board".to_owned(),
-            Actor::Agent { .. } | Actor::None => {
-                return Err(ApiError::unauthorized(
-                    "Human invite acceptance requires authenticated user",
-                ));
-            }
-        };
+        let stamp = actor
+            .browser_user_id()
+            .map_or_else(|| "local-board".to_owned(), |id| id.to_string());
         // Replay precedes the already-member conflict: Rust
         // actors resolve memberships fresh per request, so the
         // upstream order would kill its own replay path after
@@ -2211,7 +2213,8 @@ async fn claim_join_request_api_key(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     rate_limit_token_route(&peer)?;
-    let request_uuid = path_uuid(&request_id)?;
+    let not_found = || ApiError::not_found("Join request not found");
+    let request_uuid = Uuid::parse_str(&request_id).map_err(|_| not_found())?;
     let map = obj(&body)?;
     reject_unknown_keys(map, &["claimSecret"])?;
     let claim_secret = required_string(map, "claimSecret")?;
@@ -2220,11 +2223,17 @@ async fn claim_join_request_api_key(
             "claimSecret must be between 16 and 256 characters",
         ));
     }
+    let presented_hash = hash_token(&claim_secret);
     let join = state
         .store
         .get_join_request(request_uuid)
         .await?
-        .ok_or_else(|| ApiError::not_found("Join request not found"))?;
+        .filter(|join| {
+            join.get("claimSecretHash")
+                .and_then(Value::as_str)
+                .is_some_and(|stored_hash| token_hashes_match(stored_hash, &presented_hash))
+        })
+        .ok_or_else(not_found)?;
     if join.get("requestType").and_then(Value::as_str) != Some("agent") {
         return Err(validation("Only agent join requests can claim API keys"));
     }
@@ -2238,16 +2247,6 @@ async fn claim_join_request_api_key(
         .and_then(Value::as_str)
         .and_then(|text| Uuid::parse_str(text).ok())
         .ok_or_else(|| ApiError::conflict("Join request has no created agent"))?;
-    let stored_hash = join
-        .get("claimSecretHash")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::conflict("Join request is missing claim secret metadata"))?
-        .to_owned();
-    let presented_hash = hash_token(&claim_secret);
-    if !token_hashes_match(&stored_hash, &presented_hash) {
-        return Err(ApiError::forbidden("Invalid claim secret"));
-    }
     if let Some(expires) = join
         .get("claimSecretExpiresAt")
         .and_then(Value::as_str)
@@ -3110,6 +3109,21 @@ async fn list_board_keys(
 
 const BOARD_SCOPE_TOKENS: [&str; 4] = ["read", "write", "admin", "*"];
 
+async fn require_scoped_key_issuer(
+    store: &paperclip_db::Store,
+    user_id: Uuid,
+    company_id: Uuid,
+) -> Result<(), ApiError> {
+    let roles = store.list_user_company_roles(user_id).await?;
+    match roles.iter().find(|(id, _)| *id == company_id) {
+        Some((_, role)) if role.as_deref() != Some("viewer") => Ok(()),
+        Some(_) => Err(ApiError::forbidden("Viewer access is read-only")),
+        None => Err(ApiError::forbidden(
+            "Access to the requested organization is required",
+        )),
+    }
+}
+
 async fn create_board_key(
     State(state): State<AppState>,
     actor: Actor,
@@ -3201,6 +3215,9 @@ async fn create_board_key(
             ));
         }
     };
+    if let Some(company_id) = target_company {
+        require_scoped_key_issuer(&state.store, user_id, company_id).await?;
+    }
     let raw_token = create_board_token()?;
     let key_hash = hash_token(&raw_token);
     let created = state
@@ -4251,6 +4268,35 @@ async fn create_cli_challenge(
     Ok(cli_no_store(response))
 }
 
+fn cli_requested_company(row: &Value) -> Option<Uuid> {
+    row.get("requestedCompanyId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+}
+
+async fn check_cli_approval_access(
+    store: &paperclip_db::Store,
+    actor: &Actor,
+    row: &Value,
+) -> Result<Uuid, ApiError> {
+    let approver = actor
+        .browser_user_id()
+        .ok_or_else(|| ApiError::forbidden("Board user required"))?;
+    let needs_admin =
+        row.get("requestedAccess").and_then(Value::as_str) == Some("instance_admin_required");
+    if let Some(company_id) = cli_requested_company(row) {
+        if needs_admin {
+            return Err(validation(
+                "A company-scoped key cannot provide instance administrator access",
+            ));
+        }
+        require_scoped_key_issuer(store, approver, company_id).await?;
+    } else if needs_admin {
+        actor.require_instance_admin()?;
+    }
+    Ok(approver)
+}
+
 /// `GET /api/cli-auth/challenges/{id}?token=` (PUBLIC): poll
 /// enrichment port (upstream `access.ts:2772-2801` +
 /// `board-auth.ts:397-432`).
@@ -4272,24 +4318,30 @@ async fn poll_cli_challenge(
     };
     let row = load_cli_challenge_verified(&state, id, token).await?;
     let signed_in = cli_actor_signed_in(&actor);
-    let requested_company = row
-        .get("requestedCompanyId")
-        .and_then(Value::as_str)
-        .and_then(|text| Uuid::parse_str(text).ok());
-    let company_ok = requested_company.is_none_or(|cid| actor.can_access_company(cid));
+    let requested_company = cli_requested_company(&row);
     let requested_company_name = match requested_company {
-        Some(cid) if actor.is_board() && company_ok => {
-            state.store.get_company(cid).await.ok().map(|c| c.name)
+        Some(cid) if actor.is_board() && actor.can_access_company(cid) => {
+            match state.store.get_company(cid).await {
+                Ok(company) => Some(company.name),
+                Err(paperclip_db::StoreError::NotFound(_)) => None,
+                Err(err) => return Err(ApiError::from(err)),
+            }
         }
         _ => None,
     };
-    let access_ok = row.get("requestedAccess").and_then(Value::as_str)
-        != Some("instance_admin_required")
-        || is_instance_admin_actor(&actor);
-    let can_approve = signed_in && company_ok && access_ok;
+    let status = cli_challenge_status(&row);
+    let can_approve = if status == "pending" {
+        match check_cli_approval_access(&state.store, &actor, &row).await {
+            Ok(_) => true,
+            Err(ApiError::Forbidden(_) | ApiError::Validation(_)) => false,
+            Err(err) => return Err(err),
+        }
+    } else {
+        false
+    };
     let response = Json(json!({
         "id": row.get("id").cloned().unwrap_or(Value::Null),
-        "status": cli_challenge_status(&row),
+        "status": status,
         "command": row.get("command").cloned().unwrap_or(Value::Null),
         "clientName": row.get("clientName").cloned().unwrap_or(Value::Null),
         "requestedAccess": row.get("requestedAccess").cloned().unwrap_or(Value::Null),
@@ -4367,49 +4419,9 @@ async fn approve_cli_challenge(
         let response = Json(cli_resolve_json(&row, &approver_stamp)).into_response();
         return Ok(cli_no_store(response));
     }
-    // Pending: a real DB user must own the minted key and
-    // satisfy the company / instance-admin access checks.
-    let Some(approver) = board_user_id(&actor) else {
-        return Err(ApiError::forbidden("Board user required"));
-    };
-    let access = match state.store.resolve_board_access(approver).await {
-        Ok(access) => access,
-        Err(paperclip_db::StoreError::NotFound(_)) => {
-            return Err(ApiError::forbidden("Board user required"));
-        }
-        Err(err) => return Err(ApiError::from(err)),
-    };
-    let access_admin = access
-        .get("isInstanceAdmin")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let access_companies: Vec<String> = access
-        .get("companyIds")
-        .and_then(Value::as_array)
-        .map(|ids| {
-            ids.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let requested_company = row
-        .get("requestedCompanyId")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    if let Some(cid) = &requested_company
-        && !access_admin
-        && !access_companies.contains(cid)
-    {
-        return Err(ApiError::forbidden(
-            "Access to the requested organization is required",
-        ));
-    }
-    if row.get("requestedAccess").and_then(Value::as_str) == Some("instance_admin_required")
-        && !access_admin
-    {
-        return Err(ApiError::forbidden("Instance admin required"));
-    }
+    let approver = check_cli_approval_access(&state.store, &actor, &row).await?;
+    let requested_company = cli_requested_company(&row);
+    let access_companies = state.store.list_user_company_roles(approver).await?;
     let pending_key_name = row
         .get("pendingKeyName")
         .and_then(Value::as_str)
@@ -4438,33 +4450,23 @@ async fn approve_cli_challenge(
             paperclip_db::StoreError::Conflict(msg) => ApiError::conflict(msg),
             other => ApiError::from(other),
         })?;
-    // Activity per upstream `board_api_key.created` fan-out,
-    // bounded to access companies (+ requested when allowed).
-    let mut activity_companies: Vec<String> = access_companies.clone();
-    if let Some(cid) = &requested_company
-        && (access_admin || access_companies.contains(cid))
-        && !activity_companies.contains(cid)
-    {
-        activity_companies.push(cid.clone());
-    }
-    for cid in &activity_companies {
-        if let Ok(company_id) = Uuid::parse_str(cid) {
-            log_activity_best_effort(
-                &state,
-                company_id,
-                &actor,
-                "board_api_key.created",
-                "user",
-                &approver.to_string(),
-                json!({
-                    "boardApiKeyId": approved.get("boardApiKeyId").cloned().unwrap_or(Value::Null),
-                    "requestedAccess": row.get("requestedAccess").cloned().unwrap_or(Value::Null),
-                    "requestedCompanyId": requested_company,
-                    "challengeId": id.to_string(),
-                }),
-            )
-            .await;
-        }
+    // Activity follows the approver's active memberships.
+    for (company_id, _) in access_companies {
+        log_activity_best_effort(
+            &state,
+            company_id,
+            &actor,
+            "board_api_key.created",
+            "user",
+            &approver.to_string(),
+            json!({
+                "boardApiKeyId": approved.get("boardApiKeyId").cloned().unwrap_or(Value::Null),
+                "requestedAccess": row.get("requestedAccess").cloned().unwrap_or(Value::Null),
+                "requestedCompanyId": requested_company,
+                "challengeId": id.to_string(),
+            }),
+        )
+        .await;
     }
     let response = Json(cli_resolve_json(&approved, &approver_stamp)).into_response();
     Ok(cli_no_store(response))

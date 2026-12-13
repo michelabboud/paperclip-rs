@@ -12,6 +12,11 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
+#[cfg(test)]
+thread_local! {
+    static INLINE_SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One extracted reference: normalized identifier plus the
 /// cleaned token text it came from (upstream
 /// `IssueReferenceMatch` without offsets).
@@ -33,6 +38,7 @@ fn preserve_newlines_as_whitespace(value: &[char]) -> String {
 /// structure survives for fence detection.
 fn strip_markdown_code(markdown: &str) -> String {
     let chars: Vec<char> = markdown.chars().collect();
+    let inline_closers = inline_closers(&chars);
     let mut output: Vec<char> = Vec::with_capacity(chars.len());
     let mut index = 0usize;
     while index < chars.len() {
@@ -80,18 +86,12 @@ fn strip_markdown_code(markdown: &str) -> String {
             }
             let inline_start = index;
             index += tick_count;
-            let fence: String = std::iter::repeat_n('`', tick_count).collect();
-            match find_substring(&chars, index, &fence) {
-                Some(close_index) => {
-                    index = close_index + tick_count;
-                    output.extend(
-                        preserve_newlines_as_whitespace(&chars[inline_start..index]).chars(),
-                    );
-                }
-                None => {
-                    output.extend(&chars[inline_start..inline_start + tick_count]);
-                    index = inline_start + tick_count;
-                }
+            let close_index = inline_closers[inline_start];
+            if close_index < chars.len() {
+                index = close_index + tick_count;
+                output.extend(preserve_newlines_as_whitespace(&chars[inline_start..index]).chars());
+            } else {
+                output.extend(&chars[inline_start..index]);
             }
             continue;
         }
@@ -114,13 +114,43 @@ fn starts_with_ignore_ascii_case(chars: &[char], start: usize, prefix: &str) -> 
         .all(|want| rest.next().is_some_and(|c| c.eq_ignore_ascii_case(&want)))
 }
 
-fn find_substring(chars: &[char], from: usize, needle: &str) -> Option<usize> {
-    let needle_chars: Vec<char> = needle.chars().collect();
-    if needle_chars.is_empty() || needle_chars.len() > chars.len().saturating_sub(from) {
-        return None;
+/// For each suffix of a backtick run, record the first later run
+/// long enough to close it. A closer can consume the start of a
+/// longer run, leaving a suffix that the main walk sees as an opener.
+fn inline_closers(chars: &[char]) -> Vec<usize> {
+    let missing = chars.len();
+    let mut closers = vec![missing; chars.len()];
+    let mut nearest_by_length = Vec::new();
+    let mut end = chars.len();
+    while end > 0 {
+        #[cfg(test)]
+        INLINE_SCAN_STEPS.set(INLINE_SCAN_STEPS.get() + 1);
+        if chars[end - 1] != '`' {
+            end -= 1;
+            continue;
+        }
+        let mut start = end - 1;
+        while start > 0 && chars[start - 1] == '`' {
+            start -= 1;
+        }
+        let run_length = end - start;
+        if nearest_by_length.len() < run_length {
+            nearest_by_length.resize(run_length, missing);
+        }
+        // Each length is visited once per run, once for each backtick.
+        for (closer, nearest) in closers[start..end]
+            .iter_mut()
+            .rev()
+            .zip(&mut nearest_by_length)
+        {
+            #[cfg(test)]
+            INLINE_SCAN_STEPS.set(INLINE_SCAN_STEPS.get() + 1);
+            *closer = *nearest;
+            *nearest = start;
+        }
+        end = start;
     }
-    (from..=chars.len() - needle_chars.len())
-        .find(|&start| chars[start..start + needle_chars.len()] == needle_chars[..])
+    closers
 }
 
 /// Trim trailing punctuation and unbalanced closers (upstream
@@ -410,6 +440,145 @@ mod tests {
         );
     }
 
+    #[test]
+    fn inline_index_matches_naive_markdown_scanner() {
+        let parts = [
+            "x", " PAP-1 ", "`", "``", "```", "````", "~", "~~~", "\n", "İ",
+        ];
+        for mut sample in 0..parts.len().pow(5) {
+            let mut markdown = String::new();
+            for _ in 0..5 {
+                markdown.push_str(parts[sample % parts.len()]);
+                sample /= parts.len();
+            }
+            assert_eq!(
+                strip_markdown_code(&markdown),
+                strip_markdown_code_naively(&markdown),
+                "{markdown:?}"
+            );
+        }
+    }
+
+    fn find_substring(chars: &[char], from: usize, needle: &str) -> Option<usize> {
+        let needle: Vec<char> = needle.chars().collect();
+        chars[from..]
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .map(|position| from + position)
+    }
+
+    fn strip_markdown_code_naively(markdown: &str) -> String {
+        let chars: Vec<char> = markdown.chars().collect();
+        let mut output: Vec<char> = Vec::with_capacity(chars.len());
+        let mut index = 0usize;
+        while index < chars.len() {
+            let at_line_start = index == 0 || chars[index - 1] == '\n';
+            // Fenced block opener at line start: ``` or ~~~ run.
+            if at_line_start && (chars[index] == '`' || chars[index] == '~') {
+                let marker = chars[index];
+                let mut run = 0;
+                while index + run < chars.len() && chars[index + run] == marker {
+                    run += 1;
+                }
+                if run >= 3 {
+                    let fence: String = std::iter::repeat_n(marker, run).collect();
+                    let block_start = index;
+                    index += run;
+                    while index < chars.len() && chars[index] != '\n' {
+                        index += 1;
+                    }
+                    if index < chars.len() {
+                        index += 1;
+                    }
+                    while index < chars.len() {
+                        let line_start = index == 0 || chars[index - 1] == '\n';
+                        if line_start && string_starts_with(&chars, index, &fence) {
+                            index += run;
+                            while index < chars.len() && chars[index] != '\n' {
+                                index += 1;
+                            }
+                            if index < chars.len() {
+                                index += 1;
+                            }
+                            break;
+                        }
+                        index += 1;
+                    }
+                    output.extend(
+                        preserve_newlines_as_whitespace(&chars[block_start..index]).chars(),
+                    );
+                    continue;
+                }
+            }
+            // Inline code span: a backtick run closed by the same run.
+            if chars[index] == '`' {
+                let mut tick_count = 1;
+                while index + tick_count < chars.len() && chars[index + tick_count] == '`' {
+                    tick_count += 1;
+                }
+                let inline_start = index;
+                index += tick_count;
+                let fence: String = std::iter::repeat_n('`', tick_count).collect();
+                match find_substring(&chars, index, &fence) {
+                    Some(close_index) => {
+                        index = close_index + tick_count;
+                        output.extend(
+                            preserve_newlines_as_whitespace(&chars[inline_start..index]).chars(),
+                        );
+                    }
+                    None => {
+                        output.extend(&chars[inline_start..inline_start + tick_count]);
+                        index = inline_start + tick_count;
+                    }
+                }
+                continue;
+            }
+            output.push(chars[index]);
+            index += 1;
+        }
+        output.iter().collect()
+    }
+
+    #[test]
+    fn url_after_unicode_preserves_original_matched_text() {
+        let url = "https://example.test/issues/PAP-1";
+        assert_eq!(
+            extract_reference_matches(&format!("İ {url}")),
+            [ReferenceMatch {
+                identifier: "PAP-1".to_owned(),
+                matched_text: url.to_owned(),
+            }]
+        );
+    }
+
+    fn decreasing_inline_runs(size: usize) -> String {
+        let mut text = String::from("x");
+        for ticks in (1..size.isqrt()).rev() {
+            text.extend(std::iter::repeat_n('`', ticks));
+            text.push('x');
+        }
+        text.extend(std::iter::repeat_n('x', size - text.len()));
+        text
+    }
+
+    #[test]
+    fn unmatched_inline_runs_take_linear_work() {
+        let measurements: Vec<_> = [1024, 4096, 16_384]
+            .into_iter()
+            .map(|size| {
+                let text = decreasing_inline_runs(size);
+                INLINE_SCAN_STEPS.set(0);
+                assert_eq!(strip_markdown_code(&text), text);
+                (size, INLINE_SCAN_STEPS.get())
+            })
+            .collect();
+        eprintln!("(input chars, scan steps): {measurements:?}");
+        assert!(
+            measurements.iter().all(|&(size, steps)| steps <= 2 * size),
+            "(input chars, scan steps): {measurements:?}"
+        );
+    }
+
     /// Any member can save a document this large, so no shape of it may
     /// cost more than a linear scan (quadratic scans took minutes).
     #[test]
@@ -418,6 +587,7 @@ mod tests {
         for (name, document) in [
             ("one word", "x".repeat(CAP)),
             ("closers", format!("/{}", "]".repeat(CAP - 1))),
+            ("unmatched inline runs", decreasing_inline_runs(CAP)),
             (
                 "open fence over blank lines",
                 format!("{}{}", "`".repeat(CAP / 2), "\n".repeat(CAP / 2)),

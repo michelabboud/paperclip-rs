@@ -43,7 +43,7 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::services::authorization::{
-    DecideAction, DecideResource, assert_skill_import_authorized, decide, http_actor,
+    DecideAction, DecideResource, assert_skill_import_authorized, decide,
 };
 use crate::services::secrets::{SecretProvider, global_provider};
 use crate::services::skill_github_auth::{
@@ -505,6 +505,20 @@ async fn adopt_project(
 ) -> JsonResult {
     let company_id = parse_company(&company_id)?;
     require_company_board(&actor, company_id)?;
+    if actor.browser_user_id().is_none()
+        && !matches!(
+            actor,
+            Actor::Board {
+                source: BoardSource::LocalImplicit,
+                ..
+            }
+        )
+    {
+        return Err(ApiError::forbidden(
+            "Project skill adoption requires a browser session",
+        ));
+    }
+    let setup = adopt_setup(&actor);
     let workspace_id = body
         .get("workspaceId")
         .and_then(Value::as_str)
@@ -535,7 +549,17 @@ async fn adopt_project(
             Some(workspace.project_id),
         )
         .await?;
-    let decide_actor = http_actor(&actor);
+    if inputs
+        .membership
+        .as_ref()
+        .is_some_and(|row| row.role.as_deref() == Some("viewer"))
+    {
+        return Err(ApiError::forbidden("Viewer access is read-only"));
+    }
+    let decide_actor = crate::services::authorization::project_adoption_actor(
+        setup.refresh_user_id.as_deref(),
+        setup.refresh_local_trusted,
+    );
     // E34-17 step 3: pre-tx decide; denial masks as
     // the same 404 (indistinguishable from missing).
     let pre_decision = decide(
@@ -561,7 +585,6 @@ async fn adopt_project(
     {
         return Err(ApiError::not_found("Project repository not found"));
     }
-    let setup = adopt_setup(&actor);
     // E34-18 in-tx closure: decides on the handler
     // snapshot; denial is the verbatim 404 message.
     let mut authorize = |auth: &AdoptProjectAuth| -> Result<(), String> {
@@ -583,7 +606,13 @@ async fn adopt_project(
     let binding_id = state
         .store
         .adopt_project_skill_source(company_id, workspace_id, &setup, &inputs, &mut authorize)
-        .await?;
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::NotFound(_) => {
+                ApiError::not_found("Project repository not found")
+            }
+            other => ApiError::from(other),
+        })?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "bindingId": binding_id.to_string() })),

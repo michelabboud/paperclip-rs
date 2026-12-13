@@ -166,14 +166,14 @@ fn explicit_lists_survive_0043_to_0044_upgrade_on_same_connection() {
             .fetch_one(store_b.pool())
             .await
             .expect("ledger count");
-        assert_eq!(ledger, 57);
+        assert_eq!(ledger, 58);
         let latest: String = sqlx::query_scalar(
             "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",
         )
         .fetch_one(store_b.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0057_connection_grants");
+        assert_eq!(latest, "0059_cli_auth_company_intent");
         // Pool A re-runs the same reads on the same pinned
         // connection: they MUST succeed now.
         let company = store_a

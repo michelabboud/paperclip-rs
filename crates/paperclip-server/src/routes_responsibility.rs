@@ -457,7 +457,7 @@ async fn load_area_by_id(
             .await
             .map_err(|e| ApiError::from(StoreError::Database(e)))?;
     let Some(found) = found else {
-        return Err(ApiError::not_found("Area not found"));
+        return Err(ApiError::resource_not_found());
     };
     let company_id: String = sqlx::Row::try_get(&found, "company_id").unwrap_or_default();
     let owner: Option<String> = sqlx::Row::try_get(&found, "owner_user_id").unwrap_or_default();
@@ -465,14 +465,14 @@ async fn load_area_by_id(
         Uuid::parse_str(&company_id),
         owner.filter(|o| !o.is_empty()),
     ) else {
-        return Err(ApiError::not_found("Area not found"));
+        return Err(ApiError::resource_not_found());
     };
     actor.require_company(company_id)?;
     let row = state
         .store
         .get_responsibility_area_in_company(company_id, &owner, area_id)
         .await?
-        .ok_or_else(|| ApiError::not_found("Area not found"))?;
+        .ok_or_else(ApiError::resource_not_found)?;
     Ok(AreaRow {
         row,
         company_id,
@@ -754,14 +754,7 @@ async fn load_responsibility(
     write: bool,
 ) -> Result<LoadedResponsibility, ApiError> {
     let id = parse_uuid(raw_id, "Responsibility")?;
-    let row = state
-        .store
-        .get_responsibility(id)
-        .await
-        .map_err(|err| match err {
-            StoreError::NotFound(_) => ApiError::not_found("Responsibility not found"),
-            other => ApiError::from(other),
-        })?;
+    let row = state.store.get_responsibility(id).await?;
     let company_id = row_company_id(&row)
         .ok_or_else(|| ApiError::internal("responsibility row missing company"))?;
     actor.require_company(company_id)?;
@@ -774,7 +767,7 @@ async fn load_responsibility(
                 return Err(ApiError::forbidden(OWNER_WRITE_MESSAGE));
             }
             if !write && own != owner {
-                return Err(ApiError::not_found("Dashboard item not found"));
+                return Err(ApiError::resource_not_found());
             }
         }
         Actor::Agent { .. } if write => {

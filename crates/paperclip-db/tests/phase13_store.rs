@@ -268,7 +268,7 @@ fn new_provider_config(
 // -- migration chain ---------------------------------------------------
 
 #[test]
-fn fresh_migrate_applies_0001_through_0057_in_order() {
+fn fresh_migrate_applies_registered_versions_in_order() {
     run(async {
         let store = Store::connect_memory().await.expect("memory");
         let versions: Vec<String> =
@@ -276,8 +276,9 @@ fn fresh_migrate_applies_0001_through_0057_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 57);
-        for (index, version) in versions.iter().enumerate() {
+        assert_eq!(versions.len(), 58);
+        // The access lane reserves 0058 for a separate migration.
+        for (index, version) in versions.iter().take(57).enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
                 "ledger[{index}] = {version}"
@@ -303,6 +304,7 @@ fn fresh_migrate_applies_0001_through_0057_in_order() {
         assert_eq!(versions[54], "0055_skill_source_entries");
         assert_eq!(versions[55], "0056_skill_import_budgets");
         assert_eq!(versions[56], "0057_connection_grants");
+        assert_eq!(versions[57], "0059_cli_auth_company_intent");
     });
 }
 
@@ -1881,7 +1883,8 @@ fn cli_auth_challenge_lifecycle_cas_and_board_access() {
                 .len(),
             1
         );
-        // Unknown company on create -> Conflict (FK).
+        // Challenge creation records unverified organization intent.
+        let requested_company_id = Uuid::now_v7();
         let ghost = store
             .create_cli_auth_challenge(NewCliAuthChallenge {
                 secret_hash: "secret-hash-4".to_owned(),
@@ -1891,14 +1894,35 @@ fn cli_auth_challenge_lifecycle_cas_and_board_access() {
                 challenge_kind: "board".to_owned(),
                 requested_agent_name: None,
                 requested_agent_role: None,
-                requested_company_id: Some(Uuid::now_v7()),
+                requested_company_id: Some(requested_company_id),
                 pending_key_hash: "pending-hash-4".to_owned(),
                 pending_key_name: "cli-auth".to_owned(),
                 expires_at: expires,
             })
             .await
-            .expect_err("ghost company");
-        assert!(matches!(ghost, StoreError::Conflict(_)), "{ghost:?}");
+            .expect("unverified organization intent is accepted");
+        assert_eq!(ghost["requestedCompanyId"], json!(requested_company_id));
+        assert_eq!(ghost["approvedAt"], Value::Null);
+        let ghost_id = ghost["id"].as_str().unwrap().parse().unwrap();
+        let error = store
+            .approve_cli_auth_challenge(
+                ghost_id,
+                &approver.id.to_string(),
+                "unused",
+                "unapproved-key",
+                expires,
+                &stamp,
+            )
+            .await
+            .expect_err("organization access must be verified before minting");
+        assert!(matches!(error, StoreError::Conflict(_)), "{error}");
+        assert!(
+            store
+                .get_board_key_by_hash("unapproved-key")
+                .await
+                .unwrap()
+                .is_none()
+        );
         // Board-access snapshot.
         let access = store
             .resolve_board_access(approver.id)

@@ -1178,7 +1178,7 @@ async fn definition_crud_coverage_and_cascade() {
     assert_eq!(status, StatusCode::OK, "{patched}");
     assert_eq!(patched["status"], "disabled");
 
-    // Non-member owner (local-board) value counts nowhere.
+    // The trusted local board created the company and has owner membership.
     let (status, local_value) = send(
         router.clone(),
         board_request(
@@ -1197,7 +1197,7 @@ async fn definition_crud_coverage_and_cascade() {
     .await;
     assert_eq!(status, StatusCode::OK, "{coverage}");
     assert_eq!(coverage["definitionId"], def_id);
-    assert_eq!(coverage["configuredCount"], 1, "{coverage}");
+    assert_eq!(coverage["configuredCount"], 2, "{coverage}");
     assert_eq!(coverage["inactiveCount"], 1, "{coverage}");
     assert_eq!(coverage["missingCount"], 1, "{coverage}");
 

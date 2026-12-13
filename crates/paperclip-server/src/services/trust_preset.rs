@@ -1864,6 +1864,7 @@ mod tests {
             memberships: Vec::new(),
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         let board_trust = resolve_document_write_source_trust(&store, &ctx(company, issue), &board)
             .await

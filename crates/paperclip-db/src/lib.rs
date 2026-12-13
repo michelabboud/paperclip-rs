@@ -248,6 +248,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0057_connection_grants",
         include_str!("../migrations/0057_connection_grants.sql"),
     ),
+    (
+        "0059_cli_auth_company_intent",
+        include_str!("../migrations/0059_cli_auth_company_intent.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -741,7 +745,7 @@ impl Store {
         };
         let conflict = || {
             StoreError::Conflict(format!(
-                "referenced {label} {id} belongs to another company or does not exist"
+                "referenced {label} belongs to another company or does not exist"
             ))
         };
         let Some(row) = row else {
@@ -802,7 +806,7 @@ impl Store {
         };
         let conflict = || {
             StoreError::Conflict(format!(
-                "referenced {label} {id} belongs to another company or does not exist"
+                "referenced {label} belongs to another company or does not exist"
             ))
         };
         let Some(row) = row else {
@@ -1054,17 +1058,42 @@ impl Store {
     // -- companies -------------------------------------------------------
 
     pub async fn create_company(&self, name: &str, issue_prefix: &str) -> StoreResult<Company> {
+        self.create_company_inner(name, issue_prefix, None).await
+    }
+
+    /// Create the company and all of the creator's initial authority together.
+    pub async fn create_company_with_owner(
+        &self,
+        name: &str,
+        issue_prefix: &str,
+        owner: &str,
+        grants: &[&str],
+    ) -> StoreResult<Company> {
+        self.create_company_inner(name, issue_prefix, Some((owner, grants)))
+            .await
+    }
+
+    async fn create_company_inner(
+        &self,
+        name: &str,
+        issue_prefix: &str,
+        owner_setup: Option<(&str, &[&str])>,
+    ) -> StoreResult<Company> {
         let id = new_id();
+        let company_id = id.to_string();
         let stamp = fmt_time(now());
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO companies (id, name, issue_prefix, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO companies (id, name, issue_prefix, default_responsible_user_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
-        .bind(id.to_string())
+        .bind(&company_id)
         .bind(name)
         .bind(issue_prefix)
+        .bind(owner_setup.map(|(owner, _)| owner))
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| match e {
             sqlx::Error::Database(ref d) if d.is_unique_violation() => {
@@ -1072,6 +1101,38 @@ impl Store {
             }
             other => StoreError::Database(other),
         })?;
+        if let Some((owner, grants)) = owner_setup {
+            sqlx::query(
+                "INSERT INTO company_memberships (id, company_id, principal_type, principal_id,
+                 status, membership_role, created_at, updated_at)
+                 VALUES (?, ?, 'user', ?, 'active', 'owner', ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(&company_id)
+            .bind(owner)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+            let granted_by = (owner != "local-board").then_some(owner);
+            for grant in grants {
+                sqlx::query(
+                    "INSERT INTO principal_permission_grants (id, company_id, principal_type,
+                     principal_id, permission_key, scope, granted_by_user_id, created_at, updated_at)
+                     VALUES (?, ?, 'user', ?, ?, NULL, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(&company_id)
+                .bind(owner)
+                .bind(grant)
+                .bind(granted_by)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
         self.get_company(id).await
     }
 
@@ -3119,10 +3180,73 @@ impl Store {
     }
 
     pub async fn set_agent_status(&self, agent_id: Uuid, status: AgentStatus) -> StoreResult<()> {
-        sqlx::query("UPDATE agents SET status = ?, updated_at = ? WHERE id = ?")
+        sqlx::query(
+            "UPDATE agents SET status = ?, pause_reason = NULL, paused_at = NULL, updated_at = ? WHERE id = ?",
+        )
             .bind(status.as_str())
             .bind(fmt_time(now()))
             .bind(agent_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Mark a budget hold only if the agent is still runnable.
+    pub async fn pause_agent_for_budget(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE agents SET status = 'paused', pause_reason = 'budget', paused_at = ?, updated_at = ?
+             WHERE id = ? AND company_id = ? AND status NOT IN ('paused', 'pending_approval', 'terminated')",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(agent_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A stale approval must not resume a manual pause, an inactive
+    /// agent, or an agent belonging to a different company.
+    pub async fn resume_budget_paused_agent(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE agents SET status = 'idle', pause_reason = NULL, paused_at = NULL, updated_at = ?
+             WHERE id = ? AND company_id = ? AND status = 'paused' AND pause_reason = 'budget'",
+        )
+        .bind(fmt_time(now()))
+        .bind(agent_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn apply_hire_approval(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        approved: bool,
+    ) -> StoreResult<()> {
+        let statement = if approved {
+            "UPDATE agents SET status = 'idle', pause_reason = NULL, paused_at = NULL, updated_at = ?
+             WHERE id = ? AND company_id = ? AND status = 'pending_approval'"
+        } else {
+            "UPDATE agents SET status = 'terminated', pause_reason = NULL, paused_at = NULL, updated_at = ?
+             WHERE id = ? AND company_id = ? AND status <> 'terminated'"
+        };
+        sqlx::query(statement)
+            .bind(fmt_time(now()))
+            .bind(agent_id.to_string())
+            .bind(company_id.to_string())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -3567,8 +3691,10 @@ impl Store {
             )));
         }
         let run = self.get_run(run_id).await?;
-        if run.company_id != issue.company_id
-            || run.agent_id != agent_id
+        if run.company_id != issue.company_id {
+            return Err(StoreError::NotFound("run".to_owned()));
+        }
+        if run.agent_id != agent_id
             || run.issue_id != Some(issue_id)
             || !matches!(
                 run.status,
@@ -3578,8 +3704,7 @@ impl Store {
             )
         {
             return Err(StoreError::Conflict(format!(
-                "run {run_id} is not a live run for agent {agent_id} and issue {issue_id} in company {}",
-                issue.company_id
+                "run {run_id} is not a live run for agent {agent_id} and issue {issue_id}"
             )));
         }
         let stamp = fmt_time(now());
@@ -4433,7 +4558,10 @@ impl Store {
         }
         if let Some(iid) = issue_id {
             let issue = self.get_issue(iid).await?;
-            if issue.company_id != company_id || issue.assignee_agent_id != Some(agent_id) {
+            if issue.company_id != company_id {
+                return Err(StoreError::NotFound("issue".to_owned()));
+            }
+            if issue.assignee_agent_id != Some(agent_id) {
                 return Err(StoreError::Conflict(format!(
                     "issue {iid} is not assigned to agent {agent_id} in this company"
                 )));
@@ -5521,6 +5649,12 @@ impl Store {
         assignee_agent_id: Option<Uuid>,
         priority: IssuePriority,
     ) -> StoreResult<Value> {
+        self.validate_same_company_ref("projects", "project", project_id, company_id)
+            .await?;
+        self.validate_same_company_ref("goals", "goal", goal_id, company_id)
+            .await?;
+        self.validate_same_company_ref("agents", "agent", assignee_agent_id, company_id)
+            .await?;
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
@@ -6196,13 +6330,26 @@ impl Store {
         upd: AgentUpdate,
     ) -> StoreResult<()> {
         let cur = Self::get_agent_on(conn, id).await?;
+        Self::validate_same_company_ref_tx(
+            conn,
+            "agents",
+            "manager agent",
+            upd.reports_to.flatten(),
+            cur.company_id,
+        )
+        .await?;
         sqlx::query(
-            "UPDATE agents SET name = ?, title = ?, role = ?, status = ?, reports_to = ?,              capabilities = ?, adapter_config = ?, runtime_config = ?, budget_monthly_cents = ?, updated_at = ? WHERE id = ?",
+            "UPDATE agents SET name = ?, title = ?, role = ?, status = ?,
+             pause_reason = CASE WHEN ? = 1 THEN NULL ELSE pause_reason END,
+             paused_at = CASE WHEN ? = 1 THEN NULL ELSE paused_at END,
+             reports_to = ?, capabilities = ?, adapter_config = ?, runtime_config = ?, budget_monthly_cents = ?, updated_at = ? WHERE id = ?",
         )
         .bind(upd.name.unwrap_or(cur.name.clone()))
         .bind(upd.title.unwrap_or(cur.title.clone()))
         .bind(upd.role.unwrap_or(cur.role).as_str())
         .bind(upd.status.unwrap_or(cur.status).as_str())
+        .bind(i64::from(upd.status.is_some()))
+        .bind(i64::from(upd.status.is_some()))
         .bind(upd.reports_to.unwrap_or(cur.reports_to).map(|u| u.to_string()))
         .bind(upd.capabilities.unwrap_or(cur.capabilities.clone()))
         .bind(upd.adapter_config.unwrap_or(cur.adapter_config.clone()).to_string())
@@ -6400,6 +6547,15 @@ impl Store {
         lead_agent_id: Option<Option<Uuid>>,
     ) -> StoreResult<Project> {
         let cur = self.get_project(id).await?;
+        self.validate_same_company_ref("goals", "goal", goal_id.flatten(), cur.company_id)
+            .await?;
+        self.validate_same_company_ref(
+            "agents",
+            "lead agent",
+            lead_agent_id.flatten(),
+            cur.company_id,
+        )
+        .await?;
         sqlx::query(
             "UPDATE projects SET name = ?, description = ?, status = ?, goal_id = ?, lead_agent_id = ?, updated_at = ? WHERE id = ?",
         )
@@ -6428,6 +6584,13 @@ impl Store {
 
     pub async fn update_issue(&self, id: Uuid, upd: IssueUpdate) -> StoreResult<Issue> {
         let cur = self.get_issue(id).await?;
+        self.validate_same_company_ref(
+            "agents",
+            "assignee agent",
+            upd.assignee_agent_id.flatten(),
+            cur.company_id,
+        )
+        .await?;
         let assignee_agent = upd.assignee_agent_id.unwrap_or(cur.assignee_agent_id);
         let assignee_user = upd
             .assignee_user_id
@@ -7995,7 +8158,7 @@ fn cli_challenge_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "challengeKind": text(row, "challenge_kind")?,
         "requestedAgentName": opt_text(row, "requested_agent_name")?,
         "requestedAgentRole": opt_text(row, "requested_agent_role")?,
-        "requestedCompanyId": opt_text(row, "requested_company_id")?,
+        "requestedCompanyId": opt_text(row, "requested_company_intent")?,
         "pendingKeyHash": text(row, "pending_key_hash")?,
         "pendingKeyName": text(row, "pending_key_name")?,
         "approvedByUserId": opt_text(row, "approved_by_user_id")?,
@@ -8488,9 +8651,10 @@ impl Store {
         user_id: Uuid,
     ) -> StoreResult<Vec<(Uuid, Option<String>)>> {
         let rows = sqlx::query(
-            "SELECT company_id, membership_role FROM company_memberships \
-             WHERE principal_type = 'user' AND principal_id = ? AND status = 'active' \
-             ORDER BY company_id",
+            "SELECT m.company_id, m.membership_role FROM company_memberships m
+             JOIN \"user\" u ON u.id = m.principal_id
+             WHERE m.principal_type = 'user' AND m.principal_id = ? AND m.status = 'active'
+             ORDER BY m.company_id",
         )
         .bind(user_id.to_string())
         .fetch_all(&self.pool)
@@ -13445,7 +13609,7 @@ impl Store {
     // callers: cancelled > expired > approved > pending.
 
     /// Insert a challenge row; returns its projection.
-    /// Unknown `requested_company_id` -> `Conflict` (FK).
+    /// An organization selection is unverified until authenticated approval.
     /// `challenge_kind` CHECK violations -> `Conflict`;
     /// route lanes reject `agent_key` with 422 before calling
     /// (contract T4), so this op never half-mints agent keys.
@@ -13455,7 +13619,7 @@ impl Store {
         sqlx::query(
             "INSERT INTO cli_auth_challenges (id, secret_hash, command, client_name, \
              requested_access, challenge_kind, requested_agent_name, \
-             requested_agent_role, requested_company_id, pending_key_hash, \
+             requested_agent_role, requested_company_intent, pending_key_hash, \
              pending_key_name, approved_by_user_id, board_api_key_id, \
              approved_agent_id, approved_at, cancelled_at, expires_at, \
              created_at, updated_at) \
@@ -13485,7 +13649,7 @@ impl Store {
 
     /// One challenge by id; `None` when absent.
     pub async fn get_cli_auth_challenge(&self, id: Uuid) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_id,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
+        let row = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_intent,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -13502,7 +13666,7 @@ impl Store {
         &self,
         secret_hash: &str,
     ) -> StoreResult<Option<Value>> {
-        let row = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_id,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE secret_hash = ?")
+        let row = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_intent,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE secret_hash = ?")
             .bind(secret_hash)
             .fetch_optional(&self.pool)
             .await?;
@@ -13524,7 +13688,7 @@ impl Store {
     /// approved by the same user -> current projection
     /// (idempotent replay, no second key minted). Pending:
     /// inserts the `board_api_keys` row (user = approver,
-    /// company = `requested_company_id`, unscoped), stamps
+    /// company = verified `requested_company_intent`, unscoped), stamps
     /// `pending_key_name`/`pending_key_hash` to the minted
     /// pair, approval fields, and `board_api_key_id`. The
     /// guarded `UPDATE` (still pending + unexpired +
@@ -13548,7 +13712,7 @@ impl Store {
         })?;
         let mut tx = self.pool.begin().await?;
         let conn = &mut *tx;
-        let Some(row) = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_id,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
+        let Some(row) = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_intent,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *conn)
             .await?
@@ -13570,7 +13734,40 @@ impl Store {
                 "cli-auth challenge {id} was already approved"
             )));
         }
-        let requested_company = opt_uuid(&row, "requested_company_id")?;
+        let requested_company = opt_uuid(&row, "requested_company_intent")?;
+        let requires_admin = text(&row, "requested_access")? == "instance_admin_required";
+        if let Some(company_id) = requested_company {
+            if requires_admin {
+                return Err(StoreError::Conflict(
+                    "A company-scoped key cannot provide instance administrator access".to_owned(),
+                ));
+            }
+            let active_member: Option<i64> = sqlx::query_scalar(
+                "SELECT CAST(1 AS BIGINT) FROM company_memberships WHERE company_id = ?
+                 AND principal_type = 'user' AND principal_id = ? AND status = 'active'
+                 AND (membership_role IS NULL OR membership_role <> 'viewer')",
+            )
+            .bind(company_id.to_string())
+            .bind(approver.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if active_member.is_none() {
+                return Err(StoreError::Conflict(
+                    "Access to the requested organization is required".to_owned(),
+                ));
+            }
+        }
+        if requires_admin {
+            let admin: Option<i64> = sqlx::query_scalar(
+                "SELECT CAST(1 AS BIGINT) FROM \"user\" WHERE id = ? AND is_instance_admin = 1",
+            )
+            .bind(approver.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if admin.is_none() {
+                return Err(StoreError::Conflict("Instance admin required".to_owned()));
+            }
+        }
         let key_id = new_id();
         sqlx::query(
             "INSERT INTO board_api_keys (id, user_id, company_id, name, key_hash, \
@@ -13611,7 +13808,7 @@ impl Store {
                 "cli-auth challenge {id} changed concurrently"
             )));
         }
-        let refreshed = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_id,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
+        let refreshed = sqlx::query("SELECT id,secret_hash,command,client_name,requested_access,challenge_kind,requested_agent_name,requested_agent_role,requested_company_intent,pending_key_hash,pending_key_name,approved_by_user_id,board_api_key_id,approved_agent_id,approved_at,cancelled_at,expires_at,created_at,updated_at FROM cli_auth_challenges WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *conn)
             .await?
@@ -16561,11 +16758,29 @@ impl Store {
         if binding.is_none() {
             return Ok(false);
         }
+        // Membership or project access can change during a scan.
+        // This guard also protects publication, which calls this
+        // operation before committing the source and its skills.
         let linked = sqlx::query(
             "UPDATE project_skill_sources
              SET source_id = ?, status = 'ready', last_error = NULL,
              failure_count = 0, lease_token = NULL, lease_expires_at = NULL
-             WHERE id = ? AND company_id = ?",
+             WHERE id = ? AND company_id = ?
+             AND (refresh_agent_id IS NULL OR refresh_agent_id = '')
+             AND (refresh_local_trusted = 1 OR (
+                 EXISTS (SELECT 1 FROM company_memberships m
+                     JOIN \"user\" u ON u.id = m.principal_id
+                     WHERE m.company_id = project_skill_sources.company_id
+                     AND m.principal_type = 'user' AND m.principal_id = refresh_user_id
+                     AND m.status = 'active' AND COALESCE(m.membership_role, '') <> 'viewer')
+                 AND EXISTS (SELECT 1 FROM projects p
+                     WHERE p.id = project_skill_sources.project_id
+                     AND p.company_id = project_skill_sources.company_id
+                     AND (p.visibility = 'open' OR EXISTS (
+                         SELECT 1 FROM project_access_members a
+                         WHERE a.company_id = p.company_id AND a.project_id = p.id
+                         AND a.subject_type = 'user' AND a.subject_id = refresh_user_id)))
+             ))",
         )
         .bind(source_id.to_string())
         .bind(claim.binding_id.to_string())
@@ -16573,7 +16788,10 @@ impl Store {
         .execute(&mut **tx)
         .await?;
         if linked.rows_affected() == 0 {
-            return Ok(false);
+            return Err(StoreError::Conflict(
+                "Project access changed. Choose an authorized GitHub connection to retry."
+                    .to_owned(),
+            ));
         }
         Self::refund_initial_skill_work(
             &mut **tx,
@@ -31008,8 +31226,9 @@ mod skill_source_credential_tests {
             .await
             .unwrap();
             sqlx::query(
-                "INSERT INTO project_skill_sources (id, company_id, project_id, created_at, active, lease_token, lease_expires_at)
-                 VALUES (?, ?, ?, ?, 1, 'current', ?)",
+                "INSERT INTO project_skill_sources (id, company_id, project_id, created_at, active,
+                 lease_token, lease_expires_at, refresh_user_id, refresh_local_trusted)
+                 VALUES (?, ?, ?, ?, 1, 'current', ?, 'local-board', 1)",
             )
             .bind(binding.to_string())
             .bind(company.id.to_string())

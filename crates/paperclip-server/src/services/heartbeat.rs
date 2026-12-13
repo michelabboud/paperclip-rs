@@ -914,7 +914,7 @@ pub async fn run_once(
     if budget_exceeded(company.budget_monthly_cents, spent) {
         let settled = settle_cancelled(store, run.id, "budget_exceeded").await?;
         store
-            .set_agent_status(agent_id, AgentStatus::Paused)
+            .pause_agent_for_budget(run.company_id, agent_id)
             .await?;
         // Dedupe: at most one pending budget-override approval per agent;
         // later blocked runs only re-pause and settle cancelled.

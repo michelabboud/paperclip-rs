@@ -1304,6 +1304,7 @@ pub(super) mod tests {
             memberships: vec![],
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         }
     }
 
@@ -1388,6 +1389,7 @@ pub(super) mod tests {
             memberships: vec![company.id],
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         let caller = scan_caller(&actor, company.id);
         assert_eq!(
@@ -1426,6 +1428,7 @@ pub(super) mod tests {
             memberships: Vec::new(),
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         let caller = scan_caller(&actor, company.id);
         assert!(

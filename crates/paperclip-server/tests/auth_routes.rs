@@ -933,11 +933,7 @@ async fn company_requests_hide_whether_an_inaccessible_id_exists() {
             let (status, body) =
                 company_request(&router, company, method, ("cookie", &cookie)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {body}");
-            assert_eq!(
-                body["error"],
-                format!("company {company} not found"),
-                "{method}: {body}"
-            );
+            assert_eq!(body["error"], "resource not found", "{method}: {body}");
         }
     }
 }
@@ -969,10 +965,26 @@ async fn board_key_company_directory_lists_only_reachable_companies() {
 async fn unrestricted_admin_board_key_retains_instance_access() {
     let (router, store, user, own, other) = company_access_fixture().await;
     assert!(store.claim_first_admin(user).await.expect("claim admin"));
+    store
+        .set_user_company_access_tx(user, own, false)
+        .await
+        .unwrap();
     let bearer = key_fixture(&store, user, None, None, None).await;
     let credential = ("authorization", bearer.as_str());
     assert_company_access(&router, own, credential, StatusCode::OK, StatusCode::OK).await;
     assert_company_access(&router, other, credential, StatusCode::OK, StatusCode::OK).await;
+    for (uri, count) in [
+        ("/api/companies", 2),
+        ("/api/companies?scope=accessible", 0),
+    ] {
+        let (status, body, _) = send(
+            router.clone(),
+            with_header(request("GET", uri, peer(36)), credential.0, credential.1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().unwrap().len(), count, "{uri}");
+    }
     // Exercise a route that checks the administrator flag explicitly.
     let (status, body, _) = send(
         router,
@@ -984,6 +996,32 @@ async fn unrestricted_admin_board_key_retains_instance_access() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn accessible_company_directory_filters_instance_administrators_by_membership() {
+    let (router, store, user, own, other) = company_access_fixture().await;
+    assert!(store.claim_first_admin(user).await.expect("claim admin"));
+    let bearer = key_fixture(&store, user, None, None, None).await;
+    for (query, expected) in [("", vec![own, other]), ("?scope=accessible", vec![own])] {
+        let (status, body, _) = send(
+            router.clone(),
+            with_header(
+                request("GET", &format!("/api/companies{query}"), peer(36)),
+                "authorization",
+                &bearer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ids: Vec<_> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].clone())
+            .collect();
+        assert_eq!(ids, expected.iter().map(|id| json!(id)).collect::<Vec<_>>());
+    }
 }
 
 #[tokio::test]
@@ -1203,7 +1241,6 @@ async fn scoped_board_key_cannot_use_instance_environment_reads_without_membersh
 async fn plugin_proxy_checks_board_key_company_before_forwarding() {
     let (router, store, user, own, other) = company_access_fixture().await;
     let key = key_fixture(&store, user, Some(other), None, None).await;
-    let missing = format!("company {other} not found");
     let viewer = key_fixture(&store, user, Some(own), None, None).await;
     store
         .ensure_membership(own, "user", &user.to_string(), Some("viewer"))
@@ -1211,7 +1248,7 @@ async fn plugin_proxy_checks_board_key_company_before_forwarding() {
         .expect("viewer membership");
     let mut failures = Vec::new();
     for (key, expected_status, expected_error) in [
-        (key, StatusCode::NOT_FOUND, missing.as_str()),
+        (key, StatusCode::NOT_FOUND, "resource not found"),
         (viewer, StatusCode::FORBIDDEN, "Viewer access is read-only"),
     ] {
         let req = json_request(
@@ -1304,4 +1341,75 @@ async fn company_creation_requires_an_instance_administrator() {
     );
     let (status, body, _) = create(&key, "NEWC").await;
     assert_eq!(status, StatusCode::CREATED, "administrator: {body}");
+    let company_id = body["id"].as_str().unwrap().parse().unwrap();
+    let membership = store
+        .find_membership(company_id, "user", &user.to_string())
+        .await
+        .unwrap()
+        .expect("creator is an active owner");
+    assert_eq!(membership["membershipRole"], "owner");
+    assert_eq!(membership["status"], "active");
+    let responsible: String =
+        sqlx::query_scalar("SELECT default_responsible_user_id FROM companies WHERE id = ?")
+            .bind(company_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(responsible, user.to_string());
+    let grants = store
+        .list_principal_grants(company_id, "user", &user.to_string())
+        .await
+        .unwrap();
+    assert!(
+        grants
+            .iter()
+            .any(|grant| grant["permissionKey"] == "skills:create")
+    );
+}
+
+#[tokio::test]
+async fn company_scoped_key_issuance_requires_an_active_company_membership() {
+    let (router, store, user, _, other) = company_access_fixture().await;
+    assert!(store.claim_first_admin(user).await.unwrap());
+    let session = Uuid::new_v4().to_string();
+    store
+        .create_session(
+            user,
+            &sha256_hex(&session),
+            paperclip_domain::now() + time::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+    let cookie = format!("pc_session={session}");
+    let issue_key = || {
+        with_header(
+            json_request(
+                "POST",
+                "/api/board-api-keys",
+                peer(39),
+                &json!({ "companyId": other }),
+            ),
+            "cookie",
+            &cookie,
+        )
+    };
+    let (status, _, _) = send(router.clone(), issue_key()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        store
+            .list_board_keys(Some(user), None, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    store
+        .ensure_membership(other, "user", &user.to_string(), Some("operator"))
+        .await
+        .unwrap();
+    let (status, key, _) = send(router.clone(), issue_key()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bearer = format!("Bearer {}", key["token"].as_str().unwrap());
+    let (status, body) = company_request(&router, other, "PATCH", ("authorization", &bearer)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

@@ -302,6 +302,7 @@ fn board_user(user_id: Uuid) -> Actor {
         memberships: Vec::new(),
         read_only_companies: Vec::new(),
         read_only: false,
+        restricted_key: false,
     }
 }
 
@@ -325,6 +326,7 @@ fn board_nil(source: BoardSource) -> Actor {
         memberships: Vec::new(),
         read_only_companies: Vec::new(),
         read_only: false,
+        restricted_key: false,
     }
 }
 

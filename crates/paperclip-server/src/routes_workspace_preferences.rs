@@ -605,6 +605,7 @@ mod tests {
             memberships,
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         }
     }
 
@@ -672,6 +673,7 @@ mod tests {
             memberships: vec![company_a.id],
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         assert_eq!(
             put_status(&state, scoped_key.clone(), company_b.id).await,
@@ -692,6 +694,7 @@ mod tests {
             memberships: Vec::new(),
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         assert_eq!(
             put_status(&state, unscoped_key, company_a.id).await,

@@ -684,8 +684,8 @@ async fn slack_ingress_admits_threads_and_dedupes() {
         .expect("request"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{binding}");
-    assert_eq!(binding, Value::Null);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{binding}");
+    assert_eq!(binding, json!({"error": "resource not found"}));
 
     let (status, _) = send(
         app_router.clone(),
@@ -694,7 +694,7 @@ async fn slack_ingress_admits_threads_and_dedupes() {
             .expect("request"),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

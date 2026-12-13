@@ -95,7 +95,7 @@ fn migration_0054_reaches_latest_and_check_constraints() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0057_connection_grants");
+        assert_eq!(latest, "0059_cli_auth_company_intent");
 
         for table in ["tool_applications", "tool_connections"] {
             let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")

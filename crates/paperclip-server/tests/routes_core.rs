@@ -513,6 +513,51 @@ async fn agent_cannot_create_hire_agent_approval() {
 }
 
 #[tokio::test]
+async fn budget_override_preserves_a_manual_pause() {
+    use paperclip_domain::{AgentRole, AgentStatus};
+
+    let (router, store) = router().await;
+    let company = store.create_company("Co", "PAUSE").await.unwrap();
+    let agent_id = seed_agent_with_key(
+        &store,
+        company.id,
+        "Worker",
+        AgentRole::Engineer,
+        serde_json::json!({}),
+        "paused-fixture",
+    )
+    .await;
+    store
+        .set_agent_status(agent_id, AgentStatus::Paused)
+        .await
+        .unwrap();
+    let (status, approval) = send(
+        router.clone(),
+        board_request(
+            Method::POST,
+            &format!("/api/companies/{}/approvals", company.id),
+            Some(serde_json::json!({
+                "type": "budget_override_required",
+                "requestedByAgentId": agent_id,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{approval}");
+    let id = approval["id"].as_str().unwrap();
+    let (status, body) = send(
+        router,
+        board_request(Method::POST, &format!("/api/approvals/{id}/approve"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        store.get_agent(agent_id).await.unwrap().status,
+        AgentStatus::Paused
+    );
+}
+
+#[tokio::test]
 async fn aliases_and_pending_patch_and_budget_hook() {
     let (router, store) = router().await;
     use paperclip_domain::{AgentRole, AgentStatus};
@@ -586,17 +631,11 @@ async fn aliases_and_pending_patch_and_budget_hook() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["budgetMonthlyCents"], 500);
 
-    // C: approving a budget override resumes the requesting agent.
+    // C: approving a budget override resumes the requesting agent's budget hold.
     store
-        .update_agent(
-            agent_uuid,
-            paperclip_db::AgentUpdate {
-                status: Some(AgentStatus::Paused),
-                ..Default::default()
-            },
-        )
+        .pause_agent_for_budget(company.id, agent_uuid)
         .await
-        .expect("pause agent");
+        .expect("budget pause");
     let (status, approval) = send(
         router.clone(),
         board_request(

@@ -163,11 +163,22 @@ impl LiveCredential {
                 agent_id,
                 company_id: own,
             } => {
+                let Ok(Some((key_agent, key_company, responsible_user))) =
+                    store.agent_by_key_hash(key_hash).await
+                else {
+                    return false;
+                };
                 *own == company_id
-                    && matches!(
-                        store.agent_by_key_hash(key_hash).await,
-                        Ok(Some((aid, cid, _))) if aid == *agent_id && cid == *own
+                    && key_agent == *agent_id
+                    && key_company == *own
+                    && crate::auth::require_agent_key_delegation(
+                        store,
+                        company_id,
+                        &responsible_user,
+                        &Method::GET,
                     )
+                    .await
+                    .is_ok()
                     && agent_still_readable(store, *agent_id, company_id).await
             }
             Self::BoardKey { key_hash, user_id } => {
@@ -988,6 +999,7 @@ mod tests {
             memberships: vec![cid],
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         let parts = parts_with(&[("cookie", "pc_session=tok123")]);
         assert!(matches!(
@@ -1005,6 +1017,7 @@ mod tests {
             memberships: Vec::new(),
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         };
         let parts = parts_with(&[]);
         assert!(matches!(

@@ -279,6 +279,7 @@ mod tests {
             memberships,
             read_only_companies: Vec::new(),
             read_only: false,
+            restricted_key: false,
         }
     }
 

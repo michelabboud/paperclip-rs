@@ -56,8 +56,8 @@ async fn seed_binding(
     sqlx::query(
         "INSERT INTO project_skill_sources (id, company_id, project_id, \
          workspace_id, source_id, repository_url, tracking_ref, active, \
-         status, next_sync_at, failure_count, created_at) \
-         VALUES (?, ?, ?, NULL, NULL, ?, ?, 1, 'pending', ?, 0, ?)",
+         status, next_sync_at, failure_count, created_at, refresh_user_id, refresh_local_trusted)
+         VALUES (?, ?, ?, NULL, NULL, ?, ?, 1, 'pending', ?, 0, ?, 'local-board', 1)",
     )
     .bind(id.to_string())
     .bind(company_id.to_string())
