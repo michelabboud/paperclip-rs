@@ -268,7 +268,7 @@ fn new_provider_config(
 // -- migration chain ---------------------------------------------------
 
 #[test]
-fn fresh_migrate_applies_0001_through_0059_in_order() {
+fn fresh_migrate_applies_0001_through_0069_in_order() {
     run(async {
         let store = Store::connect_memory().await.expect("memory");
         let versions: Vec<String> =
@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0059_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 59);
+        assert_eq!(versions.len(), 74);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -305,6 +305,21 @@ fn fresh_migrate_applies_0001_through_0059_in_order() {
         assert_eq!(versions[56], "0057_connection_grants");
         assert_eq!(versions[57], "0058_cli_auth_company_intent");
         assert_eq!(versions[58], "0059_issue_tree_control");
+        assert_eq!(versions[59], "0060_personal_views");
+        assert_eq!(versions[60], "0061_recent_tasks");
+        assert_eq!(versions[61], "0062_resource_memberships");
+        assert_eq!(versions[62], "0063_folders");
+        assert_eq!(versions[63], "0064_routine_revisions");
+        assert_eq!(versions[64], "0065_routine_annotations");
+        assert_eq!(versions[65], "0066_company_artifacts_and_feedback");
+        assert_eq!(versions[66], "0067_issue_work_products");
+        assert_eq!(versions[67], "0068_external_objects");
+        assert_eq!(versions[68], "0069_queued_comments");
+        assert_eq!(versions[69], "0070_billing_invoices");
+        assert_eq!(versions[70], "0071_accounting_health");
+        assert_eq!(versions[71], "0072_environment_leases");
+        assert_eq!(versions[72], "0073_primary_agent");
+        assert_eq!(versions[73], "0074_remote_agent_profiles");
     });
 }
 

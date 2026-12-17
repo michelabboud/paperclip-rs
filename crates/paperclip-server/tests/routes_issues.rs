@@ -784,7 +784,10 @@ async fn issue_cost_summary_and_exclude_root_loud() {
     assert_eq!(summary["spendCentsExact"], "1.5000000");
     assert_eq!(summary["includeDescendants"], false);
 
-    let (status, err) = send(
+    // W2-26: excludeRoot=true now shares the rollup in the legacy
+    // shape. The fixture has only the root, so dropping it leaves
+    // an empty rollup (root ID kept, zero counts).
+    let (status, rollup) = send(
         router(board_state.clone()),
         "GET",
         &format!("/api/companies/{company_id}/issues/{issue_id}/cost-summary?excludeRoot=true"),
@@ -792,11 +795,13 @@ async fn issue_cost_summary_and_exclude_root_loud() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
-    assert!(
-        err.to_string().contains("subtree cost summary deferred"),
-        "{err}"
-    );
+    assert_eq!(status, StatusCode::OK, "{rollup}");
+    assert_eq!(rollup["issueId"], issue_id.to_string());
+    assert_eq!(rollup["includeDescendants"], true);
+    assert_eq!(rollup["issueCount"], 0);
+    assert_eq!(rollup["eventCount"], 0);
+    assert_eq!(rollup["amountSubCents"], 0);
+    assert_eq!(rollup["spendCentsExact"], "0.0000000");
 }
 
 #[tokio::test]
@@ -1054,4 +1059,1183 @@ async fn finance_events_board_only_idempotent_and_validated() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{by_biller}");
+}
+
+// -- W2-26 cost reports -------------------------------------------------------
+
+async fn seed_board_user(store: &paperclip_db::Store, name: &str, email: &str) -> (Uuid, String) {
+    let user = store
+        .create_user(name, email, None)
+        .await
+        .expect("seed user");
+    let raw_key = format!("cost-test-key-{email}");
+    sqlx::query(
+        "INSERT INTO board_api_keys (id, user_id, company_id, name, key_hash, created_at) \
+         VALUES (?, ?, NULL, 'cost-test', ?, '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(user.id.to_string())
+    .bind(paperclip_server::auth::sha256_hex(&raw_key))
+    .execute(store.pool())
+    .await
+    .expect("seed board key");
+    (user.id, raw_key)
+}
+
+async fn seed_membership(store: &paperclip_db::Store, cid: Uuid, user_id: Uuid, role: &str) {
+    store
+        .ensure_membership(cid, "user", &user_id.to_string(), Some(role))
+        .await
+        .expect("seed membership");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_cost_charge(
+    store: &paperclip_db::Store,
+    cid: Uuid,
+    agent_id: Option<Uuid>,
+    issue_id: Option<Uuid>,
+    run_id: Option<Uuid>,
+    responsible: Option<&str>,
+    usage_kind: &str,
+    billing_type: &str,
+    cost_status: &str,
+    provider: &str,
+    model: &str,
+    amount_sub_cents: i64,
+    occurred_at: &str,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO cost_events \
+             (id, company_id, agent_id, issue_id, heartbeat_run_id, responsible_user_id, \
+              usage_kind, provider, biller, billing_type, cost_status, model, \
+              amount_sub_cents, occurred_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'test-biller', ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(cid.to_string())
+    .bind(agent_id.map(|v| v.to_string()))
+    .bind(issue_id.map(|v| v.to_string()))
+    .bind(run_id.map(|v| v.to_string()))
+    .bind(responsible)
+    .bind(usage_kind)
+    .bind(provider)
+    .bind(billing_type)
+    .bind(cost_status)
+    .bind(model)
+    .bind(amount_sub_cents)
+    .bind(occurred_at)
+    .bind(occurred_at)
+    .execute(store.pool())
+    .await
+    .expect("seed cost charge");
+    id
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_run_row(
+    store: &paperclip_db::Store,
+    cid: Uuid,
+    agent_id: Uuid,
+    issue_id: Option<Uuid>,
+    responsible: Option<&str>,
+    status: &str,
+    pending: i64,
+    started_at: Option<&str>,
+    finished_at: Option<&str>,
+    usage_json: Option<&str>,
+    accounted_at: Option<&str>,
+    context_snapshot: Option<&str>,
+    created_at: &str,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let scope_kind = if issue_id.is_some() {
+        "issue"
+    } else {
+        "company"
+    };
+    sqlx::query(
+        "INSERT INTO heartbeat_runs \
+             (id, company_id, agent_id, scope_kind, issue_id, status, responsible_user_id, \
+              started_at, finished_at, usage_json, context_snapshot, \
+              cost_accounting_pending, cost_accounted_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(cid.to_string())
+    .bind(agent_id.to_string())
+    .bind(scope_kind)
+    .bind(issue_id.map(|v| v.to_string()))
+    .bind(status)
+    .bind(responsible)
+    .bind(started_at)
+    .bind(finished_at)
+    .bind(usage_json)
+    .bind(context_snapshot)
+    .bind(pending)
+    .bind(accounted_at)
+    .bind(created_at)
+    .bind(created_at)
+    .execute(store.pool())
+    .await
+    .expect("seed run");
+    id
+}
+
+async fn seed_tree_issue(
+    store: &paperclip_db::Store,
+    cid: Uuid,
+    parent_id: Option<Uuid>,
+    title: &str,
+) -> (Uuid, String) {
+    let issue = store
+        .create_issue(
+            cid,
+            NewIssue {
+                project_id: None,
+                goal_id: None,
+                parent_id,
+                title: title.to_owned(),
+                description: None,
+                priority: IssuePriority::Medium,
+                assignee_agent_id: None,
+                assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
+            },
+        )
+        .await
+        .expect("seed tree issue");
+    let fetched = store.get_issue(issue.id).await.expect("fetch issue");
+    (issue.id, fetched.identifier.expect("identifier assigned"))
+}
+
+fn cost_ts(value: time::OffsetDateTime) -> String {
+    value
+        .format(&time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .expect("canonical ts")
+}
+
+#[tokio::test]
+async fn by_user_counts_zero_former_and_unattributed_users() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (agent_id, cid) = seed_agent(&store, "PAP", "agent-key").await;
+    let (foreign_agent, foreign_cid) = seed_agent(&store, "FOR", "foreign-key").await;
+    let board_state = AppState::new(store.clone(), board_setup_config());
+
+    let (human1, _k1) = seed_board_user(&store, "Human One", "human1@example.com").await;
+    let (human2, _k2) = seed_board_user(&store, "Human Two", "human2@example.com").await;
+    let (former, _k3) = seed_board_user(&store, "Former Person", "former@example.com").await;
+    seed_membership(&store, cid, human1, "member").await;
+    seed_membership(&store, cid, human2, "member").await;
+    seed_membership(&store, cid, former, "member").await;
+    sqlx::query(
+        "UPDATE company_memberships SET status = 'former' \
+         WHERE company_id = ? AND principal_id = ?",
+    )
+    .bind(cid.to_string())
+    .bind(former.to_string())
+    .execute(store.pool())
+    .await
+    .expect("former status");
+
+    let day = "2026-01-10T10:00:00.000Z";
+    // human1: agent-kind charge via own run (100) + decision tool
+    // charge with its own responsible (10).
+    let run1 = seed_run_row(
+        &store,
+        cid,
+        agent_id,
+        None,
+        Some(&human1.to_string()),
+        "succeeded",
+        0,
+        Some("2026-01-10T09:00:00.000Z"),
+        Some("2026-01-10T09:05:00.000Z"),
+        None,
+        None,
+        None,
+        day,
+    )
+    .await;
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        None,
+        Some(run1),
+        None,
+        "agent",
+        "metered_api",
+        "reported",
+        "openai",
+        "gpt-test",
+        100,
+        day,
+    )
+    .await;
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        None,
+        None,
+        Some(&human1.to_string()),
+        "decision",
+        "metered_api",
+        "reported",
+        "openai",
+        "gpt-test",
+        10,
+        day,
+    )
+    .await;
+    // former member charged via own run (50).
+    let run2 = seed_run_row(
+        &store,
+        cid,
+        agent_id,
+        None,
+        Some(&former.to_string()),
+        "succeeded",
+        0,
+        Some("2026-01-10T09:00:00.000Z"),
+        Some("2026-01-10T09:05:00.000Z"),
+        None,
+        None,
+        None,
+        day,
+    )
+    .await;
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        None,
+        Some(run2),
+        None,
+        "agent",
+        "metered_api",
+        "reported",
+        "openai",
+        "gpt-test",
+        50,
+        day,
+    )
+    .await;
+    // Foreign run: run lives in company B, charge in A misses the join.
+    let foreign_run = seed_run_row(
+        &store,
+        foreign_cid,
+        foreign_agent,
+        None,
+        Some(&human1.to_string()),
+        "succeeded",
+        0,
+        Some("2026-01-10T09:00:00.000Z"),
+        Some("2026-01-10T09:05:00.000Z"),
+        None,
+        None,
+        None,
+        day,
+    )
+    .await;
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        None,
+        Some(foreign_run),
+        None,
+        "agent",
+        "metered_api",
+        "reported",
+        "openai",
+        "gpt-test",
+        30,
+        day,
+    )
+    .await;
+    // Synthetic local-board decision charge (20) -> null group.
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        None,
+        None,
+        Some("local-board"),
+        "decision",
+        "metered_api",
+        "reported",
+        "openai",
+        "gpt-test",
+        20,
+        day,
+    )
+    .await;
+
+    let (status, report) = send(
+        router(board_state.clone()),
+        "GET",
+        &format!("/api/companies/{cid}/costs/by-user?period=all"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["activeUserCount"], 2);
+    let rows = report["rows"].as_array().expect("rows");
+    let by_user = |id: &str| {
+        rows.iter()
+            .find(|row| row["userId"].as_str() == Some(id))
+            .cloned()
+    };
+    let human1_row = by_user(&human1.to_string()).expect("human1 row");
+    assert_eq!(human1_row["userName"], "Human One");
+    assert_eq!(human1_row["eventCount"], 2);
+    assert_eq!(human1_row["runCount"], 1);
+    assert_eq!(
+        human1_row["amountSubCents"],
+        Value::Null,
+        "no raw amount field leak: {human1_row}"
+    );
+    assert_eq!(human1_row["costCentsExact"], cost_exact_of(110));
+    let human2_row = by_user(&human2.to_string()).expect("zero row for human2");
+    assert_eq!(human2_row["eventCount"], 0);
+    assert_eq!(human2_row["costCentsExact"], "0.0000000");
+    let former_row = by_user(&former.to_string()).expect("former row");
+    assert_eq!(former_row["userName"], "Former Person");
+    assert_eq!(former_row["costCentsExact"], cost_exact_of(50));
+    let null_row = rows
+        .iter()
+        .find(|row| row["userId"] == Value::Null)
+        .expect("null group row");
+    assert_eq!(null_row["userName"], Value::Null);
+    assert_eq!(null_row["eventCount"], 2);
+    assert_eq!(null_row["costCentsExact"], cost_exact_of(50));
+    let total_sub_cents: i64 = rows
+        .iter()
+        .map(|row| {
+            let exact = row["costCentsExact"].as_str().expect("costCentsExact");
+            let cents: f64 = exact.parse().expect("exact parses");
+            (cents * 10_000_000.0).round() as i64
+        })
+        .sum();
+    assert_eq!(
+        total_sub_cents, 210,
+        "exact sum equals seed spend: {rows:?}"
+    );
+    // Charged order: human1 (110) first, former vs null tie at 50:
+    // non-null ID before null.
+    let order: Vec<String> = rows
+        .iter()
+        .map(|row| row["userId"].as_str().unwrap_or("<null>").to_owned())
+        .collect();
+    assert_eq!(order[0], human1.to_string());
+    assert_eq!(order[1], former.to_string());
+    assert_eq!(order[2], "<null>");
+    assert_eq!(
+        order[3],
+        human2.to_string(),
+        "zero rows append last: {order:?}"
+    );
+}
+
+fn cost_exact_of(sub_cents: i64) -> String {
+    format!("{}.{:07}", sub_cents / 1_000_000, sub_cents % 1_000_000)
+}
+
+#[tokio::test]
+async fn cost_data_quality_bounds_and_redacts_each_list() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (agent_id, cid) = seed_agent(&store, "PAP", "agent-key").await;
+    let board_state = AppState::new(store.clone(), board_setup_config());
+    let now = time::OffsetDateTime::now_utc();
+
+    // 26 qualifying events (unknown billing), newest last seeded.
+    let mut event_ids = Vec::new();
+    for i in 0..26 {
+        let occurred = format!("2026-01-{:02}T10:00:00.000Z", i + 1);
+        let id = seed_cost_charge(
+            &store,
+            cid,
+            Some(agent_id),
+            None,
+            None,
+            None,
+            "agent",
+            "unknown",
+            "reported",
+            "someprov",
+            "some-model",
+            100,
+            &occurred,
+        )
+        .await;
+        event_ids.push(id);
+    }
+    // One missing-model (unpriced, model unknown) newest of all.
+    let missing_model_event = seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        None,
+        None,
+        None,
+        "agent",
+        "metered_api",
+        "unpriced",
+        "someprov",
+        "unknown",
+        0,
+        "2026-02-01T10:00:00.000Z",
+    )
+    .await;
+    // Excluded: subscription-included unpriced, and a priced event.
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        None,
+        None,
+        None,
+        "agent",
+        "subscription_included",
+        "unpriced",
+        "someprov",
+        "some-model",
+        0,
+        "2026-02-02T10:00:00.000Z",
+    )
+    .await;
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        None,
+        None,
+        None,
+        "agent",
+        "metered_api",
+        "reported",
+        "someprov",
+        "some-model",
+        100,
+        "2026-02-03T10:00:00.000Z",
+    )
+    .await;
+
+    // 26 pending terminal runs with receipt flags.
+    let mut run_ids = Vec::new();
+    for i in 0..26 {
+        let created = format!("2026-01-{:02}T09:00:00.000Z", i + 1);
+        let finished = format!("2026-01-{:02}T09:05:00.000Z", i + 1);
+        let id = seed_run_row(
+            &store,
+            cid,
+            agent_id,
+            None,
+            None,
+            "succeeded",
+            1,
+            Some(&created),
+            Some(&finished),
+            Some("{}"),
+            None,
+            None,
+            &created,
+        )
+        .await;
+        run_ids.push(id);
+    }
+    // Boundary runs, newest: receipt_unavailable (20m ago), waiting
+    // (just now), retryable-by-accounted (newest of all).
+    let receipt_run = seed_run_row(
+        &store, cid, agent_id, None, None, "succeeded", 1,
+        Some(&cost_ts(now - time::Duration::minutes(25))),
+        Some(&cost_ts(now - time::Duration::minutes(20))),
+        Some(r#"{"accountingReceiptReady":false,"provider":"prov","model":"m1","error":"sk-secret-marker"}"#),
+        None, None, &cost_ts(now - time::Duration::minutes(25)),
+    )
+    .await;
+    let waiting_run = seed_run_row(
+        &store,
+        cid,
+        agent_id,
+        None,
+        None,
+        "succeeded",
+        1,
+        Some(&cost_ts(now - time::Duration::minutes(2))),
+        Some(&cost_ts(now - time::Duration::minutes(1))),
+        Some(r#"{"accountingReceiptReady":false}"#),
+        None,
+        None,
+        &cost_ts(now - time::Duration::minutes(2)),
+    )
+    .await;
+    let accounted_run = seed_run_row(
+        &store,
+        cid,
+        agent_id,
+        None,
+        None,
+        "failed",
+        1,
+        Some(&cost_ts(now - time::Duration::seconds(30))),
+        Some(&cost_ts(now)),
+        Some("{}"),
+        Some(&cost_ts(now)),
+        None,
+        &cost_ts(now - time::Duration::seconds(30)),
+    )
+    .await;
+    // Excluded: active (non-terminal) pending run.
+    seed_run_row(
+        &store,
+        cid,
+        agent_id,
+        None,
+        None,
+        "running",
+        1,
+        Some(&cost_ts(now)),
+        None,
+        Some("{}"),
+        None,
+        None,
+        &cost_ts(now),
+    )
+    .await;
+
+    let (status, report) = send(
+        router(board_state.clone()),
+        "GET",
+        &format!("/api/companies/{cid}/costs/data-quality?period=all"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["canRetry"], true);
+    assert_eq!(report["hasMoreEvents"], true);
+    assert_eq!(report["hasMoreRuns"], true);
+    let events = report["events"].as_array().expect("events");
+    let runs = report["runs"].as_array().expect("runs");
+    assert_eq!(events.len(), 25);
+    assert_eq!(runs.len(), 25);
+    assert!(
+        !report.to_string().contains("sk-secret-marker"),
+        "raw secret-shaped error never projected: {report}"
+    );
+    // Newest event is the missing-model one; reason classification.
+    assert_eq!(events[0]["id"], missing_model_event.to_string());
+    assert_eq!(events[0]["reason"], "missing_model");
+    assert_eq!(events[0]["provider"], "someprov");
+    assert_eq!(events[0]["agentId"], agent_id.to_string());
+    assert_eq!(events[0]["agentName"], "Worker");
+    assert_eq!(events[0]["agentAppearance"], Value::Null);
+    assert!(
+        events[1..].iter().all(|e| e["reason"] == "unknown_billing"),
+        "remaining events unknown_billing: {events:?}"
+    );
+    // Runs are newest-first: accounted (retryable) leads.
+    assert_eq!(runs[0]["id"], accounted_run.to_string());
+    assert_eq!(runs[0]["reason"], "retryable");
+    assert_eq!(runs[0]["runId"], accounted_run.to_string());
+    let waiting = runs
+        .iter()
+        .find(|r| r["id"] == waiting_run.to_string())
+        .expect("waiting run in page");
+    assert_eq!(waiting["reason"], "waiting_for_receipt");
+    let receipt = runs
+        .iter()
+        .find(|r| r["id"] == receipt_run.to_string())
+        .expect("receipt run in page");
+    assert_eq!(receipt["reason"], "receipt_unavailable");
+    assert_eq!(receipt["provider"], "prov");
+    assert_eq!(receipt["model"], "m1");
+}
+
+#[tokio::test]
+async fn finance_events_alias_uses_existing_contract() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (agent_id, cid) = seed_agent(&store, "FIN", "agent-key").await;
+    let board_state = AppState::new(store.clone(), board_setup_config());
+    let (status, created) = send(
+        router(board_state.clone()),
+        "POST",
+        &format!("/api/companies/{cid}/finance-events"),
+        None,
+        Some(json!({
+            "idempotencyKey": "alias-1",
+            "agentId": agent_id.to_string(),
+            "eventKind": "inference_charge",
+            "biller": "openai-billing",
+            "amountCents": "1.5000000",
+            "occurredAt": "2026-01-15T10:00:00Z",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    let old = format!("/api/companies/{cid}/finance-events?limit=10");
+    let alias = format!("/api/companies/{cid}/costs/finance-events?limit=10");
+    let (old_status, old_body) = send(router(board_state.clone()), "GET", &old, None, None).await;
+    let (alias_status, alias_body) =
+        send(router(board_state.clone()), "GET", &alias, None, None).await;
+    assert_eq!(old_status, StatusCode::OK, "{old_body}");
+    assert_eq!(alias_status, old_status);
+    assert_eq!(alias_body, old_body, "alias mirrors the existing contract");
+    assert_eq!(alias_body[0]["amountCentsExact"], "1.5000000");
+
+    for base in [
+        format!("/api/companies/{cid}/finance-events"),
+        format!("/api/companies/{cid}/costs/finance-events"),
+    ] {
+        let (status, body) = send(
+            router(board_state.clone()),
+            "GET",
+            &format!("{base}?limit=999"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{base}: {body}");
+        assert_eq!(body, json!({ "error": "invalid 'limit' value" }), "{base}");
+    }
+}
+
+#[tokio::test]
+async fn issue_rollup_accepts_ids_and_excludes_only_root() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (agent_id, cid) = seed_agent(&store, "PAP", "agent-key").await;
+    let (_other_agent, other_cid) = seed_agent(&store, "OTH", "other-key").await;
+    let board_state = AppState::new(store.clone(), board_setup_config());
+
+    let (root, root_ref) = seed_tree_issue(&store, cid, None, "Root").await;
+    let (child, _) = seed_tree_issue(&store, cid, Some(root), "Child").await;
+    let (grandchild, _) = seed_tree_issue(&store, cid, Some(child), "Grandchild").await;
+    let (sibling, _) = seed_tree_issue(&store, cid, Some(root), "Sibling").await;
+    let (hidden_child, _) = seed_tree_issue(&store, cid, Some(root), "Hidden").await;
+    let (hidden_kid, _) = seed_tree_issue(&store, cid, Some(hidden_child), "HiddenKid").await;
+    sqlx::query("UPDATE issues SET hidden_at = '2026-01-01T00:00:00.000Z' WHERE id = ?")
+        .bind(hidden_child.to_string())
+        .execute(store.pool())
+        .await
+        .expect("hide child");
+
+    let day = "2026-01-10T10:00:00.000Z";
+    // One run, two charges on the grandchild: run counted once.
+    let run = seed_run_row(
+        &store,
+        cid,
+        agent_id,
+        Some(grandchild),
+        None,
+        "succeeded",
+        0,
+        Some("2026-01-10T09:00:00.000Z"),
+        Some("2026-01-10T09:01:00.000Z"),
+        None,
+        None,
+        None,
+        day,
+    )
+    .await;
+    for amount in [40_i64, 10] {
+        seed_cost_charge(
+            &store,
+            cid,
+            Some(agent_id),
+            Some(grandchild),
+            Some(run),
+            None,
+            "agent",
+            "metered_api",
+            "reported",
+            "openai",
+            "gpt-test",
+            amount,
+            day,
+        )
+        .await;
+    }
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        Some(root),
+        None,
+        None,
+        "agent",
+        "metered_api",
+        "reported",
+        "openai",
+        "gpt-test",
+        100,
+        day,
+    )
+    .await;
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        Some(sibling),
+        None,
+        None,
+        "agent",
+        "metered_api",
+        "reported",
+        "openai",
+        "gpt-test",
+        5,
+        day,
+    )
+    .await;
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        Some(hidden_kid),
+        None,
+        None,
+        "agent",
+        "metered_api",
+        "reported",
+        "openai",
+        "gpt-test",
+        999,
+        day,
+    )
+    .await;
+    // Other-company charge naming the same root issue: excluded.
+    seed_cost_charge(
+        &store,
+        other_cid,
+        Some(agent_id),
+        Some(root),
+        None,
+        None,
+        "agent",
+        "metered_api",
+        "reported",
+        "openai",
+        "gpt-test",
+        700,
+        day,
+    )
+    .await;
+
+    let by_uuid = format!("/api/issues/{root}/cost-summary");
+    let by_ref = format!("/api/issues/{}/cost-summary", root_ref.to_lowercase());
+    let (status, by_uuid_body) =
+        send(router(board_state.clone()), "GET", &by_uuid, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{by_uuid_body}");
+    let (status, by_ref_body) = send(router(board_state.clone()), "GET", &by_ref, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{by_ref_body}");
+    assert_eq!(by_ref_body, by_uuid_body, "identifier and UUID agree");
+    assert_eq!(by_uuid_body["issueId"], root.to_string());
+    assert_eq!(by_uuid_body["includeDescendants"], true);
+    assert_eq!(
+        by_uuid_body["issueCount"], 4,
+        "root+child+grandchild+sibling: {by_uuid_body}"
+    );
+    assert_eq!(by_uuid_body["eventCount"], 4);
+    assert_eq!(by_uuid_body["runCount"], 1, "shared run counted once");
+    assert_eq!(by_uuid_body["runtimeMs"], 60_000);
+    assert_eq!(by_uuid_body["costCentsExact"], cost_exact_of(155));
+    assert_eq!(by_uuid_body["costCents"], 0.0000155);
+
+    let (status, excluded) = send(
+        router(board_state.clone()),
+        "GET",
+        &format!("{by_uuid}?excludeRoot=1"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{excluded}");
+    assert_eq!(excluded["issueCount"], 3, "root dropped alone");
+    assert_eq!(excluded["eventCount"], 3);
+    assert_eq!(excluded["costCentsExact"], cost_exact_of(55));
+    assert_eq!(excluded["runCount"], 1);
+}
+
+#[tokio::test]
+async fn issue_rollup_respects_another_persons_private_branch() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (agent_id, cid) = seed_agent(&store, "PAP", "agent-key").await;
+    let auth_state = AppState::new(store.clone(), config());
+    let (owner, owner_key) = seed_board_user(&store, "Owner", "owner@example.com").await;
+    let (other, other_key) = seed_board_user(&store, "Other", "other@example.com").await;
+    seed_membership(&store, cid, owner, "member").await;
+    seed_membership(&store, cid, other, "member").await;
+
+    let (root, _) = seed_tree_issue(&store, cid, None, "Root").await;
+    let (private_child, _) = seed_tree_issue(&store, cid, Some(root), "PrivateChild").await;
+    let (grandchild, _) = seed_tree_issue(&store, cid, Some(private_child), "Grandchild").await;
+    sqlx::query(
+        "UPDATE issues SET visibility = 'private', created_by_user_id = ?, \
+         assignee_user_id = ? WHERE id = ?",
+    )
+    .bind(owner.to_string())
+    .bind(owner.to_string())
+    .bind(private_child.to_string())
+    .execute(store.pool())
+    .await
+    .expect("privatize child");
+
+    let day = "2026-01-10T10:00:00.000Z";
+    for (issue, amount) in [(root, 100_i64), (grandchild, 50)] {
+        seed_cost_charge(
+            &store,
+            cid,
+            Some(agent_id),
+            Some(issue),
+            None,
+            None,
+            "agent",
+            "metered_api",
+            "reported",
+            "openai",
+            "gpt-test",
+            amount,
+            day,
+        )
+        .await;
+    }
+    let uri = format!("/api/issues/{root}/cost-summary");
+    let (status, owner_body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &uri,
+        Some(&owner_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{owner_body}");
+    assert_eq!(owner_body["issueCount"], 3);
+    assert_eq!(owner_body["costCentsExact"], cost_exact_of(150));
+
+    let (status, other_body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &uri,
+        Some(&other_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{other_body}");
+    assert_eq!(other_body["issueCount"], 1, "private branch pruned");
+    assert_eq!(other_body["costCentsExact"], cost_exact_of(100));
+    assert_eq!(other_body["eventCount"], 1);
+}
+
+#[tokio::test]
+async fn cost_reports_refuse_bad_inputs_and_callers() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (_agent_id, cid) = seed_agent(&store, "PAP", "agent-key").await;
+    let (_foreign_agent, foreign_cid) = seed_agent(&store, "FOR", "foreign-key").await;
+    let auth_state = AppState::new(store.clone(), config());
+    let board_state = AppState::new(store.clone(), board_setup_config());
+    let (root, _) = seed_tree_issue(&store, cid, None, "Root").await;
+
+    let (viewer, viewer_key) = seed_board_user(&store, "Viewer", "viewer@example.com").await;
+    let (member, member_key) = seed_board_user(&store, "Member", "member@example.com").await;
+    let (foreign_board, foreign_board_key) =
+        seed_board_user(&store, "Foreign", "foreignb@example.com").await;
+    seed_membership(&store, cid, viewer, "viewer").await;
+    seed_membership(&store, cid, member, "member").await;
+    seed_membership(&store, foreign_cid, foreign_board, "member").await;
+
+    let by_user = format!("/api/companies/{cid}/costs/by-user");
+    let data_quality = format!("/api/companies/{cid}/costs/data-quality");
+    let finance_alias = format!("/api/companies/{cid}/costs/finance-events");
+    let issue_route = format!("/api/issues/{root}/cost-summary");
+    let all_reads = [&by_user, &data_quality, &finance_alias, &issue_route];
+
+    // Nobody signed in (authenticated router, no credential): 401.
+    for uri in &all_reads {
+        let (status, body) = send(router(auth_state.clone()), "GET", uri, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+        assert_eq!(body, json!({ "error": "authentication required" }), "{uri}");
+    }
+    // Agents of either company: 403 board access required, even
+    // before lookup (missing company id still 403 for agents).
+    for key in ["agent-key", "foreign-key"] {
+        for uri in &all_reads {
+            let (status, body) =
+                send(router(auth_state.clone()), "GET", uri, Some(key), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{key} {uri}: {body}");
+            assert_eq!(body, json!({ "error": "board access required" }), "{uri}");
+        }
+        let missing = Uuid::new_v4();
+        let (status, _) = send(
+            router(auth_state.clone()),
+            "GET",
+            &format!("/api/companies/{missing}/costs/by-user"),
+            Some(key),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{key} missing-company by-user"
+        );
+    }
+    // Foreign board: company routes 404 resource not found, issue
+    // route 404 issue not found. Finance alias keeps the existing
+    // handler's concealed 404 (require_company).
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &by_user,
+        Some(&foreign_board_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "resource not found" }));
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &data_quality,
+        Some(&foreign_board_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "resource not found" }));
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &finance_alias,
+        Some(&foreign_board_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "resource not found" }));
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &issue_route,
+        Some(&foreign_board_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "issue not found" }));
+
+    // Viewer: reports 200 (canRetry false), finance alias shares
+    // the existing handler (200 on GET), issue route 200.
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &data_quality,
+        Some(&viewer_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["canRetry"], false);
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &by_user,
+        Some(&viewer_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &finance_alias,
+        Some(&viewer_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "viewer finance alias: {body}");
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &issue_route,
+        Some(&viewer_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Member: canRetry true.
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &data_quality,
+        Some(&member_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["canRetry"], true);
+
+    // Bad inputs (local board): exact 400 texts; authorize-first
+    // means foreign board + bad period still answers 404.
+    for (uri, expected) in [
+        (format!("{by_user}?period=week"), "invalid 'period'"),
+        (format!("{by_user}?from=garbage"), "invalid 'from' date"),
+        (
+            format!("{by_user}?period=all&from=2026-01-01"),
+            "all-time period cannot have date bounds",
+        ),
+        (
+            format!("{by_user}?from=2026-01-03&to=2026-01-02"),
+            "from must not be after to",
+        ),
+        (format!("{data_quality}?to=nope"), "invalid 'to' date"),
+    ] {
+        let (status, body) = send(router(board_state.clone()), "GET", &uri, None, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body, json!({ "error": expected }), "{uri}");
+    }
+    let (status, body) = send(
+        router(auth_state.clone()),
+        "GET",
+        &format!("{by_user}?period=week"),
+        Some(&foreign_board_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "resource not found" }));
+    // Missing company for a board user: concealed 404.
+    let missing = Uuid::new_v4();
+    let (status, body) = send(
+        router(board_state.clone()),
+        "GET",
+        &format!("/api/companies/{missing}/costs/by-user"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "resource not found" }));
+    // Malformed company id: 404 resource not found.
+    let (status, body) = send(
+        router(board_state.clone()),
+        "GET",
+        "/api/companies/nope/costs/by-user",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "resource not found" }));
+}
+
+#[tokio::test]
+async fn cost_reads_repeat_without_writes() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (agent_id, cid) = seed_agent(&store, "PAP", "agent-key").await;
+    let board_state = AppState::new(store.clone(), board_setup_config());
+    let (root, _) = seed_tree_issue(&store, cid, None, "Root").await;
+    let run = seed_run_row(
+        &store,
+        cid,
+        agent_id,
+        Some(root),
+        None,
+        "succeeded",
+        0,
+        Some("2026-01-10T09:00:00.000Z"),
+        Some("2026-01-10T09:02:00.000Z"),
+        None,
+        Some("2026-01-10T09:03:00.000Z"),
+        None,
+        "2026-01-10T09:00:00.000Z",
+    )
+    .await;
+    seed_cost_charge(
+        &store,
+        cid,
+        Some(agent_id),
+        Some(root),
+        Some(run),
+        None,
+        "agent",
+        "unknown",
+        "unpriced",
+        "openai",
+        "gpt-test",
+        25,
+        "2026-01-10T10:00:00.000Z",
+    )
+    .await;
+
+    async fn snapshot(store: &paperclip_db::Store, run: Uuid) -> (i64, i64, Option<String>) {
+        use sqlx::Row as _;
+        let counts = sqlx::query(
+            "SELECT (SELECT COUNT(*) FROM cost_events) AS events, \
+             (SELECT COUNT(*) FROM finance_events) AS finance",
+        )
+        .fetch_one(store.pool())
+        .await
+        .expect("counts");
+        let row = sqlx::query(
+            "SELECT cost_accounting_pending, cost_accounted_at \
+             FROM heartbeat_runs WHERE id = ?",
+        )
+        .bind(run.to_string())
+        .fetch_one(store.pool())
+        .await
+        .expect("run row");
+        (
+            row.get::<i64, _>("cost_accounting_pending"),
+            counts.get::<i64, _>("events"),
+            row.get::<Option<String>, _>("cost_accounted_at"),
+        )
+    }
+    let before = snapshot(&store, run).await;
+
+    let uris = [
+        format!("/api/companies/{cid}/costs/by-user?period=all"),
+        format!("/api/companies/{cid}/costs/data-quality?period=all"),
+        format!("/api/companies/{cid}/costs/finance-events?period=all"),
+        format!("/api/issues/{root}/cost-summary"),
+        format!("/api/companies/{cid}/issues/{root}/cost-summary"),
+        format!("/api/companies/{cid}/issues/{root}/cost-summary?excludeRoot=true"),
+    ];
+    let mut first: Vec<Value> = Vec::new();
+    for round in 0..2 {
+        let mut bodies = Vec::new();
+        for uri in &uris {
+            let (status, body) = send(router(board_state.clone()), "GET", uri, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            bodies.push(body);
+        }
+        if round == 0 {
+            first = bodies;
+        } else {
+            assert_eq!(bodies, first, "repeated reads return identical JSON");
+        }
+    }
+    let after = snapshot(&store, run).await;
+    assert_eq!(before, after, "reads change no rows or accounting flags");
 }

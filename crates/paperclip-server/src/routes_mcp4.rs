@@ -345,7 +345,7 @@ fn opt_uuid_field(body: &Value, field: &str) -> Result<Option<Uuid>, ApiError> {
 /// CORE-lite write gate (contract 5.2): board always; an agent only
 /// when it is the issue's agent assignee or the issue has no agent
 /// assignee. Runs after `load_issue` + `require_company`.
-fn require_write_access(actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
+pub(crate) fn require_write_access(actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
     match actor {
         Actor::Board { .. } => Ok(()),
         Actor::Agent { agent_id, .. } => {
@@ -833,17 +833,14 @@ async fn flip_stale_targets(
 
 // -- document read handlers --------------------------------------------------
 
-async fn list_documents(
-    State(state): State<AppState>,
-    actor: Actor,
-    Path(id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> JsonResult {
-    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
-    let exposure = document_exposure(&state, &actor, &issue)
-        .await
-        .map_err(trust_forbidden)?;
-    let include_system = query.get("includeSystem").map(String::as_str) == Some("true");
+/// Scoped document list with trust redaction (W2-08
+/// step 1), optionally including system keys.
+pub(crate) async fn read_issue_documents(
+    state: &AppState,
+    issue: &Issue,
+    exposure: Exposure,
+    include_system: bool,
+) -> Result<Vec<Value>, ApiError> {
     let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(DOCUMENT_SELECT);
     builder
         .push(" WHERE idoc.company_id = ")
@@ -867,6 +864,21 @@ async fn list_documents(
             exposure == Exposure::Redact,
         ));
     }
+    Ok(out)
+}
+
+async fn list_documents(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> JsonResult {
+    let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let exposure = document_exposure(&state, &actor, &issue)
+        .await
+        .map_err(trust_forbidden)?;
+    let include_system = query.get("includeSystem").map(String::as_str) == Some("true");
+    let out = read_issue_documents(&state, &issue, exposure, include_system).await?;
     ok(Value::Array(out))
 }
 
@@ -1307,6 +1319,226 @@ async fn upsert_document(
     } else {
         ok(response_value)
     }
+}
+
+/// Materialize (or sync) the stable review document for an
+/// attachment-backed work product (W2-05 step 5). Returns
+/// `(created, document DTO)`: true only when this call created
+/// the document; revision appends and idempotent no-ops are
+/// false. The product row is locked in-transaction and
+/// compared with the input snapshot; a changed or vanished
+/// product answers 409 `document changed while building
+/// review`, a changed locked document answers 409 `document
+/// is locked`, and an identical document is a no-op 200 even
+/// when locked. Post-commit annotation/reference hooks are
+/// log-and-swallow.
+pub(crate) async fn ensure_work_product_review_document(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    product: &Value,
+    body: &str,
+    uploader_agent_id: Option<Uuid>,
+    uploader_user_id: Option<&str>,
+) -> Result<(bool, Value), ApiError> {
+    let product_id = product
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(|| ApiError::internal("internal server error"))?;
+    let key = normalize_key(&format!("artifact-review-{product_id}"))?;
+    let title = product
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let product_trust = product.get("sourceTrust").cloned().unwrap_or(Value::Null);
+    let trust_text: Option<String> = if product_trust.is_null() {
+        None
+    } else {
+        Some(product_trust.to_string())
+    };
+    let product_run = product
+        .get("createdByRunId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok());
+    let stamp = fmt_time(now());
+    let uploader_user: Option<String> = uploader_user_id.map(str::to_owned);
+    let changed_conflict = || ApiError::conflict("document changed while building review");
+    let identical = |doc: &DocumentRow| {
+        doc.latest_body == body
+            && doc.title == title
+            && doc.format == "markdown"
+            && doc.source_trust == trust_text
+            && doc.updated_by_agent_id == uploader_agent_id
+            && doc.updated_by_user_id == uploader_user
+    };
+    let mut tx = state.store.begin_write().await?;
+    let locked_product = state
+        .store
+        .lock_work_product_review_source(&mut tx, issue.company_id, issue.id, product_id)
+        .await?;
+    let Some(locked_product) = locked_product else {
+        return Err(changed_conflict());
+    };
+    if locked_product != *product {
+        return Err(changed_conflict());
+    }
+    let existing = fetch_document(&mut *tx, issue.company_id, issue.id, &key).await?;
+    let mut is_create = false;
+    let mut previous_body: Option<String> = None;
+    let revision_number: i64;
+    match existing {
+        None => {
+            let input = UpsertInput {
+                title: title.clone(),
+                body: body.to_owned(),
+                change_summary: Some(
+                    "Materialized from the Markdown work product attachment".to_owned(),
+                ),
+                base_revision_id: None,
+            };
+            match create_document_row(
+                &mut tx,
+                issue,
+                &key,
+                &input,
+                actor,
+                uploader_agent_id,
+                &uploader_user,
+                &stamp,
+                &trust_text,
+                product_run,
+            )
+            .await
+            {
+                Ok(_) => {
+                    is_create = true;
+                    revision_number = 1;
+                }
+                Err(err) if err.status() == StatusCode::CONFLICT => {
+                    drop(tx);
+                    let reloaded = fetch_document_required(state, issue, &key).await?;
+                    if identical(&reloaded) {
+                        return Ok((false, reloaded.to_value()));
+                    }
+                    return Err(changed_conflict());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Some(document) => {
+            if identical(&document) {
+                return Ok((false, document.to_value()));
+            }
+            if document.locked_at.is_some() {
+                return Err(ApiError::conflict("document is locked"));
+            }
+            previous_body = Some(document.latest_body.clone());
+            let revision_id = new_id();
+            let next_number = document.latest_revision_number + 1;
+            let inserted = insert_revision_row(
+                &mut tx,
+                RevisionInsert {
+                    id: revision_id,
+                    company_id: issue.company_id,
+                    document_id: document.id,
+                    revision_number: next_number,
+                    title: title.clone(),
+                    format: "markdown".to_owned(),
+                    body: body.to_owned(),
+                    change_summary: Some("Synced from the work product attachment".to_owned()),
+                    actor_agent: uploader_agent_id,
+                    actor_user: uploader_user.clone(),
+                    created_by_run_id: product_run,
+                    stamp: &stamp,
+                },
+            )
+            .await;
+            if inserted.is_err() {
+                drop(tx);
+                let reloaded = fetch_document_required(state, issue, &key).await?;
+                if identical(&reloaded) {
+                    return Ok((false, reloaded.to_value()));
+                }
+                return Err(changed_conflict());
+            }
+            let updated = sqlx::query(
+                "UPDATE documents SET title = ?, format = 'markdown', latest_body = ?, \
+                 latest_revision_id = ?, latest_revision_number = ?, \
+                 updated_by_agent_id = ?, updated_by_user_id = ?, source_trust = ?, \
+                 updated_at = ? \
+                 WHERE id = ? AND company_id = ? AND latest_revision_id = ?",
+            )
+            .bind(title.clone())
+            .bind(body.to_owned())
+            .bind(revision_id.to_string())
+            .bind(next_number)
+            .bind(uploader_agent_id.map(|v| v.to_string()))
+            .bind(uploader_user.clone())
+            .bind(trust_text.clone())
+            .bind(&stamp)
+            .bind(document.id.to_string())
+            .bind(issue.company_id.to_string())
+            .bind(document.latest_revision_id.map(|v| v.to_string()))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if updated.rows_affected() != 1 {
+                drop(tx);
+                let reloaded = fetch_document_required(state, issue, &key).await?;
+                if identical(&reloaded) {
+                    return Ok((false, reloaded.to_value()));
+                }
+                return Err(changed_conflict());
+            }
+            flip_stale_targets(&mut tx, issue, &key, Some(revision_id), actor, &stamp).await?;
+            revision_number = next_number;
+        }
+    }
+    tx.commit().await.map_err(db_err)?;
+    let document = fetch_document_required(state, issue, &key).await?;
+    if !is_create
+        && let Some(previous) = &previous_body
+        && let Err(err) = remap_open_annotations(state, issue, document.id, previous, body).await
+    {
+        tracing::warn!(error = %err, "work product review annotation remap failed");
+    }
+    if let Err(err) = sync_reference_source(
+        state,
+        issue.company_id,
+        issue.id,
+        "document",
+        &document.id.to_string(),
+        Some(&key),
+        body,
+    )
+    .await
+    {
+        tracing::warn!(error = %err, "work product review reference sync failed");
+    }
+    log_activity_best_effort(
+        state,
+        actor,
+        issue.company_id,
+        if is_create {
+            "issue.document_created"
+        } else {
+            "issue.document_updated"
+        },
+        "issue",
+        issue.id,
+        json!({
+            "key": key,
+            "documentId": document.id,
+            "title": document.title,
+            "format": "markdown",
+            "revisionNumber": revision_number,
+            "workProductId": product_id,
+            "artifactReviewDocument": true,
+        }),
+    )
+    .await;
+    Ok((is_create, document.to_value()))
 }
 
 struct RevisionInsert<'a> {
@@ -1920,6 +2152,19 @@ async fn sync_reference_source(
         )
         .await
         .map_err(ApiError::from)?;
+    // W2-11: mirror external-object links for document sources.
+    // Best effort only; the reference sync above already succeeded.
+    if source_kind == "document"
+        && let Ok(document_id) = Uuid::parse_str(source_record_id)
+    {
+        crate::routes_external_objects::sync_external_source_safely(
+            state,
+            company_id,
+            source_issue_id,
+            paperclip_db::external_objects::ExternalSource::Document(document_id),
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -2979,7 +3224,7 @@ fn validate_suggest_tasks(payload: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn validate_ask_user_questions(payload: &mut Value) -> Result<(), ApiError> {
+pub(crate) fn validate_ask_user_questions(payload: &mut Value) -> Result<(), ApiError> {
     p_version_one(payload)?;
     p_opt_trimmed(payload, "title", 0, 240)?;
     p_opt_trimmed(payload, "submitLabel", 0, 120)?;
@@ -3615,6 +3860,34 @@ async fn list_interactions(
     Path(id): Path<String>,
 ) -> JsonResult {
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let out = read_issue_interactions(&state, &issue).await?;
+    ok(Value::Array(out))
+}
+
+/// Stored-presentation interaction reader for one issue
+/// (W2-04): the `list_interactions` query/projection with the
+/// caller's presentation mode. `terminal_presentation` applies
+/// synthetic expiry for pending rows on terminal issues;
+/// stored mode never synthesizes. Callers authorize first.
+pub(crate) async fn read_issue_interactions(
+    state: &AppState,
+    issue: &Issue,
+) -> Result<Vec<Value>, ApiError> {
+    read_interactions_for(state, issue, issue.status.is_terminal()).await
+}
+
+pub(crate) async fn read_issue_interactions_as_stored(
+    state: &AppState,
+    issue: &Issue,
+) -> Result<Vec<Value>, ApiError> {
+    read_interactions_for(state, issue, false).await
+}
+
+async fn read_interactions_for(
+    state: &AppState,
+    issue: &Issue,
+    terminal_presentation: bool,
+) -> Result<Vec<Value>, ApiError> {
     let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(INTERACTION_SELECT);
     builder
         .push(" WHERE company_id = ")
@@ -3627,12 +3900,11 @@ async fn list_interactions(
         .fetch_all(state.store.pool())
         .await
         .map_err(db_err)?;
-    let terminal = issue.status.is_terminal();
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(interaction_from_row(row)?.to_value(terminal));
+        out.push(interaction_from_row(row)?.to_value(terminal_presentation));
     }
-    ok(Value::Array(out))
+    Ok(out)
 }
 
 /// Create (contract 5.2 CORE): load -> parse/validate (422) ->

@@ -230,7 +230,7 @@ fn migration_0052_roundtrip_defaults_and_ledger() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0059_issue_tree_control");
+        assert_eq!(latest, "0074_remote_agent_profiles");
 
         let company_id = make_company(&store, "P32M").await;
         let id = Uuid::new_v4();

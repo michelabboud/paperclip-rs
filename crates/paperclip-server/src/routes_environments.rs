@@ -50,14 +50,15 @@
 //! removed-row DELETE shape. Wired by INT in `lib.rs` (plus the
 //! blast-radius catalog row, INT-owned).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use paperclip_db::{EnvironmentRow, StoreError};
+use paperclip_db::{EnvironmentLeaseReadRow, EnvironmentRow, InstanceGeneralUpdate, StoreError};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -122,12 +123,28 @@ pub fn routes() -> axum::Router<AppState> {
             get(get_environment_blast_radius),
         )
         .route(
+            "/api/environments/{id}/delete-blast-radius",
+            get(get_environment_blast_radius),
+        )
+        .route(
+            "/api/environments/{id}/leases",
+            get(list_environment_leases_route),
+        )
+        .route(
+            "/api/environment-leases/{leaseId}",
+            get(get_environment_lease_route),
+        )
+        .route(
             "/api/instance/settings",
             get(get_instance_settings).patch(patch_instance_settings),
         )
         .route(
             "/api/instance/settings/experimental",
             get(get_instance_experimental).patch(patch_instance_experimental),
+        )
+        .route(
+            "/api/instance/settings/general",
+            get(get_instance_general).patch(patch_instance_general),
         )
 }
 
@@ -302,6 +319,17 @@ type HandlerResult = Result<Response, ApiError>;
 
 fn json_response(status: StatusCode, value: Value) -> HandlerResult {
     Ok((status, Json(value)).into_response())
+}
+
+/// Lease and blast-radius replies are company-sensitive
+/// (W2-35): never shared-cache them.
+fn cached_json_response(status: StatusCode, value: Value) -> HandlerResult {
+    let mut response = (status, Json(value)).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
 }
 
 /// Contract 7.4: a non-UUID company path segment answers 400.
@@ -518,29 +546,27 @@ fn managed_sandbox_only(settings: &Value) -> bool {
         == Some(&Value::Bool(true))
 }
 
-/// Item 6 blocked reasons for one row (lease reasons deferred,
-/// contract section 7.6c — never synthesized).
-async fn delete_blocked_reasons(
-    state: &AppState,
-    env: &EnvironmentRow,
-) -> Result<Vec<String>, ApiError> {
-    let mut reasons = Vec::new();
-    if env.driver == LOCAL_DRIVER {
-        reasons.push(REASON_MANAGED_LOCAL.to_owned());
-    }
-    let settings = state.store.get_instance_settings().await?;
-    if settings["defaultEnvironmentId"].as_str() == Some(env.id.to_string().as_str()) {
-        reasons.push(REASON_INSTANCE_DEFAULT.to_owned());
-    }
-    Ok(reasons)
-}
-
 fn delete_blocked_message(reasons: &[String]) -> String {
     if reasons.iter().any(|reason| reason == REASON_MANAGED_LOCAL) {
         "Cannot delete the managed local environment.".to_owned()
-    } else {
+    } else if reasons
+        .iter()
+        .any(|reason| reason == REASON_INSTANCE_DEFAULT)
+    {
         "Cannot delete the current instance default environment. Set a new default environment before deleting this one."
             .to_owned()
+    } else if reasons
+        .iter()
+        .any(|reason| reason == "pending_sandbox_cleanup")
+    {
+        "Cannot delete this environment while sandbox cleanup is pending.".to_owned()
+    } else if reasons
+        .iter()
+        .any(|reason| reason == "reusable_sandbox_lease")
+    {
+        "Cannot delete this environment while it has a reusable sandbox lease.".to_owned()
+    } else {
+        "Cannot delete this environment while a lease is active.".to_owned()
     }
 }
 
@@ -725,28 +751,24 @@ async fn delete_environment(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     require_instance_admin(&actor)?;
-    let env = state
-        .store
-        .get_environment(id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("environment not found"))?;
-    // Item 6a/6b: blast-radius guard. The 409 body is
-    // handler-local (`ApiError` emits `{error}` only).
-    let reasons = delete_blocked_reasons(&state, &env).await?;
-    if !reasons.is_empty() {
-        return Ok((
+    if state.store.get_environment(id).await?.is_none() {
+        return Err(ApiError::not_found("environment not found"));
+    }
+    // Item 6a/6b + W2-35 lease guards, rechecked atomically in
+    // the store transaction. The 409 body is handler-local
+    // (`ApiError` emits `{error}` only).
+    match state.store.delete_environment_if_unblocked(id).await? {
+        None => Err(ApiError::not_found("environment not found")),
+        Some(reasons) if reasons.is_empty() => json_response(StatusCode::OK, json!({ "ok": true })),
+        Some(reasons) => Ok((
             StatusCode::CONFLICT,
             Json(json!({
                 "error": delete_blocked_message(&reasons),
                 "deleteBlockedReasons": reasons,
             })),
         )
-            .into_response());
+            .into_response()),
     }
-    if !state.store.delete_environment(id).await? {
-        return Err(ApiError::not_found("environment not found"));
-    }
-    json_response(StatusCode::OK, json!({ "ok": true }))
 }
 
 /// Item 6 read side: same reasons DELETE enforces. Instance-admin
@@ -758,20 +780,126 @@ async fn get_environment_blast_radius(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     require_instance_admin(&actor)?;
-    let env = state
+    let impact = state
         .store
-        .get_environment(id)
+        .environment_delete_impact(id)
         .await?
         .ok_or_else(|| ApiError::not_found("environment not found"))?;
-    let reasons = delete_blocked_reasons(&state, &env).await?;
-    json_response(
-        StatusCode::OK,
-        json!({
-            "environmentId": env.id.to_string(),
-            "canDelete": reasons.is_empty(),
-            "deleteBlockedReasons": reasons,
-        }),
-    )
+    cached_json_response(StatusCode::OK, impact)
+}
+
+const LEASE_STATUSES: [&str; 6] = [
+    "active",
+    "released",
+    "expired",
+    "failed",
+    "retained",
+    "pending_cleanup",
+];
+
+/// Lease visibility (W2-35): the row's company must be
+/// accessible and every linked issue (direct or via run/
+/// workspace) must be readable there. Full readers skip the
+/// issue check but not the company check. Issue visibility is
+/// resolved with one call per company.
+async fn lease_readable_values(
+    state: &AppState,
+    actor: &Actor,
+    rows: &[EnvironmentLeaseReadRow],
+) -> Result<Vec<Value>, ApiError> {
+    let mut by_company: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
+    for row in rows {
+        if !actor.can_access_company(row.company_id) {
+            continue;
+        }
+        let entry = by_company.entry(row.company_id).or_default();
+        if let Some(issue_id) = row.issue_id {
+            entry.insert(issue_id);
+        }
+        entry.extend(row.related_issue_ids.iter().copied());
+    }
+    let mut readable: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
+    if !is_full_reader(actor) {
+        let board = crate::routes_tree_control::tree_board_actor(actor)
+            .ok_or_else(|| ApiError::forbidden("board access required"))?;
+        for (company_id, issue_ids) in &by_company {
+            let visible = state
+                .store
+                .readable_tree_issues(*company_id, &board, issue_ids)
+                .await?;
+            readable.insert(*company_id, visible);
+        }
+    }
+    Ok(rows
+        .iter()
+        .filter(|row| {
+            if !actor.can_access_company(row.company_id) {
+                return false;
+            }
+            if is_full_reader(actor) {
+                return true;
+            }
+            let Some(visible) = readable.get(&row.company_id) else {
+                return false;
+            };
+            row.issue_id
+                .is_none_or(|issue_id| visible.contains(&issue_id))
+                && row
+                    .related_issue_ids
+                    .iter()
+                    .all(|issue_id| visible.contains(issue_id))
+        })
+        .map(|row| row.value.clone())
+        .collect())
+}
+
+async fn list_environment_leases_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> HandlerResult {
+    actor.require_board()?;
+    require_read_access(&actor)?;
+    let id = path_uuid(&id)?;
+    if state.store.get_environment(id).await?.is_none() {
+        return Err(ApiError::not_found("environment not found"));
+    }
+    let Query(query) =
+        query.map_err(|_| ApiError::bad_request("Invalid environment lease query"))?;
+    let status = query
+        .get("status")
+        .map(String::as_str)
+        .filter(|value| !value.is_empty());
+    if let Some(status) = status
+        && !LEASE_STATUSES.contains(&status)
+    {
+        return Err(ApiError::bad_request("Invalid environment lease status"));
+    }
+    let rows = state.store.list_environment_leases(id, status).await?;
+    let values = lease_readable_values(&state, &actor, &rows).await?;
+    cached_json_response(StatusCode::OK, Value::Array(values))
+}
+
+async fn get_environment_lease_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(lease_id): Path<String>,
+) -> HandlerResult {
+    actor.require_board()?;
+    require_read_access(&actor)?;
+    let lease_id = Uuid::parse_str(&lease_id)
+        .map_err(|_| ApiError::not_found("environment lease not found"))?;
+    let row = state
+        .store
+        .get_environment_lease(lease_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("environment lease not found"))?;
+    let values = lease_readable_values(&state, &actor, std::slice::from_ref(&row)).await?;
+    let Some(value) = values.into_iter().next() else {
+        return Err(ApiError::not_found("environment lease not found"));
+    };
+    cached_json_response(StatusCode::OK, value)
 }
 
 // -- instance settings (Phase 9 contract section 6.1) --------------------------
@@ -881,10 +1009,11 @@ async fn patch_instance_experimental(
     // multi-key widening. Each key is a bool when present, at
     // least one key must be present, unknown keys stay 422.
     // `set_instance_experimental` merges supplied keys only.
-    const ALLOWED: [&str; 3] = [
+    const ALLOWED: [&str; 4] = [
         "enableManagedSandboxOnly",
         "enableResponsibilities",
         "enableCases",
+        "enableExternalObjects",
     ];
     reject_only_keys(&body, &ALLOWED)?;
     let mut patch = serde_json::Map::new();
@@ -903,7 +1032,7 @@ async fn patch_instance_experimental(
     }
     if patch.is_empty() {
         return Err(ApiError::validation(
-            "at least one field is required: enableManagedSandboxOnly, enableResponsibilities or enableCases",
+            "at least one field is required: enableManagedSandboxOnly, enableResponsibilities, enableCases or enableExternalObjects",
         ));
     }
     let merged = state
@@ -911,4 +1040,150 @@ async fn patch_instance_experimental(
         .set_instance_experimental(&Value::Object(patch))
         .await?;
     json_response(StatusCode::OK, merged)
+}
+
+// -- instance general settings (W2-14) ---------------------------------------
+
+fn general_validation_error() -> ApiError {
+    ApiError::bad_request("Validation error")
+}
+
+fn general_preset_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|f| f.is_finite() && f.fract() == 0.0)
+                .map(|f| f as i64)
+        })
+}
+
+/// Validate and normalize a general-settings PATCH body (W2-14
+/// step 3 order): censor bool, feedback enum, retention object with
+/// preset members (unknown nested keys ignored, missing members
+/// filled 7/4/1, explicit null invalid), executionMode enum or null
+/// clear. Every failure is the same 400 `Validation error`.
+fn validate_general_patch(body: &Value) -> Result<serde_json::Map<String, Value>, ApiError> {
+    let Some(object) = body.as_object() else {
+        return Err(general_validation_error());
+    };
+    const FIELDS: [&str; 4] = [
+        "censorUsernameInLogs",
+        "feedbackDataSharingPreference",
+        "backupRetention",
+        "executionMode",
+    ];
+    for key in object.keys() {
+        if !FIELDS.contains(&key.as_str()) {
+            return Err(general_validation_error());
+        }
+    }
+    let mut patch = serde_json::Map::new();
+    if let Some(value) = object.get("censorUsernameInLogs") {
+        match value {
+            Value::Bool(flag) => {
+                patch.insert("censorUsernameInLogs".to_owned(), Value::Bool(*flag));
+            }
+            _ => return Err(general_validation_error()),
+        }
+    }
+    if let Some(value) = object.get("feedbackDataSharingPreference") {
+        match value {
+            Value::String(text)
+                if matches!(text.as_str(), "allowed" | "not_allowed" | "prompt") =>
+            {
+                patch.insert(
+                    "feedbackDataSharingPreference".to_owned(),
+                    Value::String(text.clone()),
+                );
+            }
+            _ => return Err(general_validation_error()),
+        }
+    }
+    if let Some(value) = object.get("backupRetention") {
+        let Some(members) = value.as_object() else {
+            return Err(general_validation_error());
+        };
+        let member = |name: &str, fallback: i64, allowed: &[i64]| -> Result<i64, ApiError> {
+            match members.get(name) {
+                None => Ok(fallback),
+                Some(raw) => general_preset_i64(raw)
+                    .filter(|n| allowed.contains(n))
+                    .ok_or_else(general_validation_error),
+            }
+        };
+        let daily = member("dailyDays", 7, &[3, 7, 14])?;
+        let weekly = member("weeklyWeeks", 4, &[1, 2, 4])?;
+        let monthly = member("monthlyMonths", 1, &[1, 3, 6])?;
+        patch.insert(
+            "backupRetention".to_owned(),
+            json!({"dailyDays": daily, "weeklyWeeks": weekly, "monthlyMonths": monthly}),
+        );
+    }
+    if let Some(value) = object.get("executionMode") {
+        match value {
+            Value::Null => {
+                patch.insert("executionMode".to_owned(), Value::Null);
+            }
+            Value::String(text) if matches!(text.as_str(), "kubernetes" | "any") => {
+                patch.insert("executionMode".to_owned(), Value::String(text.clone()));
+            }
+            _ => return Err(general_validation_error()),
+        }
+    }
+    Ok(patch)
+}
+
+/// Structured 403 for the two operator-managed denials (W2-14):
+/// `ApiError` emits `{error}` only, so the body is built here.
+fn managed_denial(error: &str, code: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": error, "details": {"code": code}})),
+    )
+        .into_response()
+}
+
+async fn get_instance_general(State(state): State<AppState>, actor: Actor) -> HandlerResult {
+    actor.require_board()?;
+    require_read_access(&actor)?;
+    let view = state
+        .store
+        .get_instance_general(state.config.general_feedback_default.as_deref())
+        .await?;
+    json_response(StatusCode::OK, view)
+}
+
+async fn patch_instance_general(
+    State(state): State<AppState>,
+    actor: Actor,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> HandlerResult {
+    require_instance_admin(&actor)?;
+    let Json(body) = body.map_err(|_| ApiError::bad_request("Invalid JSON body"))?;
+    let patch = validate_general_patch(&body)?;
+    let actor_id = crate::routes_issues::board_user_id(&actor);
+    let outcome = state
+        .store
+        .set_instance_general(
+            &actor_id,
+            &patch,
+            state.config.cloud_managed,
+            &state.config.general_hidden_fields,
+            state.config.general_feedback_default.as_deref(),
+        )
+        .await?;
+    match outcome {
+        InstanceGeneralUpdate::Updated(view) => json_response(StatusCode::OK, view),
+        InstanceGeneralUpdate::ExecutionModeManaged => Ok(managed_denial(
+            "executionMode is platform-managed on cloud-managed instances",
+            "execution_mode_platform_managed",
+        )),
+        InstanceGeneralUpdate::OperatorManaged(field) => Ok(managed_denial(
+            &format!("{field} is managed by the hosting operator on this instance"),
+            "settings_operator_managed",
+        )),
+    }
 }

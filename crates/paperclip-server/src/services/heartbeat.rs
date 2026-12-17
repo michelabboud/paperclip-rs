@@ -1521,7 +1521,34 @@ async fn execute_heartbeat_run(
             comment.body,
         );
     } else {
-        ctx.prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
+        let base_prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
+        // W2-12: claimed queued comments ride along in the normal
+        // prompt only; the verified-interaction branch above keeps
+        // its paused-work prompt untouched.
+        ctx.prompt = match issue.as_ref() {
+            Some(issue_ref) => match store
+                .claimed_queued_comments(issue_ref.company_id, issue_ref.id, run.id)
+                .await
+            {
+                Ok(comments) if !comments.is_empty() => {
+                    let mut prompt = base_prompt;
+                    prompt.push_str("\n\nQueued comments:\n");
+                    for comment in &comments {
+                        let redacted = crate::services::trust_preset::redact_quarantined_body(
+                            &serde_json::json!({
+                                "body": comment.body,
+                                "sourceTrust": comment.source_trust,
+                            }),
+                        );
+                        let body = redacted["body"].as_str().unwrap_or_default();
+                        prompt.push_str(&format!("\n{}: {}", comment.id, body));
+                    }
+                    prompt
+                }
+                _ => base_prompt,
+            },
+            None => base_prompt,
+        };
     }
     let launched = Arc::new(Notify::new());
     let (panic_children, mut abandoned_children) = mpsc::unbounded_channel();

@@ -118,6 +118,18 @@ fn require_board_or_assignee(actor: &Actor, routine: &Value) -> Result<(), ApiEr
     }
 }
 
+/// Tri-state PATCH field deserializer (P07a): absent stays
+/// `None` (no change), explicit `null` becomes `Some(None)`
+/// (clear), a string becomes `Some(Some(text))`.
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Wrap in `Some`: explicit null deserializes to inner `None`
+    // and must stay distinct from the absent-field default.
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 fn parse_optional_uuid(value: &Option<String>, field: &str) -> Result<Option<Uuid>, ApiError> {
     match value {
         None => Ok(None),
@@ -139,6 +151,8 @@ struct CreateRoutineBody {
     assignee_agent_id: Option<String>,
     #[serde(default)]
     priority: Option<String>,
+    #[serde(default)]
+    folder_id: Option<String>,
 }
 
 async fn list_routines(
@@ -150,6 +164,25 @@ async fn list_routines(
     actor.require_company(cid)?;
     let routines = state.store.list_routines(cid).await?;
     Ok(Json(json!(routines)))
+}
+
+/// P07a: a routine may only attach to an existing routine-kind
+/// folder of its own company.
+async fn assert_routine_folder(
+    state: &AppState,
+    company_id: Uuid,
+    folder_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if let Some(folder_id) = folder_id {
+        match state.store.get_folder(company_id, folder_id).await? {
+            None => return Err(ApiError::not_found("Folder not found")),
+            Some(folder) if folder.kind != "routine" => {
+                return Err(ApiError::validation("Folder kind must match routine"));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 async fn create_routine(
@@ -179,15 +212,18 @@ async fn create_routine(
             Err(err) => return Err(ApiError::from(err)),
         }
     }
+    let folder_id = parse_optional_uuid(&body.folder_id, "folderId")?;
+    assert_routine_folder(&state, cid, folder_id).await?;
     let routine = state
         .store
-        .create_routine(
+        .create_routine_in_folder(
             cid,
             body.title.trim(),
             parse_optional_uuid(&body.project_id, "projectId")?,
             parse_optional_uuid(&body.goal_id, "goalId")?,
             assignee_agent_id,
             priority,
+            folder_id,
         )
         .await?;
     Ok((StatusCode::CREATED, Json(routine)))
@@ -210,6 +246,8 @@ struct PatchRoutineBody {
     status: Option<String>,
     #[serde(default)]
     assignee_agent_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    folder_id: Option<Option<String>>,
 }
 
 async fn patch_routine(
@@ -232,7 +270,8 @@ async fn patch_routine(
             "assigneeAgentId update not in Phase-1 store",
         ));
     }
-    match &body.status {
+    // Validate status and folderId before writing either (P07a).
+    let status = match &body.status {
         Some(status) => {
             let status = status.trim();
             if status.is_empty() {
@@ -243,11 +282,33 @@ async fn patch_routine(
                     "invalid status {status:?}; expected active, paused, or archived"
                 )));
             }
-            Ok(Json(state.store.set_routine_status(id, status).await?))
+            Some(status.to_owned())
         }
-        // No updatable field supplied: return the routine unchanged.
-        None => Ok(Json(routine)),
+        None => None,
+    };
+    let folder_change: Option<Option<Uuid>> = match &body.folder_id {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(text)) => {
+            let folder_ref = Some(text.clone());
+            let folder_id = parse_optional_uuid(&folder_ref, "folderId")?;
+            let company_id = routine
+                .get("companyId")
+                .and_then(Value::as_str)
+                .and_then(|text| Uuid::parse_str(text).ok())
+                .ok_or_else(|| ApiError::internal("routine row missing companyId"))?;
+            assert_routine_folder(&state, company_id, folder_id).await?;
+            Some(folder_id)
+        }
+    };
+    let mut result = routine;
+    if let Some(folder_id) = folder_change {
+        result = state.store.set_routine_folder(id, folder_id).await?;
     }
+    if let Some(status) = &status {
+        result = state.store.set_routine_status(id, status).await?;
+    }
+    Ok(Json(result))
 }
 
 async fn run_routine(

@@ -14,8 +14,11 @@
 // grouping them into param structs is deferred churn, not correctness.
 #![allow(clippy::too_many_arguments)]
 
+pub mod external_objects;
+pub mod queued_comments;
 pub mod tree_control;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -293,6 +296,66 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0059_issue_tree_control",
         include_str!("../migrations/0059_issue_tree_control.sql"),
+    ),
+    (
+        "0060_personal_views",
+        include_str!("../migrations/0060_personal_views.sql"),
+    ),
+    (
+        "0061_recent_tasks",
+        include_str!("../migrations/0061_recent_tasks.sql"),
+    ),
+    (
+        "0062_resource_memberships",
+        include_str!("../migrations/0062_resource_memberships.sql"),
+    ),
+    (
+        "0063_folders",
+        include_str!("../migrations/0063_folders.sql"),
+    ),
+    (
+        "0064_routine_revisions",
+        include_str!("../migrations/0064_routine_revisions.sql"),
+    ),
+    (
+        "0065_routine_annotations",
+        include_str!("../migrations/0065_routine_annotations.sql"),
+    ),
+    (
+        "0066_company_artifacts_and_feedback",
+        include_str!("../migrations/0066_company_artifacts_and_feedback.sql"),
+    ),
+    (
+        "0067_issue_work_products",
+        include_str!("../migrations/0067_issue_work_products.sql"),
+    ),
+    (
+        "0068_external_objects",
+        include_str!("../migrations/0068_external_objects.sql"),
+    ),
+    (
+        "0069_queued_comments",
+        include_str!("../migrations/0069_queued_comments.sql"),
+    ),
+    (
+        "0070_billing_invoices",
+        include_str!("../migrations/0070_billing_invoices.sql"),
+    ),
+    (
+        "0071_accounting_health",
+        include_str!("../migrations/0071_accounting_health.sql"),
+    ),
+    (
+        "0072_environment_leases",
+        include_str!("../migrations/0072_environment_leases.sql"),
+    ),
+    (
+        "0073_primary_agent",
+        include_str!("../migrations/0073_primary_agent.sql"),
+    ),
+    (
+        "0074_remote_agent_profiles",
+        include_str!("../migrations/0074_remote_agent_profiles.sql"),
     ),
 ];
 
@@ -811,6 +874,23 @@ impl Store {
         &self.pool
     }
 
+    /// Count user schema tables in SQLite (W2-52), excluding
+    /// SQLite-internal tables by name. `None` on PostgreSQL.
+    pub async fn sqlite_user_table_count(&self) -> StoreResult<Option<i64>> {
+        if !self.sqlite {
+            return Ok(None);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema \
+             WHERE type = ? AND name NOT LIKE ? ESCAPE '!'",
+        )
+        .bind("table")
+        .bind("sqlite!_%")
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Some(count))
+    }
+
     /// Wrap an existing pool without connecting or migrating
     /// (Phase 19 A1 harness): staged-schema tests must run
     /// store reads on a pool whose schema predates later
@@ -872,6 +952,12 @@ impl Store {
             }
             "heartbeat_runs" => {
                 sqlx::query("SELECT company_id FROM heartbeat_runs WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            "routines" => {
+                sqlx::query("SELECT company_id FROM routines WHERE id = ?")
                     .bind(id.to_string())
                     .fetch_optional(&self.pool)
                     .await?
@@ -1018,6 +1104,129 @@ pub struct NewIssue {
     pub blocked_by_issue_ids: Vec<Uuid>,
 }
 
+/// Optional filters for issue feedback-trace reads (W2-16). Date
+/// bounds arrive as normalized RFC 3339 text from the route layer
+/// and are re-normalized through `fmt_time` in the store.
+pub struct FeedbackReadFilters {
+    pub target_type: Option<String>,
+    pub vote: Option<String>,
+    pub status: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub shared_only: bool,
+    pub include_payload: bool,
+}
+
+/// Tolerant JSON-object parse for stored feedback JSON text
+/// (W2-16): absent, malformed, or non-object values become `None`
+/// instead of a store error.
+fn feedback_json_object(raw: Option<String>) -> Option<Value> {
+    let text = raw?;
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value @ Value::Object(_)) => Some(value),
+        _ => None,
+    }
+}
+
+/// Stored feedback JSON object at presentation (W2-16): parsed
+/// tolerantly, run through the structured redactor, `null` when
+/// absent, malformed, or not an object.
+fn feedback_redacted_object(raw: Option<String>) -> Value {
+    match feedback_json_object(raw) {
+        Some(value) => paperclip_domain::redaction::redact_value(&value),
+        None => Value::Null,
+    }
+}
+
+/// Stored target summary at presentation (W2-16): a valid stored
+/// object keeps its keys (unknown keys preserved) with missing
+/// fallback keys filled; absent, malformed, or non-object stored
+/// values yield the whole fallback object. Always redacted.
+fn feedback_target_summary(raw: Option<String>, target_type: &str) -> Value {
+    fn fallback_object(target_type: &str) -> serde_json::Map<String, Value> {
+        serde_json::json!({
+            "label": target_type,
+            "excerpt": Value::Null,
+            "authorAgentId": Value::Null,
+            "authorUserId": Value::Null,
+            "createdAt": Value::Null,
+            "documentKey": Value::Null,
+            "documentTitle": Value::Null,
+            "revisionNumber": Value::Null,
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+    }
+    let mut object = match feedback_json_object(raw) {
+        Some(Value::Object(map)) => map,
+        _ => fallback_object(target_type),
+    };
+    let fallback = fallback_object(target_type);
+    for (key, value) in fallback {
+        object.entry(key).or_insert(value);
+    }
+    paperclip_domain::redaction::redact_value(&Value::Object(object))
+}
+
+fn feedback_vote_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "issueId": text(row, "issue_id")?,
+        "targetType": text(row, "target_type")?,
+        "targetId": text(row, "target_id")?,
+        "authorUserId": text(row, "author_user_id")?,
+        "vote": text(row, "vote")?,
+        "reason": opt_text(row, "reason")?
+            .map(|r| paperclip_domain::redaction::redact_text(&r)),
+        "sharedWithLabs": int(row, "shared_with_labs")? != 0,
+        "sharedAt": opt_text(row, "shared_at")?,
+        "consentVersion": opt_text(row, "consent_version")?,
+        "redactionSummary": feedback_redacted_object(opt_text(row, "redaction_summary")?),
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn feedback_trace_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    let target_type = text(row, "target_type")?;
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "feedbackVoteId": text(row, "feedback_vote_id")?,
+        "issueId": text(row, "issue_id")?,
+        "projectId": opt_text(row, "project_id")?,
+        "issueIdentifier": opt_text(row, "issue_identifier")?,
+        "issueTitle": text(row, "issue_title")?,
+        "authorUserId": text(row, "author_user_id")?,
+        "targetType": target_type.clone(),
+        "targetId": text(row, "target_id")?,
+        "vote": text(row, "vote")?,
+        "status": text(row, "status")?,
+        "destination": opt_text(row, "destination")?,
+        "exportId": opt_text(row, "export_id")?,
+        "consentVersion": opt_text(row, "consent_version")?,
+        "schemaVersion": text(row, "schema_version")?,
+        "bundleVersion": text(row, "bundle_version")?,
+        "payloadVersion": text(row, "payload_version")?,
+        "payloadDigest": opt_text(row, "payload_digest")?,
+        "payloadSnapshot": feedback_redacted_object(opt_text(row, "payload_snapshot")?),
+        "targetSummary": feedback_target_summary(
+            opt_text(row, "target_summary")?,
+            &target_type,
+        ),
+        "redactionSummary": feedback_redacted_object(opt_text(row, "redaction_summary")?),
+        "attemptCount": int(row, "attempt_count")?,
+        "lastAttemptedAt": opt_text(row, "last_attempted_at")?,
+        "exportedAt": opt_text(row, "exported_at")?,
+        "failureReason": opt_text(row, "failure_reason")?
+            .map(|r| paperclip_domain::redaction::redact_text(&r)),
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
 /// Exact decimal rendering of a sub-cent sum: cents with exactly
 /// 7 fractional digits (Phase 9 contract section 8.3 pin; sums
 /// stay i64 — this is formatting only).
@@ -1033,7 +1242,7 @@ fn cost_exact_cents(amount_sub_cents: i64) -> String {
 }
 
 /// Display parse of the exact string (never used for storage).
-fn cost_spend_cents(amount_sub_cents: i64) -> f64 {
+pub fn cost_spend_cents(amount_sub_cents: i64) -> f64 {
     cost_exact_cents(amount_sub_cents)
         .parse::<f64>()
         .unwrap_or(0.0)
@@ -1337,9 +1546,9 @@ impl Store {
     ) -> StoreResult<Agent> {
         let id = new_id();
         {
-            let mut conn = self.pool.acquire().await?;
+            let mut tx = self.begin_write().await?;
             Self::create_agent_on(
-                &mut conn,
+                &mut tx,
                 id,
                 company_id,
                 name,
@@ -1350,6 +1559,7 @@ impl Store {
                 pending_approval,
             )
             .await?;
+            tx.commit().await?;
         }
         self.get_agent(id).await
     }
@@ -1395,6 +1605,14 @@ impl Store {
         .bind(&stamp)
         .execute(&mut *conn)
         .await?;
+        if let Some(user_id) = created_by_user_id
+            && !matches!(
+                user_id,
+                "" | "board" | "system" | "unknown" | "unknown-user"
+            )
+        {
+            Self::initialize_primary_agent_on(conn, company_id, user_id, id).await?;
+        }
         Ok(())
     }
 
@@ -3317,6 +3535,28 @@ impl Store {
     }
 
     pub async fn set_agent_status(&self, agent_id: Uuid, status: AgentStatus) -> StoreResult<()> {
+        if status == AgentStatus::Terminated {
+            let mut tx = self.begin_write().await?;
+            let company_id: Option<String> =
+                sqlx::query_scalar("SELECT company_id FROM agents WHERE id = ?")
+                    .bind(agent_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some(company_id) = company_id {
+                sqlx::query(
+                    "UPDATE agents SET status = ?, pause_reason = NULL, paused_at = NULL, updated_at = ? WHERE id = ?",
+                )
+                .bind(status.as_str())
+                .bind(fmt_time(now()))
+                .bind(agent_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+                let company = parse_uuid("company_id", &company_id)?;
+                Self::clear_primary_agent_on(&mut tx, company, agent_id, None).await?;
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
         sqlx::query(
             "UPDATE agents SET status = ?, pause_reason = NULL, paused_at = NULL, updated_at = ? WHERE id = ?",
         )
@@ -3373,19 +3613,30 @@ impl Store {
         agent_id: Uuid,
         approved: bool,
     ) -> StoreResult<()> {
-        let statement = if approved {
-            "UPDATE agents SET status = 'idle', pause_reason = NULL, paused_at = NULL, updated_at = ?
-             WHERE id = ? AND company_id = ? AND status = 'pending_approval'"
-        } else {
-            "UPDATE agents SET status = 'terminated', pause_reason = NULL, paused_at = NULL, updated_at = ?
-             WHERE id = ? AND company_id = ? AND status <> 'terminated'"
-        };
-        sqlx::query(statement)
+        if approved {
+            sqlx::query(
+                "UPDATE agents SET status = 'idle', pause_reason = NULL, paused_at = NULL, updated_at = ?
+                 WHERE id = ? AND company_id = ? AND status = 'pending_approval'",
+            )
             .bind(fmt_time(now()))
             .bind(agent_id.to_string())
             .bind(company_id.to_string())
             .execute(&self.pool)
             .await?;
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "UPDATE agents SET status = 'terminated', pause_reason = NULL, paused_at = NULL, updated_at = ?
+             WHERE id = ? AND company_id = ? AND status <> 'terminated'",
+        )
+        .bind(fmt_time(now()))
+        .bind(agent_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        Self::clear_primary_agent_on(&mut tx, company_id, agent_id, None).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3794,6 +4045,145 @@ impl Store {
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("issue {reference}")))?;
         issue_from(&row)
+    }
+
+    /// One author's feedback votes on one issue in one company,
+    /// newest first (W2-16).
+    pub async fn list_issue_feedback_votes(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        author_user_id: &str,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id, company_id, issue_id, target_type, target_id, \
+             author_user_id, vote, reason, shared_with_labs, shared_at, \
+             consent_version, redaction_summary, created_at, updated_at \
+             FROM feedback_votes \
+             WHERE company_id = ? AND issue_id = ? AND author_user_id = ? \
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(author_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(feedback_vote_value).collect()
+    }
+
+    /// Company and issue owning one feedback trace (W2-16); the
+    /// issue must exist in the same company or the trace does not
+    /// resolve.
+    pub async fn feedback_trace_issue(&self, trace_id: Uuid) -> StoreResult<Option<(Uuid, Uuid)>> {
+        let row = sqlx::query(
+            "SELECT fe.company_id AS company_id, fe.issue_id AS issue_id \
+             FROM feedback_exports fe \
+             JOIN issues i ON i.id = fe.issue_id AND i.company_id = fe.company_id \
+             WHERE fe.id = ?",
+        )
+        .bind(trace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some((
+                parse_uuid("company_id", &text(&row, "company_id")?)?,
+                parse_uuid("issue_id", &text(&row, "issue_id")?)?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    /// Feedback traces on one issue in one company (W2-16), with
+    /// the plan's exact optional filters and newest-first order.
+    pub async fn list_issue_feedback_traces(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        filters: &FeedbackReadFilters,
+    ) -> StoreResult<Vec<Value>> {
+        let from = match &filters.from {
+            Some(value) => Some(fmt_time(parse_time("from", value)?)),
+            None => None,
+        };
+        let to = match &filters.to {
+            Some(value) => Some(fmt_time(parse_time("to", value)?)),
+            None => None,
+        };
+        let rows = sqlx::query(
+            "SELECT fe.id, fe.company_id, fe.feedback_vote_id, fe.issue_id, \
+             fe.project_id, i.identifier AS issue_identifier, \
+             i.title AS issue_title, fe.author_user_id, fe.target_type, \
+             fe.target_id, fe.vote, fe.status, fe.destination, fe.export_id, \
+             fe.consent_version, fe.schema_version, fe.bundle_version, \
+             fe.payload_version, fe.payload_digest, \
+             CASE WHEN ? = 1 THEN fe.payload_snapshot ELSE NULL END AS payload_snapshot, \
+             fe.target_summary, fe.redaction_summary, fe.attempt_count, \
+             fe.last_attempted_at, fe.exported_at, fe.failure_reason, \
+             fe.created_at, fe.updated_at \
+             FROM feedback_exports fe \
+             JOIN issues i ON i.id = fe.issue_id AND i.company_id = fe.company_id \
+             WHERE fe.company_id = ? AND fe.issue_id = ? \
+             AND (CAST(? AS TEXT) IS NULL OR fe.target_type = CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NULL OR fe.vote = CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NULL OR fe.status = CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NULL OR fe.created_at >= CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NULL OR fe.created_at <= CAST(? AS TEXT)) \
+             AND (? = 0 OR fe.status <> 'local_only') \
+             ORDER BY fe.created_at DESC, fe.id DESC",
+        )
+        .bind(i64::from(filters.include_payload))
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(filters.target_type.clone())
+        .bind(filters.target_type.clone())
+        .bind(filters.vote.clone())
+        .bind(filters.vote.clone())
+        .bind(filters.status.clone())
+        .bind(filters.status.clone())
+        .bind(from.clone())
+        .bind(from)
+        .bind(to.clone())
+        .bind(to)
+        .bind(i64::from(filters.shared_only))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(feedback_trace_value).collect()
+    }
+
+    /// One feedback trace by all three IDs (W2-16); the payload
+    /// snapshot is selected only when `include_payload` is set.
+    pub async fn get_issue_feedback_trace(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        trace_id: Uuid,
+        include_payload: bool,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT fe.id, fe.company_id, fe.feedback_vote_id, fe.issue_id, \
+             fe.project_id, i.identifier AS issue_identifier, \
+             i.title AS issue_title, fe.author_user_id, fe.target_type, \
+             fe.target_id, fe.vote, fe.status, fe.destination, fe.export_id, \
+             fe.consent_version, fe.schema_version, fe.bundle_version, \
+             fe.payload_version, fe.payload_digest, \
+             CASE WHEN ? = 1 THEN fe.payload_snapshot ELSE NULL END AS payload_snapshot, \
+             fe.target_summary, fe.redaction_summary, fe.attempt_count, \
+             fe.last_attempted_at, fe.exported_at, fe.failure_reason, \
+             fe.created_at, fe.updated_at \
+             FROM feedback_exports fe \
+             JOIN issues i ON i.id = fe.issue_id AND i.company_id = fe.company_id \
+             WHERE fe.company_id = ? AND fe.issue_id = ? AND fe.id = ?",
+        )
+        .bind(i64::from(include_payload))
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(trace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(feedback_trace_value(&row)?)),
+            None => Ok(None),
+        }
     }
 
     pub async fn list_issues(
@@ -4428,6 +4818,761 @@ impl Store {
         }
     }
 
+    /// Work-product DTO projection (W2-05): exactly the agreed
+    /// camelCase keys; absent optionals are null, JSON text is
+    /// parsed, and `isPrimary` is a boolean.
+    fn work_product_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+        Ok(serde_json::json!({
+            "id": text(row, "id")?,
+            "companyId": text(row, "company_id")?,
+            "issueId": text(row, "issue_id")?,
+            "projectId": opt_text(row, "project_id")?,
+            "executionWorkspaceId": opt_text(row, "execution_workspace_id")?,
+            "runtimeServiceId": opt_text(row, "runtime_service_id")?,
+            "type": text(row, "type")?,
+            "provider": text(row, "provider")?,
+            "externalId": opt_text(row, "external_id")?,
+            "title": text(row, "title")?,
+            "url": opt_text(row, "url")?,
+            "status": text(row, "status")?,
+            "reviewState": text(row, "review_state")?,
+            "isPrimary": int(row, "is_primary")? == 1,
+            "healthStatus": text(row, "health_status")?,
+            "summary": opt_text(row, "summary")?,
+            "metadata": opt_json_or_null(row, "metadata")?,
+            "sourceTrust": opt_json_or_null(row, "source_trust")?,
+            "createdByRunId": opt_text(row, "created_by_run_id")?,
+            "createdAt": text(row, "created_at")?,
+            "updatedAt": text(row, "updated_at")?,
+        }))
+    }
+
+    /// Response-only runtime-service reconciliation (W2-05):
+    /// a live same-company service URL wins, missing or
+    /// non-running services read `closed`, and health is
+    /// `healthy` only for a running healthy service.
+    async fn project_work_product_runtime(&self, products: &mut [Value]) -> StoreResult<()> {
+        for product in products.iter_mut() {
+            if product.get("type").and_then(Value::as_str) != Some("runtime_service") {
+                continue;
+            }
+            let Some(service_id) = product
+                .get("runtimeServiceId")
+                .and_then(Value::as_str)
+                .and_then(|text| Uuid::parse_str(text).ok())
+            else {
+                continue;
+            };
+            let company_text = product
+                .get("companyId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let row = sqlx::query(
+                "SELECT status, health_status, url FROM workspace_runtime_services \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(company_text)
+            .bind(service_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some(obj) = product.as_object_mut() else {
+                continue;
+            };
+            match row {
+                Some(row) => {
+                    let status = text(&row, "status")?;
+                    let health = text(&row, "health_status")?;
+                    let url = opt_text(&row, "url")?;
+                    if let Some(url) = url {
+                        obj.insert("url".to_owned(), Value::String(url));
+                    }
+                    let running = status == "running";
+                    if !running {
+                        obj.insert("status".to_owned(), Value::String("closed".to_owned()));
+                    }
+                    obj.insert(
+                        "healthStatus".to_owned(),
+                        Value::String(
+                            if running && health == "healthy" {
+                                "healthy"
+                            } else {
+                                "unhealthy"
+                            }
+                            .to_owned(),
+                        ),
+                    );
+                }
+                None => {
+                    obj.insert("status".to_owned(), Value::String("closed".to_owned()));
+                    obj.insert(
+                        "healthStatus".to_owned(),
+                        Value::String("unhealthy".to_owned()),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn get_issue_work_product(&self, id: Uuid) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at FROM issue_work_products WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(Self::work_product_value(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list_issue_work_products(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at FROM issue_work_products \
+             WHERE company_id = ? AND issue_id = ? \
+             ORDER BY is_primary DESC, updated_at DESC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<Value> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(Self::work_product_value(row)?);
+        }
+        self.project_work_product_runtime(&mut out).await?;
+        Ok(out)
+    }
+
+    pub async fn list_issue_pull_requests(
+        &self,
+        company_id: Uuid,
+        ids: &[Uuid],
+    ) -> StoreResult<std::collections::BTreeMap<Uuid, Vec<Value>>> {
+        let mut out: std::collections::BTreeMap<Uuid, Vec<Value>> =
+            ids.iter().map(|id| (*id, Vec::new())).collect();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(
+            "SELECT id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at FROM issue_work_products \
+                 WHERE company_id = ",
+        );
+        builder.push_bind(company_id.to_string());
+        builder.push(" AND type = 'pull_request' AND issue_id IN (");
+        for (index, id) in ids.iter().enumerate() {
+            if index > 0 {
+                builder.push(", ");
+            }
+            builder.push_bind(id.to_string());
+        }
+        builder.push(") ORDER BY is_primary DESC, updated_at DESC, id ASC");
+        let rows = builder.build().fetch_all(&self.pool).await?;
+        for row in &rows {
+            let value = Self::work_product_value(row)?;
+            if let Some(issue_id) = value
+                .get("issueId")
+                .and_then(Value::as_str)
+                .and_then(|text| Uuid::parse_str(text).ok())
+                && let Some(bucket) = out.get_mut(&issue_id)
+            {
+                bucket.push(value);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Agent issue readability for work-product reads (W2-05):
+    /// same-company issue that is `open`, assigned to or created
+    /// by the agent, or tied to the nonempty verified
+    /// responsible user as creator/assignee/responsible.
+    pub async fn work_product_agent_issue_readable(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        agent_id: Uuid,
+        user_id: Option<&str>,
+    ) -> StoreResult<bool> {
+        let agent_text = agent_id.to_string();
+        let company_text = company_id.to_string();
+        let issue_text = issue_id.to_string();
+        let row = match user_id.filter(|text| !text.is_empty()) {
+            Some(user_text) => {
+                sqlx::query(
+                    "SELECT id FROM issues WHERE company_id = ? AND id = ? AND (\
+                         visibility = 'open' OR assignee_agent_id = ? \
+                         OR created_by_agent_id = ? \
+                         OR created_by_user_id = ? OR assignee_user_id = ? \
+                         OR responsible_user_id = ?) LIMIT 1",
+                )
+                .bind(&company_text)
+                .bind(&issue_text)
+                .bind(&agent_text)
+                .bind(&agent_text)
+                .bind(user_text)
+                .bind(user_text)
+                .bind(user_text)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id FROM issues WHERE company_id = ? AND id = ? AND (\
+                         visibility = 'open' OR assignee_agent_id = ? \
+                         OR created_by_agent_id = ?) LIMIT 1",
+                )
+                .bind(&company_text)
+                .bind(&issue_text)
+                .bind(&agent_text)
+                .bind(&agent_text)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        };
+        Ok(row.is_some())
+    }
+
+    async fn work_product_activity(
+        tx: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        actor_type: &str,
+        actor_id: &str,
+        action: &str,
+        issue_id: Uuid,
+        run_id: Option<Uuid>,
+        details: &Value,
+    ) -> StoreResult<()> {
+        let agent_id: Option<String> = if actor_type == "agent" {
+            Some(actor_id.to_owned())
+        } else {
+            None
+        };
+        sqlx::query(
+            "INSERT INTO activity_log \
+                 (id, company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, details, created_at) \
+             VALUES (?, ?, ?, ?, ?, 'issue', ?, ?, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(actor_type)
+        .bind(actor_id)
+        .bind(action)
+        .bind(issue_id.to_string())
+        .bind(agent_id)
+        .bind(run_id.map(|v| v.to_string()))
+        .bind(paperclip_domain::redaction::redact_value(details).to_string())
+        .bind(fmt_time(now()))
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Create or update a work product under the issue lock
+    /// (W2-05). `fields` carries validated camelCase writable
+    /// keys plus internal `sourceTrust`; omitted keys default
+    /// on create and retain on update. Attachment replays
+    /// (artifact/paperclip with external id and verified run)
+    /// update the existing registration row in place.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_issue_work_product(
+        &self,
+        issue: &Issue,
+        id: Option<Uuid>,
+        expected_product: Option<&Value>,
+        fields: &serde_json::Map<String, Value>,
+        actor_type: &str,
+        actor_id: &str,
+        authenticated_run_id: Option<Uuid>,
+    ) -> StoreResult<Option<Value>> {
+        let mut tx = self.begin_write().await?;
+        let lock_sql = if self.sqlite {
+            "SELECT id FROM issues WHERE company_id = ? AND id = ?"
+        } else {
+            "SELECT id FROM issues WHERE company_id = ? AND id = ? FOR UPDATE"
+        };
+        let locked = sqlx::query(lock_sql)
+            .bind(issue.company_id.to_string())
+            .bind(issue.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if locked.is_none() {
+            return Ok(None);
+        }
+        let current_issue = match Self::get_issue_on(&mut *tx, issue.id).await {
+            Ok(value) => value,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        if serde_json::to_value(&current_issue).ok() != serde_json::to_value(issue).ok() {
+            return Err(StoreError::Conflict(
+                "Issue changed while updating work products".to_owned(),
+            ));
+        }
+        let stamp = fmt_time(now());
+        let field_string = |key: &str| -> Option<Option<String>> {
+            fields
+                .get(key)
+                .map(|value| value.as_str().map(str::to_owned))
+        };
+        let mut existing: Option<Value> = None;
+        let mut existing_id: Option<Uuid> = id;
+        if let Some(product_id) = id {
+            let row = sqlx::query(
+                "SELECT id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at FROM issue_work_products \
+                 WHERE company_id = ? AND issue_id = ? AND id = ?",
+            )
+            .bind(issue.company_id.to_string())
+            .bind(issue.id.to_string())
+            .bind(product_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let current = Self::work_product_value(&row)?;
+            if let Some(expected) = expected_product
+                && &current != expected
+            {
+                return Err(StoreError::Conflict(
+                    "Work product changed while updating it".to_owned(),
+                ));
+            }
+            existing = Some(current);
+        }
+        let existing_string = |row: &Value, key: &str| -> Option<String> {
+            row.get(key)
+                .and_then(|value| value.as_str().map(str::to_owned))
+        };
+        let eff_string =
+            |existing: &Option<Value>, key: &str, post_default: Option<String>| -> Option<String> {
+                if let Some(present) = field_string(key) {
+                    return present;
+                }
+                match existing {
+                    Some(row) => existing_string(row, key),
+                    None => post_default,
+                }
+            };
+        let eff_uuid =
+            |existing: &Option<Value>, key: &str, post_default: Option<Uuid>| -> Option<Uuid> {
+                eff_string(existing, key, post_default.map(|v| v.to_string()))
+                    .and_then(|text| Uuid::parse_str(&text).ok())
+            };
+        let eff_project = if fields.contains_key("projectId") {
+            eff_uuid(&existing, "projectId", None)
+        } else {
+            match &existing {
+                Some(_) => eff_uuid(&existing, "projectId", None),
+                None => eff_uuid(&existing, "projectId", issue.project_id),
+            }
+        };
+        let eff_type = eff_string(&existing, "type", None).unwrap_or_default();
+        let eff_provider = eff_string(&existing, "provider", None).unwrap_or_default();
+        let eff_external = eff_string(&existing, "externalId", None);
+        let eff_run = eff_uuid(&existing, "createdByRunId", None);
+        let eff_workspace = eff_uuid(&existing, "executionWorkspaceId", None);
+        let eff_runtime = eff_uuid(&existing, "runtimeServiceId", None);
+        // Scope validation in-transaction (fixed 422 fields).
+        if let Some(project_id) = eff_project {
+            let found = sqlx::query("SELECT id FROM projects WHERE company_id = ? AND id = ?")
+                .bind(issue.company_id.to_string())
+                .bind(project_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+            if found.is_none() {
+                return Err(StoreError::InvalidData(
+                    "projectId".to_owned(),
+                    project_id.to_string(),
+                ));
+            }
+        }
+        if let Some(workspace_id) = eff_workspace {
+            let found =
+                sqlx::query("SELECT id FROM execution_workspaces WHERE company_id = ? AND id = ?")
+                    .bind(issue.company_id.to_string())
+                    .bind(workspace_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if found.is_none() {
+                return Err(StoreError::InvalidData(
+                    "executionWorkspaceId".to_owned(),
+                    workspace_id.to_string(),
+                ));
+            }
+        }
+        if let Some(service_id) = eff_runtime {
+            let row = sqlx::query(
+                "SELECT issue_id, execution_workspace_id FROM workspace_runtime_services \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(issue.company_id.to_string())
+            .bind(service_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let invalid =
+                || StoreError::InvalidData("runtimeServiceId".to_owned(), service_id.to_string());
+            let Some(row) = row else {
+                return Err(invalid());
+            };
+            let bound_issue: Option<String> = row.try_get("issue_id")?;
+            let bound_workspace: Option<String> = row.try_get("execution_workspace_id")?;
+            let bound_to_this_issue = bound_issue.as_deref() == Some(issue.id.to_string().as_str());
+            let bound_to_workspace = bound_issue.is_none()
+                && eff_workspace.is_some()
+                && bound_workspace.as_deref() == eff_workspace.map(|v| v.to_string()).as_deref();
+            if !bound_to_this_issue && !bound_to_workspace {
+                return Err(invalid());
+            }
+        }
+        // Attachment replay dedupe on create; collision on patch.
+        let mut replay = false;
+        if eff_type == "artifact"
+            && eff_provider == "paperclip"
+            && let (Some(external), Some(run_id)) = (&eff_external, eff_run)
+        {
+            let row = sqlx::query(
+                    "SELECT id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at FROM issue_work_products \
+                     WHERE company_id = ? AND issue_id = ? AND type = 'artifact' \
+                       AND provider = 'paperclip' AND external_id = ? \
+                       AND created_by_run_id = ?",
+                )
+                .bind(issue.company_id.to_string())
+                .bind(issue.id.to_string())
+                .bind(external)
+                .bind(run_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(row) = row {
+                let found = Self::work_product_value(&row)?;
+                let found_id = found
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|text| Uuid::parse_str(text).ok());
+                match id {
+                    None => {
+                        existing = Some(found);
+                        existing_id = found_id;
+                        replay = true;
+                    }
+                    Some(product_id) if found_id != Some(product_id) => {
+                        return Err(StoreError::Conflict(
+                            "Work product attachment is already registered for this run".to_owned(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let eff_bool = |key: &str, post_default: bool| -> bool {
+            if let Some(value) = fields.get(key).and_then(Value::as_bool) {
+                return value;
+            }
+            match &existing {
+                Some(row) => row
+                    .get(key)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(post_default),
+                None => post_default,
+            }
+        };
+        let eff_is_primary = eff_bool("isPrimary", false);
+        let eff_metadata = if let Some(value) = fields.get("metadata") {
+            value.clone()
+        } else {
+            match &existing {
+                Some(row) => row.get("metadata").cloned().unwrap_or(Value::Null),
+                None => Value::Null,
+            }
+        };
+        let eff_trust = if let Some(value) = fields.get("sourceTrust") {
+            value.clone()
+        } else {
+            match &existing {
+                Some(row) => row.get("sourceTrust").cloned().unwrap_or(Value::Null),
+                None => Value::Null,
+            }
+        };
+        let metadata_text: Option<String> = if eff_metadata.is_null() {
+            None
+        } else {
+            Some(eff_metadata.to_string())
+        };
+        let trust_text: Option<String> = if eff_trust.is_null() {
+            None
+        } else {
+            Some(eff_trust.to_string())
+        };
+        let product_id = existing_id.unwrap_or_else(new_id);
+        if eff_is_primary {
+            sqlx::query(
+                "UPDATE issue_work_products SET is_primary = 0, updated_at = ? \
+                 WHERE company_id = ? AND issue_id = ? AND type = ? \
+                   AND is_primary = 1 AND id <> ?",
+            )
+            .bind(&stamp)
+            .bind(issue.company_id.to_string())
+            .bind(issue.id.to_string())
+            .bind(&eff_type)
+            .bind(product_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        let eff_title = eff_string(&existing, "title", None).unwrap_or_default();
+        let eff_url = eff_string(&existing, "url", None);
+        let eff_status =
+            eff_string(&existing, "status", Some("active".to_owned())).unwrap_or_default();
+        let eff_review =
+            eff_string(&existing, "reviewState", Some("none".to_owned())).unwrap_or_default();
+        let eff_health =
+            eff_string(&existing, "healthStatus", Some("unknown".to_owned())).unwrap_or_default();
+        let eff_summary = eff_string(&existing, "summary", None);
+        let is_create = existing.is_none();
+        let created_at = match &existing {
+            Some(row) => existing_string(row, "createdAt").unwrap_or_else(|| stamp.clone()),
+            None => stamp.clone(),
+        };
+        if is_create {
+            sqlx::query(
+                "INSERT INTO issue_work_products \
+                     (id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(product_id.to_string())
+            .bind(issue.company_id.to_string())
+            .bind(issue.id.to_string())
+            .bind(eff_project.map(|v| v.to_string()))
+            .bind(eff_workspace.map(|v| v.to_string()))
+            .bind(eff_runtime.map(|v| v.to_string()))
+            .bind(&eff_type)
+            .bind(&eff_provider)
+            .bind(&eff_external)
+            .bind(&eff_title)
+            .bind(&eff_url)
+            .bind(&eff_status)
+            .bind(&eff_review)
+            .bind(i64::from(eff_is_primary))
+            .bind(&eff_health)
+            .bind(&eff_summary)
+            .bind(&metadata_text)
+            .bind(&trust_text)
+            .bind(eff_run.map(|v| v.to_string()))
+            .bind(&created_at)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            let updated = sqlx::query(
+                "UPDATE issue_work_products SET project_id = ?, execution_workspace_id = ?, \
+                        runtime_service_id = ?, type = ?, provider = ?, external_id = ?, \
+                        title = ?, url = ?, status = ?, review_state = ?, is_primary = ?, \
+                        health_status = ?, summary = ?, metadata = ?, source_trust = ?, \
+                        created_by_run_id = ?, updated_at = ? \
+                 WHERE company_id = ? AND issue_id = ? AND id = ?",
+            )
+            .bind(eff_project.map(|v| v.to_string()))
+            .bind(eff_workspace.map(|v| v.to_string()))
+            .bind(eff_runtime.map(|v| v.to_string()))
+            .bind(&eff_type)
+            .bind(&eff_provider)
+            .bind(&eff_external)
+            .bind(&eff_title)
+            .bind(&eff_url)
+            .bind(&eff_status)
+            .bind(&eff_review)
+            .bind(i64::from(eff_is_primary))
+            .bind(&eff_health)
+            .bind(&eff_summary)
+            .bind(&metadata_text)
+            .bind(&trust_text)
+            .bind(eff_run.map(|v| v.to_string()))
+            .bind(&stamp)
+            .bind(issue.company_id.to_string())
+            .bind(issue.id.to_string())
+            .bind(product_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Ok(None);
+            }
+        }
+        if is_create || replay {
+            Self::work_product_activity(
+                &mut tx,
+                issue.company_id,
+                actor_type,
+                actor_id,
+                "issue.work_product_created",
+                issue.id,
+                authenticated_run_id,
+                &serde_json::json!({
+                    "workProductId": product_id,
+                    "type": eff_type,
+                    "provider": eff_provider,
+                }),
+            )
+            .await?;
+        } else {
+            const PUBLIC_KEYS: &[&str] = &[
+                "projectId",
+                "executionWorkspaceId",
+                "runtimeServiceId",
+                "type",
+                "provider",
+                "externalId",
+                "title",
+                "url",
+                "status",
+                "reviewState",
+                "isPrimary",
+                "healthStatus",
+                "summary",
+                "metadata",
+                "createdByRunId",
+            ];
+            let mut changed: Vec<String> = fields
+                .keys()
+                .filter(|key| PUBLIC_KEYS.contains(&key.as_str()))
+                .cloned()
+                .collect();
+            changed.sort();
+            Self::work_product_activity(
+                &mut tx,
+                issue.company_id,
+                actor_type,
+                actor_id,
+                "issue.work_product_updated",
+                issue.id,
+                authenticated_run_id,
+                &serde_json::json!({
+                    "workProductId": product_id,
+                    "changedKeys": changed,
+                }),
+            )
+            .await?;
+        }
+        let row = sqlx::query(
+            "SELECT id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at FROM issue_work_products \
+             WHERE company_id = ? AND issue_id = ? AND id = ?",
+        )
+        .bind(issue.company_id.to_string())
+        .bind(issue.id.to_string())
+        .bind(product_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let value = match row {
+            Some(row) => Self::work_product_value(&row)?,
+            None => return Ok(None),
+        };
+        tx.commit().await?;
+        Ok(Some(value))
+    }
+
+    pub async fn delete_issue_work_product(
+        &self,
+        issue: &Issue,
+        id: Uuid,
+        actor_type: &str,
+        actor_id: &str,
+        authenticated_run_id: Option<Uuid>,
+    ) -> StoreResult<Option<Value>> {
+        let mut tx = self.begin_write().await?;
+        let lock_sql = if self.sqlite {
+            "SELECT id FROM issues WHERE company_id = ? AND id = ?"
+        } else {
+            "SELECT id FROM issues WHERE company_id = ? AND id = ? FOR UPDATE"
+        };
+        let locked = sqlx::query(lock_sql)
+            .bind(issue.company_id.to_string())
+            .bind(issue.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if locked.is_none() {
+            return Ok(None);
+        }
+        let current_issue = match Self::get_issue_on(&mut *tx, issue.id).await {
+            Ok(value) => value,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        if serde_json::to_value(&current_issue).ok() != serde_json::to_value(issue).ok() {
+            return Err(StoreError::Conflict(
+                "Issue changed while updating work products".to_owned(),
+            ));
+        }
+        let row = sqlx::query(
+            "SELECT id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at FROM issue_work_products \
+             WHERE company_id = ? AND issue_id = ? AND id = ?",
+        )
+        .bind(issue.company_id.to_string())
+        .bind(issue.id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let prior = Self::work_product_value(&row)?;
+        sqlx::query(
+            "DELETE FROM issue_work_products WHERE company_id = ? AND issue_id = ? AND id = ?",
+        )
+        .bind(issue.company_id.to_string())
+        .bind(issue.id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        Self::work_product_activity(
+            &mut tx,
+            issue.company_id,
+            actor_type,
+            actor_id,
+            "issue.work_product_deleted",
+            issue.id,
+            authenticated_run_id,
+            &serde_json::json!({
+                "workProductId": id,
+                "type": prior.get("type").cloned().unwrap_or(Value::Null),
+                "provider": prior.get("provider").cloned().unwrap_or(Value::Null),
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(prior))
+    }
+
+    /// Lock and read one work product inside a caller-owned
+    /// transaction (W2-05 review materialization).
+    pub async fn lock_work_product_review_source(
+        &self,
+        tx: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        issue_id: Uuid,
+        product_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let query_text = if self.sqlite {
+            "SELECT id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at FROM issue_work_products \
+             WHERE company_id = ? AND issue_id = ? AND id = ?"
+        } else {
+            "SELECT id,company_id,issue_id,project_id,execution_workspace_id,runtime_service_id,type,provider,external_id,title,url,status,review_state,is_primary,health_status,summary,metadata,source_trust,created_by_run_id,created_at,updated_at FROM issue_work_products \
+             WHERE company_id = ? AND issue_id = ? AND id = ? FOR UPDATE"
+        };
+        let row = sqlx::query(query_text)
+            .bind(company_id.to_string())
+            .bind(issue_id.to_string())
+            .bind(product_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(Self::work_product_value(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Earliest goal in the company (`created_at ASC, id ASC`), or
     /// `None`. Pinned Rust definition (contract section 3.6): the
     /// upstream `getDefaultCompanyGoal` body was not opened, so
@@ -4861,6 +6006,56 @@ impl Store {
                 return Err(StoreError::IssuePaused(Box::new(gate)));
             }
         }
+        // W2-12: a verified board comment wake joins (or starts) the
+        // queued-comments index for its issue. The pause exception
+        // above already admitted the verified receipt; unrelated
+        // wakes never touch the index.
+        let queue_comment = if admission == WakeAdmission::Normal {
+            match issue_id {
+                Some(iid) => {
+                    let reason = payload
+                        .get("wakeReason")
+                        .or_else(|| payload.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let pair_source = payload
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if reason == "issue_commented" && pair_source == "issue.comment" {
+                        tree_control::verified_queue_comment(
+                            conn, company_id, iid, payload, actor_type, actor_id,
+                        )
+                        .await?
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let (Some(comment), Some(iid)) = (&queue_comment, issue_id)
+            && let Some(existing_run) = queued_comments::admit_verified_board_comment(
+                conn,
+                company_id,
+                agent_id,
+                iid,
+                comment.id,
+                &comment.body,
+                actor_id.unwrap_or_default(),
+                idempotency_key.is_some(),
+                &fmt_time(now()),
+            )
+            .await?
+        {
+            return Self::get_run_on(conn, existing_run).await;
+        }
         // A board tree operation can legitimately resume more than one
         // agent's ordinary queue cap. Its work is bounded by the snapshot
         // and the per-issue/one-resume checks in the same transaction.
@@ -4893,6 +6088,12 @@ impl Store {
             map.remove("paperclipSecrets");
             map.remove("treeHoldInteraction");
             map.remove("activeTreeHold");
+            // Unverified input never carries queue-owned projections;
+            // verified wakes get them rewritten below.
+            if queue_comment.is_none() {
+                map.remove("_paperclipWakeContext");
+                map.remove("wakeCommentIds");
+            }
         }
         let reason = stripped_payload.get("wakeReason").and_then(Value::as_str);
         let encoded = stripped_payload.to_string();
@@ -4936,6 +6137,18 @@ impl Store {
         .bind(&stamp)
         .execute(&mut *conn)
         .await?;
+        if let (Some(comment), Some(iid)) = (&queue_comment, issue_id) {
+            queued_comments::insert_queue_row_on(
+                conn,
+                company_id,
+                iid,
+                &wakeup_id.to_string(),
+                Some(run_id),
+                comment.id,
+                &fmt_time(now()),
+            )
+            .await?;
+        }
         Self::get_run_on(conn, run_id).await
     }
 
@@ -5108,6 +6321,87 @@ impl Store {
                 if let Some(gate) = tree_control::run_pause_gate(&mut tx, &run, issue_id).await? {
                     tree_control::suppress_run(&mut tx, &run, &gate).await?;
                     continue;
+                }
+                // W2-12 queued-comment runs: another running holder
+                // fences this run, and a verified legacy receipt is
+                // indexed before the claim starts it.
+                let wake_id: Option<String> =
+                    sqlx::query_scalar("SELECT wakeup_request_id FROM heartbeat_runs WHERE id = ?")
+                        .bind(run.id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if let Some(wake_id) = wake_id {
+                    let has_rows =
+                        queued_comments::wake_has_queue_rows(&mut tx, company_id, &wake_id).await?;
+                    let legacy_wake = if has_rows {
+                        None
+                    } else {
+                        let wake = sqlx::query(
+                            "SELECT payload, requested_by_actor_type,                                     requested_by_actor_id                              FROM agent_wakeup_requests                              WHERE id = ? AND company_id = ?",
+                        )
+                        .bind(&wake_id)
+                        .bind(company_id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        match wake {
+                            Some(wake) => {
+                                let payload: Option<Value> = opt_text(&wake, "payload")?
+                                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                                match payload {
+                                    Some(payload) => {
+                                        let verified = tree_control::verified_queue_comment(
+                                            &mut tx,
+                                            company_id,
+                                            issue_id,
+                                            &payload,
+                                            opt_text(&wake, "requested_by_actor_type")?.as_deref(),
+                                            opt_text(&wake, "requested_by_actor_id")?.as_deref(),
+                                        )
+                                        .await?;
+                                        verified.map(|_value| {
+                                            (
+                                                payload,
+                                                opt_text(&wake, "requested_by_actor_type")
+                                                    .ok()
+                                                    .flatten(),
+                                                opt_text(&wake, "requested_by_actor_id")
+                                                    .ok()
+                                                    .flatten(),
+                                            )
+                                        })
+                                    }
+                                    None => None,
+                                }
+                            }
+                            None => None,
+                        }
+                    };
+                    if has_rows || legacy_wake.is_some() {
+                        let held: i64 = sqlx::query_scalar(
+                            "SELECT COUNT(*) FROM issues i                              JOIN heartbeat_runs r                                ON r.id IN (i.execution_run_id, i.checkout_run_id)                              WHERE i.company_id = ? AND i.id = ? AND r.id <> ?                                AND r.status = 'running' AND r.company_id = i.company_id",
+                        )
+                        .bind(company_id.to_string())
+                        .bind(issue_id.to_string())
+                        .bind(run.id.to_string())
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if held > 0 {
+                            continue;
+                        }
+                        if let Some((payload, atype, aid)) = legacy_wake {
+                            queued_comments::materialize_legacy_queue_on(
+                                &mut tx,
+                                company_id,
+                                issue_id,
+                                &wake_id,
+                                &payload,
+                                atype.as_deref(),
+                                aid.as_deref(),
+                                &fmt_time(now()),
+                            )
+                            .await?;
+                        }
+                    }
                 }
             }
             if let Some(mut claimed) =
@@ -5320,6 +6614,30 @@ impl Store {
                     "createdAt": text(row, "created_at")?,
                 }),
             ));
+        }
+        Ok(out)
+    }
+
+    /// Saved run-diff payloads for one verified run (W2-05):
+    /// payloads only, newest sequence first, capped at 20.
+    pub async fn list_work_product_diff_payloads(
+        &self,
+        company_id: Uuid,
+        run_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT payload FROM heartbeat_run_events \
+             WHERE company_id = ? AND run_id = ? \
+               AND event_type IN ('workspace.change.updated', 'workspace.diff.recorded') \
+             ORDER BY seq DESC LIMIT 20",
+        )
+        .bind(company_id.to_string())
+        .bind(run_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(opt_json_or_null(row, "payload")?);
         }
         Ok(out)
     }
@@ -5756,10 +7074,1040 @@ impl Store {
         }))
     }
 
+    /// Convert a USD receipt amount (JSON string or number) to
+    /// i64 sub-cents by increasing its decimal exponent by two
+    /// (dollars to cents) before the shared money rounding
+    /// (W2-28). Parse or range failure maps to `None`.
+    fn receipt_usd_sub_cents(value: &Value) -> Option<i64> {
+        let text = match value {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => return None,
+        };
+        let t = text.trim();
+        let shifted = match t.split_once(['e', 'E']) {
+            Some((mantissa, exponent)) => {
+                let exp: i32 = exponent.parse().ok()?;
+                let exp = exp.checked_add(2)?;
+                format!("{mantissa}e{exp}")
+            }
+            None => format!("{t}e2"),
+        };
+        p10_parse_sub_cents(&Value::String(shifted)).ok()
+    }
+
+    /// Redact an accounting error string and cap it at 1000
+    /// characters for presentation (W2-28).
+    fn accounting_error_text(raw: &str) -> String {
+        paperclip_domain::redaction::redact_text(raw)
+            .chars()
+            .take(1000)
+            .collect()
+    }
+
+    /// Accounting health report (W2-28): pending terminal runs
+    /// and unpriced events from one read snapshot, plus pending
+    /// budget-policy cancellations and held reservation totals.
+    /// Counts cover all qualifying rows; items are the earliest
+    /// 100 of each kind.
+    pub async fn accounting_health(&self, company_id: Uuid) -> StoreResult<Value> {
+        let mut tx = self.begin_cost_report_tx().await?;
+        let pending_row = sqlx::query(
+            "SELECT COUNT(*) AS n, \
+             MIN(COALESCE(finished_at, created_at)) AS oldest \
+             FROM heartbeat_runs \
+             WHERE company_id = ? AND cost_accounting_pending = 1 \
+             AND status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')",
+        )
+        .bind(company_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let pending_run_count = int(&pending_row, "n")?;
+        let oldest_pending_at = opt_text(&pending_row, "oldest")?;
+        let unpriced_row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM cost_events \
+             WHERE company_id = ? AND cost_status = 'unpriced' \
+             AND billing_type <> 'subscription_included'",
+        )
+        .bind(company_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let unpriced_event_count = int(&unpriced_row, "n")?;
+        let pending_cancellation_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM budget_policies \
+             WHERE company_id = ? AND enforcement_version > enforcement_delivered_version",
+        )
+        .bind(company_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let held_cents: i64 = sqlx::query_scalar(
+            "SELECT CAST(COALESCE(SUM(amount_sub_cents), 0) AS BIGINT) \
+             FROM budget_reservations WHERE company_id = ? AND state = 'held'",
+        )
+        .bind(company_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let run_rows = sqlx::query(
+            "SELECT id, agent_id, COALESCE(finished_at, created_at) AS since, \
+             accounting_last_error, accounting_attempt_count, accounting_last_attempt_at, \
+             usage_json, result_json \
+             FROM heartbeat_runs \
+             WHERE company_id = ? AND cost_accounting_pending = 1 \
+             AND status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted') \
+             ORDER BY since ASC, id ASC LIMIT 100",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let event_rows = sqlx::query(
+            "SELECT id, heartbeat_run_id, agent_id, occurred_at FROM cost_events \
+             WHERE company_id = ? AND cost_status = 'unpriced' \
+             AND billing_type <> 'subscription_included' \
+             ORDER BY occurred_at ASC, id ASC LIMIT 100",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let parse_obj = |raw: Option<String>| -> Value {
+            match raw {
+                Some(text) => serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
+                None => Value::Null,
+            }
+        };
+        let mut items = Vec::with_capacity(run_rows.len() + event_rows.len());
+        for row in &run_rows {
+            let usage = parse_obj(opt_text(row, "usage_json")?);
+            let result = parse_obj(opt_text(row, "result_json")?);
+            let provider_not_false = usage.get("accountingProviderWorkStarted")
+                != Some(&Value::Bool(false))
+                && result
+                    .get("executionRecovery")
+                    .and_then(|recovery| recovery.get("providerWorkStarted"))
+                    != Some(&Value::Bool(false));
+            let state = if usage.get("accountingReceiptReady") == Some(&Value::Bool(false))
+                && provider_not_false
+            {
+                "waiting_for_receipt"
+            } else {
+                "retryable"
+            };
+            let last_error = opt_text(row, "accounting_last_error")?
+                .map(|raw| Self::accounting_error_text(&raw))
+                .filter(|text| !text.is_empty());
+            items.push(serde_json::json!({
+                "runId": text(row, "id")?,
+                "costEventId": Value::Null,
+                "agentId": opt_text(row, "agent_id")?,
+                "state": state,
+                "lastError": last_error,
+                "attempts": int(row, "accounting_attempt_count")?,
+                "since": text(row, "since")?,
+                "lastAttemptAt": opt_text(row, "accounting_last_attempt_at")?,
+            }));
+        }
+        for row in &event_rows {
+            items.push(serde_json::json!({
+                "runId": opt_text(row, "heartbeat_run_id")?,
+                "costEventId": text(row, "id")?,
+                "agentId": opt_text(row, "agent_id")?,
+                "state": "unpriced",
+                "lastError": Value::Null,
+                "attempts": 0,
+                "since": text(row, "occurred_at")?,
+                "lastAttemptAt": Value::Null,
+            }));
+        }
+        Ok(serde_json::json!({
+            "companyId": company_id.to_string(),
+            "pendingRunCount": pending_run_count,
+            "unpricedEventCount": unpriced_event_count,
+            "oldestPendingAt": oldest_pending_at,
+            "pendingCancellationCount": pending_cancellation_count,
+            "heldReservationCents": cost_exact_cents(held_cents),
+            "items": items,
+        }))
+    }
+
+    /// Per-run receipt evidence matched by company, run, and the
+    /// literal `heartbeat:<run UUID>:` idempotency-key prefix
+    /// (W2-28). Returns (event count, cents, input, cached,
+    /// output, subscription-included count).
+    async fn accounting_receipt_totals_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        run_id: &str,
+    ) -> StoreResult<(i64, i64, i64, i64, i64, i64)> {
+        let pattern = format!("heartbeat:{run_id}:%");
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS event_count, \
+             CAST(COALESCE(SUM(COALESCE(reported_amount_sub_cents, amount_sub_cents)), 0) AS BIGINT) AS cents, \
+             CAST(COALESCE(SUM(input_tokens), 0) AS BIGINT) AS input_tokens, \
+             CAST(COALESCE(SUM(cached_input_tokens), 0) AS BIGINT) AS cached_tokens, \
+             CAST(COALESCE(SUM(output_tokens), 0) AS BIGINT) AS output_tokens, \
+             CAST(COALESCE(SUM(CASE WHEN billing_type = 'subscription_included' THEN 1 ELSE 0 END), 0) AS BIGINT) AS sub_count \
+             FROM cost_events \
+             WHERE company_id = ? AND heartbeat_run_id = ? AND idempotency_key LIKE ?",
+        )
+        .bind(company_id.to_string())
+        .bind(run_id)
+        .bind(pattern)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok((
+            int(&row, "event_count")?,
+            int(&row, "cents")?,
+            int(&row, "input_tokens")?,
+            int(&row, "cached_tokens")?,
+            int(&row, "output_tokens")?,
+            int(&row, "sub_count")?,
+        ))
+    }
+
+    /// Build accounting integrity findings on a caller-owned
+    /// connection (W2-28): legacy baselines, late receipts,
+    /// missing acknowledgement/receipts, and receipt amount or
+    /// token mismatches, plus the findings fingerprint.
+    async fn inspect_accounting_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+    ) -> StoreResult<Value> {
+        let baseline_agents: BTreeSet<String> = sqlx::query_scalar(
+            "SELECT agent_id FROM accounting_runtime_baselines WHERE company_id = ?",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        let run_rows = sqlx::query(
+            "SELECT id, agent_id, status, cost_accounting_pending, cost_accounted_at, \
+             accounting_projection_version, accounting_last_error, usage_json, result_json \
+             FROM heartbeat_runs WHERE company_id = ? ORDER BY id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+
+        let parse_obj = |raw: Option<String>| -> Value {
+            match raw {
+                Some(text) => serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
+                None => Value::Null,
+            }
+        };
+        const TERMINAL: [&str; 5] = [
+            "succeeded",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "interrupted",
+        ];
+        let mut findings: Vec<Value> = Vec::new();
+        let mut legacy_agents: BTreeSet<String> = BTreeSet::new();
+        for row in &run_rows {
+            let run_id = text(row, "id")?;
+            let agent_id = opt_text(row, "agent_id")?;
+            let status = text(row, "status")?;
+            let pending = int(row, "cost_accounting_pending")? == 1;
+            let acknowledged = opt_text(row, "cost_accounted_at")?.is_some();
+            let v2 = opt_text(row, "accounting_projection_version")?.as_deref() == Some("v2");
+            let usage = parse_obj(opt_text(row, "usage_json")?);
+            let result = parse_obj(opt_text(row, "result_json")?);
+            let provider_not_false = usage.get("accountingProviderWorkStarted")
+                != Some(&Value::Bool(false))
+                && result
+                    .get("executionRecovery")
+                    .and_then(|recovery| recovery.get("providerWorkStarted"))
+                    != Some(&Value::Bool(false));
+            let terminal = TERMINAL.contains(&status.as_str());
+            let needs_totals =
+                (acknowledged && v2) || (terminal && (pending || v2) && provider_not_false);
+            let totals = if needs_totals {
+                Some(Self::accounting_receipt_totals_on(conn, company_id, &run_id).await?)
+            } else {
+                None
+            };
+
+            if acknowledged && v2 {
+                if let Some(agent) = &agent_id {
+                    if !baseline_agents.contains(agent) && legacy_agents.insert(agent.clone()) {
+                        findings.push(serde_json::json!({
+                            "kind": "legacy_runtime",
+                            "entityId": agent,
+                            "repairable": false,
+                            "actual": { "baseline": "missing" },
+                            "expected": { "baseline": "reconciled" },
+                        }));
+                    }
+                }
+            }
+            if usage.get("accountingLateReceiptPending") == Some(&Value::Bool(true)) {
+                let error = opt_text(row, "accounting_last_error")?
+                    .map(|raw| Self::accounting_error_text(&raw))
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "late_usage_requires_reconciliation".to_owned());
+                findings.push(serde_json::json!({
+                    "kind": "receipt_mismatch",
+                    "entityId": run_id,
+                    "repairable": false,
+                    "actual": { "error": error },
+                    "expected": { "lateReceipt": "reconciled" },
+                }));
+            }
+            if terminal && (pending || v2) && provider_not_false {
+                let event_count = totals.map(|t| t.0).unwrap_or(0);
+                if !acknowledged || event_count == 0 {
+                    findings.push(serde_json::json!({
+                        "kind": if acknowledged {
+                            "missing_receipt"
+                        } else {
+                            "missing_acknowledgement"
+                        },
+                        "entityId": run_id,
+                        "repairable": false,
+                        "actual": {
+                            "acknowledged": acknowledged.to_string(),
+                            "events": event_count.to_string(),
+                        },
+                        "expected": { "acknowledged": "true", "events": ">=1" },
+                    }));
+                }
+            }
+            if acknowledged && v2 {
+                if let Some((event_count, cents, input, cached, output, sub_count)) = totals {
+                    if event_count >= 1 {
+                        let expected_token = |key: &str| -> String {
+                            match usage.get(key) {
+                                None | Some(Value::Null) => "0".to_owned(),
+                                Some(Value::Number(n)) => {
+                                    if let Some(i) = n.as_i64() {
+                                        if i >= 0 {
+                                            i.to_string()
+                                        } else {
+                                            "invalid receipt".to_owned()
+                                        }
+                                    } else if let Some(u) = n.as_u64() {
+                                        u.to_string()
+                                    } else {
+                                        "invalid receipt".to_owned()
+                                    }
+                                }
+                                Some(Value::String(s)) => match s.trim().parse::<i64>() {
+                                    Ok(i) if i >= 0 => i.to_string(),
+                                    _ => "invalid receipt".to_owned(),
+                                },
+                                _ => "invalid receipt".to_owned(),
+                            }
+                        };
+                        let subscription = usage.get("billingType")
+                            == Some(&Value::String("subscription_included".to_owned()))
+                            || sub_count == event_count;
+                        let expected_cents = if subscription {
+                            cost_exact_cents(0)
+                        } else {
+                            let usage_value = ["cacheAdjustedCostUsd", "costUsdExact", "costUsd"]
+                                .iter()
+                                .find_map(|key| usage.get(*key))
+                                .filter(|value| !value.is_null());
+                            match usage_value {
+                                None => cost_exact_cents(0),
+                                Some(value) => Self::receipt_usd_sub_cents(value)
+                                    .map(cost_exact_cents)
+                                    .unwrap_or_else(|| "invalid receipt".to_owned()),
+                            }
+                        };
+                        let actual = serde_json::json!({
+                            "cents": cost_exact_cents(cents),
+                            "input": input.to_string(),
+                            "cached": cached.to_string(),
+                            "output": output.to_string(),
+                        });
+                        let expected = serde_json::json!({
+                            "cents": expected_cents,
+                            "input": expected_token("inputTokens"),
+                            "cached": expected_token("cachedInputTokens"),
+                            "output": expected_token("outputTokens"),
+                        });
+                        if actual != expected {
+                            findings.push(serde_json::json!({
+                                "kind": "receipt_mismatch",
+                                "entityId": run_id,
+                                "repairable": false,
+                                "actual": actual,
+                                "expected": expected,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        findings.sort_by(|a, b| {
+            let key = |finding: &Value| {
+                (
+                    finding["kind"].as_str().unwrap_or_default().to_owned(),
+                    finding["entityId"].as_str().unwrap_or_default().to_owned(),
+                    p10_canonical(&finding["actual"]),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        let fingerprint = p10_sha256_hex(&p10_canonical(&serde_json::json!({
+            "companyId": company_id.to_string(),
+            "findings": findings,
+        })));
+        Ok(serde_json::json!({
+            "companyId": company_id.to_string(),
+            "findings": findings,
+            "fingerprint": fingerprint,
+            "checkedAt": fmt_time(now()),
+        }))
+    }
+
+    /// Accounting integrity inspection in one read snapshot
+    /// (W2-28).
+    pub async fn inspect_accounting(&self, company_id: Uuid) -> StoreResult<Value> {
+        let mut tx = self.begin_cost_report_tx().await?;
+        let inspected = Self::inspect_accounting_on(&mut *tx, company_id).await?;
+        tx.commit().await?;
+        Ok(inspected)
+    }
+
+    /// Guarded accounting repair audit (W2-28): reinspect inside
+    /// a write transaction, compare the fingerprint, and append
+    /// one activity record in the same transaction. The ledger,
+    /// budgets and projections are never modified. Serialization
+    /// failures (SQLSTATE 40001/40P01) retry up to three attempts
+    /// with a fresh fingerprint check each time.
+    pub async fn audit_accounting_repair(
+        &self,
+        company_id: Uuid,
+        fingerprint: &str,
+        reason: &str,
+        actor_id: &str,
+    ) -> StoreResult<Value> {
+        const CONFLICT_TEXT: &str =
+            "Accounting changed since inspection; inspect again before repairing";
+        let is_retryable_sqlx = |err: &sqlx::Error| -> bool {
+            match err {
+                sqlx::Error::Database(db) => {
+                    matches!(db.code().as_deref(), Some("40001") | Some("40P01"))
+                }
+                _ => false,
+            }
+        };
+        let is_retryable = |err: &StoreError| -> bool {
+            match err {
+                StoreError::Database(sqlx_err) => is_retryable_sqlx(sqlx_err),
+                _ => false,
+            }
+        };
+        for attempt in 0..3 {
+            let mut tx = self.begin_write().await?;
+            if !self.sqlite {
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let inspected = match Self::inspect_accounting_on(&mut *tx, company_id).await {
+                Ok(value) => value,
+                Err(err) if attempt < 2 && is_retryable(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            if inspected["fingerprint"].as_str() != Some(fingerprint) {
+                return Err(StoreError::Conflict(CONFLICT_TEXT.to_owned()));
+            }
+            self.log_activity_on(
+                &mut *tx,
+                company_id,
+                "user",
+                actor_id,
+                "accounting.projections_repaired",
+                "company",
+                &company_id.to_string(),
+                None,
+                None,
+                &serde_json::json!({
+                    "fingerprint": fingerprint,
+                    "reason": reason.trim(),
+                    "repairs": [],
+                }),
+            )
+            .await?;
+            match tx.commit().await {
+                Ok(()) => return Ok(inspected),
+                Err(err) if attempt < 2 && is_retryable_sqlx(&err) => {
+                    continue;
+                }
+                Err(err) => return Err(StoreError::Database(err)),
+            }
+        }
+        Err(StoreError::Conflict(CONFLICT_TEXT.to_owned()))
+    }
+
+    /// Read-only snapshot transaction for multi-query cost reports
+    /// (W2-26): plain BEGIN on SQLite, REPEATABLE READ READ ONLY on
+    /// PostgreSQL.
+    async fn begin_cost_report_tx(&self) -> StoreResult<sqlx::Transaction<'static, sqlx::Any>> {
+        let mut tx = self.pool.begin_with("BEGIN").await?;
+        if !self.sqlite {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(tx)
+    }
+
+    /// Per-user cost attribution report (W2-26). Service-kind
+    /// charges (`decision`, `fast_response`, `prompt_injection`)
+    /// attribute to the event's `responsible_user_id`; all other
+    /// kinds to the matched run's. Charges whose responsible user
+    /// has no same-company user membership (or is the synthetic
+    /// `local-board`) fall into the single null group. Charged
+    /// rows sort by spend descending (null IDs last on ties);
+    /// active members without charges append as zero rows.
+    pub async fn costs_by_user(
+        &self,
+        company_id: Uuid,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> StoreResult<Value> {
+        const RESPONSIBLE: &str = "CASE WHEN ce.usage_kind IN \
+             ('decision', 'fast_response', 'prompt_injection') \
+             THEN ce.responsible_user_id ELSE hr.responsible_user_id END";
+        const INPUT_TOKENS: &str = "CASE WHEN ce.receipt_hash IS NULL \
+             AND ce.provider = 'openai' AND ce.model NOT LIKE 'openai/_%' \
+             THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
+             ELSE ce.input_tokens - ce.cached_input_tokens END \
+             ELSE ce.input_tokens END";
+        let (from, to) = cost_range_bounds(from, to)?;
+        let mut tx = self.begin_cost_report_tx().await?;
+        let charged_sql = format!(
+            "SELECT cm.principal_id AS user_id, u.name AS user_name, \
+             u.image AS user_image, COUNT(*) AS event_count, \
+             CAST(COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS BIGINT) AS estimated_count, \
+             CAST(COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS BIGINT) AS unpriced_count, \
+             CAST(COALESCE(SUM(ce.amount_sub_cents), 0) AS BIGINT) AS amount, \
+             CAST(COALESCE(SUM({INPUT_TOKENS}), 0) AS BIGINT) AS input_tokens, \
+             CAST(COALESCE(SUM(ce.cached_input_tokens), 0) AS BIGINT) AS cached_tokens, \
+             CAST(COALESCE(SUM(ce.output_tokens), 0) AS BIGINT) AS output_tokens, \
+             COUNT(DISTINCT hr.id) AS run_count \
+             FROM cost_events ce \
+             LEFT JOIN heartbeat_runs hr ON hr.id = ce.heartbeat_run_id \
+               AND hr.company_id = ce.company_id AND hr.agent_id = ce.agent_id \
+             LEFT JOIN company_memberships cm ON cm.company_id = ce.company_id \
+               AND cm.principal_type = 'user' \
+               AND cm.principal_id = {RESPONSIBLE} \
+               AND cm.principal_id <> 'local-board' \
+             LEFT JOIN \"user\" u ON u.id = cm.principal_id \
+             WHERE ce.company_id = ? \
+             AND (CAST(? AS TEXT) IS NULL OR ce.occurred_at >= CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NULL OR ce.occurred_at <= CAST(? AS TEXT)) \
+             GROUP BY cm.principal_id, u.name, u.image"
+        );
+        let charged_rows = sqlx::query(sqlx::AssertSqlSafe(charged_sql))
+            .bind(company_id.to_string())
+            .bind(from.clone())
+            .bind(from)
+            .bind(to.clone())
+            .bind(to)
+            .fetch_all(&mut *tx)
+            .await?;
+        let member_rows = sqlx::query(
+            "SELECT cm.principal_id AS user_id, u.name AS user_name, \
+             u.image AS user_image \
+             FROM company_memberships cm \
+             LEFT JOIN \"user\" u ON u.id = cm.principal_id \
+             WHERE cm.company_id = ? AND cm.principal_type = 'user' \
+             AND cm.status = 'active' AND cm.principal_id <> 'local-board'",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let mut rows: Vec<Value> = Vec::new();
+        let mut represented: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut charged: Vec<(i64, Value)> = Vec::new();
+        for row in &charged_rows {
+            let user_id = opt_text(row, "user_id")?;
+            let amount = int(row, "amount")?;
+            let (user_id_value, user_name_value, user_image_value) = match &user_id {
+                Some(id) => {
+                    represented.insert(id.clone());
+                    let name =
+                        opt_text(row, "user_name")?.unwrap_or_else(|| "Former user".to_owned());
+                    (
+                        Value::String(id.clone()),
+                        Value::String(name),
+                        opt_text(row, "user_image")?
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                    )
+                }
+                None => (Value::Null, Value::Null, Value::Null),
+            };
+            charged.push((
+                amount,
+                serde_json::json!({
+                    "userId": user_id_value,
+                    "userName": user_name_value,
+                    "userImage": user_image_value,
+                    "eventCount": int(row, "event_count")?,
+                    "estimatedEventCount": int(row, "estimated_count")?,
+                    "unpricedEventCount": int(row, "unpriced_count")?,
+                    "costCents": cost_spend_cents(amount),
+                    "costCentsExact": cost_exact_cents(amount),
+                    "inputTokens": int(row, "input_tokens")?,
+                    "cachedInputTokens": int(row, "cached_tokens")?,
+                    "outputTokens": int(row, "output_tokens")?,
+                    "runCount": int(row, "run_count")?,
+                }),
+            ));
+        }
+        charged.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| {
+                let a_id = a.1["userId"].as_str();
+                let b_id = b.1["userId"].as_str();
+                match (a_id, b_id) {
+                    (Some(x), Some(y)) => x.cmp(y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+            })
+        });
+        rows.extend(charged.into_iter().map(|(_, value)| value));
+
+        let active_user_count = member_rows.len() as i64;
+        let mut zero_rows: Vec<(String, String, Value)> = Vec::new();
+        for row in &member_rows {
+            let user_id = text(row, "user_id")?;
+            if represented.contains(&user_id) {
+                continue;
+            }
+            let displayed =
+                opt_text(row, "user_name")?.unwrap_or_else(|| "Unknown user".to_owned());
+            zero_rows.push((
+                displayed.clone(),
+                user_id.clone(),
+                serde_json::json!({
+                    "userId": user_id,
+                    "userName": displayed,
+                    "userImage": opt_text(row, "user_image")?,
+                    "eventCount": 0,
+                    "estimatedEventCount": 0,
+                    "unpricedEventCount": 0,
+                    "costCents": cost_spend_cents(0),
+                    "costCentsExact": cost_exact_cents(0),
+                    "inputTokens": 0,
+                    "cachedInputTokens": 0,
+                    "outputTokens": 0,
+                    "runCount": 0,
+                }),
+            ));
+        }
+        zero_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        rows.extend(zero_rows.into_iter().map(|(_, _, value)| value));
+
+        Ok(serde_json::json!({
+            "activeUserCount": active_user_count,
+            "rows": rows,
+        }))
+    }
+
+    /// Cost data-quality report (W2-26): newest qualifying unpriced
+    /// or unknown-billing events and accounting-pending terminal
+    /// runs in range, each with a retry classification. Fetches at
+    /// most 26 of each kind, returns at most 25, and reports
+    /// whether more existed.
+    pub async fn cost_data_quality(
+        &self,
+        company_id: Uuid,
+        from: Option<&str>,
+        to: Option<&str>,
+        as_of: OffsetDateTime,
+        can_retry: bool,
+    ) -> StoreResult<Value> {
+        let (from, to) = cost_range_bounds(from, to)?;
+        let mut tx = self.begin_cost_report_tx().await?;
+        let event_rows = sqlx::query(
+            "SELECT ce.id, ce.heartbeat_run_id, ce.agent_id, a.name AS agent_name, \
+             ce.occurred_at, ce.provider, ce.model, ce.billing_type \
+             FROM cost_events ce \
+             LEFT JOIN agents a ON a.id = ce.agent_id AND a.company_id = ce.company_id \
+             WHERE ce.company_id = ? \
+             AND (CAST(? AS TEXT) IS NULL OR ce.occurred_at >= CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NULL OR ce.occurred_at <= CAST(? AS TEXT)) \
+             AND (ce.billing_type = 'unknown' \
+               OR (ce.cost_status = 'unpriced' \
+                 AND ce.billing_type <> 'subscription_included')) \
+             ORDER BY ce.occurred_at DESC, ce.id ASC LIMIT 26",
+        )
+        .bind(company_id.to_string())
+        .bind(from.clone())
+        .bind(from.clone())
+        .bind(to.clone())
+        .bind(to.clone())
+        .fetch_all(&mut *tx)
+        .await?;
+        let run_rows = sqlx::query(
+            "SELECT hr.id, hr.agent_id, a.name AS agent_name, \
+             COALESCE(hr.finished_at, hr.created_at) AS occurred_at, \
+             hr.cost_accounted_at, hr.usage_json, hr.result_json \
+             FROM heartbeat_runs hr \
+             LEFT JOIN agents a ON a.id = hr.agent_id AND a.company_id = hr.company_id \
+             WHERE hr.company_id = ? AND hr.cost_accounting_pending = 1 \
+             AND hr.status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted') \
+             AND (CAST(? AS TEXT) IS NULL OR COALESCE(hr.finished_at, hr.created_at) >= CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NULL OR COALESCE(hr.finished_at, hr.created_at) <= CAST(? AS TEXT)) \
+             ORDER BY COALESCE(hr.finished_at, hr.created_at) DESC, hr.id ASC LIMIT 26",
+        )
+        .bind(company_id.to_string())
+        .bind(from.clone())
+        .bind(from.clone())
+        .bind(to.clone())
+        .bind(to.clone())
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let parse_obj = |raw: Option<String>| -> Value {
+            match raw {
+                Some(text) => serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
+                None => Value::Null,
+            }
+        };
+        let json_text = |value: &Value| -> Option<String> { value.as_str().map(ToOwned::to_owned) };
+
+        let has_more_events = event_rows.len() > 25;
+        let mut events = Vec::new();
+        for row in event_rows.iter().take(25) {
+            let billing_type = text(row, "billing_type")?;
+            let model = text(row, "model")?;
+            let reason = if billing_type == "unknown" {
+                "unknown_billing"
+            } else if model == "unknown" || model.is_empty() {
+                "missing_model"
+            } else {
+                "missing_price"
+            };
+            events.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "runId": opt_text(row, "heartbeat_run_id")?,
+                "agentId": opt_text(row, "agent_id")?,
+                "agentName": opt_text(row, "agent_name")?,
+                "agentAppearance": Value::Null,
+                "occurredAt": text(row, "occurred_at")?,
+                "provider": text(row, "provider")?,
+                "model": model,
+                "reason": reason,
+            }));
+        }
+
+        let has_more_runs = run_rows.len() > 25;
+        let mut runs = Vec::new();
+        for row in run_rows.iter().take(25) {
+            let occurred_at = text(row, "occurred_at")?;
+            let usage = parse_obj(opt_text(row, "usage_json")?);
+            let result = parse_obj(opt_text(row, "result_json")?);
+            let capture_failed = usage.get("accountingCaptureFailed");
+            let provider_not_started = usage.get("accountingProviderWorkStarted")
+                == Some(&Value::Bool(false))
+                || result
+                    .get("executionRecovery")
+                    .and_then(|recovery| recovery.get("providerWorkStarted"))
+                    == Some(&Value::Bool(false));
+            let retryable_first = opt_text(row, "cost_accounted_at")?.is_some()
+                || (capture_failed != Some(&Value::Bool(true)) && provider_not_started);
+            let receipt_blocked = capture_failed == Some(&Value::Bool(true))
+                || usage.get("accountingReceiptReady") == Some(&Value::Bool(false));
+            let reason = if !retryable_first && receipt_blocked {
+                let occurrence = parse_time("occurred_at", &occurred_at)?;
+                if as_of >= occurrence + time::Duration::minutes(15) {
+                    "receipt_unavailable"
+                } else {
+                    "waiting_for_receipt"
+                }
+            } else {
+                "retryable"
+            };
+            runs.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "runId": text(row, "id")?,
+                "agentId": opt_text(row, "agent_id")?,
+                "agentName": opt_text(row, "agent_name")?,
+                "agentAppearance": Value::Null,
+                "occurredAt": occurred_at,
+                "provider": json_text(&usage["provider"]),
+                "model": json_text(&usage["model"]),
+                "reason": reason,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "canRetry": can_retry,
+            "events": events,
+            "hasMoreEvents": has_more_events,
+            "runs": runs,
+            "hasMoreRuns": has_more_runs,
+        }))
+    }
+
+    /// Issue subtree `(id, parent_id)` pairs for one root (W2-26):
+    /// cycle-safe recursive CTE in the same company, pruning
+    /// hidden subtrees. A hidden root yields no pairs.
+    pub async fn issue_cost_tree(
+        &self,
+        company_id: Uuid,
+        root_id: Uuid,
+    ) -> StoreResult<Vec<(Uuid, Option<Uuid>)>> {
+        let rows = sqlx::query(
+            "WITH RECURSIVE tree(id, parent_id) AS ( \
+               SELECT id, parent_id FROM issues \
+               WHERE company_id = ? AND id = ? AND hidden_at IS NULL \
+               UNION \
+               SELECT i.id, i.parent_id FROM issues i \
+               JOIN tree t ON i.parent_id = t.id \
+               WHERE i.company_id = ? AND i.hidden_at IS NULL \
+             ) SELECT id, parent_id FROM tree",
+        )
+        .bind(company_id.to_string())
+        .bind(root_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push((
+                parse_uuid("id", &text(row, "id")?)?,
+                opt_uuid(row, "parent_id")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Subtree charge and run totals over an included issue set
+    /// (W2-26). Charges sum direct `cost_events.issue_id` rows in
+    /// 500-issue batches. Runs with a start time are included by
+    /// direct `issue_id`, by parsed `context_snapshot.issueId`
+    /// (company-wide scan, malformed snapshots skipped), or by an
+    /// activity-log issue association; each run counts once and
+    /// contributes nonnegative milliseconds through its finish
+    /// time or `as_of`. The result carries both the original
+    /// summary keys and the legacy direct-summary extras the
+    /// legacy adapter selects from.
+    pub async fn issue_cost_rollup(
+        &self,
+        company_id: Uuid,
+        root_id: Uuid,
+        included: &BTreeSet<Uuid>,
+        as_of: OffsetDateTime,
+    ) -> StoreResult<Value> {
+        const INPUT_TOKENS: &str = "CASE WHEN receipt_hash IS NULL \
+             AND provider = 'openai' AND model NOT LIKE 'openai/_%' \
+             THEN CASE WHEN input_tokens - cached_input_tokens < 0 THEN 0 \
+             ELSE input_tokens - cached_input_tokens END \
+             ELSE input_tokens END";
+        let mut event_count: i64 = 0;
+        let mut input_tokens: i64 = 0;
+        let mut cached_tokens: i64 = 0;
+        let mut output_tokens: i64 = 0;
+        let mut amount: i64 = 0;
+        // run id -> (started_at, finished_at)
+        let mut runs: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+
+        if !included.is_empty() {
+            let mut tx = self.begin_cost_report_tx().await?;
+            let batches: Vec<Vec<Uuid>> = included
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .chunks(500)
+                .map(<[Uuid]>::to_vec)
+                .collect();
+            for batch in &batches {
+                let placeholders = std::iter::repeat_n("?", batch.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let charge_sql = format!(
+                    "SELECT COUNT(*) AS event_count, \
+                     CAST(COALESCE(SUM({INPUT_TOKENS}), 0) AS BIGINT) AS input_tokens, \
+                     CAST(COALESCE(SUM(cached_input_tokens), 0) AS BIGINT) AS cached_tokens, \
+                     CAST(COALESCE(SUM(output_tokens), 0) AS BIGINT) AS output_tokens, \
+                     CAST(COALESCE(SUM(amount_sub_cents), 0) AS BIGINT) AS amount \
+                     FROM cost_events WHERE company_id = ? AND issue_id IN ({placeholders})"
+                );
+                let mut query =
+                    sqlx::query(sqlx::AssertSqlSafe(charge_sql)).bind(company_id.to_string());
+                for id in batch {
+                    query = query.bind(id.to_string());
+                }
+                let row = query.fetch_one(&mut *tx).await?;
+                event_count += int(&row, "event_count")?;
+                input_tokens += int(&row, "input_tokens")?;
+                cached_tokens += int(&row, "cached_tokens")?;
+                output_tokens += int(&row, "output_tokens")?;
+                amount += int(&row, "amount")?;
+
+                let direct_sql = format!(
+                    "SELECT id, started_at, finished_at FROM heartbeat_runs \
+                     WHERE company_id = ? AND started_at IS NOT NULL \
+                     AND issue_id IN ({placeholders})"
+                );
+                let mut query =
+                    sqlx::query(sqlx::AssertSqlSafe(direct_sql)).bind(company_id.to_string());
+                for id in batch {
+                    query = query.bind(id.to_string());
+                }
+                for row in query.fetch_all(&mut *tx).await? {
+                    runs.insert(
+                        text(&row, "id")?,
+                        (text(&row, "started_at")?, opt_text(&row, "finished_at")?),
+                    );
+                }
+
+                let activity_sql = format!(
+                    "SELECT DISTINCT run_id FROM activity_log \
+                     WHERE company_id = ? AND entity_type = 'issue' \
+                     AND entity_id IN ({placeholders}) AND run_id IS NOT NULL"
+                );
+                let mut query =
+                    sqlx::query(sqlx::AssertSqlSafe(activity_sql)).bind(company_id.to_string());
+                for id in batch {
+                    query = query.bind(id.to_string());
+                }
+                let mut missing: Vec<String> = Vec::new();
+                for row in query.fetch_all(&mut *tx).await? {
+                    let run_id = text(&row, "run_id")?;
+                    if !runs.contains_key(&run_id) {
+                        missing.push(run_id);
+                    }
+                }
+                for chunk in missing.chunks(500) {
+                    let run_placeholders = std::iter::repeat_n("?", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let run_sql = format!(
+                        "SELECT id, started_at, finished_at FROM heartbeat_runs \
+                         WHERE company_id = ? AND started_at IS NOT NULL \
+                         AND id IN ({run_placeholders})"
+                    );
+                    let mut query =
+                        sqlx::query(sqlx::AssertSqlSafe(run_sql)).bind(company_id.to_string());
+                    for id in chunk {
+                        query = query.bind(id);
+                    }
+                    for row in query.fetch_all(&mut *tx).await? {
+                        runs.insert(
+                            text(&row, "id")?,
+                            (text(&row, "started_at")?, opt_text(&row, "finished_at")?),
+                        );
+                    }
+                }
+            }
+
+            let context_rows = sqlx::query(
+                "SELECT id, started_at, finished_at, context_snapshot \
+                 FROM heartbeat_runs \
+                 WHERE company_id = ? AND started_at IS NOT NULL",
+            )
+            .bind(company_id.to_string())
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            for row in &context_rows {
+                let Some(snapshot) = opt_text(row, "context_snapshot")? else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_str::<Value>(&snapshot) else {
+                    continue;
+                };
+                let Some(snapshot_issue) = parsed.get("issueId").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(snapshot_issue_id) = Uuid::parse_str(snapshot_issue) else {
+                    continue;
+                };
+                if !included.contains(&snapshot_issue_id) {
+                    continue;
+                }
+                runs.entry(text(row, "id")?).or_insert_with(|| {
+                    (
+                        text(row, "started_at").unwrap_or_default(),
+                        opt_text(row, "finished_at").ok().flatten(),
+                    )
+                });
+            }
+        }
+
+        let mut runtime_ms: i64 = 0;
+        for (started_at, finished_at) in runs.values() {
+            let started = parse_time("started_at", started_at)?;
+            let ended = match finished_at {
+                Some(finished) => parse_time("finished_at", finished)?,
+                None => as_of,
+            };
+            let ms = (ended - started).whole_milliseconds();
+            if ms > 0 {
+                runtime_ms += i64::try_from(ms).unwrap_or(i64::MAX);
+            }
+        }
+        let run_count = runs.len() as i64;
+
+        Ok(serde_json::json!({
+            "issueId": root_id.to_string(),
+            "issueCount": included.len() as i64,
+            "includeDescendants": true,
+            "eventCount": event_count,
+            "costCents": cost_spend_cents(amount),
+            "costCentsExact": cost_exact_cents(amount),
+            "inputTokens": input_tokens,
+            "cachedInputTokens": cached_tokens,
+            "outputTokens": output_tokens,
+            "runCount": run_count,
+            "runtimeMs": runtime_ms,
+            "amountSubCents": amount,
+            "spendCentsExact": cost_exact_cents(amount),
+            "spendCents": cost_spend_cents(amount),
+        }))
+    }
+
     // -- activity & keys -----------------------------------------------------
 
     pub async fn log_activity(
         &self,
+        company_id: Uuid,
+        actor_type: &str,
+        actor_id: &str,
+        action: &str,
+        entity_type: &str,
+        entity_id: &str,
+        agent_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+        details: &Value,
+    ) -> StoreResult<()> {
+        let mut conn = self.pool.acquire().await?;
+        self.log_activity_on(
+            &mut *conn,
+            company_id,
+            actor_type,
+            actor_id,
+            action,
+            entity_type,
+            entity_id,
+            agent_id,
+            run_id,
+            details,
+        )
+        .await
+    }
+
+    /// Transaction-aware activity insert (W2-27): the shared body
+    /// of [`Store::log_activity`] on a caller-owned connection.
+    async fn log_activity_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
         actor_type: &str,
         actor_id: &str,
@@ -5785,7 +8133,7 @@ impl Store {
         .bind(run_id.map(|u| u.to_string()))
         .bind(paperclip_domain::redaction::redact_value(details).to_string())
         .bind(fmt_time(now()))
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
@@ -5928,6 +8276,28 @@ impl Store {
         assignee_agent_id: Option<Uuid>,
         priority: IssuePriority,
     ) -> StoreResult<Value> {
+        self.create_routine_in_folder(
+            company_id,
+            title,
+            project_id,
+            goal_id,
+            assignee_agent_id,
+            priority,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_routine_in_folder(
+        &self,
+        company_id: Uuid,
+        title: &str,
+        project_id: Option<Uuid>,
+        goal_id: Option<Uuid>,
+        assignee_agent_id: Option<Uuid>,
+        priority: IssuePriority,
+        folder_id: Option<Uuid>,
+    ) -> StoreResult<Value> {
         self.validate_same_company_ref("projects", "project", project_id, company_id)
             .await?;
         self.validate_same_company_ref("goals", "goal", goal_id, company_id)
@@ -5937,8 +8307,8 @@ impl Store {
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
-            "INSERT INTO routines (id, company_id, title, project_id, goal_id, assignee_agent_id, priority, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO routines (id, company_id, title, project_id, goal_id, assignee_agent_id, priority, folder_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -5947,6 +8317,7 @@ impl Store {
         .bind(goal_id.map(|u| u.to_string()))
         .bind(assignee_agent_id.map(|u| u.to_string()))
         .bind(priority.as_str())
+        .bind(folder_id.map(|u| u.to_string()))
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
@@ -5955,7 +8326,7 @@ impl Store {
     }
 
     pub async fn get_routine(&self, id: Uuid) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT id,company_id,project_id,goal_id,parent_issue_id,title,description,assignee_agent_id,priority,status,concurrency_policy,catch_up_policy,activity_gate_policy,activity_gate_scope,origin_kind,origin_id,variables,env,latest_revision_number,created_by_agent_id,created_by_user_id,responsible_user_id,updated_by_agent_id,updated_by_user_id,last_triggered_at,last_enqueued_at,created_at,updated_at FROM routines WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,project_id,goal_id,parent_issue_id,title,description,assignee_agent_id,priority,status,concurrency_policy,catch_up_policy,activity_gate_policy,activity_gate_scope,origin_kind,origin_id,variables,env,latest_revision_number,created_by_agent_id,created_by_user_id,responsible_user_id,updated_by_agent_id,updated_by_user_id,last_triggered_at,last_enqueued_at,created_at,updated_at,folder_id FROM routines WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -5969,6 +8340,7 @@ impl Store {
             "projectId": opt_text(&row, "project_id")?,
             "goalId": opt_text(&row, "goal_id")?,
             "assigneeAgentId": opt_text(&row, "assignee_agent_id")?,
+            "folderId": opt_text(&row, "folder_id")?,
             "lastTriggeredAt": opt_text(&row, "last_triggered_at")?,
             "createdAt": text(&row, "created_at")?,
             "updatedAt": text(&row, "updated_at")?,
@@ -5994,6 +8366,20 @@ impl Store {
     pub async fn set_routine_status(&self, id: Uuid, status: &str) -> StoreResult<Value> {
         sqlx::query("UPDATE routines SET status = ?, updated_at = ? WHERE id = ?")
             .bind(status)
+            .bind(fmt_time(now()))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        self.get_routine(id).await
+    }
+
+    pub async fn set_routine_folder(
+        &self,
+        id: Uuid,
+        folder_id: Option<Uuid>,
+    ) -> StoreResult<Value> {
+        sqlx::query("UPDATE routines SET folder_id = ?, updated_at = ? WHERE id = ?")
+            .bind(folder_id.map(|u| u.to_string()))
             .bind(fmt_time(now()))
             .bind(id.to_string())
             .execute(&self.pool)
@@ -6562,6 +8948,100 @@ impl Store {
         self.get_company(id).await
     }
 
+    /// Primary-company lifecycle snapshot (W2-50): the pinned
+    /// company's status (`None` when it does not exist) and the
+    /// count of other unarchived companies (paused included).
+    pub async fn primary_company_lifecycle(&self, id: Uuid) -> StoreResult<(Option<String>, i64)> {
+        let row = sqlx::query(
+            "SELECT MAX(CASE WHEN id = ? THEN status END) AS primary_status, \
+             COUNT(CASE WHEN id <> ? AND status <> ? THEN 1 END) AS other_count \
+             FROM companies",
+        )
+        .bind(id.to_string())
+        .bind(id.to_string())
+        .bind("archived")
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((opt_text(&row, "primary_status")?, int(&row, "other_count")?))
+    }
+
+    /// Unarchive the pinned primary company (W2-50): the status
+    /// flip and its `company.reactivated` audit commit together
+    /// in one write transaction. Returns `None` for a missing
+    /// company, `Some((status, false))` when it was not archived,
+    /// and `Some(("active", true))` after the transition.
+    pub async fn unarchive_primary_company(
+        &self,
+        id: Uuid,
+        actor_id: &str,
+    ) -> StoreResult<Option<(String, bool)>> {
+        let mut tx = self.begin_write().await?;
+        let status_row = if self.sqlite {
+            sqlx::query("SELECT status FROM companies WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+        } else {
+            sqlx::query("SELECT status FROM companies WHERE id = ? FOR UPDATE")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+        };
+        let Some(status_row) = status_row else {
+            return Ok(None);
+        };
+        let current = text(&status_row, "status")?;
+        if current != "archived" {
+            return Ok(Some((current, false)));
+        }
+        let stamp = fmt_time(now());
+        let updated = sqlx::query(
+            "UPDATE companies SET status = ?, updated_at = ? \
+             WHERE id = ? AND status = ?",
+        )
+        .bind("active")
+        .bind(&stamp)
+        .bind(id.to_string())
+        .bind("archived")
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            let row = sqlx::query("SELECT status FROM companies WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+            return Ok(row
+                .as_ref()
+                .map(|row| (text(row, "status").unwrap_or_default(), false)));
+        }
+        let agents_restored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agents \
+             WHERE company_id = ? AND pause_reason = ?",
+        )
+        .bind(id.to_string())
+        .bind("company_archived")
+        .fetch_one(&mut *tx)
+        .await?;
+        let details = serde_json::json!({ "agentsRestored": agents_restored });
+        sqlx::query(
+            "INSERT INTO activity_log \
+                 (id, company_id, actor_type, actor_id, action, entity_type, \
+                  entity_id, agent_id, run_id, details, created_at) \
+             VALUES (?, ?, 'user', ?, 'company.reactivated', 'company', ?, \
+                     NULL, NULL, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(id.to_string())
+        .bind(actor_id)
+        .bind(id.to_string())
+        .bind(paperclip_domain::redaction::redact_value(&details).to_string())
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(("active".to_owned(), true)))
+    }
+
     pub async fn set_company_budget(&self, id: Uuid, monthly_cents: i64) -> StoreResult<Company> {
         self.update_company(id, None, None, None, Some(monthly_cents), None)
             .await
@@ -6637,6 +9117,9 @@ impl Store {
         .bind(id.to_string())
         .execute(&mut *conn)
         .await?;
+        if status == Some(AgentStatus::Terminated.as_str()) {
+            Self::clear_primary_agent_on(conn, cur.company_id, id, None).await?;
+        }
         Ok(())
     }
 
@@ -6915,9 +9398,28 @@ impl Store {
         else {
             return Ok(());
         };
-        let mut tx = self
-            .begin_tree_write(parse_uuid("company_id", &company)?)
-            .await?;
+        let company_id = parse_uuid("company_id", &company)?;
+        let mut tx = self.begin_tree_write(company_id).await?;
+        // W2-12: a queued comment is removed only by discarding it
+        // from its queue, never through the generic comment delete.
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM queued_comments q \
+             JOIN agent_wakeup_requests w \
+               ON w.id = q.queue_id AND w.company_id = q.company_id \
+             WHERE q.company_id = ? AND q.comment_id = ? \
+               AND w.status IN ('queued', 'deferred_issue_execution')",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if queued > 0
+            || tree_control::verified_legacy_queue_comment(&mut tx, company_id, id).await?
+        {
+            return Err(StoreError::Conflict(
+                "Queued comment must be discarded from its queue".to_owned(),
+            ));
+        }
         sqlx::query(
             "UPDATE issue_comments SET deleted_at = ?, deleted_by_type = ?, deleted_by_agent_id = ?,              deleted_by_user_id = ?, updated_at = ? WHERE id = ? AND company_id = ? AND deleted_at IS NULL",
         )
@@ -8784,6 +11286,121 @@ fn skill_work_retry_after_ms(available: i64) -> i64 {
     let window = SKILL_WORK_REFILL_WINDOW_MS as i128;
     let capacity = SKILL_WORK_CAPACITY_BYTES as i128;
     ((deficit * window + capacity - 1) / capacity) as i64
+}
+
+/// Outcome of [`Store::set_instance_general`] (W2-14): the updated
+/// effective view, or an operator-managed denial that rolled back.
+pub enum InstanceGeneralUpdate {
+    Updated(Value),
+    ExecutionModeManaged,
+    OperatorManaged(String),
+}
+
+/// Integral preset membership for a stored retention member (W2-14).
+fn general_preset(value: &Value, allowed: &[i64]) -> Option<i64> {
+    let number = value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|f| f.is_finite() && f.fract() == 0.0)
+                .map(|f| f as i64)
+        })?;
+    allowed.contains(&number).then_some(number)
+}
+
+/// Normalized stored general settings without operator defaults
+/// (W2-14): unknown stored keys ignored, absent fields and absent
+/// retention members filled with defaults, stored null execution
+/// mode treated as absent. Any invalid recognized value — or a
+/// non-null non-object stored value — yields the whole default
+/// object. The result always carries an explicit `executionMode`
+/// (string or null).
+fn normalize_general(stored: &Value) -> Value {
+    fn defaults() -> Value {
+        serde_json::json!({
+            "censorUsernameInLogs": false,
+            "feedbackDataSharingPreference": "prompt",
+            "backupRetention": {"dailyDays": 7, "weeklyWeeks": 4, "monthlyMonths": 1},
+            "executionMode": Value::Null,
+        })
+    }
+    if stored.is_null() {
+        return defaults();
+    }
+    let Some(object) = stored.as_object() else {
+        return defaults();
+    };
+    let censor = match object.get("censorUsernameInLogs") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return defaults(),
+    };
+    let feedback = match object.get("feedbackDataSharingPreference") {
+        None => "prompt",
+        Some(Value::String(value))
+            if matches!(value.as_str(), "allowed" | "not_allowed" | "prompt") =>
+        {
+            value.as_str()
+        }
+        Some(_) => return defaults(),
+    };
+    let retention = match object.get("backupRetention") {
+        None => (7, 4, 1),
+        Some(Value::Object(members)) => {
+            let member = |name: &str, fallback: i64, allowed: &[i64]| match members.get(name) {
+                None => Some(fallback),
+                Some(value) => general_preset(value, allowed),
+            };
+            let (Some(daily), Some(weekly), Some(monthly)) = (
+                member("dailyDays", 7, &[3, 7, 14]),
+                member("weeklyWeeks", 4, &[1, 2, 4]),
+                member("monthlyMonths", 1, &[1, 3, 6]),
+            ) else {
+                return defaults();
+            };
+            (daily, weekly, monthly)
+        }
+        Some(_) => return defaults(),
+    };
+    let execution_mode = match object.get("executionMode") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(value)) if matches!(value.as_str(), "kubernetes" | "any") => {
+            Value::String(value.clone())
+        }
+        Some(_) => return defaults(),
+    };
+    serde_json::json!({
+        "censorUsernameInLogs": censor,
+        "feedbackDataSharingPreference": feedback,
+        "backupRetention": {
+            "dailyDays": retention.0,
+            "weeklyWeeks": retention.1,
+            "monthlyMonths": retention.2,
+        },
+        "executionMode": execution_mode,
+    })
+}
+
+/// Effective public view of the stored general settings (W2-14):
+/// the normalized object with the operator feedback default
+/// substituted only when the normalized stored preference is the
+/// schema default `prompt`. Read-time only; never persisted.
+pub fn instance_general_view(stored: &Value, feedback_default: Option<&str>) -> Value {
+    let mut view = normalize_general(stored);
+    let prompt = Value::String("prompt".to_owned());
+    if let Some(object) = view.as_object_mut()
+        && object.get("feedbackDataSharingPreference") == Some(&prompt)
+        && let Some(default) = feedback_default
+        && default != "prompt"
+    {
+        object.insert(
+            "feedbackDataSharingPreference".to_owned(),
+            Value::String(default.to_owned()),
+        );
+    }
+    view
 }
 
 impl Store {
@@ -13351,6 +15968,362 @@ impl Store {
         rows.iter().map(activity_value_with_details).collect()
     }
 
+    /// Owned conversations for one board user in a company
+    /// (W2-04): exact `conversation_user_id` and a non-null
+    /// conversation agent, newest update first. Visibility
+    /// filtering stays with the route (readable-tree set).
+    pub async fn list_owned_chats(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Vec<Issue>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues \
+             WHERE company_id = ? AND conversation_user_id = ? \
+               AND conversation_agent_id IS NOT NULL \
+             ORDER BY updated_at DESC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(issue_from).collect()
+    }
+
+    /// Unread agent-message state for one owned conversation
+    /// (W2-04): (`count`, `latest_at`) over eligible comments —
+    /// same company/issue, not deleted, agent-authored,
+    /// `origin = 'comment'`, author type not `system`, and a
+    /// presentation kind other than `system_notice` (invalid or
+    /// missing presentation passes). Count is strictly after the
+    /// caller's read watermark; no watermark counts all eligible.
+    /// `latest_at` is the newest eligible timestamp regardless
+    /// of the watermark. Requires the issue to exist in the
+    /// company.
+    pub async fn chat_unread_state(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<(i64, Option<String>)> {
+        let issue = self.get_issue(issue_id).await?;
+        if issue.company_id != company_id {
+            return Err(StoreError::NotFound(format!("issue {issue_id}")));
+        }
+        let watermark_row = sqlx::query(
+            "SELECT last_read_at FROM issue_read_states \
+             WHERE company_id = ? AND issue_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let watermark: Option<String> = match watermark_row {
+            Some(row) => row.try_get::<String, _>("last_read_at").ok(),
+            None => None,
+        };
+        let rows = sqlx::query(
+            "SELECT created_at, presentation FROM issue_comments \
+             WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
+               AND author_agent_id IS NOT NULL AND origin = 'comment' \
+               AND (author_type IS NULL OR author_type <> 'system')",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        fn stamp_instant(text: &str) -> Option<i128> {
+            OffsetDateTime::parse(text, &Rfc3339)
+                .ok()
+                .map(|dt| dt.unix_timestamp_nanos())
+        }
+        fn stamp_after(text: &str, watermark: &str) -> bool {
+            match (stamp_instant(text), stamp_instant(watermark)) {
+                (Some(a), Some(b)) => a > b,
+                _ => text > watermark,
+            }
+        }
+        let mut stamps: Vec<String> = Vec::new();
+        for row in &rows {
+            let system_notice = match row.try_get::<Option<String>, _>("presentation") {
+                Ok(Some(text)) => {
+                    serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .and_then(|value| {
+                            value.get("kind").and_then(Value::as_str).map(str::to_owned)
+                        })
+                        .as_deref()
+                        == Some("system_notice")
+                }
+                _ => false,
+            };
+            if system_notice {
+                continue;
+            }
+            stamps.push(row.try_get::<String, _>("created_at")?);
+        }
+        let mut latest: Option<String> = None;
+        for stamp in &stamps {
+            let take = match (&latest, stamp_instant(stamp)) {
+                (None, _) => true,
+                (Some(current), Some(now)) => match stamp_instant(current) {
+                    Some(then) => now > then || (now == then && stamp.as_str() > current.as_str()),
+                    None => stamp.as_str() > current.as_str(),
+                },
+                (Some(current), None) => stamp.as_str() > current.as_str(),
+            };
+            if take {
+                latest = Some(stamp.clone());
+            }
+        }
+        let count = match &watermark {
+            None => stamps.len() as i64,
+            Some(mark) => stamps
+                .iter()
+                .filter(|stamp| stamp_after(stamp, mark))
+                .count() as i64,
+        };
+        Ok((count, latest))
+    }
+
+    /// Direct tasks for one conversation (company, creator user,
+    /// assignee conversation agent, not itself a conversation)
+    /// (W2-04). Rows whose `origin_issue_id` points at a
+    /// conversation are excluded: that column gives no handoff
+    /// session proof, and the handoff ledger is absent in this
+    /// port. Readability filtering stays with the route.
+    pub async fn list_chat_direct_tasks(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        agent_id: Uuid,
+    ) -> StoreResult<Vec<Issue>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues \
+             WHERE company_id = ? AND created_by_user_id = ? \
+               AND assignee_agent_id = ? AND conversation_agent_id IS NULL \
+               AND (origin_issue_id IS NULL OR origin_issue_id NOT IN \
+                    (SELECT id FROM issues \
+                     WHERE company_id = ? AND conversation_agent_id IS NOT NULL)) \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(agent_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(issue_from).collect()
+    }
+
+    /// Resolved decision rows originating on one issue (W2-04):
+    /// `(projection, target_issue_ids)` where the projection keys
+    /// are `id, originAgentId, title, status, decidedAt,
+    /// updatedAt, decidedByUserId, chosenOptionId, options,
+    /// metadata`. A decision is excluded when any target row
+    /// names a different company or its target issue is missing
+    /// or belongs to another company. `originAgentId` projects
+    /// null unless the origin agent belongs to this company.
+    pub async fn list_chat_decision_rows(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Vec<(Value, Vec<Uuid>)>> {
+        let rows = sqlx::query(
+            "SELECT id, origin_agent_id, title, status, decided_at, updated_at, \
+                    decided_by_user_id, chosen_option_id, options_json, metadata_json, \
+                    CASE WHEN EXISTS (SELECT 1 FROM agents \
+                                      WHERE id = decisions.origin_agent_id \
+                                        AND company_id = decisions.company_id) \
+                         THEN 1 ELSE 0 END AS agent_same_company \
+             FROM decisions \
+             WHERE company_id = ? AND origin_issue_id = ? AND status <> 'open' \
+             ORDER BY decided_at DESC, updated_at DESC, id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            let decision_id: String = row.try_get("id")?;
+            let target_rows = sqlx::query(
+                "SELECT t.issue_id, t.company_id, \
+                        i.id AS joined_id, i.company_id AS joined_company \
+                 FROM decision_target_issues t \
+                 LEFT JOIN issues i ON i.id = t.issue_id \
+                 WHERE t.decision_id = ?",
+            )
+            .bind(&decision_id)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut target_ids: Vec<Uuid> = Vec::new();
+            let mut excluded = false;
+            for target in &target_rows {
+                let cell_company: String = target.try_get("company_id")?;
+                let joined_id: Option<String> = target.try_get("joined_id")?;
+                let joined_company: Option<String> = target.try_get("joined_company")?;
+                if cell_company != company_id.to_string() || joined_id.is_none() {
+                    excluded = true;
+                    break;
+                }
+                if joined_company.as_deref() != Some(company_id.to_string().as_str()) {
+                    excluded = true;
+                    break;
+                }
+                match Uuid::parse_str(joined_id.as_deref().unwrap_or_default()) {
+                    Ok(parsed) => target_ids.push(parsed),
+                    Err(_) => {
+                        excluded = true;
+                        break;
+                    }
+                }
+            }
+            if excluded {
+                continue;
+            }
+            let agent_same_company: i64 = row.try_get("agent_same_company")?;
+            let origin_agent: Option<String> = row.try_get("origin_agent_id")?;
+            let origin_agent_json = if agent_same_company == 1 {
+                match origin_agent {
+                    Some(agent) => Value::String(agent),
+                    None => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
+            let decided_at: Option<String> = row.try_get("decided_at")?;
+            let updated_at: Option<String> = row.try_get("updated_at")?;
+            let decided_by: Option<String> = row.try_get("decided_by_user_id")?;
+            let chosen: Option<String> = row.try_get("chosen_option_id")?;
+            let options_raw: String = row.try_get("options_json")?;
+            let metadata_raw: String = row.try_get("metadata_json")?;
+            let options: Value = serde_json::from_str(&options_raw).unwrap_or(Value::Null);
+            let metadata: Value = serde_json::from_str(&metadata_raw).unwrap_or(Value::Null);
+            out.push((
+                serde_json::json!({
+                    "id": decision_id,
+                    "originAgentId": origin_agent_json,
+                    "title": row.try_get::<String, _>("title")?,
+                    "status": row.try_get::<String, _>("status")?,
+                    "decidedAt": decided_at,
+                    "updatedAt": updated_at,
+                    "decidedByUserId": decided_by,
+                    "chosenOptionId": chosen,
+                    "options": options,
+                    "metadata": metadata,
+                }),
+                target_ids,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Resolved approval rows first linked to one issue (W2-04):
+    /// approvals whose lowest same-company `issue_approvals`
+    /// issue id is `issue_id`, status other than `pending`.
+    /// Projection keys are camelCase with the payload parsed
+    /// from JSON; `requestedByAgentId` projects null unless the
+    /// requesting agent belongs to this company. An approval is
+    /// skipped when any link names a different company, a
+    /// missing issue, or a foreign issue. Returns
+    /// `(projection, all_linked_issue_ids)`.
+    pub async fn list_chat_approval_rows(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Vec<(Value, Vec<Uuid>)>> {
+        let rows = sqlx::query(
+            "SELECT a.id, a.type, a.requested_by_agent_id, a.status, a.payload, \
+                    a.decision_note, a.decided_by_user_id, a.decided_at, a.updated_at, \
+                    CASE WHEN EXISTS (SELECT 1 FROM agents \
+                                      WHERE id = a.requested_by_agent_id \
+                                        AND company_id = a.company_id) \
+                         THEN 1 ELSE 0 END AS agent_same_company, \
+                    (SELECT MIN(l.issue_id) FROM issue_approvals l \
+                     WHERE l.approval_id = a.id AND l.company_id = a.company_id) \
+                        AS first_issue_id \
+             FROM approvals a \
+             WHERE a.company_id = ? AND a.status <> 'pending' \
+             ORDER BY a.decided_at DESC, a.updated_at DESC, a.id DESC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            let first_issue: Option<String> = row.try_get("first_issue_id")?;
+            if first_issue.as_deref() != Some(issue_id.to_string().as_str()) {
+                continue;
+            }
+            let approval_id: String = row.try_get("id")?;
+            let link_rows = sqlx::query(
+                "SELECT l.issue_id, l.company_id, i.company_id AS joined_company \
+                 FROM issue_approvals l \
+                 LEFT JOIN issues i ON i.id = l.issue_id \
+                 WHERE l.approval_id = ?",
+            )
+            .bind(&approval_id)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut linked_ids: Vec<Uuid> = Vec::new();
+            let mut excluded = false;
+            for link in &link_rows {
+                let link_company: String = link.try_get("company_id")?;
+                let joined_company: Option<String> = link.try_get("joined_company")?;
+                let linked_text: String = link.try_get("issue_id")?;
+                if link_company != company_id.to_string()
+                    || joined_company.as_deref() != Some(company_id.to_string().as_str())
+                {
+                    excluded = true;
+                    break;
+                }
+                match Uuid::parse_str(&linked_text) {
+                    Ok(parsed) => linked_ids.push(parsed),
+                    Err(_) => {
+                        excluded = true;
+                        break;
+                    }
+                }
+            }
+            if excluded {
+                continue;
+            }
+            let agent_same_company: i64 = row.try_get("agent_same_company")?;
+            let requested: Option<String> = row.try_get("requested_by_agent_id")?;
+            let requested_json = if agent_same_company == 1 {
+                match requested {
+                    Some(agent) => Value::String(agent),
+                    None => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
+            let payload_raw: String = row.try_get("payload")?;
+            let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+            let decided_at: Option<String> = row.try_get("decided_at")?;
+            let updated_at: Option<String> = row.try_get("updated_at")?;
+            let decided_by: Option<String> = row.try_get("decided_by_user_id")?;
+            let decision_note: Option<String> = row.try_get("decision_note")?;
+            out.push((
+                serde_json::json!({
+                    "id": approval_id,
+                    "type": row.try_get::<String, _>("type")?,
+                    "requestedByAgentId": requested_json,
+                    "status": row.try_get::<String, _>("status")?,
+                    "payload": payload,
+                    "decisionNote": decision_note,
+                    "decidedByUserId": decided_by,
+                    "decidedAt": decided_at,
+                    "updatedAt": updated_at,
+                }),
+                linked_ids,
+            ));
+        }
+        Ok(out)
+    }
+
     /// Comment-input facts for the activity `comment-inputs`
     /// view: `{comments: [...], activity: [...]}` where
     /// `comments` are the live comments matching
@@ -13453,6 +16426,70 @@ impl Store {
             if (out.len() as i64) >= limit {
                 break;
             }
+        }
+        Ok(out)
+    }
+
+    /// Live runs for one issue (W2-08): queued/running rows
+    /// joined to their same-company agent, newest first, no
+    /// limit. DTO through `createdAt` is real; every field
+    /// after `createdAt` is null in this slice (the store has
+    /// no columns for them).
+    pub async fn list_issue_live_runs(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT r.id, r.issue_id, r.agent_id, a.name AS agent_name, \
+                    a.adapter_type, r.status, r.invocation_source, \
+                    r.trigger_detail, r.wakeup_request_id, r.started_at, \
+                    r.finished_at, r.created_at \
+             FROM heartbeat_runs r \
+             JOIN agents a ON a.id = r.agent_id AND a.company_id = r.company_id \
+             WHERE r.company_id = ? AND r.issue_id = ? \
+               AND r.status IN ('queued', 'running') \
+             ORDER BY r.created_at DESC, r.id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "issueId": opt_text(row, "issue_id")?,
+                "agentId": text(row, "agent_id")?,
+                "agentName": text(row, "agent_name")?,
+                "adapterType": text(row, "adapter_type")?,
+                "status": text(row, "status")?,
+                "invocationSource": text(row, "invocation_source")?,
+                "triggerDetail": opt_text(row, "trigger_detail")?,
+                "wakeupRequestId": opt_text(row, "wakeup_request_id")?,
+                "startedAt": opt_text(row, "started_at")?,
+                "finishedAt": opt_text(row, "finished_at")?,
+                "createdAt": text(row, "created_at")?,
+                "runtimeMode": Value::Null,
+                "agentAppearance": Value::Null,
+                "avatarUrl": Value::Null,
+                "logBytes": Value::Null,
+                "livenessState": Value::Null,
+                "livenessReason": Value::Null,
+                "continuationAttempt": Value::Null,
+                "lastUsefulActionAt": Value::Null,
+                "nextAction": Value::Null,
+                "lastOutputAt": Value::Null,
+                "lastOutputSeq": Value::Null,
+                "lastOutputStream": Value::Null,
+                "lastOutputBytes": Value::Null,
+                "processStartedAt": Value::Null,
+                "queuedCommentSourceWakeIds": Value::Null,
+                "contextCommentId": Value::Null,
+                "contextWakeCommentId": Value::Null,
+                "execution": Value::Null,
+                "outputSilence": Value::Null,
+            }));
         }
         Ok(out)
     }
@@ -15107,6 +18144,39 @@ impl Store {
     // -- company skills (Phase 8 contract section 3.6, migration
     //    0014) -------------------------------------------------------
 
+    /// Fill `folderPath` on skill projections whose `folderId`
+    /// names one of this company's skill folders (P07a);
+    /// unfiled skills and dangling folder ids keep null.
+    async fn enrich_skill_folder_paths(
+        &self,
+        company_id: Uuid,
+        skills: &mut [Value],
+    ) -> StoreResult<()> {
+        let needs = skills
+            .iter()
+            .any(|skill| skill.get("folderId").and_then(Value::as_str).is_some());
+        if !needs {
+            return Ok(());
+        }
+        let listed = self.list_folders(company_id, "skill").await?;
+        let paths: std::collections::HashMap<String, String> = listed
+            .folders
+            .into_iter()
+            .map(|item| (item.folder.id.to_string(), item.folder.path))
+            .collect();
+        for skill in skills.iter_mut() {
+            let Some(folder_id) = skill.get("folderId").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(path) = paths.get(folder_id)
+                && let Some(object) = skill.as_object_mut()
+            {
+                object.insert("folderPath".to_owned(), Value::String(path.clone()));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn list_company_skills(
         &self,
         company_id: Uuid,
@@ -15120,7 +18190,7 @@ impl Store {
             format!("%{}%", escaped.to_lowercase())
         });
         let rows = sqlx::query(
-            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? \
+            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE company_id = ? \
              AND (? IS NULL OR LOWER(name) LIKE ? ESCAPE '\\' \
                   OR LOWER(key) LIKE ? ESCAPE '\\' \
                   OR LOWER(slug) LIKE ? ESCAPE '\\' \
@@ -15135,7 +18205,13 @@ impl Store {
         .bind(pattern)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(company_skill_from).collect()
+        let mut skills: Vec<Value> = rows
+            .iter()
+            .map(company_skill_from)
+            .collect::<StoreResult<Vec<Value>>>()?;
+        self.enrich_skill_folder_paths(company_id, &mut skills)
+            .await?;
+        Ok(skills)
     }
 
     /// Seeding op only (contract section 3.3: no public POST route
@@ -15247,7 +18323,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query(
-            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? AND key = ?",
+            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE company_id = ? AND key = ?",
         )
         .bind(company_id.to_string())
         .bind(key)
@@ -15261,13 +18337,16 @@ impl Store {
     /// One skill scoped to its company; absent or cross-company
     /// is `NotFound` (pinned return is `Value`, not `Option`).
     pub async fn get_company_skill(&self, company_id: Uuid, skill_id: Uuid) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? AND id = ?")
+        let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE company_id = ? AND id = ?")
             .bind(company_id.to_string())
             .bind(skill_id.to_string())
             .fetch_optional(&self.pool)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("company skill {skill_id}")))?;
-        company_skill_from(&row)
+        let mut skill = company_skill_from(&row)?;
+        self.enrich_skill_folder_paths(company_id, std::slice::from_mut(&mut skill))
+            .await?;
+        Ok(skill)
     }
 
     /// Category tallies over `categories_json` (Phase 9 contract
@@ -15317,17 +18396,20 @@ impl Store {
     ) -> StoreResult<Option<Value>> {
         let company_text = company_id.to_string();
         if let Ok(skill_uuid) = Uuid::parse_str(reference) {
-            let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? AND id = ?")
+            let row = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE company_id = ? AND id = ?")
                 .bind(&company_text)
                 .bind(skill_uuid.to_string())
                 .fetch_optional(&self.pool)
                 .await?;
             if let Some(row) = row {
-                return Ok(Some(company_skill_from(&row)?));
+                let mut skill = company_skill_from(&row)?;
+                self.enrich_skill_folder_paths(company_id, std::slice::from_mut(&mut skill))
+                    .await?;
+                return Ok(Some(skill));
             }
         }
         let row = sqlx::query(
-            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE company_id = ? AND (key = ? OR slug = ?) \
+            "SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE company_id = ? AND (key = ? OR slug = ?) \
              ORDER BY key ASC, id ASC",
         )
         .bind(&company_text)
@@ -15336,7 +18418,12 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         match row {
-            Some(row) => Ok(Some(company_skill_from(&row)?)),
+            Some(row) => {
+                let mut skill = company_skill_from(&row)?;
+                self.enrich_skill_folder_paths(company_id, std::slice::from_mut(&mut skill))
+                    .await?;
+                Ok(Some(skill))
+            }
             None => Ok(None),
         }
     }
@@ -17805,11 +20892,298 @@ impl Store {
     }
 
     pub async fn delete_environment(&self, id: Uuid) -> StoreResult<bool> {
-        let result = sqlx::query("DELETE FROM environments WHERE id = ?")
+        match self.delete_environment_if_unblocked(id).await? {
+            None => Ok(false),
+            Some(reasons) if reasons.is_empty() => Ok(true),
+            Some(reasons) => Err(StoreError::Conflict(reasons.join(","))),
+        }
+    }
+
+    /// Environment leases for one environment (W2-35), newest
+    /// use first. Rows whose stored issue has no same-company
+    /// issue are excluded; workspace/run references project only
+    /// for same-company matches.
+    pub async fn list_environment_leases(
+        &self,
+        environment_id: Uuid,
+        status: Option<&str>,
+    ) -> StoreResult<Vec<EnvironmentLeaseReadRow>> {
+        let rows = sqlx::query(
+            "SELECT l.id, l.company_id, l.environment_id, ew.id AS ws_id, \
+             l.issue_id, hr.id AS run_id, hr.issue_id AS run_issue_id, \
+             ew.source_issue_id AS ws_issue_id, l.status, l.lease_policy, l.provider, \
+             l.acquired_at, l.last_used_at, l.expires_at, l.released_at, l.cleanup_status, \
+             l.created_at, l.updated_at, \
+             CASE WHEN l.failure_reason IS NOT NULL AND TRIM(l.failure_reason) <> '' THEN 1 ELSE 0 END AS has_failure \
+             FROM environment_leases l \
+             LEFT JOIN execution_workspaces ew ON ew.id = l.execution_workspace_id AND ew.company_id = l.company_id \
+             LEFT JOIN issues i ON i.id = l.issue_id AND i.company_id = l.company_id \
+             LEFT JOIN heartbeat_runs hr ON hr.id = l.heartbeat_run_id AND hr.company_id = l.company_id \
+             WHERE l.environment_id = ? \
+             AND (CAST(? AS TEXT) IS NULL OR l.status = CAST(? AS TEXT)) \
+             AND (l.issue_id IS NULL OR i.id IS NOT NULL) \
+             ORDER BY l.last_used_at DESC, l.created_at DESC, l.id DESC",
+        )
+        .bind(environment_id.to_string())
+        .bind(status)
+        .bind(status)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(environment_lease_read_row).collect()
+    }
+
+    /// One environment lease by ID (W2-35), including retained
+    /// orphan rows with a null environment. Rows whose stored
+    /// issue has no same-company issue are excluded (`None`).
+    pub async fn get_environment_lease(
+        &self,
+        lease_id: Uuid,
+    ) -> StoreResult<Option<EnvironmentLeaseReadRow>> {
+        let row = sqlx::query(
+            "SELECT l.id, l.company_id, l.environment_id, ew.id AS ws_id, \
+             l.issue_id, hr.id AS run_id, hr.issue_id AS run_issue_id, \
+             ew.source_issue_id AS ws_issue_id, l.status, l.lease_policy, l.provider, \
+             l.acquired_at, l.last_used_at, l.expires_at, l.released_at, l.cleanup_status, \
+             l.created_at, l.updated_at, \
+             CASE WHEN l.failure_reason IS NOT NULL AND TRIM(l.failure_reason) <> '' THEN 1 ELSE 0 END AS has_failure \
+             FROM environment_leases l \
+             LEFT JOIN execution_workspaces ew ON ew.id = l.execution_workspace_id AND ew.company_id = l.company_id \
+             LEFT JOIN issues i ON i.id = l.issue_id AND i.company_id = l.company_id \
+             LEFT JOIN heartbeat_runs hr ON hr.id = l.heartbeat_run_id AND hr.company_id = l.company_id \
+             WHERE l.id = ? AND (l.issue_id IS NULL OR i.id IS NOT NULL)",
+        )
+        .bind(lease_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(environment_lease_read_row).transpose()
+    }
+
+    /// Lease counts and reusable holders for the delete guard
+    /// (W2-35) on a caller-owned connection. Returns (active,
+    /// pending_cleanup, holder rows with status).
+    async fn environment_lease_guard_counts_on(
+        conn: &mut sqlx::AnyConnection,
+        environment_id: Uuid,
+    ) -> StoreResult<(i64, i64, Vec<sqlx::any::AnyRow>)> {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM environment_leases \
+             WHERE environment_id = ? AND status = 'active'",
+        )
+        .bind(environment_id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        let pending_cleanup: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM environment_leases \
+             WHERE environment_id = ? AND status = 'pending_cleanup'",
+        )
+        .bind(environment_id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        let holders = sqlx::query(
+            "SELECT l.id, l.status, l.lease_policy, ew.id AS ws_id, ew.name AS ws_name, \
+             i.id AS issue_row_id, i.identifier AS issue_identifier, i.title AS issue_title \
+             FROM environment_leases l \
+             LEFT JOIN execution_workspaces ew ON ew.id = l.execution_workspace_id AND ew.company_id = l.company_id \
+             LEFT JOIN issues i ON i.id = l.issue_id AND i.company_id = l.company_id \
+             WHERE l.environment_id = ? \
+             AND l.lease_policy IN ('reuse_by_environment', 'retain_on_failure') \
+             AND l.status IN ('active', 'released', 'retained', 'failed') \
+             ORDER BY l.id ASC",
+        )
+        .bind(environment_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok((active, pending_cleanup, holders))
+    }
+
+    /// Delete blast-radius report (W2-35): one consistent read
+    /// of the environment, default flag, lease counts/holders
+    /// and static references. `None` when the environment does
+    /// not exist.
+    pub async fn environment_delete_impact(&self, id: Uuid) -> StoreResult<Option<Value>> {
+        let mut tx = self.begin_cost_report_tx().await?;
+        let env_row = sqlx::query(
+            "SELECT id, name, description, driver, status, config_json, env_vars_json, \
+             metadata_json, created_at, updated_at FROM environments WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(env_row) = env_row else {
+            return Ok(None);
+        };
+        let env = environment_from(&env_row)?;
+        let is_managed_local = env.driver == "local";
+        let default_id: Option<String> = sqlx::query_scalar(
+            "SELECT default_environment_id FROM instance_settings \
+             WHERE singleton_key = 'default'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let is_instance_default = default_id.as_deref() == Some(id.to_string().as_str());
+        let (active_count, pending_cleanup, holder_rows) =
+            Self::environment_lease_guard_counts_on(&mut tx, id).await?;
+        let active_reusable = holder_rows
+            .iter()
+            .filter(|row| text(row, "status").ok().as_deref() == Some("active"))
+            .count() as i64;
+        let other_active = (active_count - active_reusable).max(0);
+        let holders: Vec<Value> = holder_rows
+            .iter()
+            .map(|row| {
+                Ok::<Value, StoreError>(serde_json::json!({
+                    "leaseId": text(row, "id")?,
+                    "leasePolicy": text(row, "lease_policy")?,
+                    "executionWorkspaceId": opt_text(row, "ws_id")?,
+                    "executionWorkspaceName": opt_text(row, "ws_name")?,
+                    "issueId": opt_text(row, "issue_row_id")?,
+                    "issueIdentifier": opt_text(row, "issue_identifier")?,
+                    "issueTitle": opt_text(row, "issue_title")?,
+                }))
+            })
+            .collect::<StoreResult<Vec<Value>>>()?;
+        let agent_default_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE default_environment_id = ?")
+                .bind(id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+        let workspace_ids: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT metadata_json FROM execution_workspaces")
+                .fetch_all(&mut *tx)
+                .await?;
+        let execution_workspace_selection_count = workspace_ids
+            .iter()
+            .filter_map(|raw| raw.as_deref())
+            .filter(|raw| {
+                serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .is_some_and(|value| {
+                        value.is_object()
+                            && value.get("environmentId").and_then(Value::as_str)
+                                == Some(id.to_string().as_str())
+                    })
+            })
+            .count() as i64;
+        let project_policies: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT execution_workspace_policy FROM projects \
+             WHERE execution_workspace_policy IS NOT NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let project_selection_count = project_policies
+            .iter()
+            .filter_map(|raw| raw.as_deref())
+            .filter(|raw| {
+                serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .is_some_and(|value| {
+                        value.is_object()
+                            && value.get("environmentId").and_then(Value::as_str)
+                                == Some(id.to_string().as_str())
+                    })
+            })
+            .count() as i64;
+        let secret_binding_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM company_secret_bindings \
+             WHERE target_type = 'environment' AND target_id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let reasons = environment_delete_reasons(
+            is_managed_local,
+            is_instance_default,
+            pending_cleanup.max(0) as usize,
+            holders.len(),
+            other_active.max(0) as usize,
+        );
+        Ok(Some(serde_json::json!({
+            "environmentId": id.to_string(),
+            "canDelete": reasons.is_empty(),
+            "deleteBlockedReasons": reasons,
+            "pendingCleanupLeaseCount": pending_cleanup,
+            "reusableSandboxLeaseCount": holders.len(),
+            "reusableSandboxLeaseHolders": holders,
+            "staticReferences": {
+                "isManagedLocal": is_managed_local,
+                "isInstanceDefault": is_instance_default,
+                "agentDefaultCount": agent_default_count,
+                "executionWorkspaceSelectionCount": execution_workspace_selection_count,
+                "issueSelectionCount": Value::Null,
+                "projectSelectionCount": project_selection_count,
+                "secretBindingCount": secret_binding_count,
+            },
+            "activeRuntimeUse": {
+                "activeLeaseCount": active_count,
+                "activeCustomImageSetupSessionCount": Value::Null,
+                "hasActiveRuntimeUse": active_count > 0,
+            },
+        })))
+    }
+
+    /// Guarded environment deletion (W2-35): rechecks every
+    /// blocker inside the write transaction (PostgreSQL locks
+    /// the environment and lease rows `FOR UPDATE` first) and
+    /// deletes only when unblocked. `None` if missing,
+    /// `Some([])` if deleted, `Some(reasons)` if blocked.
+    pub async fn delete_environment_if_unblocked(
+        &self,
+        id: Uuid,
+    ) -> StoreResult<Option<Vec<String>>> {
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT id FROM environments WHERE id = ? FOR UPDATE")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+            sqlx::query(
+                "SELECT id FROM environment_leases WHERE environment_id = ? ORDER BY id FOR UPDATE",
+            )
             .bind(id.to_string())
-            .execute(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
-        Ok(result.rows_affected() > 0)
+        }
+        let driver: Option<String> =
+            sqlx::query_scalar("SELECT driver FROM environments WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(driver) = driver else {
+            return Ok(None);
+        };
+        let default_id: Option<String> = sqlx::query_scalar(
+            "SELECT default_environment_id FROM instance_settings \
+             WHERE singleton_key = 'default'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let is_instance_default = default_id.as_deref() == Some(id.to_string().as_str());
+        let (active_count, pending_cleanup, holder_rows) =
+            Self::environment_lease_guard_counts_on(&mut tx, id).await?;
+        let active_reusable = holder_rows
+            .iter()
+            .filter(|row| text(row, "status").ok().as_deref() == Some("active"))
+            .count() as i64;
+        let reasons = environment_delete_reasons(
+            driver == "local",
+            is_instance_default,
+            pending_cleanup.max(0) as usize,
+            holder_rows.len(),
+            (active_count - active_reusable).max(0) as usize,
+        );
+        if !reasons.is_empty() {
+            return Ok(Some(reasons));
+        }
+        sqlx::query("DELETE FROM environments WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(Vec::new()))
     }
 
     // -- instance settings (Phase 8 contract section 7, migration
@@ -17941,6 +21315,199 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(merged)
+    }
+
+    /// Effective general-settings view (W2-14). An absent singleton
+    /// row reads as defaults without inserting; invalid JSON text
+    /// in `general_json` is a store error.
+    pub async fn get_instance_general(&self, feedback_default: Option<&str>) -> StoreResult<Value> {
+        let row = sqlx::query(
+            "SELECT general_json FROM instance_settings WHERE singleton_key = 'default'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(instance_general_view(
+                &json_text(&row, "general_json")?,
+                feedback_default,
+            )),
+            None => Ok(instance_general_view(
+                &serde_json::json!({}),
+                feedback_default,
+            )),
+        }
+    }
+
+    /// Atomically apply a validated general-settings patch (W2-14):
+    /// cloud `executionMode` pin and operator-hidden fields deny
+    /// with rollback; otherwise the merged settings and one
+    /// activity row per company commit together. Unrelated stored
+    /// keys are preserved for rolling upgrades.
+    pub async fn set_instance_general(
+        &self,
+        actor_user_id: &str,
+        patch: &serde_json::Map<String, Value>,
+        cloud_managed: bool,
+        hidden_fields: &BTreeSet<String>,
+        feedback_default: Option<&str>,
+    ) -> StoreResult<InstanceGeneralUpdate> {
+        let mut tx = self.begin_write().await?;
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO instance_settings \
+                 (id, singleton_key, default_environment_id, general_json, experimental_json, created_at, updated_at) \
+             VALUES (1, 'default', NULL, '{}', '{}', ?, ?) \
+             ON CONFLICT (singleton_key) DO NOTHING",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE instance_settings SET singleton_key = singleton_key \
+             WHERE singleton_key = ?",
+        )
+        .bind("default")
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "SELECT general_json FROM instance_settings WHERE singleton_key = 'default'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let stored = match row {
+            Some(row) => json_text(&row, "general_json")?,
+            None => serde_json::json!({}),
+        };
+        let normalized = normalize_general(&stored);
+        let effective = instance_general_view(&normalized, feedback_default);
+
+        if cloud_managed && let Some(supplied) = patch.get("executionMode") {
+            let supplied_mode = match supplied {
+                Value::Null => "any",
+                Value::String(value) => value.as_str(),
+                _ => "",
+            };
+            let effective_mode = match effective.get("executionMode") {
+                Some(Value::String(value)) => value.as_str(),
+                _ => "any",
+            };
+            if supplied_mode != effective_mode {
+                return Ok(InstanceGeneralUpdate::ExecutionModeManaged);
+            }
+        }
+        for field in [
+            "censorUsernameInLogs",
+            "feedbackDataSharingPreference",
+            "backupRetention",
+        ] {
+            if hidden_fields.contains(field)
+                && let Some(supplied) = patch.get(field)
+                && effective.get(field) != Some(supplied)
+            {
+                return Ok(InstanceGeneralUpdate::OperatorManaged(field.to_owned()));
+            }
+        }
+
+        let Some(mut merged) = normalized.as_object().cloned() else {
+            return Err(StoreError::InvalidData(
+                "general_json".to_owned(),
+                "normalized general value is not an object".to_owned(),
+            ));
+        };
+        for (key, value) in patch {
+            if key != "executionMode" {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        match patch.get("executionMode") {
+            Some(Value::String(value)) => {
+                merged.insert("executionMode".to_owned(), Value::String(value.clone()));
+            }
+            Some(_) => {
+                merged.insert("executionMode".to_owned(), Value::Null);
+            }
+            None => {}
+        }
+        // An echo of the operator default over a still-default
+        // stored preference stays unchosen in storage (W2-14).
+        let prompt = Value::String("prompt".to_owned());
+        if normalized.get("feedbackDataSharingPreference") == Some(&prompt)
+            && let Some(default) = feedback_default
+            && default != "prompt"
+            && merged.get("feedbackDataSharingPreference")
+                == Some(&Value::String(default.to_owned()))
+        {
+            merged.insert("feedbackDataSharingPreference".to_owned(), prompt);
+        }
+
+        let mut persisted = stored.as_object().cloned().unwrap_or_default();
+        for field in [
+            "censorUsernameInLogs",
+            "feedbackDataSharingPreference",
+            "backupRetention",
+        ] {
+            if let Some(value) = merged.get(field) {
+                persisted.insert(field.to_owned(), value.clone());
+            }
+        }
+        match merged.get("executionMode") {
+            Some(Value::String(value)) => {
+                persisted.insert("executionMode".to_owned(), Value::String(value.clone()));
+            }
+            _ => {
+                persisted.remove("executionMode");
+            }
+        }
+        let persisted_value = Value::Object(persisted);
+        let encoded = serde_json::to_string(&persisted_value)
+            .map_err(|e| StoreError::InvalidData("general".to_owned(), e.to_string()))?;
+        sqlx::query(
+            "UPDATE instance_settings SET general_json = ?, updated_at = ? \
+             WHERE singleton_key = 'default'",
+        )
+        .bind(&encoded)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+
+        let effective_merged = instance_general_view(&persisted_value, feedback_default);
+        let mut changed_keys: Vec<String> = patch.keys().cloned().collect();
+        changed_keys.sort();
+        let details = serde_json::json!({
+            "general": effective_merged,
+            "changedKeys": changed_keys,
+        });
+        let redacted = paperclip_domain::redaction::redact_value(&details).to_string();
+        let company_rows = sqlx::query("SELECT id FROM companies")
+            .fetch_all(&mut *tx)
+            .await?;
+        let company_ids: Vec<String> = company_rows
+            .iter()
+            .map(|row| text(row, "id"))
+            .collect::<StoreResult<Vec<_>>>()?;
+        for company_id in &company_ids {
+            sqlx::query(
+                "INSERT INTO activity_log \
+                     (id, company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, details, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id)
+            .bind("user")
+            .bind(actor_user_id)
+            .bind("instance.settings.general_updated")
+            .bind("instance_settings")
+            .bind("1")
+            .bind(Option::<String>::None)
+            .bind(Option::<String>::None)
+            .bind(&redacted)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(InstanceGeneralUpdate::Updated(effective_merged))
     }
 
     // -- plugin configs (Phase 7 contract section 7.2, migration 0013) ---
@@ -18099,6 +21666,3332 @@ impl Store {
         let saved = workspace_preference_from(&row)?;
         tx.commit().await?;
         Ok(saved)
+    }
+
+    // -- primary agent preference (W4-01, migration 0073) ---------------------
+
+    pub async fn get_primary_agent(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<PrimaryAgentPreference> {
+        let row = sqlx::query(
+            "SELECT p.primary_agent_id AS primary_agent_id, p.primary_agent_initialized AS initialized, \
+             a.status AS agent_status \
+             FROM user_company_preferences p \
+             LEFT JOIN agents a ON a.company_id = p.company_id AND a.id = p.primary_agent_id \
+             WHERE p.company_id = ? AND p.user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(PrimaryAgentPreference {
+                primary_agent_id: None,
+                initialized: false,
+            });
+        };
+        let initialized = int(&row, "initialized")? != 0;
+        let agent_status = opt_text(&row, "agent_status")?;
+        let primary = match opt_uuid(&row, "primary_agent_id")? {
+            Some(id) if agent_status.is_some() && agent_status.as_deref() != Some("terminated") => {
+                Some(id)
+            }
+            _ => None,
+        };
+        Ok(PrimaryAgentPreference {
+            primary_agent_id: primary,
+            initialized,
+        })
+    }
+
+    pub async fn set_primary_agent(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        agent_id: Uuid,
+    ) -> StoreResult<SetPrimaryAgent> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let locked = sqlx::query(
+            "UPDATE agents SET updated_at = updated_at WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if locked.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(SetPrimaryAgent::AgentNotFound);
+        }
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM agents WHERE company_id = ? AND id = ?")
+                .bind(company_id.to_string())
+                .bind(agent_id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+        if status == "terminated" || status == "pending_approval" {
+            tx.rollback().await?;
+            return Ok(SetPrimaryAgent::AgentUnavailable);
+        }
+        sqlx::query(
+            "INSERT INTO agent_memberships (id, company_id, agent_id, user_id, state, starred_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'joined', NULL, ?, ?) \
+             ON CONFLICT (company_id, user_id, agent_id) DO UPDATE SET state = 'joined', updated_at = excluded.updated_at \
+             WHERE agent_memberships.state <> 'joined'",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let prior = sqlx::query(
+            "SELECT primary_agent_id, primary_agent_initialized FROM user_company_preferences \
+             WHERE company_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let prior_initialized = match &prior {
+            Some(row) => Some(int(row, "primary_agent_initialized")? != 0),
+            None => None,
+        };
+        let applied = sqlx::query(
+            "INSERT INTO user_company_preferences (company_id, user_id, primary_agent_id, primary_agent_initialized, created_at, updated_at) \
+             VALUES (?, ?, ?, 1, ?, ?) \
+             ON CONFLICT (company_id, user_id) DO UPDATE SET primary_agent_id = excluded.primary_agent_id, primary_agent_initialized = 1, updated_at = excluded.updated_at \
+             WHERE user_company_preferences.primary_agent_id IS NULL OR user_company_preferences.primary_agent_id <> excluded.primary_agent_id OR user_company_preferences.primary_agent_initialized = 0 \
+             RETURNING primary_agent_id, primary_agent_initialized",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(agent_id.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let preference = match &applied {
+            Some(row) => PrimaryAgentPreference {
+                primary_agent_id: opt_uuid(row, "primary_agent_id")?,
+                initialized: int(row, "primary_agent_initialized")? != 0,
+            },
+            None => match &prior {
+                Some(row) => PrimaryAgentPreference {
+                    primary_agent_id: opt_uuid(row, "primary_agent_id")?,
+                    initialized: int(row, "primary_agent_initialized")? != 0,
+                },
+                None => PrimaryAgentPreference {
+                    primary_agent_id: Some(agent_id),
+                    initialized: true,
+                },
+            },
+        };
+        if applied.is_some() {
+            let action = if prior_initialized == Some(true) {
+                "primary_agent.updated"
+            } else {
+                "primary_agent.initialized"
+            };
+            Self::log_primary_activity_on(&mut tx, company_id, "user", user_id, action, user_id)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(SetPrimaryAgent::Applied(preference))
+    }
+
+    async fn initialize_primary_agent_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        user_id: &str,
+        agent_id: Uuid,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let won = sqlx::query(
+            "INSERT INTO user_company_preferences (company_id, user_id, primary_agent_id, primary_agent_initialized, created_at, updated_at) \
+             VALUES (?, ?, ?, 1, ?, ?) \
+             ON CONFLICT (company_id, user_id) DO UPDATE SET primary_agent_id = excluded.primary_agent_id, primary_agent_initialized = 1, updated_at = excluded.updated_at \
+             WHERE user_company_preferences.primary_agent_initialized = 0 \
+             RETURNING primary_agent_id",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(agent_id.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if won.is_some() {
+            Self::log_primary_activity_on(
+                conn,
+                company_id,
+                "user",
+                user_id,
+                "primary_agent.initialized",
+                user_id,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn clear_primary_agent_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        agent_id: Uuid,
+        user_id: Option<&str>,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let cleared: Vec<String> = match user_id {
+            Some(user_id) => {
+                sqlx::query_scalar(
+                    "UPDATE user_company_preferences SET primary_agent_id = NULL, updated_at = ? \
+                     WHERE company_id = ? AND primary_agent_id = ? AND user_id = ? RETURNING user_id",
+                )
+                .bind(&stamp)
+                .bind(company_id.to_string())
+                .bind(agent_id.to_string())
+                .bind(user_id)
+                .fetch_all(&mut *conn)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar(
+                    "UPDATE user_company_preferences SET primary_agent_id = NULL, updated_at = ? \
+                     WHERE company_id = ? AND primary_agent_id = ? RETURNING user_id",
+                )
+                .bind(&stamp)
+                .bind(company_id.to_string())
+                .bind(agent_id.to_string())
+                .fetch_all(&mut *conn)
+                .await?
+            }
+        };
+        for cleared_user in &cleared {
+            Self::log_primary_activity_on(
+                conn,
+                company_id,
+                "system",
+                "primary-agent-lifecycle",
+                "primary_agent.cleared",
+                cleared_user,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn log_primary_activity_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        actor_type: &str,
+        actor_id: &str,
+        action: &str,
+        user_id: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO activity_log (id, company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, details, created_at) \
+             VALUES (?, ?, ?, ?, ?, 'user_preference', ?, NULL, NULL, 'null', ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(actor_type)
+        .bind(actor_id)
+        .bind(action)
+        .bind(user_id)
+        .bind(fmt_time(now()))
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    // -- remote agent profiles (W4-04, migration 0074) ------------------------
+
+    pub async fn list_remote_agent_profiles(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id, company_id, profile_key, display_name, service, configuration, enabled, retention_acknowledged, qualification, qualified_at, qualified_revision, created_at, updated_at \
+             FROM remote_agent_profiles WHERE company_id = ? ORDER BY display_name ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(Self::remote_agent_profile_from(row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn put_remote_agent_profile(
+        &self,
+        company_id: Uuid,
+        actor_id: &str,
+        input: &PutRemoteAgentProfile,
+    ) -> StoreResult<Value> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let locked = sqlx::query("UPDATE companies SET updated_at = updated_at WHERE id = ?")
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        if locked.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound("company not found".to_owned()));
+        }
+        let existing = sqlx::query(
+            "SELECT qualified_at, qualified_revision FROM remote_agent_profiles \
+             WHERE company_id = ? AND profile_key = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(&input.profile_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (existing_qualified_at, existing_revision): (Option<String>, Option<String>) =
+            match &existing {
+                Some(row) => (
+                    opt_text(row, "qualified_at")?,
+                    opt_text(row, "qualified_revision")?,
+                ),
+                None => (None, None),
+            };
+        let (qualified_at, qualified_revision): (Option<String>, Option<String>) =
+            if existing_qualified_at.is_some() {
+                if input.revision.as_deref() != existing_revision.as_deref() {
+                    tx.rollback().await?;
+                    return Err(StoreError::Conflict(
+                        "Qualified Remote Agent configuration revision is immutable; create a new profile key"
+                            .to_owned(),
+                    ));
+                }
+                (existing_qualified_at, existing_revision)
+            } else if input.enabled && input.revision.is_some() {
+                (Some(stamp.clone()), input.revision.clone())
+            } else {
+                (None, None)
+            };
+        let configuration = serde_json::to_string(&input.configuration)
+            .map_err(|e| StoreError::InvalidData("configuration".to_owned(), e.to_string()))?;
+        let qualification = serde_json::to_string(&input.qualification)
+            .map_err(|e| StoreError::InvalidData("qualification".to_owned(), e.to_string()))?;
+        let row = sqlx::query(
+            "INSERT INTO remote_agent_profiles (id, company_id, profile_key, display_name, service, configuration, enabled, retention_acknowledged, qualification, qualified_at, qualified_revision, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'aws_bedrock_agentcore_harness', ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, profile_key) DO UPDATE SET display_name = excluded.display_name, configuration = excluded.configuration, enabled = excluded.enabled, retention_acknowledged = excluded.retention_acknowledged, qualification = excluded.qualification, qualified_at = excluded.qualified_at, qualified_revision = excluded.qualified_revision, updated_at = excluded.updated_at \
+             RETURNING id, company_id, profile_key, display_name, service, configuration, enabled, retention_acknowledged, qualification, qualified_at, qualified_revision, created_at, updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(&input.profile_key)
+        .bind(&input.display_name)
+        .bind(&configuration)
+        .bind(i64::from(input.enabled))
+        .bind(i64::from(input.retention_acknowledged))
+        .bind(&qualification)
+        .bind(qualified_at.as_deref())
+        .bind(qualified_revision.as_deref())
+        .bind(&stamp)
+        .bind(&stamp)
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved = Self::remote_agent_profile_from(&row)?;
+        let profile_id = text(&row, "id")?;
+        let details = serde_json::json!({
+            "profileKey": saved["profileKey"],
+            "service": saved["service"],
+            "enabled": saved["enabled"],
+            "retentionAcknowledged": saved["retentionAcknowledged"],
+            "qualifiedRevision": saved["qualifiedRevision"],
+        });
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_id,
+            "remote_agent_profile.upserted",
+            "remote_agent_profile",
+            &profile_id,
+            None,
+            None,
+            &details,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    fn remote_agent_profile_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+        Ok(serde_json::json!({
+            "id": text(row, "id")?,
+            "companyId": text(row, "company_id")?,
+            "profileKey": text(row, "profile_key")?,
+            "displayName": text(row, "display_name")?,
+            "service": text(row, "service")?,
+            "configuration": json_text(row, "configuration")?,
+            "enabled": int(row, "enabled")? != 0,
+            "retentionAcknowledged": int(row, "retention_acknowledged")? != 0,
+            "qualification": json_text(row, "qualification")?,
+            "qualifiedAt": opt_text(row, "qualified_at")?,
+            "qualifiedRevision": opt_text(row, "qualified_revision")?,
+            "createdAt": text(row, "created_at")?,
+            "updatedAt": text(row, "updated_at")?,
+        }))
+    }
+
+    pub async fn list_scheduler_heartbeat_agents(
+        &self,
+    ) -> StoreResult<Vec<SchedulerHeartbeatAgentRow>> {
+        let rows = sqlx::query(
+            "SELECT a.id, a.company_id, c.name AS company_name, \
+             c.issue_prefix AS company_issue_prefix, a.name AS agent_name, \
+             a.role, a.title, a.status, a.adapter_type, a.runtime_config, \
+             a.last_heartbeat_at \
+             FROM agents a \
+             INNER JOIN companies c ON c.id = a.company_id \
+             WHERE a.status NOT IN ('paused', 'terminated', 'pending_approval') \
+             ORDER BY c.name, a.name, a.id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(SchedulerHeartbeatAgentRow {
+                id: parse_uuid("id", &text(row, "id")?)?,
+                company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+                company_name: text(row, "company_name")?,
+                company_issue_prefix: text(row, "company_issue_prefix")?,
+                agent_name: text(row, "agent_name")?,
+                role: status("role", &text(row, "role")?)?,
+                title: opt_text(row, "title")?,
+                status: status("status", &text(row, "status")?)?,
+                adapter_type: AdapterType::new(text(row, "adapter_type")?)
+                    .map_err(|e| StoreError::InvalidData("adapter_type".into(), e.to_string()))?,
+                runtime_config: json_text(row, "runtime_config")?,
+                last_heartbeat_at: opt_time(row, "last_heartbeat_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_company_non_hidden_issue_ids(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<std::collections::BTreeSet<Uuid>> {
+        let rows = sqlx::query("SELECT id FROM issues WHERE company_id = ? AND hidden_at IS NULL")
+            .bind(company_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = std::collections::BTreeSet::new();
+        for row in &rows {
+            out.insert(parse_uuid("id", &text(row, "id")?)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn readable_agent_issues(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        responsible_user_id: &str,
+        issue_ids: &std::collections::BTreeSet<Uuid>,
+    ) -> StoreResult<std::collections::BTreeSet<Uuid>> {
+        let mut readable = std::collections::BTreeSet::new();
+        let ids: Vec<Uuid> = issue_ids.iter().copied().collect();
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT i.id FROM issues i \
+                 LEFT JOIN projects p ON p.id = i.project_id \
+                 WHERE i.company_id = ? AND i.id IN ({placeholders}) \
+                   AND (i.visibility = 'open' OR i.assignee_agent_id = ?) \
+                   AND (COALESCE(p.visibility, 'open') <> 'private' \
+                        OR EXISTS (SELECT 1 FROM project_access_members a \
+                                   WHERE a.company_id = i.company_id \
+                                     AND a.project_id = p.id \
+                                     AND a.subject_type = 'agent' \
+                                     AND a.subject_id = ?))"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            query = query.bind(agent_id.to_string()).bind(agent_id.to_string());
+            let rows = query.fetch_all(&self.pool).await?;
+            for row in &rows {
+                readable.insert(parse_uuid("id", &text(row, "id")?)?);
+            }
+        }
+        if let Ok(uid) = Uuid::parse_str(responsible_user_id.trim()) {
+            let tree = self
+                .readable_tree_issues(
+                    company_id,
+                    &tree_control::TreeControlActor {
+                        user_id: uid.to_string(),
+                        instance_admin: false,
+                    },
+                    &readable,
+                )
+                .await?;
+            readable = readable.intersection(&tree).copied().collect();
+        }
+        Ok(readable)
+    }
+
+    pub async fn list_artifact_documents(
+        &self,
+        company_id: Uuid,
+        starred_user_id: Option<&str>,
+        project_id: Option<Uuid>,
+        agent_id: Option<Uuid>,
+        group_issue_id: Option<Uuid>,
+        q_like: Option<&str>,
+        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+        fetch_limit: usize,
+    ) -> StoreResult<Vec<ArtifactDocumentRow>> {
+        let mut sql = String::from(
+            "SELECT d.id AS document_id, i.id AS issue_id, \
+             i.identifier AS issue_identifier, i.title AS issue_title, \
+             p.id AS project_id, p.name AS project_name, id_doc.key AS key, \
+             d.title AS title, d.latest_body, d.created_by_agent_id, \
+             ca.name AS created_by_agent_name, d.updated_at, m.starred_at \
+             FROM issue_documents id_doc \
+             JOIN documents d ON d.id = id_doc.document_id \
+             JOIN issues i ON i.id = id_doc.issue_id AND i.hidden_at IS NULL \
+             LEFT JOIN projects p ON p.id = i.project_id \
+             LEFT JOIN agents ca ON ca.id = d.created_by_agent_id \
+             LEFT JOIN agents ua ON ua.id = d.updated_by_agent_id \
+             LEFT JOIN document_memberships m ON m.document_id = d.id \
+               AND m.company_id = ? AND m.user_id = ? AND m.starred_at IS NOT NULL \
+             WHERE id_doc.company_id = ? AND i.company_id = ?",
+        );
+        if project_id.is_some() {
+            sql.push_str(" AND i.project_id = ?");
+        }
+        if agent_id.is_some() {
+            sql.push_str(" AND (d.created_by_agent_id = ? OR d.updated_by_agent_id = ?)");
+        }
+        if group_issue_id.is_some() {
+            sql.push_str(" AND id_doc.issue_id = ?");
+        }
+        if q_like.is_some() {
+            sql.push_str(
+                " AND (LOWER(COALESCE(d.title, '')) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(d.latest_body) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(COALESCE(i.identifier, '')) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(i.title) LIKE LOWER(?) ESCAPE '\\')",
+            );
+        }
+        match starred_user_id {
+            None => {
+                sql.push_str(
+                    " AND (d.created_by_agent_id IS NOT NULL OR d.updated_by_agent_id IS NOT NULL) \
+                     AND id_doc.key NOT IN ('continuation-summary', 'pipeline-case-body')",
+                );
+            }
+            Some(_) => sql.push_str(" AND m.id IS NOT NULL"),
+        }
+        sql.push_str(" ORDER BY COALESCE(m.starred_at, d.updated_at) DESC, d.id DESC");
+
+        let company_text = company_id.to_string();
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&company_text)
+            .bind(starred_user_id.unwrap_or(""))
+            .bind(&company_text)
+            .bind(&company_text);
+        if let Some(project_id) = project_id {
+            query = query.bind(project_id.to_string());
+        }
+        if let Some(agent_id) = agent_id {
+            query = query.bind(agent_id.to_string()).bind(agent_id.to_string());
+        }
+        if let Some(group_issue_id) = group_issue_id {
+            query = query.bind(group_issue_id.to_string());
+        }
+        if let Some(q_like) = q_like {
+            query = query.bind(q_like).bind(q_like).bind(q_like).bind(q_like);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let issue_id_text = text(row, "issue_id")?;
+            if let Some(allowed) = allowed_issues
+                && !allowed.contains(&parse_uuid("issue_id", &issue_id_text)?)
+            {
+                continue;
+            }
+            out.push(ArtifactDocumentRow {
+                document_id: text(row, "document_id")?,
+                issue_id: issue_id_text,
+                issue_identifier: opt_text(row, "issue_identifier")?,
+                issue_title: text(row, "issue_title")?,
+                project_id: opt_text(row, "project_id")?,
+                project_name: opt_text(row, "project_name")?,
+                key: text(row, "key")?,
+                title: opt_text(row, "title")?,
+                latest_body: text(row, "latest_body")?,
+                created_by_agent_id: opt_text(row, "created_by_agent_id")?,
+                created_by_agent_name: opt_text(row, "created_by_agent_name")?,
+                updated_at: text(row, "updated_at")?,
+                starred_at: opt_text(row, "starred_at")?,
+            });
+            if out.len() >= fetch_limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_artifact_work_products(
+        &self,
+        company_id: Uuid,
+        project_id: Option<Uuid>,
+        group_issue_id: Option<Uuid>,
+        q_like: Option<&str>,
+        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+    ) -> StoreResult<Vec<ArtifactWorkProductRow>> {
+        let mut sql = String::from(
+            "SELECT wp.id AS work_product_id, wp.issue_id, \
+             i.identifier AS issue_identifier, i.title AS issue_title, \
+             wp.project_id, p.name AS project_name, wp.title, wp.summary, \
+             wp.metadata, r.agent_id AS created_by_agent_id, \
+             a.name AS created_by_agent_name, wp.updated_at \
+             FROM issue_work_products wp \
+             JOIN issues i ON i.id = wp.issue_id AND i.hidden_at IS NULL \
+             LEFT JOIN projects p ON p.id = wp.project_id \
+             LEFT JOIN heartbeat_runs r ON r.id = wp.created_by_run_id \
+               AND r.company_id = wp.company_id \
+             LEFT JOIN agents a ON a.id = r.agent_id \
+               AND a.company_id = wp.company_id \
+             WHERE wp.company_id = ? AND wp.type = 'artifact' \
+               AND wp.provider = 'paperclip'",
+        );
+        if project_id.is_some() {
+            sql.push_str(" AND wp.project_id = ?");
+        }
+        if group_issue_id.is_some() {
+            sql.push_str(" AND wp.issue_id = ?");
+        }
+        if q_like.is_some() {
+            sql.push_str(
+                " AND (LOWER(wp.title) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(COALESCE(wp.summary, '')) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(COALESCE(i.identifier, '')) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(i.title) LIKE LOWER(?) ESCAPE '\\')",
+            );
+        }
+        sql.push_str(" ORDER BY wp.updated_at DESC, wp.id DESC");
+
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        if let Some(project_id) = project_id {
+            query = query.bind(project_id.to_string());
+        }
+        if let Some(group_issue_id) = group_issue_id {
+            query = query.bind(group_issue_id.to_string());
+        }
+        if let Some(q_like) = q_like {
+            query = query.bind(q_like).bind(q_like).bind(q_like).bind(q_like);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let issue_id_text = text(row, "issue_id")?;
+            if let Some(allowed) = allowed_issues
+                && !allowed.contains(&parse_uuid("issue_id", &issue_id_text)?)
+            {
+                continue;
+            }
+            out.push(ArtifactWorkProductRow {
+                work_product_id: text(row, "work_product_id")?,
+                issue_id: issue_id_text,
+                issue_identifier: opt_text(row, "issue_identifier")?,
+                issue_title: text(row, "issue_title")?,
+                project_id: opt_text(row, "project_id")?,
+                project_name: opt_text(row, "project_name")?,
+                title: text(row, "title")?,
+                summary: opt_text(row, "summary")?,
+                metadata: opt_json(row, "metadata")?,
+                created_by_agent_id: opt_text(row, "created_by_agent_id")?,
+                created_by_agent_name: opt_text(row, "created_by_agent_name")?,
+                updated_at: text(row, "updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_artifact_attachments(
+        &self,
+        company_id: Uuid,
+        project_id: Option<Uuid>,
+        agent_id: Option<Uuid>,
+        group_issue_id: Option<Uuid>,
+        q_like: Option<&str>,
+        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+    ) -> StoreResult<Vec<ArtifactAttachmentRow>> {
+        let mut sql = String::from(
+            "SELECT ia.id AS attachment_id, ia.issue_id, \
+             i.identifier AS issue_identifier, i.title AS issue_title, \
+             i.project_id, p.name AS project_name, a.content_type, \
+             a.original_filename, a.created_by_agent_id, \
+             ag.name AS created_by_agent_name, ia.updated_at \
+             FROM issue_attachments ia \
+             JOIN assets a ON a.id = ia.asset_id AND a.company_id = ia.company_id \
+             JOIN issues i ON i.id = ia.issue_id \
+               AND i.company_id = ia.company_id AND i.hidden_at IS NULL \
+             LEFT JOIN projects p ON p.id = i.project_id \
+             LEFT JOIN agents ag ON ag.id = a.created_by_agent_id \
+               AND ag.company_id = a.company_id \
+             WHERE ia.company_id = ? AND ia.issue_comment_id IS NULL \
+               AND a.created_by_agent_id IS NOT NULL",
+        );
+        if project_id.is_some() {
+            sql.push_str(" AND i.project_id = ?");
+        }
+        if agent_id.is_some() {
+            sql.push_str(" AND a.created_by_agent_id = ?");
+        }
+        if group_issue_id.is_some() {
+            sql.push_str(" AND ia.issue_id = ?");
+        }
+        if q_like.is_some() {
+            sql.push_str(
+                " AND (LOWER(COALESCE(a.original_filename, '')) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(COALESCE(i.identifier, '')) LIKE LOWER(?) ESCAPE '\\' \
+                      OR LOWER(i.title) LIKE LOWER(?) ESCAPE '\\')",
+            );
+        }
+        sql.push_str(" ORDER BY ia.updated_at DESC, ia.id DESC");
+
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        if let Some(project_id) = project_id {
+            query = query.bind(project_id.to_string());
+        }
+        if let Some(agent_id) = agent_id {
+            query = query.bind(agent_id.to_string());
+        }
+        if let Some(group_issue_id) = group_issue_id {
+            query = query.bind(group_issue_id.to_string());
+        }
+        if let Some(q_like) = q_like {
+            query = query.bind(q_like).bind(q_like).bind(q_like);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let issue_id_text = text(row, "issue_id")?;
+            if let Some(allowed) = allowed_issues
+                && !allowed.contains(&parse_uuid("issue_id", &issue_id_text)?)
+            {
+                continue;
+            }
+            out.push(ArtifactAttachmentRow {
+                attachment_id: text(row, "attachment_id")?,
+                issue_id: issue_id_text,
+                issue_identifier: opt_text(row, "issue_identifier")?,
+                issue_title: text(row, "issue_title")?,
+                project_id: opt_text(row, "project_id")?,
+                project_name: opt_text(row, "project_name")?,
+                content_type: text(row, "content_type")?,
+                original_filename: opt_text(row, "original_filename")?,
+                created_by_agent_id: opt_text(row, "created_by_agent_id")?,
+                created_by_agent_name: opt_text(row, "created_by_agent_name")?,
+                updated_at: text(row, "updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn load_artifact_issue_nodes(
+        &self,
+        company_id: Uuid,
+        seed_ids: &std::collections::BTreeSet<Uuid>,
+        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+    ) -> StoreResult<std::collections::BTreeMap<Uuid, ArtifactIssueNode>> {
+        let mut nodes: std::collections::BTreeMap<Uuid, ArtifactIssueNode> =
+            std::collections::BTreeMap::new();
+        let mut frontier: Vec<Uuid> = seed_ids.iter().copied().collect();
+        let mut seen: std::collections::BTreeSet<Uuid> = seed_ids.iter().copied().collect();
+        while !frontier.is_empty() {
+            let mut next_frontier: Vec<Uuid> = Vec::new();
+            for chunk in frontier.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT id, parent_id, identifier, title, updated_at \
+                     FROM issues WHERE company_id = ? AND id IN ({placeholders})"
+                );
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+                for id in chunk {
+                    query = query.bind(id.to_string());
+                }
+                let rows = query.fetch_all(&self.pool).await?;
+                for row in &rows {
+                    let id = parse_uuid("id", &text(row, "id")?)?;
+                    let parent_id = opt_uuid(row, "parent_id")?;
+                    if allowed_issues.is_some_and(|allowed| !allowed.contains(&id)) {
+                        continue;
+                    }
+                    if let Some(parent_id) = parent_id
+                        && seen.insert(parent_id)
+                    {
+                        next_frontier.push(parent_id);
+                    }
+                    nodes.insert(
+                        id,
+                        ArtifactIssueNode {
+                            id,
+                            parent_id,
+                            identifier: opt_text(row, "identifier")?,
+                            title: text(row, "title")?,
+                            updated_at: text(row, "updated_at")?,
+                        },
+                    );
+                }
+            }
+            frontier = next_frontier;
+        }
+        Ok(nodes)
+    }
+
+    pub async fn list_feedback_traces(
+        &self,
+        company_id: Uuid,
+        issue_id: Option<&str>,
+        project_id: Option<&str>,
+        target_type: Option<&str>,
+        vote: Option<&str>,
+        status: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+        shared_only: bool,
+        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+    ) -> StoreResult<Vec<FeedbackTraceRow>> {
+        let mut sql = String::from(
+            "SELECT fe.id, fe.company_id, fe.feedback_vote_id, fe.issue_id, \
+             fe.project_id, i.identifier AS issue_identifier, \
+             i.title AS issue_title, fe.author_user_id, fe.target_type, \
+             fe.target_id, fe.vote, fe.status, fe.destination, fe.export_id, \
+             fe.consent_version, fe.schema_version, fe.bundle_version, \
+             fe.payload_version, fe.payload_digest, fe.payload_snapshot, \
+             fe.target_summary, fe.redaction_summary, fe.attempt_count, \
+             fe.last_attempted_at, fe.exported_at, fe.failure_reason, \
+             fe.created_at, fe.updated_at \
+             FROM feedback_exports fe \
+             JOIN issues i ON i.id = fe.issue_id AND fe.company_id = i.company_id \
+             WHERE fe.company_id = ?",
+        );
+        if issue_id.is_some() {
+            sql.push_str(" AND fe.issue_id = ?");
+        }
+        if project_id.is_some() {
+            sql.push_str(" AND fe.project_id = ?");
+        }
+        if target_type.is_some() {
+            sql.push_str(" AND fe.target_type = ?");
+        }
+        if vote.is_some() {
+            sql.push_str(" AND fe.vote = ?");
+        }
+        if status.is_some() {
+            sql.push_str(" AND fe.status = ?");
+        }
+        if from.is_some() {
+            sql.push_str(" AND fe.created_at >= ?");
+        }
+        if to.is_some() {
+            sql.push_str(" AND fe.created_at <= ?");
+        }
+        if shared_only {
+            sql.push_str(" AND fe.status <> 'local_only'");
+        }
+        sql.push_str(" ORDER BY fe.created_at DESC, fe.id DESC");
+
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        if let Some(value) = issue_id {
+            query = query.bind(value);
+        }
+        if let Some(value) = project_id {
+            query = query.bind(value);
+        }
+        if let Some(value) = target_type {
+            query = query.bind(value);
+        }
+        if let Some(value) = vote {
+            query = query.bind(value);
+        }
+        if let Some(value) = status {
+            query = query.bind(value);
+        }
+        if let Some(value) = from {
+            query = query.bind(value);
+        }
+        if let Some(value) = to {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let issue_id_text = text(row, "issue_id")?;
+            if let Some(allowed) = allowed_issues
+                && !allowed.contains(&parse_uuid("issue_id", &issue_id_text)?)
+            {
+                continue;
+            }
+            out.push(FeedbackTraceRow {
+                id: text(row, "id")?,
+                company_id: text(row, "company_id")?,
+                feedback_vote_id: text(row, "feedback_vote_id")?,
+                issue_id: issue_id_text,
+                project_id: opt_text(row, "project_id")?,
+                issue_identifier: opt_text(row, "issue_identifier")?,
+                issue_title: text(row, "issue_title")?,
+                author_user_id: text(row, "author_user_id")?,
+                target_type: text(row, "target_type")?,
+                target_id: text(row, "target_id")?,
+                vote: text(row, "vote")?,
+                status: text(row, "status")?,
+                destination: opt_text(row, "destination")?,
+                export_id: opt_text(row, "export_id")?,
+                consent_version: opt_text(row, "consent_version")?,
+                schema_version: text(row, "schema_version")?,
+                bundle_version: text(row, "bundle_version")?,
+                payload_version: text(row, "payload_version")?,
+                payload_digest: opt_text(row, "payload_digest")?,
+                payload_snapshot: opt_json(row, "payload_snapshot")?,
+                target_summary: json_text(row, "target_summary")?,
+                redaction_summary: opt_json(row, "redaction_summary")?,
+                attempt_count: int(row, "attempt_count")?,
+                last_attempted_at: opt_text(row, "last_attempted_at")?,
+                exported_at: opt_text(row, "exported_at")?,
+                failure_reason: opt_text(row, "failure_reason")?,
+                created_at: text(row, "created_at")?,
+                updated_at: text(row, "updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    // -- routine and skill folders (P07a, migration 0063) ---------------------
+    //
+    // Upstream `folderService` (services/folders.ts) over one tx per
+    // mutation under `begin_write` (+ Postgres advisory lock
+    // `folders:{company_id}`; SQLite `BEGIN IMMEDIATE` serializes).
+
+    async fn folder_rows_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        kind: &str,
+    ) -> StoreResult<Vec<FolderRow>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,kind,parent_id,name,slug,system_key,color,position,created_at,updated_at \
+             FROM folders WHERE company_id = ? AND kind = ? \
+             ORDER BY position ASC, name ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(kind)
+        .fetch_all(&mut *conn)
+        .await?;
+        rows.iter().map(folder_from).collect()
+    }
+
+    async fn folder_view_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        folder_id: Uuid,
+    ) -> StoreResult<Option<FolderRow>> {
+        let row = sqlx::query(
+            "SELECT id,company_id,kind,parent_id,name,slug,system_key,color,position,created_at,updated_at \
+             FROM folders WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(folder_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let stored = folder_from(&row)?;
+        let rows = Self::folder_rows_on(conn, company_id, &stored.kind).await?;
+        Ok(build_folder_views(&rows)?
+            .into_iter()
+            .find(|view| view.id == folder_id))
+    }
+
+    async fn folder_by_system_key_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        system_key: &str,
+    ) -> StoreResult<Option<FolderRow>> {
+        let row = sqlx::query(
+            "SELECT id FROM folders \
+             WHERE company_id = ? AND kind = 'skill' AND system_key = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(system_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match row {
+            Some(row) => {
+                let id = parse_uuid("id", &text(&row, "id")?)?;
+                Self::folder_view_on(conn, company_id, id).await
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn folder_slug_conflict_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        kind: &str,
+        parent_id: Option<Uuid>,
+        slug: &str,
+        exclude_id: Option<Uuid>,
+    ) -> StoreResult<bool> {
+        let row = match parent_id {
+            None => {
+                sqlx::query(
+                    "SELECT id FROM folders \
+                     WHERE company_id = ? AND kind = ? AND parent_id IS NULL AND slug = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(kind)
+                .bind(slug)
+                .fetch_optional(&mut *conn)
+                .await?
+            }
+            Some(parent_id) => {
+                sqlx::query(
+                    "SELECT id FROM folders \
+                     WHERE company_id = ? AND kind = ? AND parent_id = ? AND slug = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(kind)
+                .bind(parent_id.to_string())
+                .bind(slug)
+                .fetch_optional(&mut *conn)
+                .await?
+            }
+        };
+        Ok(match row {
+            Some(row) => Some(parse_uuid("id", &text(&row, "id")?)?) != exclude_id,
+            None => false,
+        })
+    }
+
+    async fn folder_next_position_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        kind: &str,
+        parent_id: Option<Uuid>,
+    ) -> StoreResult<i64> {
+        let row = match parent_id {
+            None => {
+                sqlx::query(
+                    "SELECT MAX(position) AS max_position FROM folders \
+                     WHERE company_id = ? AND kind = ? AND parent_id IS NULL",
+                )
+                .bind(company_id.to_string())
+                .bind(kind)
+                .fetch_one(&mut *conn)
+                .await?
+            }
+            Some(parent_id) => {
+                sqlx::query(
+                    "SELECT MAX(position) AS max_position FROM folders \
+                     WHERE company_id = ? AND kind = ? AND parent_id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(kind)
+                .bind(parent_id.to_string())
+                .fetch_one(&mut *conn)
+                .await?
+            }
+        };
+        Ok(match opt_int(&row, "max_position")? {
+            Some(max) => max + 1,
+            None => 0,
+        })
+    }
+
+    /// Upstream `uniqueSiblingSlug` (skill kind only): the base slug
+    /// when free among siblings, else `{base}-{suffix}` with the
+    /// normalized stable suffix capped at 24 chars, then `-2`, ...
+    async fn unique_sibling_slug_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        parent_id: Option<Uuid>,
+        base_slug: &str,
+        stable_suffix: &str,
+    ) -> StoreResult<String> {
+        let rows = match parent_id {
+            None => {
+                sqlx::query(
+                    "SELECT slug FROM folders \
+                     WHERE company_id = ? AND kind = 'skill' AND parent_id IS NULL",
+                )
+                .bind(company_id.to_string())
+                .fetch_all(&mut *conn)
+                .await?
+            }
+            Some(parent_id) => {
+                sqlx::query(
+                    "SELECT slug FROM folders \
+                     WHERE company_id = ? AND kind = 'skill' AND parent_id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(parent_id.to_string())
+                .fetch_all(&mut *conn)
+                .await?
+            }
+        };
+        let sibling_slugs: std::collections::HashSet<String> = rows
+            .iter()
+            .map(|row| text(row, "slug"))
+            .collect::<StoreResult<_>>()?;
+        if !sibling_slugs.contains(base_slug) {
+            return Ok(base_slug.to_owned());
+        }
+        let suffix: String = normalize_folder_slug(stable_suffix)
+            .chars()
+            .take(24)
+            .collect();
+        let mut candidate = format!("{base_slug}-{suffix}");
+        let mut duplicate_number = 2;
+        while sibling_slugs.contains(&candidate) {
+            candidate = format!("{base_slug}-{suffix}-{duplicate_number}");
+            duplicate_number += 1;
+        }
+        Ok(candidate)
+    }
+
+    pub async fn list_folders(
+        &self,
+        company_id: Uuid,
+        kind: &str,
+    ) -> StoreResult<FolderListResultRow> {
+        let mut conn = self.pool.acquire().await?;
+        let rows = Self::folder_rows_on(&mut conn, company_id, kind).await?;
+        drop(conn);
+        let count_rows = match kind {
+            "routine" => {
+                sqlx::query(
+                    "SELECT folder_id, COUNT(*) AS item_count FROM routines \
+                     WHERE company_id = ? GROUP BY folder_id",
+                )
+                .bind(company_id.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+            "skill" => {
+                sqlx::query(
+                    "SELECT folder_id, COUNT(*) AS item_count FROM company_skills \
+                     WHERE company_id = ? GROUP BY folder_id",
+                )
+                .bind(company_id.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+            other => {
+                return Err(StoreError::InvalidData(
+                    "kind".to_owned(),
+                    format!("unknown folder kind {other:?}"),
+                ));
+            }
+        };
+        let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        let mut all_count: i64 = 0;
+        let mut unfiled_count: i64 = 0;
+        for row in &count_rows {
+            let count = int(row, "item_count")?;
+            all_count += count;
+            match opt_text(row, "folder_id")? {
+                Some(folder_id) => {
+                    counts.insert(folder_id, count);
+                }
+                None => unfiled_count = count,
+            }
+        }
+        let views = build_folder_views(&rows)?;
+        let folders = views
+            .into_iter()
+            .map(|folder| {
+                let item_count = counts.get(&folder.id.to_string()).copied().unwrap_or(0);
+                FolderListItemRow { folder, item_count }
+            })
+            .collect();
+        Ok(FolderListResultRow {
+            kind: kind.to_owned(),
+            folders,
+            all_count,
+            unfiled_count,
+        })
+    }
+
+    pub async fn get_folder(
+        &self,
+        company_id: Uuid,
+        folder_id: Uuid,
+    ) -> StoreResult<Option<FolderRow>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::folder_view_on(&mut conn, company_id, folder_id).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_folder(
+        &self,
+        company_id: Uuid,
+        kind: &str,
+        parent_id: Option<Uuid>,
+        name: &str,
+        slug: Option<&str>,
+        color: Option<&str>,
+        position: Option<i64>,
+    ) -> Result<FolderRow, FolderError> {
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("folders:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let conn = &mut *tx;
+        // Parent checks (upstream `validateParent`): missing or
+        // wrong-kind parent is NotFound; bundled ancestry and
+        // reserved skill roots are Forbidden; depth over 4 is
+        // Validation. Rows are kind-scoped, so a parent outside
+        // `kind` reads as missing.
+        if let Some(parent_id) = parent_id {
+            let rows = Self::folder_rows_on(conn, company_id, kind).await?;
+            let views = build_folder_views(&rows)?;
+            let Some(parent) = views.iter().find(|view| view.id == parent_id) else {
+                return Err(FolderError::NotFound("Parent folder not found".to_owned()));
+            };
+            if folder_chain_is_bundled(&rows, parent_id) {
+                return Err(FolderError::Forbidden(
+                    "Bundled folders are read-only".to_owned(),
+                ));
+            }
+            if parent.kind == "skill"
+                && parent.parent_id.is_none()
+                && (parent
+                    .system_key
+                    .as_deref()
+                    .is_some_and(|key| FOLDER_RESERVED_CHILD_ROOTS.contains(&key))
+                    || FOLDER_RESERVED_CHILD_ROOTS.contains(&parent.slug.as_str()))
+            {
+                return Err(FolderError::Forbidden(
+                    "Reserved skill folders are system-managed".to_owned(),
+                ));
+            }
+            if parent.depth + 1 > FOLDER_MAX_DEPTH {
+                return Err(FolderError::Validation(
+                    "Folder depth cannot exceed 4".to_owned(),
+                ));
+            }
+        }
+        let name = name.trim();
+        let slug = slug.map_or_else(|| normalize_folder_slug(name), str::to_owned);
+        if kind == "skill"
+            && parent_id.is_none()
+            && FOLDER_RESERVED_ROOT_SLUGS.contains(&slug.as_str())
+        {
+            return Err(FolderError::Forbidden(
+                "Reserved skill folders are system-managed".to_owned(),
+            ));
+        }
+        if Self::folder_slug_conflict_on(conn, company_id, kind, parent_id, &slug, None).await? {
+            return Err(FolderError::Conflict(
+                "Folder slug already exists under this parent".to_owned(),
+            ));
+        }
+        let position = match position {
+            Some(position) => position,
+            None => Self::folder_next_position_on(conn, company_id, kind, parent_id).await?,
+        };
+        let color = color
+            .map(str::trim)
+            .filter(|trimmed| !trimmed.is_empty())
+            .map(str::to_owned);
+        let id = new_id();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO folders \
+                 (id, company_id, kind, parent_id, name, slug, system_key, color, position, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(kind)
+        .bind(parent_id.map(|u| u.to_string()))
+        .bind(name)
+        .bind(&slug)
+        .bind(&color)
+        .bind(position)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                FolderError::Conflict("Folder slug already exists under this parent".to_owned())
+            }
+            other => FolderError::Store(StoreError::Database(other)),
+        })?;
+        let view = Self::folder_view_on(conn, company_id, id)
+            .await?
+            .ok_or_else(|| {
+                FolderError::Store(StoreError::InvalidData(
+                    "id".to_owned(),
+                    "inserted folder missing".to_owned(),
+                ))
+            })?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    pub async fn ensure_my_skill_folder(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        user_name: Option<&str>,
+        requested_slug: Option<&str>,
+    ) -> Result<FolderRow, FolderError> {
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("folders:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let conn = &mut *tx;
+        let stamp = fmt_time(now());
+        // Root container (`system_key = 'my'`), evicting any
+        // squatted root slug `'my'` to `my-<8hex>` first
+        // (upstream `ensureContainer`).
+        let root_id = match Self::folder_by_system_key_on(conn, company_id, "my").await? {
+            Some(root) => root.id,
+            None => {
+                let squatter = sqlx::query(
+                    "SELECT id FROM folders \
+                     WHERE company_id = ? AND kind = 'skill' AND parent_id IS NULL AND slug = 'my'",
+                )
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some(squatter) = squatter {
+                    let squatter_id = parse_uuid("id", &text(&squatter, "id")?)?;
+                    let renamed = Self::unique_sibling_slug_on(
+                        conn,
+                        company_id,
+                        None,
+                        "my",
+                        &squatter_id.to_string()[..8],
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE folders SET slug = ?, updated_at = ? \
+                         WHERE company_id = ? AND id = ?",
+                    )
+                    .bind(&renamed)
+                    .bind(&stamp)
+                    .bind(company_id.to_string())
+                    .bind(squatter_id.to_string())
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                let position =
+                    Self::folder_next_position_on(conn, company_id, "skill", None).await?;
+                let id = new_id();
+                match sqlx::query(
+                    "INSERT INTO folders \
+                         (id, company_id, kind, parent_id, name, slug, system_key, color, position, created_at, updated_at) \
+                     VALUES (?, ?, 'skill', NULL, 'My Skills', 'my', 'my', NULL, ?, ?, ?)",
+                )
+                .bind(id.to_string())
+                .bind(company_id.to_string())
+                .bind(position)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *conn)
+                .await
+                {
+                    Ok(_) => id,
+                    Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => {
+                        // A concurrent ensure won the root; read it
+                        // back (upstream insert-on-conflict arm).
+                        match Self::folder_by_system_key_on(conn, company_id, "my").await? {
+                            Some(root) => root.id,
+                            None => {
+                                return Err(FolderError::Conflict(
+                                    "Could not create My Skills folder".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    Err(other) => return Err(FolderError::Store(StoreError::Database(other))),
+                }
+            }
+        };
+        // Personal child (`system_key = 'my:{user_id}'`): return
+        // the existing row untouched, else insert under the root.
+        let system_key = format!("my:{user_id}");
+        if let Some(existing) = Self::folder_by_system_key_on(conn, company_id, &system_key).await?
+        {
+            tx.commit().await?;
+            return Ok(existing);
+        }
+        let base_slug = match requested_slug {
+            Some(slug) => slug.to_owned(),
+            None => normalize_folder_slug(user_name.unwrap_or(user_id)),
+        };
+        let slug =
+            Self::unique_sibling_slug_on(conn, company_id, Some(root_id), &base_slug, user_id)
+                .await?;
+        let name = user_name
+            .map(str::trim)
+            .filter(|trimmed| !trimmed.is_empty())
+            .unwrap_or("My Skills");
+        let position =
+            Self::folder_next_position_on(conn, company_id, "skill", Some(root_id)).await?;
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO folders \
+                 (id, company_id, kind, parent_id, name, slug, system_key, color, position, created_at, updated_at) \
+             VALUES (?, ?, 'skill', ?, ?, ?, ?, NULL, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(root_id.to_string())
+        .bind(name)
+        .bind(&slug)
+        .bind(&system_key)
+        .bind(position)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                FolderError::Conflict("Could not create personal skill folder".to_owned())
+            }
+            other => FolderError::Store(StoreError::Database(other)),
+        })?;
+        let view = Self::folder_view_on(conn, company_id, id)
+            .await?
+            .ok_or_else(|| {
+                FolderError::Store(StoreError::InvalidData(
+                    "id".to_owned(),
+                    "inserted folder missing".to_owned(),
+                ))
+            })?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_folder(
+        &self,
+        company_id: Uuid,
+        folder_id: Uuid,
+        name: Option<&str>,
+        slug: Option<&str>,
+        color: Option<Option<&str>>,
+        position: Option<i64>,
+    ) -> Result<Option<FolderRow>, FolderError> {
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("folders:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let conn = &mut *tx;
+        let Some(existing) = Self::folder_view_on(conn, company_id, folder_id).await? else {
+            return Ok(None);
+        };
+        // Mutability (upstream `assertMutableFolder`): any
+        // system-managed folder or bundled descendant is read-only.
+        let rows = Self::folder_rows_on(conn, company_id, &existing.kind).await?;
+        if existing.system_key.is_some() || folder_chain_is_bundled(&rows, folder_id) {
+            return Err(FolderError::Forbidden(
+                "System-managed folders cannot be changed".to_owned(),
+            ));
+        }
+        let name_next = match name {
+            Some(name) => name.trim().to_owned(),
+            None => existing.name.clone(),
+        };
+        let slug_next = match slug {
+            Some(slug) => slug.to_owned(),
+            None if name.is_some() => normalize_folder_slug(&name_next),
+            None => existing.slug.clone(),
+        };
+        if existing.kind == "skill"
+            && existing.parent_id.is_none()
+            && FOLDER_RESERVED_ROOT_SLUGS.contains(&slug_next.as_str())
+        {
+            return Err(FolderError::Forbidden(
+                "Reserved skill folders are system-managed".to_owned(),
+            ));
+        }
+        if Self::folder_slug_conflict_on(
+            conn,
+            company_id,
+            &existing.kind,
+            existing.parent_id,
+            &slug_next,
+            Some(folder_id),
+        )
+        .await?
+        {
+            return Err(FolderError::Conflict(
+                "Folder slug already exists under this parent".to_owned(),
+            ));
+        }
+        let color_next = match color {
+            None => existing.color.clone(),
+            Some(None) => None,
+            Some(Some(text)) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+        };
+        let position_next = position.unwrap_or(existing.position);
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE folders SET name = ?, slug = ?, color = ?, position = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(&name_next)
+        .bind(&slug_next)
+        .bind(&color_next)
+        .bind(position_next)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(folder_id.to_string())
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                FolderError::Conflict("Folder slug already exists under this parent".to_owned())
+            }
+            other => FolderError::Store(StoreError::Database(other)),
+        })?;
+        let view = Self::folder_view_on(conn, company_id, folder_id).await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    pub async fn delete_folder(
+        &self,
+        company_id: Uuid,
+        folder_id: Uuid,
+    ) -> Result<Option<FolderRow>, FolderError> {
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("folders:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let conn = &mut *tx;
+        let Some(existing) = Self::folder_view_on(conn, company_id, folder_id).await? else {
+            return Ok(None);
+        };
+        let rows = Self::folder_rows_on(conn, company_id, &existing.kind).await?;
+        if existing.system_key.is_some() || folder_chain_is_bundled(&rows, folder_id) {
+            return Err(FolderError::Forbidden(
+                "System-managed folders cannot be changed".to_owned(),
+            ));
+        }
+        let child = sqlx::query("SELECT id FROM folders WHERE company_id = ? AND parent_id = ?")
+            .bind(company_id.to_string())
+            .bind(folder_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+        if child.is_some() {
+            return Err(FolderError::Conflict(
+                "Move or delete nested folders first".to_owned(),
+            ));
+        }
+        // `routines.folder_id` / `company_skills.folder_id` take
+        // `ON DELETE SET NULL`, unfiling attached items.
+        sqlx::query("DELETE FROM folders WHERE company_id = ? AND id = ?")
+            .bind(company_id.to_string())
+            .bind(folder_id.to_string())
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| match e {
+                sqlx::Error::Database(ref d) if d.is_foreign_key_violation() => {
+                    FolderError::Conflict("Move or delete nested folders first".to_owned())
+                }
+                other => FolderError::Store(StoreError::Database(other)),
+            })?;
+        tx.commit().await?;
+        Ok(Some(existing))
+    }
+
+    // -- folder moves (P07b) ---------------------------------------------------
+    //
+    // Upstream `moveItem` / `moveFolder` (services/folders.ts):
+    // one tx per move under the same company lock as P07a.
+
+    pub async fn move_folder_item(
+        &self,
+        company_id: Uuid,
+        kind: &str,
+        item_id: Uuid,
+        folder_id: Option<Uuid>,
+    ) -> Result<MovedFolderItemRow, FolderMoveError> {
+        let mut tx = self.begin_write().await.map_err(FolderMoveError::Store)?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("folders:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let conn = &mut *tx;
+        // Target checks first (upstream `moveItem`): a missing
+        // or cross-kind target refuses before the item is read.
+        let mut skill_rows: Option<Vec<FolderRow>> = None;
+        if let Some(fid) = folder_id {
+            let target = sqlx::query("SELECT kind FROM folders WHERE company_id = ? AND id = ?")
+                .bind(company_id.to_string())
+                .bind(fid.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+            let Some(target) = target else {
+                return Err(FolderMoveError::NotFound("Folder not found"));
+            };
+            let target_kind = text(&target, "kind")?;
+            if target_kind != kind {
+                return Err(FolderMoveError::Unprocessable(
+                    "Folder kind must match item kind",
+                ));
+            }
+            let rows = Self::folder_rows_on(conn, company_id, &target_kind).await?;
+            if folder_chain_is_bundled(&rows, fid) {
+                return Err(FolderMoveError::Forbidden("Bundled folders are read-only"));
+            }
+            if kind == "skill" {
+                skill_rows = Some(rows);
+            }
+        }
+        let stamp = fmt_time(now());
+        match kind {
+            "routine" => {
+                let result = sqlx::query(
+                    "UPDATE routines SET folder_id = ?, updated_at = ? \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(folder_id.map(|u| u.to_string()))
+                .bind(&stamp)
+                .bind(company_id.to_string())
+                .bind(item_id.to_string())
+                .execute(&mut *conn)
+                .await?;
+                if result.rows_affected() == 0 {
+                    return Err(FolderMoveError::NotFound("Routine not found"));
+                }
+            }
+            "skill" => {
+                let current = sqlx::query(
+                    "SELECT folder_id FROM company_skills \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(item_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some(current) = current else {
+                    return Err(FolderMoveError::NotFound("Skill not found"));
+                };
+                if let Some(cur) = opt_text(&current, "folder_id")? {
+                    let cur_id = parse_uuid("folder_id", &cur)?;
+                    let rows = match skill_rows.take() {
+                        Some(rows) => rows,
+                        None => Self::folder_rows_on(conn, company_id, "skill").await?,
+                    };
+                    if folder_chain_is_bundled(&rows, cur_id) {
+                        return Err(FolderMoveError::Forbidden("Bundled skills cannot be moved"));
+                    }
+                }
+                sqlx::query(
+                    "UPDATE company_skills SET folder_id = ?, updated_at = ? \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(folder_id.map(|u| u.to_string()))
+                .bind(&stamp)
+                .bind(company_id.to_string())
+                .bind(item_id.to_string())
+                .execute(&mut *conn)
+                .await?;
+            }
+            _ => {
+                return Err(FolderMoveError::Unprocessable(
+                    "Folder kind must be routine or skill",
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(MovedFolderItemRow {
+            kind: kind.to_owned(),
+            item_id,
+            folder_id,
+        })
+    }
+
+    pub async fn move_folder(
+        &self,
+        company_id: Uuid,
+        folder_id: Uuid,
+        parent_id: Option<Option<Uuid>>,
+        position: i64,
+    ) -> Result<FolderViewRow, FolderMoveError> {
+        let mut tx = self.begin_write().await.map_err(FolderMoveError::Store)?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("folders:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let conn = &mut *tx;
+        let kind_row = sqlx::query("SELECT kind FROM folders WHERE company_id = ? AND id = ?")
+            .bind(company_id.to_string())
+            .bind(folder_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some(kind_row) = kind_row else {
+            return Err(FolderMoveError::NotFound("Folder not found"));
+        };
+        let kind = text(&kind_row, "kind")?;
+        let rows = Self::folder_rows_on(conn, company_id, &kind).await?;
+        let views = build_folder_move_views(&rows)?;
+        let existing = views
+            .iter()
+            .find(|view| view.id == folder_id)
+            .cloned()
+            .ok_or(FolderMoveError::NotFound("Folder not found"))?;
+        // Mutability (upstream `assertMutableFolder`).
+        if existing.system_key.is_some() || folder_chain_is_bundled(&rows, folder_id) {
+            return Err(FolderMoveError::Forbidden(
+                "System-managed folders cannot be changed",
+            ));
+        }
+        let target_parent_id = match parent_id {
+            None => existing.parent_id,
+            Some(parent) => parent,
+        };
+        if target_parent_id == Some(folder_id) {
+            return Err(FolderMoveError::Unprocessable(
+                "A folder cannot be its own parent",
+            ));
+        }
+        let descendants = descendant_ids(&rows, folder_id)?;
+        if let Some(pid) = target_parent_id
+            && descendants.contains(&pid)
+        {
+            return Err(FolderMoveError::Unprocessable(
+                "A folder cannot be moved into its own subtree",
+            ));
+        }
+        if let Some(pid) = target_parent_id {
+            let Some(parent) = views.iter().find(|view| view.id == pid) else {
+                return Err(FolderMoveError::NotFound("Parent folder not found"));
+            };
+            if folder_chain_is_bundled(&rows, pid) {
+                return Err(FolderMoveError::Forbidden("Bundled folders are read-only"));
+            }
+            if existing.kind == "skill"
+                && parent.parent_id.is_none()
+                && (matches!(parent.system_key.as_deref(), Some("my" | "projects"))
+                    || matches!(parent.slug.as_str(), "my" | "projects"))
+            {
+                return Err(FolderMoveError::Forbidden(
+                    "Reserved skill folders are system-managed",
+                ));
+            }
+        }
+        let relative_depth = descendants
+            .iter()
+            .filter_map(|id| views.iter().find(|view| view.id == *id))
+            .map(|view| view.depth - existing.depth + 1)
+            .max()
+            .unwrap_or(1);
+        let parent_depth = target_parent_id
+            .and_then(|pid| views.iter().find(|view| view.id == pid))
+            .map_or(0, |parent| parent.depth);
+        if parent_depth + relative_depth > FOLDER_MAX_DEPTH {
+            return Err(FolderMoveError::Unprocessable(
+                "Folder depth cannot exceed 4",
+            ));
+        }
+        if existing.kind == "skill"
+            && target_parent_id.is_none()
+            && matches!(existing.slug.as_str(), "bundled" | "my" | "projects")
+        {
+            return Err(FolderMoveError::Forbidden(
+                "Reserved skill folders are system-managed",
+            ));
+        }
+        if rows.iter().any(|row| {
+            row.id != folder_id && row.parent_id == target_parent_id && row.slug == existing.slug
+        }) {
+            return Err(FolderMoveError::Conflict(
+                "Folder slug already exists under this parent",
+            ));
+        }
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE folders SET parent_id = ?, position = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(target_parent_id.map(|u| u.to_string()))
+        .bind(position)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(folder_id.to_string())
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                FolderMoveError::Conflict("Folder slug already exists under this parent")
+            }
+            sqlx::Error::Database(ref d) if d.is_foreign_key_violation() => {
+                FolderMoveError::Conflict("Parent folder changed during move")
+            }
+            other => FolderMoveError::from(other),
+        })?;
+        let reloaded = Self::folder_rows_on(conn, company_id, &kind).await?;
+        let views = build_folder_move_views(&reloaded)?;
+        tx.commit().await?;
+        views
+            .into_iter()
+            .find(|view| view.id == folder_id)
+            .ok_or(FolderMoveError::NotFound("Folder not found"))
+    }
+
+    // -- company overview reads (P08) ------------------------------------------
+    //
+    // Upstream `workTimelineService.collectIssueIds` / `loadIssues`
+    // and `companies.stats()`: read-only loads, `IN (...)` binds
+    // chunked at 500 ids, creation-window comparisons lexical over
+    // canonical `fmt_time` text.
+
+    pub async fn company_overview_stats(
+        &self,
+        company_ids: &[Uuid],
+    ) -> StoreResult<CompanyOverviewStats> {
+        let mut stats = CompanyOverviewStats {
+            agent_counts: BTreeMap::new(),
+            issue_ids_by_company: BTreeMap::new(),
+        };
+        for chunk in company_ids.chunks(TIMELINE_ID_CHUNK) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = in_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT company_id, COUNT(*) AS cnt FROM agents \
+                 WHERE company_id IN ({placeholders}) GROUP BY company_id"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                let company_id = parse_uuid("company_id", &text(&row, "company_id")?)?;
+                stats.agent_counts.insert(company_id, int(&row, "cnt")?);
+            }
+            let sql =
+                format!("SELECT company_id, id FROM issues WHERE company_id IN ({placeholders})");
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                let company_id = parse_uuid("company_id", &text(&row, "company_id")?)?;
+                let issue_id = parse_uuid("id", &text(&row, "id")?)?;
+                stats
+                    .issue_ids_by_company
+                    .entry(company_id)
+                    .or_default()
+                    .push(issue_id);
+            }
+        }
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn collect_timeline_issues(
+        &self,
+        company_id: Uuid,
+        from: OffsetDateTime,
+        to: OffsetDateTime,
+        goal_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        issue_id: Option<Uuid>,
+    ) -> StoreResult<Vec<TimelineIssueRow>> {
+        let from_text = fmt_time(from);
+        let to_text = fmt_time(to);
+        let company_text = company_id.to_string();
+        let goal_text = goal_id.map(|u| u.to_string());
+        let project_text = project_id.map(|u| u.to_string());
+        let issue_text = issue_id.map(|u| u.to_string());
+        let mut ids: BTreeSet<Uuid> = BTreeSet::new();
+        if let Some(issue_id) = issue_id {
+            ids.insert(issue_id);
+        }
+        // Execution-issue condition (P08 plan pin; upstream also
+        // excludes harness-kind rows, which this schema lacks).
+        const EXECUTION_CONDITION: &str =
+            "hidden_at IS NULL AND scope <> 'chat' AND conversation_agent_id IS NULL";
+
+        // Source 1: recently touched issues (created or updated
+        // inside the window), newest update first.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM issues \
+             WHERE company_id = ? AND {EXECUTION_CONDITION} \
+               AND (? IS NULL OR goal_id = ?) \
+               AND (? IS NULL OR project_id = ?) \
+               AND (? IS NULL OR id = ?) \
+               AND ((created_at >= ? AND created_at <= ?) \
+                    OR (updated_at >= ? AND updated_at <= ?)) \
+             ORDER BY updated_at DESC LIMIT ?"
+        )))
+        .bind(&company_text)
+        .bind(&goal_text)
+        .bind(&goal_text)
+        .bind(&project_text)
+        .bind(&project_text)
+        .bind(&issue_text)
+        .bind(&issue_text)
+        .bind(&from_text)
+        .bind(&to_text)
+        .bind(&from_text)
+        .bind(&to_text)
+        .bind(TIMELINE_SOURCE_LIMIT)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &rows {
+            if let Ok(id) = parse_uuid("id", &text(row, "id")?) {
+                ids.insert(id);
+            }
+        }
+
+        // Source 2: runs overlapping the window, by context issue.
+        let rows = sqlx::query(
+            "SELECT CAST(json_extract(context_snapshot, '$.issueId') AS TEXT) AS issue_id \
+             FROM heartbeat_runs \
+             WHERE company_id = ? \
+               AND COALESCE(started_at, created_at) <= ? \
+               AND COALESCE(finished_at, started_at, created_at) >= ? \
+               AND json_extract(context_snapshot, '$.issueId') IS NOT NULL \
+             ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(&company_text)
+        .bind(&to_text)
+        .bind(&from_text)
+        .bind(TIMELINE_SOURCE_LIMIT)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &rows {
+            if let Some(raw) = opt_text(row, "issue_id")?
+                && let Ok(id) = Uuid::parse_str(&raw)
+            {
+                ids.insert(id);
+            }
+        }
+
+        // Source 3: issue activity inside the window.
+        let rows = sqlx::query(
+            "SELECT entity_id FROM activity_log \
+             WHERE company_id = ? AND entity_type = 'issue' \
+               AND created_at >= ? AND created_at <= ? \
+             ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(&company_text)
+        .bind(&from_text)
+        .bind(&to_text)
+        .bind(TIMELINE_SOURCE_LIMIT)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &rows {
+            if let Some(raw) = opt_text(row, "entity_id")?
+                && let Ok(id) = Uuid::parse_str(&raw)
+            {
+                ids.insert(id);
+            }
+        }
+
+        // Source 4: live comments inside the window.
+        let rows = sqlx::query(
+            "SELECT issue_id FROM issue_comments \
+             WHERE company_id = ? AND deleted_at IS NULL \
+               AND created_at >= ? AND created_at <= ? \
+             ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(&company_text)
+        .bind(&from_text)
+        .bind(&to_text)
+        .bind(TIMELINE_SOURCE_LIMIT)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &rows {
+            if let Ok(id) = parse_uuid("issue_id", &text(row, "issue_id")?) {
+                ids.insert(id);
+            }
+        }
+
+        // Source 5: thread interactions created or resolved inside.
+        let rows = sqlx::query(
+            "SELECT issue_id FROM issue_thread_interactions \
+             WHERE company_id = ? \
+               AND ((created_at >= ? AND created_at <= ?) \
+                    OR (resolved_at >= ? AND resolved_at <= ?)) \
+             ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(&company_text)
+        .bind(&from_text)
+        .bind(&to_text)
+        .bind(&from_text)
+        .bind(&to_text)
+        .bind(TIMELINE_SOURCE_LIMIT)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &rows {
+            if let Ok(id) = parse_uuid("issue_id", &text(row, "issue_id")?) {
+                ids.insert(id);
+            }
+        }
+
+        // Source 6: approvals created or decided inside.
+        let rows = sqlx::query(
+            "SELECT ia.issue_id FROM issue_approvals ia \
+             JOIN approvals a ON a.id = ia.approval_id \
+             WHERE ia.company_id = ? \
+               AND ((a.created_at >= ? AND a.created_at <= ?) \
+                    OR (a.decided_at >= ? AND a.decided_at <= ?)) \
+             ORDER BY a.created_at DESC LIMIT ?",
+        )
+        .bind(&company_text)
+        .bind(&from_text)
+        .bind(&to_text)
+        .bind(&from_text)
+        .bind(&to_text)
+        .bind(TIMELINE_SOURCE_LIMIT)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &rows {
+            if let Ok(id) = parse_uuid("issue_id", &text(row, "issue_id")?) {
+                ids.insert(id);
+            }
+        }
+
+        // Load the collected issues under the same filters.
+        let id_vec: Vec<Uuid> = ids.into_iter().collect();
+        let mut out: Vec<TimelineIssueRow> = Vec::new();
+        for chunk in id_vec.chunks(TIMELINE_ID_CHUNK) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = in_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT id,company_id,project_id,goal_id,parent_id,identifier,title,created_by_agent_id,created_by_user_id,assignee_agent_id,assignee_user_id,status,created_at \
+                 FROM issues \
+                 WHERE company_id = ? AND {EXECUTION_CONDITION} \
+                   AND id IN ({placeholders}) \
+                   AND (? IS NULL OR goal_id = ?) \
+                   AND (? IS NULL OR project_id = ?) \
+                   AND (? IS NULL OR id = ?)"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&company_text);
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            let rows = query
+                .bind(&goal_text)
+                .bind(&goal_text)
+                .bind(&project_text)
+                .bind(&project_text)
+                .bind(&issue_text)
+                .bind(&issue_text)
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                out.push(timeline_issue_from(row)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn filter_timeline_user_issue_ids(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        from: OffsetDateTime,
+        to: OffsetDateTime,
+    ) -> StoreResult<BTreeSet<Uuid>> {
+        let from_text = fmt_time(from);
+        let to_text = fmt_time(to);
+        let company_text = company_id.to_string();
+        let mut ids: BTreeSet<Uuid> = BTreeSet::new();
+
+        let mut collect = |rows: Vec<sqlx::any::AnyRow>| -> StoreResult<()> {
+            for row in &rows {
+                if let Some(raw) = opt_text(row, "issue_id")?
+                    && let Ok(id) = Uuid::parse_str(&raw)
+                {
+                    ids.insert(id);
+                }
+            }
+            Ok(())
+        };
+
+        let rows = sqlx::query(
+            "SELECT issue_id FROM issue_comments \
+             WHERE company_id = ? AND author_user_id = ? AND deleted_at IS NULL \
+               AND created_at >= ? AND created_at <= ?",
+        )
+        .bind(&company_text)
+        .bind(user_id)
+        .bind(&from_text)
+        .bind(&to_text)
+        .fetch_all(&self.pool)
+        .await?;
+        collect(rows)?;
+
+        let rows = sqlx::query(
+            "SELECT ia.issue_id AS issue_id FROM issue_approvals ia \
+             JOIN approvals a ON a.id = ia.approval_id \
+             WHERE ia.company_id = ? AND a.decided_by_user_id = ? \
+               AND a.decided_at >= ? AND a.decided_at <= ?",
+        )
+        .bind(&company_text)
+        .bind(user_id)
+        .bind(&from_text)
+        .bind(&to_text)
+        .fetch_all(&self.pool)
+        .await?;
+        collect(rows)?;
+
+        let rows = sqlx::query(
+            "SELECT issue_id FROM issue_thread_interactions \
+             WHERE company_id = ? AND resolved_by_user_id = ? \
+               AND resolved_at >= ? AND resolved_at <= ?",
+        )
+        .bind(&company_text)
+        .bind(user_id)
+        .bind(&from_text)
+        .bind(&to_text)
+        .fetch_all(&self.pool)
+        .await?;
+        collect(rows)?;
+
+        let rows = sqlx::query(
+            "SELECT entity_id AS issue_id FROM activity_log \
+             WHERE company_id = ? AND actor_type = 'user' AND actor_id = ? \
+               AND entity_type = 'issue' AND created_at >= ? AND created_at <= ?",
+        )
+        .bind(&company_text)
+        .bind(user_id)
+        .bind(&from_text)
+        .bind(&to_text)
+        .fetch_all(&self.pool)
+        .await?;
+        collect(rows)?;
+
+        Ok(ids)
+    }
+
+    pub async fn load_timeline_details(
+        &self,
+        company_id: Uuid,
+        issue_ids: &[Uuid],
+        from: OffsetDateTime,
+        to: OffsetDateTime,
+    ) -> StoreResult<TimelineDetails> {
+        let details = TimelineDetails {
+            runs_by_context: Vec::new(),
+            runs_by_activity: Vec::new(),
+            comments: Vec::new(),
+            approvals: Vec::new(),
+            interactions: Vec::new(),
+            activities: Vec::new(),
+            company_agents: Vec::new(),
+            active_users: Vec::new(),
+        };
+        if issue_ids.is_empty() {
+            return Ok(details);
+        }
+        let from_text = fmt_time(from);
+        let to_text = fmt_time(to);
+        let company_text = company_id.to_string();
+        let mut details = details;
+
+        for chunk in issue_ids.chunks(TIMELINE_ID_CHUNK) {
+            let placeholders = in_placeholders(chunk.len());
+
+            // Runs whose context snapshot names a paged issue.
+            let sql = format!(
+                "SELECT id,agent_id,issue_id,context_snapshot,status,started_at,finished_at,created_at,retry_of_run_id,invocation_source,usage_json \
+                 FROM heartbeat_runs \
+                 WHERE company_id = ? \
+                   AND COALESCE(started_at, created_at) <= ? \
+                   AND COALESCE(finished_at, started_at, created_at) >= ? \
+                   AND CAST(json_extract(context_snapshot, '$.issueId') AS TEXT) IN ({placeholders})"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&company_text)
+                .bind(&to_text)
+                .bind(&from_text);
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                details.runs_by_context.push(timeline_run_from(&row)?);
+            }
+
+            // Runs joined through issue activity rows.
+            let sql = format!(
+                "SELECT r.id,r.agent_id,r.issue_id,r.context_snapshot,r.status,r.started_at,r.finished_at,r.created_at,r.retry_of_run_id,r.invocation_source,r.usage_json,a.entity_id AS activity_issue_id \
+                 FROM activity_log a \
+                 JOIN heartbeat_runs r ON r.id = a.run_id \
+                 WHERE a.company_id = ? AND r.company_id = ? AND a.entity_type = 'issue' \
+                   AND a.entity_id IN ({placeholders}) \
+                   AND COALESCE(r.started_at, r.created_at) <= ? \
+                   AND COALESCE(r.finished_at, r.started_at, r.created_at) >= ?"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&company_text)
+                .bind(&company_text);
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            let rows = query
+                .bind(&to_text)
+                .bind(&from_text)
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                if let Some(raw) = opt_text(row, "activity_issue_id")?
+                    && let Ok(issue_id) = Uuid::parse_str(&raw)
+                {
+                    details
+                        .runs_by_activity
+                        .push((issue_id, timeline_run_from(row)?));
+                }
+            }
+
+            // Live comments inside the window.
+            let sql = format!(
+                "SELECT issue_id,author_agent_id,author_user_id,created_at \
+                 FROM issue_comments \
+                 WHERE company_id = ? AND deleted_at IS NULL \
+                   AND issue_id IN ({placeholders}) \
+                   AND created_at >= ? AND created_at <= ?"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&company_text);
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            let rows = query
+                .bind(&from_text)
+                .bind(&to_text)
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                details.comments.push(TimelineCommentRow {
+                    issue_id: parse_uuid("issue_id", &text(row, "issue_id")?)?,
+                    author_agent_id: opt_uuid(row, "author_agent_id")?,
+                    author_user_id: opt_text(row, "author_user_id")?,
+                    created_at: text(row, "created_at")?,
+                });
+            }
+
+            // Approvals created or decided inside the window.
+            let sql = format!(
+                "SELECT ia.issue_id,a.decided_by_user_id,a.decided_at,a.requested_by_agent_id,a.requested_by_user_id,a.created_at \
+                 FROM issue_approvals ia \
+                 JOIN approvals a ON a.id = ia.approval_id \
+                 WHERE ia.company_id = ? AND ia.issue_id IN ({placeholders}) \
+                   AND ((a.created_at >= ? AND a.created_at <= ?) \
+                        OR (a.decided_at >= ? AND a.decided_at <= ?))"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&company_text);
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            let rows = query
+                .bind(&from_text)
+                .bind(&to_text)
+                .bind(&from_text)
+                .bind(&to_text)
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                details.approvals.push(TimelineApprovalRow {
+                    issue_id: parse_uuid("issue_id", &text(row, "issue_id")?)?,
+                    decided_by_user_id: opt_text(row, "decided_by_user_id")?,
+                    decided_at: opt_text(row, "decided_at")?,
+                    requested_by_agent_id: opt_uuid(row, "requested_by_agent_id")?,
+                    requested_by_user_id: opt_text(row, "requested_by_user_id")?,
+                    created_at: text(row, "created_at")?,
+                });
+            }
+
+            // Interactions created or resolved inside the window.
+            let sql = format!(
+                "SELECT issue_id,resolved_by_agent_id,resolved_by_user_id,resolved_at,created_by_agent_id,created_by_user_id,created_at \
+                 FROM issue_thread_interactions \
+                 WHERE company_id = ? AND issue_id IN ({placeholders}) \
+                   AND ((created_at >= ? AND created_at <= ?) \
+                        OR (resolved_at >= ? AND resolved_at <= ?))"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&company_text);
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            let rows = query
+                .bind(&from_text)
+                .bind(&to_text)
+                .bind(&from_text)
+                .bind(&to_text)
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                details.interactions.push(TimelineInteractionRow {
+                    issue_id: parse_uuid("issue_id", &text(row, "issue_id")?)?,
+                    resolved_by_agent_id: opt_uuid(row, "resolved_by_agent_id")?,
+                    resolved_by_user_id: opt_text(row, "resolved_by_user_id")?,
+                    resolved_at: opt_text(row, "resolved_at")?,
+                    created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
+                    created_by_user_id: opt_text(row, "created_by_user_id")?,
+                    created_at: text(row, "created_at")?,
+                });
+            }
+
+            // Issue activity receipts inside the window; the
+            // route picks the earliest creation receipt per
+            // issue, so load chronologically.
+            let sql = format!(
+                "SELECT id,entity_id,actor_type,actor_id,action,details,created_at \
+                 FROM activity_log \
+                 WHERE company_id = ? AND entity_type = 'issue' \
+                   AND entity_id IN ({placeholders}) \
+                   AND created_at >= ? AND created_at <= ? \
+                 ORDER BY created_at ASC, id ASC"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&company_text);
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            let rows = query
+                .bind(&from_text)
+                .bind(&to_text)
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                let Some(raw) = opt_text(row, "entity_id")? else {
+                    continue;
+                };
+                let Ok(issue_id) = Uuid::parse_str(&raw) else {
+                    continue;
+                };
+                details.activities.push(TimelineActivityRow {
+                    id: parse_uuid("id", &text(row, "id")?)?,
+                    issue_id,
+                    actor_type: text(row, "actor_type")?,
+                    actor_id: text(row, "actor_id")?,
+                    action: text(row, "action")?,
+                    details: opt_json(row, "details")?,
+                    created_at: text(row, "created_at")?,
+                });
+            }
+        }
+
+        // Every agent row in the company (public-actor facts).
+        let rows = sqlx::query("SELECT id, name FROM agents WHERE company_id = ? ORDER BY id ASC")
+            .bind(&company_text)
+            .fetch_all(&self.pool)
+            .await?;
+        for row in &rows {
+            details
+                .company_agents
+                .push((parse_uuid("id", &text(row, "id")?)?, text(row, "name")?));
+        }
+
+        // Active company members joined to their user rows.
+        let rows = sqlx::query(
+            "SELECT u.id,u.name,u.image FROM company_memberships m \
+             JOIN \"user\" u ON u.id = m.principal_id \
+             WHERE m.company_id = ? AND m.principal_type = 'user' AND m.status = 'active' \
+             ORDER BY u.id ASC",
+        )
+        .bind(&company_text)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &rows {
+            details.active_users.push(TimelineUserRow {
+                id: text(row, "id")?,
+                name: text(row, "name")?,
+                image: opt_text(row, "image")?,
+            });
+        }
+
+        Ok(details)
+    }
+
+    // -- user profile reads (P09) ----------------------------------------------
+    //
+    // Upstream user-profiles service loads over existing tables;
+    // slug/window aggregation runs in the route.
+
+    pub async fn list_company_user_memberships(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<CompanyUserMembershipRow>> {
+        let rows = sqlx::query(
+            "SELECT m.id, m.principal_id, m.status, m.membership_role, m.created_at, \
+                    u.id AS user_id, u.name, u.email, u.image \
+             FROM company_memberships m \
+             LEFT JOIN \"user\" u ON u.id = m.principal_id \
+             WHERE m.company_id = ? AND m.principal_type = 'user' \
+             ORDER BY m.updated_at DESC, m.id DESC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(CompanyUserMembershipRow {
+                    id: text(row, "id")?,
+                    principal_id: text(row, "principal_id")?,
+                    status: text(row, "status")?,
+                    membership_role: opt_text(row, "membership_role")?,
+                    created_at: text(row, "created_at")?,
+                    user_id: opt_text(row, "user_id")?,
+                    name: opt_text(row, "name")?,
+                    email: opt_text(row, "email")?,
+                    image: opt_text(row, "image")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn list_user_profile_issues(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Vec<UserProfileIssueRow>> {
+        let rows = sqlx::query(
+            "SELECT i.id, i.identifier, i.title, i.status, i.priority, \
+                    i.assignee_agent_id, i.assignee_user_id, i.created_by_user_id, \
+                    i.created_at, i.updated_at, i.completed_at \
+             FROM issues i \
+             WHERE i.company_id = ? AND i.hidden_at IS NULL \
+               AND (i.created_by_user_id = ? OR i.assignee_user_id = ? \
+                    OR EXISTS (SELECT 1 FROM issue_comments c \
+                               WHERE c.company_id = ? AND c.issue_id = i.id \
+                                 AND c.author_user_id = ? AND c.deleted_at IS NULL)) \
+             ORDER BY i.updated_at DESC, i.id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(user_id)
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let updated_at_text = text(row, "updated_at")?;
+                Ok(UserProfileIssueRow {
+                    id: parse_uuid("id", &text(row, "id")?)?,
+                    identifier: opt_text(row, "identifier")?,
+                    title: text(row, "title")?,
+                    status: text(row, "status")?,
+                    priority: text(row, "priority")?,
+                    assignee_agent_id: opt_uuid(row, "assignee_agent_id")?,
+                    assignee_user_id: opt_text(row, "assignee_user_id")?,
+                    created_by_user_id: opt_text(row, "created_by_user_id")?,
+                    created_at: parse_time("created_at", &text(row, "created_at")?)?,
+                    updated_at: parse_time("updated_at", &updated_at_text)?,
+                    completed_at: opt_time(row, "completed_at")?,
+                    updated_at_text,
+                    completed_at_text: opt_text(row, "completed_at")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn list_user_profile_comments(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Vec<UserProfileCommentRow>> {
+        let rows = sqlx::query(
+            "SELECT c.issue_id, c.created_at \
+             FROM issue_comments c \
+             JOIN issues i ON i.id = c.issue_id AND i.company_id = c.company_id \
+             WHERE c.company_id = ? AND c.author_user_id = ? \
+               AND c.deleted_at IS NULL AND i.hidden_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(UserProfileCommentRow {
+                    issue_id: parse_uuid("issue_id", &text(row, "issue_id")?)?,
+                    created_at: parse_time("created_at", &text(row, "created_at")?)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn list_user_profile_costs(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Vec<UserProfileCostRow>> {
+        let rows = sqlx::query(
+            "SELECT ce.issue_id, ce.agent_id, a.name AS agent_name, ce.provider, \
+                    ce.biller, ce.model, ce.input_tokens, ce.cached_input_tokens, \
+                    ce.output_tokens, ce.amount_sub_cents, ce.occurred_at \
+             FROM cost_events ce \
+             JOIN issues i ON i.id = ce.issue_id AND i.company_id = ce.company_id \
+             LEFT JOIN agents a ON a.id = ce.agent_id \
+             WHERE ce.company_id = ? AND i.hidden_at IS NULL \
+               AND (i.created_by_user_id = ? OR i.assignee_user_id = ? \
+                    OR EXISTS (SELECT 1 FROM issue_comments c \
+                               WHERE c.company_id = ? AND c.issue_id = i.id \
+                                 AND c.author_user_id = ? AND c.deleted_at IS NULL))",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(user_id)
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(UserProfileCostRow {
+                    issue_id: parse_uuid("issue_id", &text(row, "issue_id")?)?,
+                    agent_id: opt_text(row, "agent_id")?,
+                    agent_name: opt_text(row, "agent_name")?,
+                    provider: text(row, "provider")?,
+                    biller: text(row, "biller")?,
+                    model: text(row, "model")?,
+                    input_tokens: int(row, "input_tokens")?,
+                    cached_input_tokens: int(row, "cached_input_tokens")?,
+                    output_tokens: int(row, "output_tokens")?,
+                    amount_sub_cents: int(row, "amount_sub_cents")?,
+                    occurred_at: parse_time("occurred_at", &text(row, "occurred_at")?)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn list_user_profile_activity_times(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Vec<OffsetDateTime>> {
+        let rows = sqlx::query(
+            "SELECT created_at FROM activity_log \
+             WHERE company_id = ? AND actor_type = 'user' AND actor_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| parse_time("created_at", &text(row, "created_at")?))
+            .collect()
+    }
+
+    pub async fn list_user_profile_recent_activity(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<UserProfileActivityRow>> {
+        let rows = sqlx::query(
+            "SELECT id, action, entity_type, entity_id, details, created_at \
+             FROM activity_log \
+             WHERE company_id = ? AND actor_type = 'user' AND actor_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(UserProfileActivityRow {
+                    id: text(row, "id")?,
+                    action: text(row, "action")?,
+                    entity_type: text(row, "entity_type")?,
+                    entity_id: text(row, "entity_id")?,
+                    details: opt_json(row, "details")?
+                        .map(|value| paperclip_domain::redaction::redact_value(&value)),
+                    created_at: text(row, "created_at")?,
+                })
+            })
+            .collect()
+    }
+
+    // -- personal sidebar order and inbox dismissals (P01, migration 0060) --
+
+    pub async fn get_company_order(&self, user_id: &str) -> StoreResult<Option<SidebarOrderRow>> {
+        let row = sqlx::query(
+            "SELECT company_order, updated_at FROM user_sidebar_preferences \
+             WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(sidebar_order_from(&row, "company_order")?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn set_company_order(
+        &self,
+        user_id: &str,
+        ids: &[String],
+    ) -> StoreResult<SidebarOrderRow> {
+        let stored = serialize_sidebar_order(ids)?;
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO user_sidebar_preferences \
+                 (id, user_id, company_order, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (user_id) DO UPDATE SET \
+                 company_order = excluded.company_order, \
+                 updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(user_id)
+        .bind(&stored)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "SELECT company_order, updated_at FROM user_sidebar_preferences \
+             WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved = sidebar_order_from(&row, "company_order")?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    pub async fn get_project_order(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Option<SidebarOrderRow>> {
+        let row = sqlx::query(
+            "SELECT project_order, updated_at FROM company_user_sidebar_preferences \
+             WHERE company_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(sidebar_order_from(&row, "project_order")?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn set_project_order(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        ids: &[String],
+    ) -> StoreResult<SidebarOrderRow> {
+        let stored = serialize_sidebar_order(ids)?;
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO company_user_sidebar_preferences \
+                 (id, company_id, user_id, project_order, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, user_id) DO UPDATE SET \
+                 project_order = excluded.project_order, \
+                 updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(&stored)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "SELECT project_order, updated_at FROM company_user_sidebar_preferences \
+             WHERE company_id = ? AND user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved = sidebar_order_from(&row, "project_order")?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    pub async fn list_inbox_dismissals(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Vec<InboxDismissalRow>> {
+        let rows = sqlx::query(
+            "SELECT id, company_id, user_id, item_key, kind, dismissed_at, \
+             snoozed_until, fingerprint, created_at, updated_at \
+             FROM inbox_dismissals WHERE company_id = ? AND user_id = ? \
+             ORDER BY updated_at DESC, id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(inbox_dismissal_from).collect()
+    }
+
+    pub async fn set_inbox_dismissal(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        item_key: &str,
+        snoozed_until: Option<OffsetDateTime>,
+        fingerprint: Option<&str>,
+    ) -> StoreResult<InboxDismissalRow> {
+        let stamp = fmt_time(now());
+        let kind = if snoozed_until.is_some() {
+            "snooze"
+        } else {
+            "dismiss"
+        };
+        let snoozed_text = snoozed_until.map(fmt_time);
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO inbox_dismissals \
+                 (id, company_id, user_id, item_key, kind, dismissed_at, \
+                  snoozed_until, fingerprint, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, user_id, item_key) DO UPDATE SET \
+                 kind = excluded.kind, \
+                 dismissed_at = excluded.dismissed_at, \
+                 snoozed_until = excluded.snoozed_until, \
+                 fingerprint = excluded.fingerprint, \
+                 updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(item_key)
+        .bind(kind)
+        .bind(&stamp)
+        .bind(snoozed_text.as_deref())
+        .bind(fingerprint)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id, company_id, user_id, item_key, kind, dismissed_at, \
+             snoozed_until, fingerprint, created_at, updated_at \
+             FROM inbox_dismissals \
+             WHERE company_id = ? AND user_id = ? AND item_key = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(item_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved = inbox_dismissal_from(&row)?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    pub async fn remove_inbox_dismissal(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        item_key: &str,
+    ) -> StoreResult<Option<InboxDismissalRow>> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT id, company_id, user_id, item_key, kind, dismissed_at, \
+             snoozed_until, fingerprint, created_at, updated_at \
+             FROM inbox_dismissals \
+             WHERE company_id = ? AND user_id = ? AND item_key = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(item_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let removed = inbox_dismissal_from(&row)?;
+        sqlx::query(
+            "DELETE FROM inbox_dismissals \
+             WHERE company_id = ? AND user_id = ? AND item_key = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(item_key)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(removed))
+    }
+
+    // -- personal recent tasks (P02, migration 0061) -------------------------
+
+    pub async fn list_recent_tasks(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Vec<RecentTaskRow>> {
+        let rows = sqlx::query(
+            "SELECT issue_id, recorded_at FROM user_recent_tasks \
+             WHERE company_id = ? AND user_id = ? \
+             ORDER BY recorded_at DESC, id DESC LIMIT ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(RECENT_TASKS_MAX_ENTRIES as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(recent_task_from).collect()
+    }
+
+    async fn trim_recent_tasks<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "DELETE FROM user_recent_tasks WHERE company_id = ? AND user_id = ? AND id NOT IN \
+             (SELECT id FROM user_recent_tasks WHERE company_id = ? AND user_id = ? \
+             ORDER BY recorded_at DESC, id DESC LIMIT ?)",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(RECENT_TASKS_MAX_ENTRIES as i64)
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn record_recent_task(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        issue_id: Uuid,
+        touch: bool,
+        activity_at: OffsetDateTime,
+    ) -> StoreResult<Option<RecentTaskRow>> {
+        let stamp = now();
+        let stamp_text = fmt_time(stamp);
+        let mut tx = self.begin_write().await?;
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT recorded_at FROM user_recent_tasks \
+             WHERE company_id = ? AND user_id = ? AND issue_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(issue_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let recorded_at = match (touch, existing) {
+            (true, Some(_)) => {
+                sqlx::query(
+                    "UPDATE user_recent_tasks SET recorded_at = ?, updated_at = ? \
+                     WHERE company_id = ? AND user_id = ? AND issue_id = ?",
+                )
+                .bind(&stamp_text)
+                .bind(&stamp_text)
+                .bind(company_id.to_string())
+                .bind(user_id)
+                .bind(issue_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+                stamp
+            }
+            (false, Some(_)) => {
+                tx.commit().await?;
+                return Ok(None);
+            }
+            (_, None) => {
+                let recorded = if touch {
+                    stamp
+                } else if activity_at > OffsetDateTime::UNIX_EPOCH {
+                    stamp.min(activity_at)
+                } else {
+                    let earliest: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT MIN(recorded_at) FROM user_recent_tasks \
+                         WHERE company_id = ? AND user_id = ?",
+                    )
+                    .bind(company_id.to_string())
+                    .bind(user_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match earliest.flatten() {
+                        Some(text) => stamp.min(
+                            parse_time("recorded_at", &text)? - time::Duration::milliseconds(1),
+                        ),
+                        None => stamp,
+                    }
+                };
+                sqlx::query(
+                    "INSERT INTO user_recent_tasks \
+                         (id, company_id, user_id, issue_id, recorded_at, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(company_id.to_string())
+                .bind(user_id)
+                .bind(issue_id.to_string())
+                .bind(fmt_time(recorded))
+                .bind(&stamp_text)
+                .bind(&stamp_text)
+                .execute(&mut *tx)
+                .await?;
+                recorded
+            }
+        };
+        Self::trim_recent_tasks(&mut *tx, company_id, user_id).await?;
+        tx.commit().await?;
+        Ok(Some(RecentTaskRow {
+            issue_id,
+            recorded_at: fmt_time(recorded_at),
+        }))
+    }
+
+    pub async fn import_recent_tasks(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        entries: &[(Uuid, OffsetDateTime)],
+    ) -> StoreResult<usize> {
+        let import_now = now();
+        let mut folded: std::collections::BTreeMap<Uuid, OffsetDateTime> =
+            std::collections::BTreeMap::new();
+        for (issue_id, at) in entries {
+            let clamped = (*at).min(import_now);
+            folded
+                .entry(*issue_id)
+                .and_modify(|current| *current = (*current).max(clamped))
+                .or_insert(clamped);
+        }
+        let stamp_text = fmt_time(import_now);
+        let mut tx = self.begin_write().await?;
+        let mut imported = 0usize;
+        for (issue_id, at) in &folded {
+            let known: Option<String> =
+                sqlx::query_scalar("SELECT id FROM issues WHERE company_id = ? AND id = ?")
+                    .bind(company_id.to_string())
+                    .bind(issue_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if known.is_none() {
+                continue;
+            }
+            imported += 1;
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT recorded_at FROM user_recent_tasks \
+                 WHERE company_id = ? AND user_id = ? AND issue_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(user_id)
+            .bind(issue_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            match existing {
+                Some(stored) => {
+                    let merged = parse_time("recorded_at", &stored)?.max(*at);
+                    sqlx::query(
+                        "UPDATE user_recent_tasks SET recorded_at = ?, updated_at = ? \
+                         WHERE company_id = ? AND user_id = ? AND issue_id = ?",
+                    )
+                    .bind(fmt_time(merged))
+                    .bind(&stamp_text)
+                    .bind(company_id.to_string())
+                    .bind(user_id)
+                    .bind(issue_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                None => {
+                    sqlx::query(
+                        "INSERT INTO user_recent_tasks \
+                             (id, company_id, user_id, issue_id, recorded_at, created_at, updated_at) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(new_id().to_string())
+                    .bind(company_id.to_string())
+                    .bind(user_id)
+                    .bind(issue_id.to_string())
+                    .bind(fmt_time(*at))
+                    .bind(&stamp_text)
+                    .bind(&stamp_text)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+        Self::trim_recent_tasks(&mut *tx, company_id, user_id).await?;
+        tx.commit().await?;
+        Ok(imported)
+    }
+
+    pub async fn remove_recent_task(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        issue_id: Uuid,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let deleted = sqlx::query(
+            "DELETE FROM user_recent_tasks \
+             WHERE company_id = ? AND user_id = ? AND issue_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(issue_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(deleted.rows_affected() == 1)
+    }
+
+    // -- personal resource memberships (P03, migration 0062) ------------------
+
+    pub async fn list_resource_memberships(
+        &self,
+        kind: MembershipKind,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Vec<ResourceMembershipRow>> {
+        match kind {
+            MembershipKind::Project => {
+                let rows = sqlx::query(
+                    "SELECT m.project_id AS resource_id, m.state, m.starred_at, m.updated_at, \
+                     p.archived_at FROM project_memberships m \
+                     JOIN projects p ON p.id = m.project_id AND p.company_id = m.company_id \
+                     WHERE m.company_id = ? AND m.user_id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?;
+                rows.iter()
+                    .map(|row| {
+                        Ok(ResourceMembershipRow {
+                            resource_id: parse_uuid("resource_id", &text(row, "resource_id")?)?,
+                            state: membership_state(&text(row, "state")?),
+                            starred_at: opt_text(row, "starred_at")?,
+                            updated_at: text(row, "updated_at")?,
+                            hidden_from_stars: opt_text(row, "archived_at")?.is_some(),
+                        })
+                    })
+                    .collect()
+            }
+            MembershipKind::Agent => {
+                let rows = sqlx::query(
+                    "SELECT m.agent_id AS resource_id, m.state, m.starred_at, m.updated_at, \
+                     a.status FROM agent_memberships m \
+                     JOIN agents a ON a.id = m.agent_id AND a.company_id = m.company_id \
+                     WHERE m.company_id = ? AND m.user_id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?;
+                rows.iter()
+                    .map(|row| {
+                        Ok(ResourceMembershipRow {
+                            resource_id: parse_uuid("resource_id", &text(row, "resource_id")?)?,
+                            state: membership_state(&text(row, "state")?),
+                            starred_at: opt_text(row, "starred_at")?,
+                            updated_at: text(row, "updated_at")?,
+                            hidden_from_stars: text(row, "status")? == "terminated",
+                        })
+                    })
+                    .collect()
+            }
+            MembershipKind::Document => {
+                let rows = sqlx::query(
+                    "SELECT m.document_id AS resource_id, m.starred_at, m.updated_at \
+                     FROM document_memberships m \
+                     JOIN documents d ON d.id = m.document_id AND d.company_id = m.company_id \
+                     WHERE m.company_id = ? AND m.user_id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?;
+                rows.iter()
+                    .map(|row| {
+                        Ok(ResourceMembershipRow {
+                            resource_id: parse_uuid("resource_id", &text(row, "resource_id")?)?,
+                            state: "joined".to_owned(),
+                            starred_at: opt_text(row, "starred_at")?,
+                            updated_at: text(row, "updated_at")?,
+                            hidden_from_stars: false,
+                        })
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    pub async fn update_resource_membership(
+        &self,
+        kind: MembershipKind,
+        company_id: Uuid,
+        user_id: &str,
+        resource_id: Uuid,
+        state: Option<&str>,
+        starred: Option<bool>,
+    ) -> StoreResult<Option<MembershipChange>> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        if matches!(kind, MembershipKind::Agent) {
+            sqlx::query(
+                "UPDATE agents SET updated_at = updated_at WHERE company_id = ? AND id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(resource_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        let usable_sql = match kind {
+            MembershipKind::Project => {
+                "SELECT id FROM projects WHERE company_id = ? AND id = ? AND archived_at IS NULL"
+            }
+            MembershipKind::Agent => {
+                "SELECT id FROM agents WHERE company_id = ? AND id = ? AND status <> 'terminated'"
+            }
+            MembershipKind::Document => "SELECT id FROM documents WHERE company_id = ? AND id = ?",
+        };
+        let usable: Option<String> = sqlx::query_scalar(usable_sql)
+            .bind(company_id.to_string())
+            .bind(resource_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if usable.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let (table, id_column) = membership_table(kind);
+        let existing_sql = match kind {
+            MembershipKind::Document => format!(
+                "SELECT starred_at, updated_at FROM {table} \
+                 WHERE company_id = ? AND user_id = ? AND {id_column} = ?"
+            ),
+            _ => format!(
+                "SELECT state, starred_at, updated_at FROM {table} \
+                 WHERE company_id = ? AND user_id = ? AND {id_column} = ?"
+            ),
+        };
+        let existing = sqlx::query(sqlx::AssertSqlSafe(existing_sql))
+            .bind(company_id.to_string())
+            .bind(user_id)
+            .bind(resource_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let previous_state = match (&existing, kind) {
+            (Some(row), MembershipKind::Document) => {
+                let _ = row;
+                "joined".to_owned()
+            }
+            (Some(row), _) => membership_state(&text(row, "state")?),
+            (None, _) => "joined".to_owned(),
+        };
+        let previous_star = match &existing {
+            Some(row) => opt_text(row, "starred_at")?,
+            None => None,
+        };
+        let previous_updated = match &existing {
+            Some(row) => text(row, "updated_at")?,
+            None => stamp.clone(),
+        };
+        let change = match kind {
+            MembershipKind::Document => match starred {
+                Some(true) => {
+                    if existing.is_some() {
+                        MembershipChange {
+                            state: "joined".to_owned(),
+                            starred_at: previous_star,
+                            updated_at: previous_updated,
+                            change_kind: None,
+                        }
+                    } else {
+                        sqlx::query(
+                                "INSERT INTO document_memberships \
+                                     (id, company_id, document_id, user_id, starred_at, created_at, updated_at) \
+                                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            )
+                            .bind(new_id().to_string())
+                            .bind(company_id.to_string())
+                            .bind(resource_id.to_string())
+                            .bind(user_id)
+                            .bind(&stamp)
+                            .bind(&stamp)
+                            .bind(&stamp)
+                            .execute(&mut *tx)
+                            .await?;
+                        MembershipChange {
+                            state: "joined".to_owned(),
+                            starred_at: Some(stamp.clone()),
+                            updated_at: stamp.clone(),
+                            change_kind: Some("starred"),
+                        }
+                    }
+                }
+                Some(false) => {
+                    if existing.is_none() {
+                        MembershipChange {
+                            state: "joined".to_owned(),
+                            starred_at: None,
+                            updated_at: stamp.clone(),
+                            change_kind: None,
+                        }
+                    } else {
+                        sqlx::query(
+                            "DELETE FROM document_memberships \
+                                 WHERE company_id = ? AND user_id = ? AND document_id = ?",
+                        )
+                        .bind(company_id.to_string())
+                        .bind(user_id)
+                        .bind(resource_id.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                        MembershipChange {
+                            state: "joined".to_owned(),
+                            starred_at: None,
+                            updated_at: stamp.clone(),
+                            change_kind: Some("unstarred"),
+                        }
+                    }
+                }
+                None => MembershipChange {
+                    state: "joined".to_owned(),
+                    starred_at: previous_star,
+                    updated_at: previous_updated,
+                    change_kind: None,
+                },
+            },
+            MembershipKind::Project | MembershipKind::Agent => {
+                let next_state = if starred == Some(true) {
+                    "joined".to_owned()
+                } else if let Some(value) = state {
+                    value.to_owned()
+                } else {
+                    previous_state.clone()
+                };
+                let next_star: Option<String> = if next_state == "left" {
+                    None
+                } else {
+                    match starred {
+                        Some(true) => previous_star.clone().or_else(|| Some(stamp.clone())),
+                        Some(false) => None,
+                        None => previous_star.clone(),
+                    }
+                };
+                let star_changed = next_star != previous_star;
+                let state_changed = next_state != previous_state;
+                if !star_changed && !state_changed {
+                    MembershipChange {
+                        state: next_state,
+                        starred_at: next_star,
+                        updated_at: previous_updated,
+                        change_kind: None,
+                    }
+                } else {
+                    let change_kind: &'static str = if starred.is_some() && star_changed {
+                        if starred == Some(true) {
+                            "starred"
+                        } else {
+                            "unstarred"
+                        }
+                    } else if state_changed {
+                        if next_state == "left" {
+                            "left"
+                        } else {
+                            "joined"
+                        }
+                    } else if next_star.is_some() {
+                        "starred"
+                    } else {
+                        "unstarred"
+                    };
+                    if existing.is_some() {
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "UPDATE {table} SET state = ?, starred_at = ?, updated_at = ? \
+                             WHERE company_id = ? AND user_id = ? AND {id_column} = ?"
+                        )))
+                        .bind(&next_state)
+                        .bind(next_star.as_deref())
+                        .bind(&stamp)
+                        .bind(company_id.to_string())
+                        .bind(user_id)
+                        .bind(resource_id.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "INSERT INTO {table} \
+                                 (id, company_id, {id_column}, user_id, state, starred_at, created_at, updated_at) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                        )))
+                        .bind(new_id().to_string())
+                        .bind(company_id.to_string())
+                        .bind(resource_id.to_string())
+                        .bind(user_id)
+                        .bind(&next_state)
+                        .bind(next_star.as_deref())
+                        .bind(&stamp)
+                        .bind(&stamp)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    MembershipChange {
+                        state: next_state,
+                        starred_at: next_star,
+                        updated_at: stamp.clone(),
+                        change_kind: Some(change_kind),
+                    }
+                }
+            }
+        };
+        if matches!(kind, MembershipKind::Agent) && change.state == "left" {
+            Self::clear_primary_agent_on(&mut tx, company_id, resource_id, Some(user_id)).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(change))
     }
 
     // -- plugin state (Phase 5 contract section 6A) ---------------------------
@@ -19429,6 +26322,377 @@ fn skill_source_entry_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
 
 // __P10_OPS__
 
+// -- billing invoices (W2-27) ------------------------------------------------
+
+fn invoice_invalid(what: &str, message: &str) -> StoreError {
+    p10_invalid(what, message)
+}
+
+fn inv_str<'a>(obj: &'a Value, key: &str, token: &str) -> StoreResult<Option<&'a str>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(invoice_invalid(token, "must be a string")),
+    }
+}
+
+fn inv_uuid(obj: &Value, key: &str, token: &str) -> StoreResult<Option<Uuid>> {
+    match inv_str(obj, key, token)? {
+        None => Ok(None),
+        Some(raw) => Uuid::parse_str(raw)
+            .map(Some)
+            .map_err(|_| invoice_invalid(token, "invalid uuid")),
+    }
+}
+
+fn inv_money(obj: &Value, key: &str, token: &str) -> StoreResult<Option<i64>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => p10_parse_sub_cents(value)
+            .map(Some)
+            .map_err(|_| invoice_invalid(token, "invalid decimal money amount")),
+    }
+}
+
+fn inv_chars_ok(s: &str, min: usize, max: usize) -> bool {
+    let n = s.chars().count();
+    n >= min && n <= max
+}
+
+struct NormalizedInvoiceLine {
+    external_id: String,
+    kind: String,
+    amount_sub_cents: i64,
+    occurred_at: String,
+    cost_event_id: Option<Uuid>,
+    run_id: Option<Uuid>,
+    provider_request_id: Option<String>,
+    model: Option<String>,
+    pricing_json: String,
+    pricing_value: Value,
+}
+
+struct NormalizedInvoice {
+    biller: String,
+    external_id: String,
+    currency: String,
+    lines: Vec<NormalizedInvoiceLine>,
+    receipt_hash: String,
+}
+
+fn normalize_invoice_pricing(obj: &Value) -> StoreResult<(String, Value)> {
+    let source = match inv_str(obj, "source", "lines.pricing.source")? {
+        None => "unknown".to_owned(),
+        Some(s)
+            if matches!(
+                s,
+                "provider_reported" | "provider_invoice" | "operator" | "rate_card" | "unknown"
+            ) =>
+        {
+            s.to_owned()
+        }
+        Some(_) => {
+            return Err(invoice_invalid(
+                "lines.pricing.source",
+                "unsupported pricing source",
+            ));
+        }
+    };
+    let bounded = |key: &str, max: usize| -> StoreResult<Option<String>> {
+        let token = format!("lines.pricing.{key}");
+        match inv_str(obj, key, &token)? {
+            None => Ok(None),
+            Some(s) if inv_chars_ok(s, 0, max) => Ok(Some(s.to_owned())),
+            Some(_) => Err(invoice_invalid(&token, "exceeds maximum length")),
+        }
+    };
+    let version = bounded("version", 100)?;
+    let evidence = bounded("evidence", 1000)?.map(|s| paperclip_domain::redaction::redact_text(&s));
+    let service_tier = bounded("serviceTier", 50)?;
+    let context_tier = match inv_str(obj, "contextTier", "lines.pricing.contextTier")? {
+        None => None,
+        Some(s @ ("short" | "long")) => Some(s.to_owned()),
+        Some(_) => {
+            return Err(invoice_invalid(
+                "lines.pricing.contextTier",
+                "must be short or long",
+            ));
+        }
+    };
+    let rate = |key: &str| -> StoreResult<Option<String>> {
+        let token = format!("lines.pricing.{key}");
+        inv_money(obj, key, &token).map(|v| v.map(cost_exact_cents))
+    };
+    let value = serde_json::json!({
+        "source": source,
+        "version": version,
+        "evidence": evidence,
+        "serviceTier": service_tier,
+        "contextTier": context_tier,
+        "inputCentsPerMillion": rate("inputCentsPerMillion")?,
+        "cachedInputCentsPerMillion": rate("cachedInputCentsPerMillion")?,
+        "outputCentsPerMillion": rate("outputCentsPerMillion")?,
+        "cacheWriteCentsPerMillion": rate("cacheWriteCentsPerMillion")?,
+    });
+    let text = serde_json::to_string(&value)
+        .map_err(|e| StoreError::InvalidData("pricing".to_owned(), e.to_string()))?;
+    Ok((text, value))
+}
+
+fn normalize_invoice_input(input: &Value) -> StoreResult<NormalizedInvoice> {
+    if !input.is_object() {
+        return Err(invoice_invalid("body", "must be a JSON object"));
+    }
+    let biller_raw = inv_str(input, "biller", "biller")?
+        .ok_or_else(|| invoice_invalid("biller", "is required"))?;
+    let biller = biller_raw.trim().to_owned();
+    if !inv_chars_ok(&biller, 1, 150) {
+        return Err(invoice_invalid("biller", "must be 1..150 characters"));
+    }
+    let external_raw = inv_str(input, "externalId", "externalId")?
+        .ok_or_else(|| invoice_invalid("externalId", "is required"))?;
+    let external_id = external_raw.trim().to_owned();
+    if !inv_chars_ok(&external_id, 1, 200) {
+        return Err(invoice_invalid("externalId", "must be 1..200 characters"));
+    }
+    let currency_raw = inv_str(input, "currency", "currency")?
+        .ok_or_else(|| invoice_invalid("currency", "is required"))?;
+    if currency_raw.chars().count() != 3 || !currency_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(invoice_invalid("currency", "must be a 3-letter code"));
+    }
+    let currency = currency_raw.to_uppercase();
+    let lines_value = input
+        .get("lines")
+        .ok_or_else(|| invoice_invalid("lines", "is required"))?;
+    let Some(lines_array) = lines_value.as_array() else {
+        return Err(invoice_invalid("lines", "must be an array"));
+    };
+    if !(1..=2000).contains(&lines_array.len()) {
+        return Err(invoice_invalid("lines", "must contain 1..2000 lines"));
+    }
+
+    let mut lines: Vec<NormalizedInvoiceLine> = Vec::with_capacity(lines_array.len());
+    for raw in lines_array {
+        if !raw.is_object() {
+            return Err(invoice_invalid("lines", "must be an object"));
+        }
+        let line_external = inv_str(raw, "externalId", "lines.externalId")?
+            .ok_or_else(|| invoice_invalid("lines.externalId", "is required"))?
+            .trim()
+            .to_owned();
+        if !inv_chars_ok(&line_external, 1, 200) {
+            return Err(invoice_invalid(
+                "lines.externalId",
+                "must be 1..200 characters",
+            ));
+        }
+        let amount_value = raw
+            .get("amountCents")
+            .ok_or_else(|| invoice_invalid("lines.amountCents", "is required"))?;
+        let amount_sub_cents = p10_parse_sub_cents(amount_value)
+            .map_err(|_| invoice_invalid("lines.amountCents", "invalid decimal money amount"))?;
+        if amount_sub_cents < 0 {
+            return Err(invoice_invalid("lines.amountCents", "must be nonnegative"));
+        }
+        let occurred_raw = inv_str(raw, "occurredAt", "lines.occurredAt")?
+            .ok_or_else(|| invoice_invalid("lines.occurredAt", "is required"))?;
+        let occurred_at = fmt_time(
+            parse_time("occurredAt", occurred_raw)
+                .map_err(|_| invoice_invalid("lines.occurredAt", "invalid timestamp"))?,
+        );
+        let kind = match inv_str(raw, "kind", "lines.kind")? {
+            None => "inference".to_owned(),
+            Some(s @ ("inference" | "fee" | "credit")) => s.to_owned(),
+            Some(_) => {
+                return Err(invoice_invalid("lines.kind", "unsupported line kind"));
+            }
+        };
+        let cost_event_id = inv_uuid(raw, "costEventId", "lines.costEventId")?;
+        let run_id = inv_uuid(raw, "runId", "lines.runId")?;
+        let provider_request_id =
+            match inv_str(raw, "providerRequestId", "lines.providerRequestId")? {
+                None => None,
+                Some(s) if inv_chars_ok(s, 1, 250) => Some(s.to_owned()),
+                Some(_) => {
+                    return Err(invoice_invalid(
+                        "lines.providerRequestId",
+                        "must be 1..250 characters",
+                    ));
+                }
+            };
+        let model = match inv_str(raw, "model", "lines.model")? {
+            None => None,
+            Some(s) if inv_chars_ok(s, 1, 250) => Some(s.to_owned()),
+            Some(_) => {
+                return Err(invoice_invalid("lines.model", "must be 1..250 characters"));
+            }
+        };
+        let (pricing_json, pricing_value) = match raw.get("pricing") {
+            None | Some(Value::Null) => ("{}".to_owned(), serde_json::json!({})),
+            Some(obj @ Value::Object(_)) => normalize_invoice_pricing(obj)?,
+            Some(_) => {
+                return Err(invoice_invalid("lines.pricing", "must be an object"));
+            }
+        };
+        lines.push(NormalizedInvoiceLine {
+            external_id: line_external,
+            kind,
+            amount_sub_cents,
+            occurred_at,
+            cost_event_id,
+            run_id,
+            provider_request_id,
+            model,
+            pricing_json,
+            pricing_value,
+        });
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for line in &lines {
+        if !seen.insert(line.external_id.as_str()) {
+            return Err(p10_invalid("lines", "must be unique"));
+        }
+    }
+    lines.sort_by(|a, b| a.external_id.cmp(&b.external_id));
+
+    let hash_lines: Vec<Value> = lines
+        .iter()
+        .map(|line| {
+            serde_json::json!({
+                "externalId": line.external_id,
+                "kind": line.kind,
+                "amountCents": cost_exact_cents(line.amount_sub_cents),
+                "occurredAt": line.occurred_at,
+                "costEventId": line.cost_event_id.map(|u| u.to_string()),
+                "runId": line.run_id.map(|u| u.to_string()),
+                "providerRequestId": line.provider_request_id,
+                "model": line.model,
+                "pricing": line.pricing_value,
+            })
+        })
+        .collect();
+    let hash_value = serde_json::json!({
+        "biller": biller,
+        "externalId": external_id,
+        "currency": currency,
+        "lines": hash_lines,
+    });
+    let receipt_hash = p10_sha256_hex(&p10_canonical(&hash_value));
+
+    Ok(NormalizedInvoice {
+        biller,
+        external_id,
+        currency,
+        lines,
+        receipt_hash,
+    })
+}
+
+fn billing_invoice_header_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "biller": text(row, "biller")?,
+        "externalId": text(row, "external_id")?,
+        "currency": text(row, "currency")?,
+        "receiptHash": text(row, "receipt_hash")?,
+        "importedBy": text(row, "imported_by")?,
+        "createdAt": text(row, "created_at")?,
+    }))
+}
+
+fn billing_pricing_value(stored: &str) -> Value {
+    let parsed: Value = serde_json::from_str(stored).unwrap_or(Value::Null);
+    let Some(object) = parsed.as_object() else {
+        return serde_json::json!({});
+    };
+    if object.is_empty() {
+        return serde_json::json!({});
+    }
+    let mut out = serde_json::Map::new();
+    for key in [
+        "source",
+        "version",
+        "evidence",
+        "serviceTier",
+        "contextTier",
+        "inputCentsPerMillion",
+        "cachedInputCentsPerMillion",
+        "outputCentsPerMillion",
+        "cacheWriteCentsPerMillion",
+    ] {
+        out.insert(
+            key.to_owned(),
+            object.get(key).cloned().unwrap_or(Value::Null),
+        );
+    }
+    Value::Object(out)
+}
+
+fn billing_invoice_line_base(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "invoiceId": text(row, "invoice_id")?,
+        "externalId": text(row, "external_id")?,
+        "kind": text(row, "kind")?,
+        "amountCents": cost_exact_cents(int(row, "amount_sub_cents")?),
+        "occurredAt": text(row, "occurred_at")?,
+        "costEventId": opt_text(row, "cost_event_id")?,
+        "runId": opt_text(row, "run_id")?,
+        "providerRequestId": opt_text(row, "provider_request_id")?,
+        "model": opt_text(row, "model")?,
+        "pricing": billing_pricing_value(&text(row, "pricing_json")?),
+    }))
+}
+
+/// Cost-event candidates for one invoice line (W2-27): conjunctive
+/// match on company, biller, and every supplied reference.
+async fn invoice_cost_candidates_on(
+    conn: &mut sqlx::AnyConnection,
+    company_id: Uuid,
+    biller: &str,
+    line: &Value,
+) -> StoreResult<Vec<(Uuid, i64, String)>> {
+    let cost_event_id = p10_uuid(line, "costEventId")?;
+    let run_id = p10_uuid(line, "runId")?;
+    let provider_request_id = p10_str(line, "providerRequestId")?;
+    let model = p10_str(line, "model")?;
+    if cost_event_id.is_none() && run_id.is_none() && provider_request_id.is_none() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, amount_sub_cents, cost_status FROM cost_events \
+         WHERE company_id = ? AND biller = ? \
+         AND (CAST(? AS TEXT) IS NULL OR id = CAST(? AS TEXT)) \
+         AND (CAST(? AS TEXT) IS NULL OR heartbeat_run_id = CAST(? AS TEXT)) \
+         AND (CAST(? AS TEXT) IS NULL OR provider_request_id = CAST(? AS TEXT)) \
+         AND (CAST(? AS TEXT) IS NULL OR model = CAST(? AS TEXT)) \
+         ORDER BY id ASC LIMIT 2",
+    )
+    .bind(company_id.to_string())
+    .bind(biller)
+    .bind(cost_event_id.map(|u| u.to_string()))
+    .bind(cost_event_id.map(|u| u.to_string()))
+    .bind(run_id.map(|u| u.to_string()))
+    .bind(run_id.map(|u| u.to_string()))
+    .bind(provider_request_id)
+    .bind(provider_request_id)
+    .bind(model)
+    .bind(model)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push((
+            parse_uuid("id", &text(row, "id")?)?,
+            int(row, "amount_sub_cents")?,
+            text(row, "cost_status")?,
+        ));
+    }
+    Ok(out)
+}
+
 impl Store {
     // -- finance Tier B2 (Phase 10 S6, migration 0021) ----------------
 
@@ -19439,42 +26703,55 @@ impl Store {
         id: Option<Uuid>,
         company_id: Uuid,
     ) -> StoreResult<()> {
+        let mut conn = self.pool.acquire().await?;
+        self.finance_belongs_to_company_on(&mut *conn, table, label, id, company_id)
+            .await
+    }
+
+    async fn finance_belongs_to_company_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        table: &str,
+        label: &str,
+        id: Option<Uuid>,
+        company_id: Uuid,
+    ) -> StoreResult<()> {
         let Some(id) = id else { return Ok(()) };
         let row = match table {
             "agents" => {
                 sqlx::query("SELECT company_id FROM agents WHERE id = ?")
                     .bind(id.to_string())
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *conn)
                     .await?
             }
             "issues" => {
                 sqlx::query("SELECT company_id FROM issues WHERE id = ?")
                     .bind(id.to_string())
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *conn)
                     .await?
             }
             "projects" => {
                 sqlx::query("SELECT company_id FROM projects WHERE id = ?")
                     .bind(id.to_string())
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *conn)
                     .await?
             }
             "goals" => {
                 sqlx::query("SELECT company_id FROM goals WHERE id = ?")
                     .bind(id.to_string())
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *conn)
                     .await?
             }
             "heartbeat_runs" => {
                 sqlx::query("SELECT company_id FROM heartbeat_runs WHERE id = ?")
                     .bind(id.to_string())
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *conn)
                     .await?
             }
             "cost_events" => {
                 sqlx::query("SELECT company_id FROM cost_events WHERE id = ?")
                     .bind(id.to_string())
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *conn)
                     .await?
             }
             other => {
@@ -19491,8 +26768,9 @@ impl Store {
         Ok(())
     }
 
-    async fn finance_event_by_key(
+    async fn finance_event_by_key_on(
         &self,
+        conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
         key: &str,
     ) -> StoreResult<Option<Value>> {
@@ -19501,7 +26779,7 @@ impl Store {
         )
         .bind(company_id.to_string())
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?;
         match row {
             Some(row) => Ok(Some(finance_event_from(&row)?)),
@@ -19509,8 +26787,9 @@ impl Store {
         }
     }
 
-    pub async fn record_finance_event(
+    async fn record_finance_event_on(
         &self,
+        conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
         input: &Value,
     ) -> StoreResult<Value> {
@@ -19630,7 +26909,7 @@ impl Store {
         });
         let receipt_hash = p10_sha256_hex(&p10_canonical(&receipt_values));
         if let Some(key) = idempotency_key
-            && let Some(existing) = self.finance_event_by_key(company_id, key).await?
+            && let Some(existing) = self.finance_event_by_key_on(conn, company_id, key).await?
         {
             if existing.get("receiptHash").and_then(Value::as_str) != Some(receipt_hash.as_str()) {
                 return Err(StoreError::Conflict(
@@ -19639,23 +26918,30 @@ impl Store {
             }
             return Ok(existing);
         }
-        self.finance_belongs_to_company("agents", "Agent", agent_id, company_id)
+        self.finance_belongs_to_company_on(conn, "agents", "Agent", agent_id, company_id)
             .await?;
-        self.finance_belongs_to_company("issues", "Issue", issue_id, company_id)
+        self.finance_belongs_to_company_on(conn, "issues", "Issue", issue_id, company_id)
             .await?;
-        self.finance_belongs_to_company("projects", "Project", project_id, company_id)
+        self.finance_belongs_to_company_on(conn, "projects", "Project", project_id, company_id)
             .await?;
-        self.finance_belongs_to_company("goals", "Goal", goal_id, company_id)
+        self.finance_belongs_to_company_on(conn, "goals", "Goal", goal_id, company_id)
             .await?;
-        self.finance_belongs_to_company(
+        self.finance_belongs_to_company_on(
+            conn,
             "heartbeat_runs",
             "Heartbeat run",
             heartbeat_run_id,
             company_id,
         )
         .await?;
-        self.finance_belongs_to_company("cost_events", "Cost event", cost_event_id, company_id)
-            .await?;
+        self.finance_belongs_to_company_on(
+            conn,
+            "cost_events",
+            "Cost event",
+            cost_event_id,
+            company_id,
+        )
+        .await?;
         let id = new_id();
         let stamp = fmt_time(now());
         let uuid_text = |v: Option<Uuid>| v.map(|u| u.to_string());
@@ -19669,7 +26955,7 @@ impl Store {
              description, event_kind, direction, biller, provider, execution_adapter_type, \
              pricing_tier, region, model, quantity, unit, amount_sub_cents, currency, estimated, \
              external_invoice_id, metadata_json, occurred_at, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (company_id, idempotency_key) DO NOTHING",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -19700,13 +26986,15 @@ impl Store {
         .bind(metadata_text)
         .bind(receipt_values["occurredAt"].as_str())
         .bind(&stamp)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await;
-        if let Err(e) = insert {
-            let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
-            if unique
-                && let Some(key) = idempotency_key
-                && let Some(existing) = self.finance_event_by_key(company_id, key).await?
+        let inserted = match insert {
+            Ok(result) => result.rows_affected() > 0,
+            Err(e) => return Err(StoreError::Database(e)),
+        };
+        if !inserted {
+            if let Some(key) = idempotency_key
+                && let Some(existing) = self.finance_event_by_key_on(conn, company_id, key).await?
             {
                 if existing.get("receiptHash").and_then(Value::as_str)
                     != Some(receipt_hash.as_str())
@@ -19717,9 +27005,12 @@ impl Store {
                 }
                 return Ok(existing);
             }
-            return Err(StoreError::Database(e));
+            return Err(StoreError::Conflict(
+                "Idempotency key already used for a different finance receipt".to_owned(),
+            ));
         }
-        self.log_activity(
+        self.log_activity_on(
+            conn,
             company_id,
             "system",
             "finance_accounting",
@@ -19739,9 +27030,465 @@ impl Store {
         .await?;
         let row = sqlx::query("SELECT id,company_id,agent_id,issue_id,project_id,goal_id,heartbeat_run_id,cost_event_id,idempotency_key,receipt_hash,billing_code,description,event_kind,direction,biller,provider,execution_adapter_type,pricing_tier,region,model,quantity,unit,amount_sub_cents,currency,estimated,external_invoice_id,metadata_json,occurred_at,created_at FROM finance_events WHERE id = ?")
             .bind(id.to_string())
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *conn)
             .await?;
         finance_event_from(&row)
+    }
+
+    /// Company existence check + row lock for invoice imports
+    /// (W2-27): `FOR NO KEY UPDATE` on PostgreSQL, plain SELECT
+    /// inside the `BEGIN IMMEDIATE` write transaction on SQLite.
+    async fn lock_invoice_company_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+    ) -> StoreResult<()> {
+        let sql = if self.sqlite {
+            "SELECT id FROM companies WHERE id = ?"
+        } else {
+            "SELECT id FROM companies WHERE id = ? FOR NO KEY UPDATE"
+        };
+        let row = sqlx::query(sql)
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+        match row {
+            Some(_) => Ok(()),
+            None => Err(StoreError::NotFound("resource not found".to_owned())),
+        }
+    }
+
+    /// Transactional finance-event write (W2-27): locks the
+    /// company row first, then runs the shared `_on` body so the
+    /// event and its activity commit together or not at all.
+    pub async fn record_finance_event(
+        &self,
+        company_id: Uuid,
+        input: &Value,
+    ) -> StoreResult<Value> {
+        let mut tx = self.begin_write().await?;
+        self.lock_invoice_company_on(&mut *tx, company_id).await?;
+        let value = self
+            .record_finance_event_on(&mut *tx, company_id, input)
+            .await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    /// Company-scoped invoice header list (W2-27).
+    pub async fn list_billing_invoices(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id, company_id, biller, external_id, currency, receipt_hash, \
+             imported_by, created_at FROM billing_invoices \
+             WHERE company_id = ? ORDER BY created_at DESC, id DESC LIMIT 100",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(billing_invoice_header_value).collect()
+    }
+
+    /// Existing-debit suppression check (W2-27): any same-company
+    /// inference debit for this event whose parsed metadata source
+    /// is not `provider_cost_report` suppresses a new charge.
+    /// Malformed or non-object metadata qualifies as suppressing.
+    async fn invoice_debit_suppressed_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        biller: &str,
+        currency: &str,
+        cost_event_id: Uuid,
+    ) -> StoreResult<bool> {
+        let rows = sqlx::query(
+            "SELECT metadata_json FROM finance_events \
+             WHERE company_id = ? AND biller = ? AND currency = ? \
+             AND cost_event_id = ? AND event_kind = 'inference_charge' \
+             AND direction = 'debit'",
+        )
+        .bind(company_id.to_string())
+        .bind(biller)
+        .bind(currency)
+        .bind(cost_event_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &rows {
+            let metadata = opt_text(row, "metadata_json")?;
+            let source = metadata
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .and_then(|value| {
+                    value
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                });
+            if source.as_deref() != Some("provider_cost_report") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// One invoice with line-level reconciliation (W2-27) in a
+    /// single read snapshot. `None` means no such invoice in this
+    /// company (the route checks company existence first).
+    pub async fn reconcile_billing_invoice(
+        &self,
+        company_id: Uuid,
+        invoice_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let mut tx = self.pool.begin_with("BEGIN").await?;
+        if !self.sqlite {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+        }
+        let header_row = sqlx::query(
+            "SELECT id, company_id, biller, external_id, currency, receipt_hash, \
+             imported_by, created_at FROM billing_invoices \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(invoice_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(header_row) = header_row else {
+            return Ok(None);
+        };
+        let header = billing_invoice_header_value(&header_row)?;
+        let biller = text(&header_row, "biller")?;
+        let currency = text(&header_row, "currency")?;
+        let line_rows = sqlx::query(
+            "SELECT id, company_id, invoice_id, external_id, kind, amount_sub_cents, \
+             occurred_at, cost_event_id, run_id, provider_request_id, model, pricing_json \
+             FROM billing_invoice_lines \
+             WHERE company_id = ? AND invoice_id = ? ORDER BY external_id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(invoice_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut candidates: Vec<Vec<(Uuid, i64, String)>> = Vec::with_capacity(line_rows.len());
+        for row in &line_rows {
+            if text(row, "kind")? == "inference" {
+                let matching = serde_json::json!({
+                    "costEventId": opt_text(row, "cost_event_id")?,
+                    "runId": opt_text(row, "run_id")?,
+                    "providerRequestId": opt_text(row, "provider_request_id")?,
+                    "model": opt_text(row, "model")?,
+                });
+                candidates.push(
+                    invoice_cost_candidates_on(&mut *tx, company_id, &biller, &matching).await?,
+                );
+            } else {
+                candidates.push(Vec::new());
+            }
+        }
+        let mut sole_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for cands in &candidates {
+            if cands.len() == 1 {
+                *sole_counts.entry(cands[0].0.to_string()).or_insert(0) += 1;
+            }
+        }
+
+        let mut lines = Vec::with_capacity(line_rows.len());
+        for (row, cands) in line_rows.iter().zip(candidates.iter()) {
+            let mut line = billing_invoice_line_base(row)?;
+            let kind = text(row, "kind")?;
+            let amount = int(row, "amount_sub_cents")?;
+            let (status, matched, recorded, difference) = if currency != "USD" {
+                ("unsupported_currency", None, None, None)
+            } else if kind != "inference" {
+                ("non_inference", None, None, None)
+            } else if cands.len() >= 2 {
+                ("ambiguous", None, None, None)
+            } else if cands.is_empty() {
+                ("unmatched", None, None, None)
+            } else {
+                let (event_id, event_amount, event_status) = &cands[0];
+                let shared = sole_counts.get(&event_id.to_string()).copied().unwrap_or(0) > 1;
+                let diff = amount - event_amount;
+                let status = if shared {
+                    "ambiguous"
+                } else if diff == 0 && event_status != "unpriced" {
+                    "matched"
+                } else {
+                    "difference"
+                };
+                (
+                    status,
+                    Some(Value::String(event_id.to_string())),
+                    Some(Value::String(cost_exact_cents(*event_amount))),
+                    Some(Value::String(cost_exact_cents(diff))),
+                )
+            };
+            if let Some(object) = line.as_object_mut() {
+                object.insert("status".to_owned(), Value::String(status.to_owned()));
+                object.insert("matchedEventId".to_owned(), matched.unwrap_or(Value::Null));
+                object.insert("recordedCents".to_owned(), recorded.unwrap_or(Value::Null));
+                object.insert(
+                    "differenceCents".to_owned(),
+                    difference.unwrap_or(Value::Null),
+                );
+            }
+            lines.push(line);
+        }
+        tx.commit().await?;
+        Ok(Some(serde_json::json!({
+            "invoice": header,
+            "lines": lines,
+        })))
+    }
+
+    /// Import one validated invoice (W2-27): header, lines,
+    /// finance charges, and the import activity commit together
+    /// or not at all under the company row lock.
+    pub async fn import_billing_invoice(
+        &self,
+        company_id: Uuid,
+        input: &Value,
+        actor_id: &str,
+    ) -> StoreResult<Value> {
+        let normalized = normalize_invoice_input(input)?;
+        let mut tx = self.begin_write().await?;
+        self.lock_invoice_company_on(&mut *tx, company_id).await?;
+
+        let existing = sqlx::query(
+            "SELECT id, company_id, biller, external_id, currency, receipt_hash, \
+             imported_by, created_at FROM billing_invoices \
+             WHERE company_id = ? AND biller = ? AND external_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(&normalized.biller)
+        .bind(&normalized.external_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = &existing {
+            if text(row, "receipt_hash")? == normalized.receipt_hash {
+                return Ok(billing_invoice_header_value(row)?);
+            }
+            return Err(StoreError::Conflict(
+                "Invoice identifier already has different contents".to_owned(),
+            ));
+        }
+
+        for line in &normalized.lines {
+            if let Some(event_id) = line.cost_event_id {
+                let found =
+                    sqlx::query("SELECT id FROM cost_events WHERE id = ? AND company_id = ?")
+                        .bind(event_id.to_string())
+                        .bind(company_id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if found.is_none() {
+                    return Err(StoreError::NotFound(
+                        "Invoice cost event not found".to_owned(),
+                    ));
+                }
+            }
+            if let Some(run_id) = line.run_id {
+                let found =
+                    sqlx::query("SELECT id FROM heartbeat_runs WHERE id = ? AND company_id = ?")
+                        .bind(run_id.to_string())
+                        .bind(company_id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if found.is_none() {
+                    return Err(StoreError::NotFound("Invoice run not found".to_owned()));
+                }
+            }
+        }
+
+        let mut candidates: Vec<Vec<(Uuid, i64, String)>> =
+            Vec::with_capacity(normalized.lines.len());
+        for line in &normalized.lines {
+            if line.kind == "inference" {
+                let matching = serde_json::json!({
+                    "costEventId": line.cost_event_id.map(|u| u.to_string()),
+                    "runId": line.run_id.map(|u| u.to_string()),
+                    "providerRequestId": line.provider_request_id,
+                    "model": line.model,
+                });
+                candidates.push(
+                    invoice_cost_candidates_on(&mut *tx, company_id, &normalized.biller, &matching)
+                        .await?,
+                );
+            } else {
+                candidates.push(Vec::new());
+            }
+        }
+        let mut sole_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for cands in &candidates {
+            if cands.len() == 1 {
+                *sole_counts.entry(cands[0].0.to_string()).or_insert(0) += 1;
+            }
+        }
+
+        let invoice_id = new_id();
+        let stamp = fmt_time(now());
+        let header_insert = sqlx::query(
+            "INSERT INTO billing_invoices \
+                 (id, company_id, biller, external_id, currency, receipt_hash, imported_by, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, biller, external_id) DO NOTHING",
+        )
+        .bind(invoice_id.to_string())
+        .bind(company_id.to_string())
+        .bind(&normalized.biller)
+        .bind(&normalized.external_id)
+        .bind(&normalized.currency)
+        .bind(&normalized.receipt_hash)
+        .bind(actor_id)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        if header_insert.rows_affected() == 0 {
+            let raced = sqlx::query(
+                "SELECT id, company_id, biller, external_id, currency, receipt_hash, \
+                 imported_by, created_at FROM billing_invoices \
+                 WHERE company_id = ? AND biller = ? AND external_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(&normalized.biller)
+            .bind(&normalized.external_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            return match raced {
+                Some(row) if text(&row, "receipt_hash")? == normalized.receipt_hash => {
+                    Ok(billing_invoice_header_value(&row)?)
+                }
+                _ => Err(StoreError::Conflict(
+                    "Invoice identifier already has different contents".to_owned(),
+                )),
+            };
+        }
+
+        for line in &normalized.lines {
+            sqlx::query(
+                "INSERT INTO billing_invoice_lines \
+                     (id, company_id, invoice_id, external_id, kind, amount_sub_cents, \
+                      occurred_at, cost_event_id, run_id, provider_request_id, model, pricing_json) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(invoice_id.to_string())
+            .bind(&line.external_id)
+            .bind(&line.kind)
+            .bind(line.amount_sub_cents)
+            .bind(&line.occurred_at)
+            .bind(line.cost_event_id.map(|u| u.to_string()))
+            .bind(line.run_id.map(|u| u.to_string()))
+            .bind(&line.provider_request_id)
+            .bind(&line.model)
+            .bind(&line.pricing_json)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for (line, cands) in normalized.lines.iter().zip(candidates.iter()) {
+            let chosen: Option<Uuid> = if line.kind == "inference" {
+                if cands.len() >= 2 {
+                    None
+                } else if cands.len() == 1
+                    && sole_counts
+                        .get(&cands[0].0.to_string())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+                {
+                    None
+                } else {
+                    line.cost_event_id
+                        .or_else(|| cands.first().map(|candidate| candidate.0))
+                }
+            } else {
+                line.cost_event_id
+            };
+            let Some(event_id) = chosen else {
+                continue;
+            };
+            if line.kind == "inference"
+                && Self::invoice_debit_suppressed_on(
+                    &mut *tx,
+                    company_id,
+                    &normalized.biller,
+                    &normalized.currency,
+                    event_id,
+                )
+                .await?
+            {
+                continue;
+            }
+            let (event_kind, direction) = match line.kind.as_str() {
+                "fee" => ("platform_fee", "debit"),
+                "credit" => ("credit_refund", "credit"),
+                _ => ("inference_charge", "debit"),
+            };
+            let mut description =
+                format!("Invoice {} · {}", normalized.external_id, line.external_id);
+            while description.len() > 500 {
+                description.pop();
+            }
+            let idempotency_key = format!(
+                "invoice:{}:{}",
+                invoice_id,
+                p10_sha256_hex(&p10_canonical(&Value::String(line.external_id.clone())))
+            );
+            let finance_input = serde_json::json!({
+                "idempotencyKey": idempotency_key,
+                "biller": normalized.biller,
+                "externalInvoiceId": normalized.external_id,
+                "amountCents": cost_exact_cents(line.amount_sub_cents),
+                "currency": normalized.currency,
+                "occurredAt": line.occurred_at,
+                "costEventId": event_id.to_string(),
+                "heartbeatRunId": line.run_id.map(|u| u.to_string()),
+                "description": description,
+                "eventKind": event_kind,
+                "direction": direction,
+                "metadataJson": {
+                    "source": "provider_invoice",
+                    "invoiceId": invoice_id.to_string(),
+                    "externalLineId": line.external_id,
+                },
+            });
+            self.record_finance_event_on(&mut *tx, company_id, &finance_input)
+                .await?;
+        }
+
+        self.log_activity_on(
+            &mut *tx,
+            company_id,
+            "user",
+            actor_id,
+            "accounting.invoice_imported",
+            "billing_invoice",
+            &invoice_id.to_string(),
+            None,
+            None,
+            &serde_json::json!({
+                "biller": normalized.biller,
+                "externalId": normalized.external_id,
+                "currency": normalized.currency,
+                "lineCount": normalized.lines.len(),
+                "receiptHash": normalized.receipt_hash,
+            }),
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(serde_json::json!({
+            "id": invoice_id.to_string(),
+            "companyId": company_id.to_string(),
+            "biller": normalized.biller,
+            "externalId": normalized.external_id,
+            "currency": normalized.currency,
+            "receiptHash": normalized.receipt_hash,
+            "importedBy": actor_id,
+            "createdAt": stamp,
+        }))
     }
 
     fn finance_money_row(
@@ -26888,7 +34635,7 @@ impl Store {
     ) -> StoreResult<Value> {
         let (author_agent_id, author_user_id) = Self::skill_version_author(author_kind, author_id)?;
         let mut tx = self.begin_write().await?;
-        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -27059,7 +34806,7 @@ impl Store {
         };
         let (author_agent_id, author_user_id) = Self::skill_version_author(author_kind, author_id)?;
         let mut tx = self.begin_write().await?;
-        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -27259,6 +35006,20 @@ impl Store {
             .and_then(Value::as_str)
             .unwrap_or("company")
             .to_owned();
+        // P07a: optional folder attachment (route layer already
+        // validated the folder; parse defensively here).
+        let folder_id: Option<Uuid> = match input.get("folderId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(Uuid::parse_str(text).map_err(|_| {
+                StoreError::InvalidData("folderId".to_owned(), "must be a UUID".to_owned())
+            })?),
+            Some(_) => {
+                return Err(StoreError::InvalidData(
+                    "folderId".to_owned(),
+                    "must be a string or null".to_owned(),
+                ));
+            }
+        };
         let clash = sqlx::query("SELECT id FROM company_skills WHERE company_id = ? AND key = ?")
             .bind(company_id.to_string())
             .bind(&key)
@@ -27281,8 +35042,8 @@ impl Store {
         .map_err(|e| StoreError::InvalidData("categories".to_owned(), e.to_string()))?;
         sqlx::query(
             "INSERT INTO company_skills (id, company_id, key, slug, name, description, \
-             markdown, categories_json, sharing_scope, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             markdown, categories_json, sharing_scope, folder_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -27293,6 +35054,7 @@ impl Store {
         .bind(&markdown)
         .bind(&categories_json)
         .bind(&sharing_scope)
+        .bind(folder_id.map(|u| u.to_string()))
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *tx)
@@ -27545,7 +35307,7 @@ impl Store {
     ) -> StoreResult<Value> {
         let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
-        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *conn)
@@ -27634,7 +35396,7 @@ impl Store {
         slug: &str,
     ) -> StoreResult<Value> {
         let mut tx = self.begin_write().await?;
-        let source = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
+        let source = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(source_skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -27879,7 +35641,7 @@ impl Store {
                 .await?;
         }
         let conn = &mut *tx;
-        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id FROM company_skills WHERE id = ? AND company_id = ?")
+        let skill = sqlx::query("SELECT id,company_id,key,slug,name,description,markdown,categories_json,sharing_scope,created_at,updated_at,star_count,fork_count,current_version_id,forked_from_skill_id,forked_from_company_id,source_type,source_locator,source_metadata_json,access_source_id,folder_id FROM company_skills WHERE id = ? AND company_id = ?")
             .bind(skill_id.to_string())
             .bind(company_id.to_string())
             .fetch_optional(&mut *conn)
@@ -28966,6 +36728,710 @@ impl Store {
         Ok(out)
     }
 
+    // -- routine description annotations (P11, migration 0065) ----
+
+    pub async fn get_routine_annotation_target(&self, routine_id: Uuid) -> StoreResult<Value> {
+        let row = sqlx::query(
+            "SELECT r.id, r.company_id, r.description, r.assignee_agent_id, \
+             r.latest_revision_number, rev.id AS latest_revision_id, \
+             rev.description AS rev_description \
+             FROM routines r LEFT JOIN routine_revisions rev \
+               ON rev.routine_id = r.id AND rev.revision_number = r.latest_revision_number \
+             WHERE r.id = ?",
+        )
+        .bind(routine_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("routine {routine_id}")))?;
+        let description = match opt_text(&row, "rev_description")? {
+            Some(text) => text,
+            None => opt_text(&row, "description")?.unwrap_or_default(),
+        };
+        Ok(serde_json::json!({
+            "id": text(&row, "id")?,
+            "companyId": text(&row, "company_id")?,
+            "assigneeAgentId": opt_text(&row, "assignee_agent_id")?,
+            "description": description,
+            "latestRevisionId": opt_text(&row, "latest_revision_id")?,
+            "latestRevisionNumber": int(&row, "latest_revision_number")?,
+        }))
+    }
+
+    async fn routine_annotation_comments_for(
+        &self,
+        company_id: Uuid,
+        thread_id: Uuid,
+        viewer_type: &str,
+        viewer_id: &str,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,thread_id,routine_id,body,author_type,author_agent_id,author_user_id,created_by_run_id,created_at,updated_at FROM routine_annotation_comments \
+             WHERE company_id = ? AND thread_id = ? ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(thread_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let comment_id = parse_uuid("id", &text(row, "id")?)?;
+            let mut comment = routine_comment_from(row)?;
+            let reactions = sqlx::query(
+                "SELECT reaction, actor_type, actor_id FROM routine_annotation_comment_reactions \
+                 WHERE company_id = ? AND comment_id = ? AND removed_at IS NULL \
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .bind(company_id.to_string())
+            .bind(comment_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+            let mut tuples = Vec::with_capacity(reactions.len());
+            for reaction in &reactions {
+                tuples.push((
+                    text(reaction, "reaction")?,
+                    text(reaction, "actor_type")?,
+                    text(reaction, "actor_id")?,
+                ));
+            }
+            comment["reactions"] = routine_reaction_summary(&tuples, viewer_type, viewer_id);
+            out.push(comment);
+        }
+        Ok(out)
+    }
+
+    async fn get_routine_annotation_thread_row(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        thread_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT id,company_id,routine_id,document_key,status,anchor_state,anchor_confidence,anchor_reason,original_revision_id,original_revision_number,current_revision_id,current_revision_number,selected_text,prefix_text,suffix_text,normalized_start,normalized_end,markdown_start,markdown_end,anchor_selector_json,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_agent_id,resolved_by_user_id,resolved_at,created_at,updated_at FROM routine_annotation_threads WHERE company_id = ? AND routine_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(thread_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(routine_thread_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list_routine_annotation_threads(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        status: Option<&str>,
+        include_comments: bool,
+        viewer_type: &str,
+        viewer_id: &str,
+    ) -> StoreResult<Vec<Value>> {
+        let status_filter = match status {
+            None | Some("all") => None,
+            Some(s @ ("open" | "resolved")) => Some(s),
+            Some(other) => {
+                return Err(StoreError::InvalidData(
+                    "status".to_owned(),
+                    format!("unknown routine annotation thread status {other:?}"),
+                ));
+            }
+        };
+        let rows = sqlx::query(
+            "SELECT id,company_id,routine_id,document_key,status,anchor_state,anchor_confidence,anchor_reason,original_revision_id,original_revision_number,current_revision_id,current_revision_number,selected_text,prefix_text,suffix_text,normalized_start,normalized_end,markdown_start,markdown_end,anchor_selector_json,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_agent_id,resolved_by_user_id,resolved_at,created_at,updated_at FROM routine_annotation_threads \
+             WHERE company_id = ? AND routine_id = ? \
+               AND (? IS NULL OR status = ?) \
+             ORDER BY updated_at DESC, id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(status_filter)
+        .bind(status_filter)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut thread = routine_thread_from(row)?;
+            if include_comments {
+                let thread_id = parse_uuid("id", &text(row, "id")?)?;
+                let comments = self
+                    .routine_annotation_comments_for(company_id, thread_id, viewer_type, viewer_id)
+                    .await?;
+                thread["comments"] = Value::Array(comments);
+            }
+            out.push(thread);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_routine_annotation_thread(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        thread_id: Uuid,
+        viewer_type: &str,
+        viewer_id: &str,
+    ) -> StoreResult<Option<Value>> {
+        let Some(mut thread) = self
+            .get_routine_annotation_thread_row(company_id, routine_id, thread_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let comments = self
+            .routine_annotation_comments_for(company_id, thread_id, viewer_type, viewer_id)
+            .await?;
+        thread["comments"] = Value::Array(comments);
+        Ok(Some(thread))
+    }
+
+    pub async fn create_routine_annotation_thread(
+        &self,
+        thread: &Value,
+        comment: &Value,
+    ) -> StoreResult<Value> {
+        let company_id = ann_required_uuid(thread, "companyId")?;
+        let routine_id = ann_required_uuid(thread, "routineId")?;
+        self.validate_same_company_ref("routines", "routine", Some(routine_id), company_id)
+            .await?;
+        let status = thread
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("open");
+        if status != "open" && status != "resolved" {
+            return Err(StoreError::InvalidData(
+                "status".to_owned(),
+                format!("unknown routine annotation thread status {status:?}"),
+            ));
+        }
+        let body = comment.get("body").and_then(Value::as_str).ok_or_else(|| {
+            StoreError::InvalidData("body".to_owned(), "required string".to_owned())
+        })?;
+        let author_agent = comment.get("authorAgentId").and_then(Value::as_str);
+        let derived_author_type = if author_agent.is_some() {
+            "agent"
+        } else {
+            "user"
+        };
+        if let Some(declared) = comment.get("authorType").and_then(Value::as_str)
+            && declared != derived_author_type
+        {
+            return Err(StoreError::InvalidData(
+                "authorType".to_owned(),
+                "does not match authorAgentId presence".to_owned(),
+            ));
+        }
+        let id = match ann_opt_uuid(thread, "id")? {
+            Some(id) => id,
+            None => new_id(),
+        };
+        let comment_id = match ann_opt_uuid(comment, "id")? {
+            Some(id) => id,
+            None => new_id(),
+        };
+        let selector = ann_selector(thread);
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO routine_annotation_threads \
+                 (id, company_id, routine_id, document_key, status, anchor_state, \
+                  anchor_confidence, anchor_reason, original_revision_id, \
+                  original_revision_number, current_revision_id, current_revision_number, \
+                  selected_text, prefix_text, suffix_text, normalized_start, normalized_end, \
+                  markdown_start, markdown_end, anchor_selector_json, created_by_agent_id, \
+                  created_by_user_id, created_by_run_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(
+            thread
+                .get("documentKey")
+                .and_then(Value::as_str)
+                .unwrap_or("description"),
+        )
+        .bind(status)
+        .bind(
+            thread
+                .get("anchorState")
+                .and_then(Value::as_str)
+                .unwrap_or("active"),
+        )
+        .bind(
+            thread
+                .get("anchorConfidence")
+                .and_then(Value::as_str)
+                .unwrap_or("exact"),
+        )
+        .bind(thread.get("anchorReason").and_then(Value::as_str))
+        .bind(ann_opt_uuid(thread, "originalRevisionId")?.map(|u| u.to_string()))
+        .bind(ann_required_i64(thread, "originalRevisionNumber")?)
+        .bind(ann_opt_uuid(thread, "currentRevisionId")?.map(|u| u.to_string()))
+        .bind(ann_required_i64(thread, "currentRevisionNumber")?)
+        .bind(
+            thread
+                .get("selectedText")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .bind(
+            thread
+                .get("prefixText")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .bind(
+            thread
+                .get("suffixText")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .bind(ann_required_i64(thread, "normalizedStart")?)
+        .bind(ann_required_i64(thread, "normalizedEnd")?)
+        .bind(ann_required_i64(thread, "markdownStart")?)
+        .bind(ann_required_i64(thread, "markdownEnd")?)
+        .bind(
+            serde_json::to_string(&selector)
+                .map_err(|e| StoreError::InvalidData("anchorSelector".to_owned(), e.to_string()))?,
+        )
+        .bind(thread.get("createdByAgentId").and_then(Value::as_str))
+        .bind(thread.get("createdByUserId").and_then(Value::as_str))
+        .bind(thread.get("createdByRunId").and_then(Value::as_str))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO routine_annotation_comments \
+                 (id, company_id, thread_id, routine_id, body, author_type, \
+                  author_agent_id, author_user_id, created_by_run_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(comment_id.to_string())
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .bind(routine_id.to_string())
+        .bind(body)
+        .bind(derived_author_type)
+        .bind(comment.get("authorAgentId").and_then(Value::as_str))
+        .bind(comment.get("authorUserId").and_then(Value::as_str))
+        .bind(comment.get("createdByRunId").and_then(Value::as_str))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let thread_row = sqlx::query(
+            "SELECT id,company_id,routine_id,document_key,status,anchor_state,anchor_confidence,anchor_reason,original_revision_id,original_revision_number,current_revision_id,current_revision_number,selected_text,prefix_text,suffix_text,normalized_start,normalized_end,markdown_start,markdown_end,anchor_selector_json,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_agent_id,resolved_by_user_id,resolved_at,created_at,updated_at FROM routine_annotation_threads WHERE company_id = ? AND routine_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut stored = routine_thread_from(&thread_row)?;
+        let comment_row = sqlx::query(
+            "SELECT id,company_id,thread_id,routine_id,body,author_type,author_agent_id,author_user_id,created_by_run_id,created_at,updated_at FROM routine_annotation_comments WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(comment_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut stored_comment = routine_comment_from(&comment_row)?;
+        stored_comment["reactions"] = serde_json::json!([]);
+        stored["comments"] = serde_json::json!([stored_comment]);
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    pub async fn add_routine_annotation_comment(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        thread_id: Uuid,
+        comment: &Value,
+    ) -> StoreResult<Option<Value>> {
+        let body = comment.get("body").and_then(Value::as_str).ok_or_else(|| {
+            StoreError::InvalidData("body".to_owned(), "required string".to_owned())
+        })?;
+        let author_agent = comment.get("authorAgentId").and_then(Value::as_str);
+        let derived_author_type = if author_agent.is_some() {
+            "agent"
+        } else {
+            "user"
+        };
+        if let Some(declared) = comment.get("authorType").and_then(Value::as_str)
+            && declared != derived_author_type
+        {
+            return Err(StoreError::InvalidData(
+                "authorType".to_owned(),
+                "does not match authorAgentId presence".to_owned(),
+            ));
+        }
+        let id = match ann_opt_uuid(comment, "id")? {
+            Some(id) => id,
+            None => new_id(),
+        };
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let thread = sqlx::query(
+            "SELECT id FROM routine_annotation_threads \
+             WHERE company_id = ? AND routine_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(thread_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if thread.is_none() {
+            return Ok(None);
+        }
+        sqlx::query(
+            "INSERT INTO routine_annotation_comments \
+                 (id, company_id, thread_id, routine_id, body, author_type, \
+                  author_agent_id, author_user_id, created_by_run_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(thread_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(body)
+        .bind(derived_author_type)
+        .bind(comment.get("authorAgentId").and_then(Value::as_str))
+        .bind(comment.get("authorUserId").and_then(Value::as_str))
+        .bind(comment.get("createdByRunId").and_then(Value::as_str))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE routine_annotation_threads SET updated_at = ? \
+             WHERE company_id = ? AND routine_id = ? AND id = ?",
+        )
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(thread_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id,company_id,thread_id,routine_id,body,author_type,author_agent_id,author_user_id,created_by_run_id,created_at,updated_at FROM routine_annotation_comments WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut stored = routine_comment_from(&row)?;
+        stored["reactions"] = serde_json::json!([]);
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
+    pub async fn update_routine_annotation_thread_status(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        thread_id: Uuid,
+        status: &str,
+        agent_id: Option<Uuid>,
+        user_id: Option<&str>,
+    ) -> StoreResult<Option<(Value, bool)>> {
+        if status != "open" && status != "resolved" {
+            return Err(StoreError::InvalidData(
+                "status".to_owned(),
+                format!("unknown routine annotation thread status {status:?}"),
+            ));
+        }
+        let mut tx = self.begin_write().await?;
+        let current = sqlx::query(
+            "SELECT id,company_id,routine_id,document_key,status,anchor_state,anchor_confidence,anchor_reason,original_revision_id,original_revision_number,current_revision_id,current_revision_number,selected_text,prefix_text,suffix_text,normalized_start,normalized_end,markdown_start,markdown_end,anchor_selector_json,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_agent_id,resolved_by_user_id,resolved_at,created_at,updated_at FROM routine_annotation_threads WHERE company_id = ? AND routine_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(thread_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let current_value = routine_thread_from(&current)?;
+        if current_value.get("status").and_then(Value::as_str) == Some(status) {
+            tx.commit().await?;
+            return Ok(Some((current_value, false)));
+        }
+        let stamp = fmt_time(now());
+        let (resolved_by_agent, resolved_by_user, resolved_at): (
+            Option<Uuid>,
+            Option<&str>,
+            Option<&str>,
+        ) = if status == "resolved" {
+            (agent_id, user_id, Some(stamp.as_str()))
+        } else {
+            (None, None, None)
+        };
+        sqlx::query(
+            "UPDATE routine_annotation_threads \
+             SET status = ?, resolved_by_agent_id = ?, resolved_by_user_id = ?, \
+                 resolved_at = ?, updated_at = ? \
+             WHERE company_id = ? AND routine_id = ? AND id = ?",
+        )
+        .bind(status)
+        .bind(resolved_by_agent.map(|u| u.to_string()))
+        .bind(resolved_by_user)
+        .bind(resolved_at)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(thread_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id,company_id,routine_id,document_key,status,anchor_state,anchor_confidence,anchor_reason,original_revision_id,original_revision_number,current_revision_id,current_revision_number,selected_text,prefix_text,suffix_text,normalized_start,normalized_end,markdown_start,markdown_end,anchor_selector_json,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_agent_id,resolved_by_user_id,resolved_at,created_at,updated_at FROM routine_annotation_threads WHERE company_id = ? AND routine_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(thread_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let updated = routine_thread_from(&row)?;
+        tx.commit().await?;
+        Ok(Some((updated, true)))
+    }
+
+    pub async fn set_routine_annotation_reaction(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        thread_id: Uuid,
+        comment_id: Uuid,
+        reaction: &str,
+        actor_type: &str,
+        actor_id: &str,
+        present: bool,
+    ) -> StoreResult<Option<(Value, bool)>> {
+        if !matches!(reaction, "done" | "check" | "thumbs_up" | "question") {
+            return Err(StoreError::InvalidData(
+                "reaction".to_owned(),
+                format!("unknown routine annotation reaction {reaction:?}"),
+            ));
+        }
+        if actor_type != "agent" && actor_type != "user" {
+            return Err(StoreError::InvalidData(
+                "actorType".to_owned(),
+                format!("unknown routine annotation actor type {actor_type:?}"),
+            ));
+        }
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let comment = sqlx::query(
+            "SELECT id FROM routine_annotation_comments \
+             WHERE company_id = ? AND routine_id = ? AND thread_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(thread_id.to_string())
+        .bind(comment_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if comment.is_none() {
+            return Ok(None);
+        }
+        let changed = if present {
+            let existing = sqlx::query(
+                "SELECT removed_at FROM routine_annotation_comment_reactions \
+                 WHERE company_id = ? AND comment_id = ? AND reaction = ? \
+                   AND actor_type = ? AND actor_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(comment_id.to_string())
+            .bind(reaction)
+            .bind(actor_type)
+            .bind(actor_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let changed = match &existing {
+                None => true,
+                Some(row) => opt_text(row, "removed_at")?.is_some(),
+            };
+            sqlx::query(
+                "INSERT INTO routine_annotation_comment_reactions \
+                     (id, company_id, comment_id, reaction, actor_type, actor_id, created_at, removed_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL) \
+                 ON CONFLICT (comment_id, reaction, actor_type, actor_id) \
+                 DO UPDATE SET removed_at = NULL",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(comment_id.to_string())
+            .bind(reaction)
+            .bind(actor_type)
+            .bind(actor_id)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+            changed
+        } else {
+            let res = sqlx::query(
+                "UPDATE routine_annotation_comment_reactions SET removed_at = ? \
+                 WHERE company_id = ? AND comment_id = ? AND reaction = ? \
+                   AND actor_type = ? AND actor_id = ? AND removed_at IS NULL",
+            )
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(comment_id.to_string())
+            .bind(reaction)
+            .bind(actor_type)
+            .bind(actor_id)
+            .execute(&mut *tx)
+            .await?;
+            res.rows_affected() == 1
+        };
+        let row = sqlx::query(
+            "SELECT id,company_id,thread_id,routine_id,body,author_type,author_agent_id,author_user_id,created_by_run_id,created_at,updated_at FROM routine_annotation_comments WHERE company_id = ? AND routine_id = ? AND thread_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(thread_id.to_string())
+        .bind(comment_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut stored = routine_comment_from(&row)?;
+        let reactions = sqlx::query(
+            "SELECT reaction, actor_type, actor_id FROM routine_annotation_comment_reactions \
+             WHERE company_id = ? AND comment_id = ? AND removed_at IS NULL \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(comment_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut tuples = Vec::with_capacity(reactions.len());
+        for reaction_row in &reactions {
+            tuples.push((
+                text(reaction_row, "reaction")?,
+                text(reaction_row, "actor_type")?,
+                text(reaction_row, "actor_id")?,
+            ));
+        }
+        stored["reactions"] = routine_reaction_summary(&tuples, actor_type, actor_id);
+        tx.commit().await?;
+        Ok(Some((stored, changed)))
+    }
+
+    pub async fn list_open_routine_annotation_threads(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id,company_id,routine_id,document_key,status,anchor_state,anchor_confidence,anchor_reason,original_revision_id,original_revision_number,current_revision_id,current_revision_number,selected_text,prefix_text,suffix_text,normalized_start,normalized_end,markdown_start,markdown_end,anchor_selector_json,created_by_agent_id,created_by_user_id,created_by_run_id,resolved_by_agent_id,resolved_by_user_id,resolved_at,created_at,updated_at FROM routine_annotation_threads \
+             WHERE company_id = ? AND routine_id = ? AND status = 'open' \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(routine_thread_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Persist precomputed anchor updates (`{anchor,
+    /// selectedText, prefixText, suffixText, normalizedStart,
+    /// normalizedEnd, markdownStart, markdownEnd, anchorState,
+    /// anchorConfidence, anchorReason}` per tuple; anchor logic
+    /// stays in the caller's pure module). Missing or
+    /// cross-company threads are skipped.
+    pub async fn remap_open_routine_annotation_threads(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        next_revision_id: Option<Uuid>,
+        next_revision_number: i64,
+        updates: &[(Uuid, Value)],
+    ) -> StoreResult<Vec<Value>> {
+        let mut tx = self.begin_write().await?;
+        let stamp = fmt_time(now());
+        for (thread_id, update) in updates {
+            let anchor = update
+                .get("anchor")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            sqlx::query(
+                "UPDATE routine_annotation_threads \
+                 SET current_revision_id = ?, current_revision_number = ?, \
+                     anchor_selector_json = ?, selected_text = ?, prefix_text = ?, \
+                     suffix_text = ?, normalized_start = ?, normalized_end = ?, \
+                     markdown_start = ?, markdown_end = ?, anchor_state = ?, \
+                     anchor_confidence = ?, anchor_reason = ?, updated_at = ? \
+                 WHERE company_id = ? AND routine_id = ? AND id = ?",
+            )
+            .bind(next_revision_id.map(|u| u.to_string()))
+            .bind(next_revision_number)
+            .bind(
+                serde_json::to_string(&anchor)
+                    .map_err(|e| StoreError::InvalidData("anchor".to_owned(), e.to_string()))?,
+            )
+            .bind(
+                update
+                    .get("selectedText")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+            .bind(
+                update
+                    .get("prefixText")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+            .bind(
+                update
+                    .get("suffixText")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+            .bind(ann_required_i64(update, "normalizedStart")?)
+            .bind(ann_required_i64(update, "normalizedEnd")?)
+            .bind(ann_required_i64(update, "markdownStart")?)
+            .bind(ann_required_i64(update, "markdownEnd")?)
+            .bind(
+                update
+                    .get("anchorState")
+                    .and_then(Value::as_str)
+                    .unwrap_or("matched"),
+            )
+            .bind(
+                update
+                    .get("anchorConfidence")
+                    .and_then(Value::as_str)
+                    .unwrap_or("exact"),
+            )
+            .bind(update.get("anchorReason").and_then(Value::as_str))
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(routine_id.to_string())
+            .bind(thread_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        let mut out = Vec::with_capacity(updates.len());
+        for (thread_id, _) in updates {
+            if let Some(row) = self
+                .get_routine_annotation_thread_row(company_id, routine_id, *thread_id)
+                .await?
+            {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
     /// Replace every mention row for one source tuple
     /// `(company, source issue, kind, record id, document key)`
     /// with `targets` (`(target issue, matched text)` pairs the
@@ -29009,8 +37475,35 @@ impl Store {
                 deduped.push((*target_id, matched_text.clone()));
             }
         }
-        let stamp = fmt_time(now());
         let mut tx = self.begin_write().await?;
+        Self::replace_issue_reference_mentions_on(
+            &mut tx,
+            company_id,
+            source_issue_id,
+            source_kind,
+            source_record_id,
+            document_key,
+            &deduped,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Connection-taking core of
+    /// [`Self::replace_issue_reference_mentions`] for callers that
+    /// already hold the writer transaction (W2-12 queue edits).
+    /// `targets` must be deduped and same-company validated.
+    async fn replace_issue_reference_mentions_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        source_issue_id: Uuid,
+        source_kind: &str,
+        source_record_id: &str,
+        document_key: Option<&str>,
+        targets: &[(Uuid, String)],
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
         sqlx::query(
             "DELETE FROM issue_reference_mentions \
              WHERE company_id = ? AND source_issue_id = ? AND source_kind = ? \
@@ -29022,9 +37515,9 @@ impl Store {
         .bind(source_kind)
         .bind(source_record_id)
         .bind(document_key)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-        for (target_id, matched_text) in &deduped {
+        for (target_id, matched_text) in targets {
             sqlx::query(
                 "INSERT INTO issue_reference_mentions \
                      (id, company_id, source_issue_id, target_issue_id, source_kind, \
@@ -29040,10 +37533,9 @@ impl Store {
             .bind(document_key)
             .bind(matched_text)
             .bind(&stamp)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -29288,6 +37780,118 @@ fn annotation_comment_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     }))
 }
 
+fn ann_required_i64(value: &Value, key: &str) -> StoreResult<i64> {
+    value
+        .get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| StoreError::InvalidData(key.to_owned(), "required integer".to_owned()))
+}
+
+/// Routine thread projection (P11): the routine tables have no
+/// issue/case/document owners, so those ids project explicit
+/// nulls and `documentKey` is the fixed `"description"`.
+fn routine_thread_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "issueId": Value::Null,
+        "routineId": text(row, "routine_id")?,
+        "caseId": Value::Null,
+        "documentId": Value::Null,
+        "documentKey": "description",
+        "status": text(row, "status")?,
+        "anchorState": text(row, "anchor_state")?,
+        "anchorConfidence": text(row, "anchor_confidence")?,
+        "anchorReason": opt_text(row, "anchor_reason")?,
+        "originalRevisionId": opt_text(row, "original_revision_id")?,
+        "originalRevisionNumber": int(row, "original_revision_number")?,
+        "currentRevisionId": opt_text(row, "current_revision_id")?,
+        "currentRevisionNumber": int(row, "current_revision_number")?,
+        "selectedText": text(row, "selected_text")?,
+        "prefixText": text(row, "prefix_text")?,
+        "suffixText": text(row, "suffix_text")?,
+        "normalizedStart": int(row, "normalized_start")?,
+        "normalizedEnd": int(row, "normalized_end")?,
+        "markdownStart": int(row, "markdown_start")?,
+        "markdownEnd": int(row, "markdown_end")?,
+        "anchorSelector": json_text(row, "anchor_selector_json")?,
+        "createdByAgentId": opt_text(row, "created_by_agent_id")?,
+        "createdByUserId": opt_text(row, "created_by_user_id")?,
+        "createdByRunId": opt_text(row, "created_by_run_id")?,
+        "resolvedByAgentId": opt_text(row, "resolved_by_agent_id")?,
+        "resolvedByUserId": opt_text(row, "resolved_by_user_id")?,
+        "resolvedAt": opt_text(row, "resolved_at")?,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+fn routine_comment_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
+    Ok(serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "threadId": text(row, "thread_id")?,
+        "issueId": Value::Null,
+        "routineId": text(row, "routine_id")?,
+        "caseId": Value::Null,
+        "documentId": Value::Null,
+        "body": text(row, "body")?,
+        "authorType": text(row, "author_type")?,
+        "authorAgentId": opt_text(row, "author_agent_id")?,
+        "authorUserId": opt_text(row, "author_user_id")?,
+        "createdByRunId": opt_text(row, "created_by_run_id")?,
+        "issueCommentId": Value::Null,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+/// Grouped reaction summary (P11): one entry per reaction with
+/// active rows, in the fixed done/check/thumbs_up/question
+/// order; `reactedByMe` compares `(actor_type, actor_id)`
+/// against the viewer tuple.
+fn routine_reaction_summary(
+    rows: &[(String, String, String)],
+    viewer_type: &str,
+    viewer_id: &str,
+) -> Value {
+    let mut out = Vec::new();
+    for reaction in ["done", "check", "thumbs_up", "question"] {
+        let matching: Vec<&(String, String, String)> = rows
+            .iter()
+            .filter(|(name, _, _)| name == reaction)
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let reacted_by_me = matching
+            .iter()
+            .any(|(_, actor_type, actor_id)| actor_type == viewer_type && actor_id == viewer_id);
+        out.push(serde_json::json!({
+            "reaction": reaction,
+            "count": matching.len(),
+            "reactedByMe": reacted_by_me,
+            "actors": matching
+                .iter()
+                .map(|(_, actor_type, actor_id)| serde_json::json!({
+                    "actorType": actor_type,
+                    "agentId": if actor_type == "agent" {
+                        Value::String(actor_id.clone())
+                    } else {
+                        Value::Null
+                    },
+                    "userId": if actor_type == "user" {
+                        Value::String(actor_id.clone())
+                    } else {
+                        Value::Null
+                    },
+                }))
+                .collect::<Vec<_>>(),
+        }));
+    }
+    Value::Array(out)
+}
+
 fn company_skill_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     Ok(serde_json::json!({
         "id": text(row, "id")?,
@@ -29314,6 +37918,11 @@ fn company_skill_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         // Phase 27 P1 widening (migration 0050): provenance
         // source pointer; NULL legacy rows project null.
         "accessSourceId": opt_text(row, "access_source_id")?,
+        // P07a (migration 0063): folder attachment; `folderPath`
+        // starts null and `enrich_skill_folder_paths` fills it on
+        // the list/get paths.
+        "folderId": opt_text(row, "folder_id")?,
+        "folderPath": Value::Null,
         "createdAt": text(row, "created_at")?,
         "updatedAt": text(row, "updated_at")?,
     }))
@@ -29451,6 +38060,95 @@ pub struct EnvironmentRow {
     pub updated_at: String,
 }
 
+/// One environment-lease read projection (W2-35): the public
+/// lease JSON plus authorization carry fields. `related_issue_ids`
+/// (run/workspace issue links) are internal-only and never
+/// serialized.
+pub struct EnvironmentLeaseReadRow {
+    pub company_id: Uuid,
+    pub issue_id: Option<Uuid>,
+    pub related_issue_ids: BTreeSet<Uuid>,
+    pub value: Value,
+}
+
+/// Delete-blocker reason codes in canonical order (W2-35):
+/// managed local, instance default, pending cleanup, reusable
+/// holder, then any other active lease.
+fn environment_delete_reasons(
+    is_managed_local: bool,
+    is_instance_default: bool,
+    pending_cleanup: usize,
+    reusable: usize,
+    other_active: usize,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if is_managed_local {
+        reasons.push("managed_local".to_owned());
+    }
+    if is_instance_default {
+        reasons.push("instance_default".to_owned());
+    }
+    if pending_cleanup > 0 {
+        reasons.push("pending_sandbox_cleanup".to_owned());
+    }
+    if reusable > 0 {
+        reasons.push("reusable_sandbox_lease".to_owned());
+    }
+    if other_active > 0 {
+        reasons.push("active_lease".to_owned());
+    }
+    reasons
+}
+
+/// Project one joined lease row (W2-35). Provider lease IDs,
+/// metadata and raw failure text never reach the projection;
+/// workspace/run references appear only when the same-company
+/// join matched.
+fn environment_lease_read_row(row: &sqlx::any::AnyRow) -> StoreResult<EnvironmentLeaseReadRow> {
+    let stored_issue_id = opt_text(row, "issue_id")?;
+    let mut related_issue_ids = BTreeSet::new();
+    for column in ["run_issue_id", "ws_issue_id"] {
+        if let Some(raw) = opt_text(row, column)? {
+            if let Ok(issue_id) = Uuid::parse_str(&raw) {
+                related_issue_ids.insert(issue_id);
+            }
+        }
+    }
+    let has_failure = int(row, "has_failure")? != 0;
+    Ok(EnvironmentLeaseReadRow {
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        issue_id: stored_issue_id
+            .as_deref()
+            .and_then(|raw| Uuid::parse_str(raw).ok()),
+        related_issue_ids,
+        value: serde_json::json!({
+            "id": text(row, "id")?,
+            "companyId": text(row, "company_id")?,
+            "environmentId": opt_text(row, "environment_id")?,
+            "executionWorkspaceId": opt_text(row, "ws_id")?,
+            "issueId": stored_issue_id,
+            "heartbeatRunId": opt_text(row, "run_id")?,
+            "status": text(row, "status")?,
+            "leasePolicy": text(row, "lease_policy")?,
+            "provider": opt_text(row, "provider")?,
+            "providerLeaseId": Value::Null,
+            "acquiredAt": text(row, "acquired_at")?,
+            "lastUsedAt": text(row, "last_used_at")?,
+            "expiresAt": opt_text(row, "expires_at")?,
+            "releasedAt": opt_text(row, "released_at")?,
+            "failureReason": if has_failure {
+                Value::String("Environment lease operation failed".to_owned())
+            } else {
+                Value::Null
+            },
+            "cleanupStatus": opt_text(row, "cleanup_status")?,
+            "metadata": Value::Null,
+            "createdAt": text(row, "created_at")?,
+            "updatedAt": text(row, "updated_at")?,
+        }),
+    })
+}
+
 fn environment_from(row: &sqlx::any::AnyRow) -> StoreResult<EnvironmentRow> {
     Ok(EnvironmentRow {
         id: parse_uuid("id", &text(row, "id")?)?,
@@ -29469,6 +38167,133 @@ fn environment_from(row: &sqlx::any::AnyRow) -> StoreResult<EnvironmentRow> {
 /// One user-workspace-preference row (Phase 7 contract section 8.1).
 /// Instance-wide per-user (no company scope; the path company is
 /// audit context only at the route layer).
+#[derive(Debug, Clone)]
+pub struct SchedulerHeartbeatAgentRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub company_name: String,
+    pub company_issue_prefix: String,
+    pub agent_name: String,
+    pub role: AgentRole,
+    pub title: Option<String>,
+    pub status: AgentStatus,
+    pub adapter_type: AdapterType,
+    pub runtime_config: Value,
+    pub last_heartbeat_at: Option<OffsetDateTime>,
+}
+
+pub struct ArtifactDocumentRow {
+    pub document_id: String,
+    pub issue_id: String,
+    pub issue_identifier: Option<String>,
+    pub issue_title: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub key: String,
+    pub title: Option<String>,
+    pub latest_body: String,
+    pub created_by_agent_id: Option<String>,
+    pub created_by_agent_name: Option<String>,
+    pub updated_at: String,
+    pub starred_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactWorkProductRow {
+    pub work_product_id: String,
+    pub issue_id: String,
+    pub issue_identifier: Option<String>,
+    pub issue_title: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub title: String,
+    pub summary: Option<String>,
+    pub metadata: Option<Value>,
+    pub created_by_agent_id: Option<String>,
+    pub created_by_agent_name: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactAttachmentRow {
+    pub attachment_id: String,
+    pub issue_id: String,
+    pub issue_identifier: Option<String>,
+    pub issue_title: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub content_type: String,
+    pub original_filename: Option<String>,
+    pub created_by_agent_id: Option<String>,
+    pub created_by_agent_name: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactIssueNode {
+    pub id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub identifier: Option<String>,
+    pub title: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedbackTraceRow {
+    pub id: String,
+    pub company_id: String,
+    pub feedback_vote_id: String,
+    pub issue_id: String,
+    pub project_id: Option<String>,
+    pub issue_identifier: Option<String>,
+    pub issue_title: String,
+    pub author_user_id: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub vote: String,
+    pub status: String,
+    pub destination: Option<String>,
+    pub export_id: Option<String>,
+    pub consent_version: Option<String>,
+    pub schema_version: String,
+    pub bundle_version: String,
+    pub payload_version: String,
+    pub payload_digest: Option<String>,
+    pub payload_snapshot: Option<Value>,
+    pub target_summary: Value,
+    pub redaction_summary: Option<Value>,
+    pub attempt_count: i64,
+    pub last_attempted_at: Option<String>,
+    pub exported_at: Option<String>,
+    pub failure_reason: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryAgentPreference {
+    pub primary_agent_id: Option<Uuid>,
+    pub initialized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetPrimaryAgent {
+    Applied(PrimaryAgentPreference),
+    AgentNotFound,
+    AgentUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PutRemoteAgentProfile {
+    pub profile_key: String,
+    pub display_name: String,
+    pub configuration: Value,
+    pub enabled: bool,
+    pub retention_acknowledged: bool,
+    pub qualification: Value,
+    pub revision: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspacePreferenceRow {
     pub id: Uuid,
@@ -29490,6 +38315,675 @@ fn workspace_preference_from(row: &sqlx::any::AnyRow) -> StoreResult<WorkspacePr
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })
+}
+
+/// One company user membership joined to its user row (P09,
+/// profile slug resolution).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanyUserMembershipRow {
+    pub id: String,
+    pub principal_id: String,
+    pub status: String,
+    pub membership_role: Option<String>,
+    pub created_at: String,
+    pub user_id: Option<String>,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub image: Option<String>,
+}
+
+/// One issue touched by the profiled user (P09), with parsed
+/// times for aggregation and raw text for echoing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserProfileIssueRow {
+    pub id: Uuid,
+    pub identifier: Option<String>,
+    pub title: String,
+    pub status: String,
+    pub priority: String,
+    pub assignee_agent_id: Option<Uuid>,
+    pub assignee_user_id: Option<String>,
+    pub created_by_user_id: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub completed_at: Option<OffsetDateTime>,
+    pub updated_at_text: String,
+    pub completed_at_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserProfileCommentRow {
+    pub issue_id: Uuid,
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserProfileCostRow {
+    pub issue_id: Uuid,
+    pub agent_id: Option<String>,
+    pub agent_name: Option<String>,
+    pub provider: String,
+    pub biller: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub output_tokens: i64,
+    pub amount_sub_cents: i64,
+    pub occurred_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserProfileActivityRow {
+    pub id: String,
+    pub action: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub details: Option<Value>,
+    pub created_at: String,
+}
+
+/// Company overview aggregates (P08): raw agent counts and the
+/// issue ids behind them, per company.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanyOverviewStats {
+    pub agent_counts: BTreeMap<Uuid, i64>,
+    pub issue_ids_by_company: BTreeMap<Uuid, Vec<Uuid>>,
+}
+
+/// One issue row for the work timeline (P08; upstream
+/// `loadIssues` projection over the execution-issue condition).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineIssueRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub goal_id: Option<Uuid>,
+    pub parent_id: Option<Uuid>,
+    pub identifier: Option<String>,
+    pub title: String,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub assignee_agent_id: Option<Uuid>,
+    pub assignee_user_id: Option<String>,
+    pub status: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineRunRow {
+    pub id: Uuid,
+    pub agent_id: Uuid,
+    pub issue_id: Option<Uuid>,
+    pub context_snapshot: Option<Value>,
+    pub status: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+    pub retry_of_run_id: Option<Uuid>,
+    pub invocation_source: String,
+    pub usage_json: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineCommentRow {
+    pub issue_id: Uuid,
+    pub author_agent_id: Option<Uuid>,
+    pub author_user_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineApprovalRow {
+    pub issue_id: Uuid,
+    pub decided_by_user_id: Option<String>,
+    pub decided_at: Option<String>,
+    pub requested_by_agent_id: Option<Uuid>,
+    pub requested_by_user_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineInteractionRow {
+    pub issue_id: Uuid,
+    pub resolved_by_agent_id: Option<Uuid>,
+    pub resolved_by_user_id: Option<String>,
+    pub resolved_at: Option<String>,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineActivityRow {
+    pub id: Uuid,
+    pub issue_id: Uuid,
+    pub actor_type: String,
+    pub actor_id: String,
+    pub action: String,
+    pub details: Option<Value>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineUserRow {
+    pub id: String,
+    pub name: String,
+    pub image: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineDetails {
+    pub runs_by_context: Vec<TimelineRunRow>,
+    pub runs_by_activity: Vec<(Uuid, TimelineRunRow)>,
+    pub comments: Vec<TimelineCommentRow>,
+    pub approvals: Vec<TimelineApprovalRow>,
+    pub interactions: Vec<TimelineInteractionRow>,
+    pub activities: Vec<TimelineActivityRow>,
+    pub company_agents: Vec<(Uuid, String)>,
+    pub active_users: Vec<TimelineUserRow>,
+}
+
+/// Per-source collection cap (upstream `MAX_SOURCE_ROWS`, P08).
+const TIMELINE_SOURCE_LIMIT: i64 = 5_000;
+/// `IN (...)` bind chunk cap for timeline loads (P08 plan).
+const TIMELINE_ID_CHUNK: usize = 500;
+
+fn in_placeholders(count: usize) -> String {
+    std::iter::repeat_n("?", count)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn timeline_run_from(row: &sqlx::any::AnyRow) -> StoreResult<TimelineRunRow> {
+    Ok(TimelineRunRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        agent_id: parse_uuid("agent_id", &text(row, "agent_id")?)?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        context_snapshot: opt_json(row, "context_snapshot")?,
+        status: text(row, "status")?,
+        started_at: opt_text(row, "started_at")?,
+        finished_at: opt_text(row, "finished_at")?,
+        created_at: text(row, "created_at")?,
+        retry_of_run_id: opt_uuid(row, "retry_of_run_id")?,
+        invocation_source: text(row, "invocation_source")?,
+        usage_json: opt_json(row, "usage_json")?,
+    })
+}
+
+fn timeline_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<TimelineIssueRow> {
+    Ok(TimelineIssueRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        project_id: opt_uuid(row, "project_id")?,
+        goal_id: opt_uuid(row, "goal_id")?,
+        parent_id: opt_uuid(row, "parent_id")?,
+        identifier: opt_text(row, "identifier")?,
+        title: text(row, "title")?,
+        created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        assignee_agent_id: opt_uuid(row, "assignee_agent_id")?,
+        assignee_user_id: opt_text(row, "assignee_user_id")?,
+        status: text(row, "status")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One routine/skill folder row (P07a, migration 0063) plus its
+/// computed `path`/`depth` view fields (filled by
+/// `build_folder_views`; raw reads carry empty/0 placeholders).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub kind: String,
+    pub parent_id: Option<Uuid>,
+    pub name: String,
+    pub slug: String,
+    pub system_key: Option<String>,
+    pub color: Option<String>,
+    pub position: i64,
+    pub path: String,
+    pub depth: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderListItemRow {
+    pub folder: FolderRow,
+    pub item_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderListResultRow {
+    pub kind: String,
+    pub folders: Vec<FolderListItemRow>,
+    pub all_count: i64,
+    pub unfiled_count: i64,
+}
+
+#[derive(Debug)]
+pub enum FolderError {
+    Store(StoreError),
+    NotFound(String),
+    Forbidden(String),
+    Validation(String),
+    Conflict(String),
+}
+
+impl From<StoreError> for FolderError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<sqlx::Error> for FolderError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Store(StoreError::Database(e))
+    }
+}
+
+/// Folder view row for moves (P07b): like `FolderRow` but built by
+/// the move ops, whose hierarchy failures answer 422
+/// (`FolderMoveError::Unprocessable`) instead of `InvalidData`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderViewRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub kind: String,
+    pub parent_id: Option<Uuid>,
+    pub name: String,
+    pub slug: String,
+    pub system_key: Option<String>,
+    pub path: String,
+    pub depth: i64,
+    pub color: Option<String>,
+    pub position: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedFolderItemRow {
+    pub kind: String,
+    pub item_id: Uuid,
+    pub folder_id: Option<Uuid>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FolderMoveError {
+    #[error("{0}")]
+    NotFound(&'static str),
+    #[error("{0}")]
+    Forbidden(&'static str),
+    #[error("{0}")]
+    Conflict(&'static str),
+    #[error("{0}")]
+    Unprocessable(&'static str),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<sqlx::Error> for FolderMoveError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Store(StoreError::Database(e))
+    }
+}
+
+/// Move-op twin of `build_folder_views`: same path/depth
+/// resolution, but a cycle or missing parent is the upstream
+/// 422 (`Unprocessable`), not `InvalidData`.
+fn build_folder_move_views(rows: &[FolderRow]) -> Result<Vec<FolderViewRow>, FolderMoveError> {
+    use std::collections::{HashMap, HashSet};
+    let by_id: HashMap<Uuid, &FolderRow> = rows.iter().map(|row| (row.id, row)).collect();
+    let mut views: HashMap<Uuid, FolderViewRow> = HashMap::new();
+
+    fn resolve(
+        row: &FolderRow,
+        by_id: &HashMap<Uuid, &FolderRow>,
+        views: &mut HashMap<Uuid, FolderViewRow>,
+        visiting: &mut HashSet<Uuid>,
+    ) -> Result<FolderViewRow, FolderMoveError> {
+        if let Some(view) = views.get(&row.id) {
+            return Ok(view.clone());
+        }
+        if !visiting.insert(row.id) {
+            return Err(FolderMoveError::Unprocessable(
+                "Folder hierarchy contains a cycle",
+            ));
+        }
+        let parent_view = match row.parent_id {
+            None => None,
+            Some(parent_id) => {
+                let parent = by_id.get(&parent_id).ok_or(FolderMoveError::Unprocessable(
+                    "Folder hierarchy contains an invalid parent",
+                ))?;
+                Some(resolve(parent, by_id, views, visiting)?)
+            }
+        };
+        visiting.remove(&row.id);
+        let (path, depth) = match &parent_view {
+            Some(parent) => (format!("{}/{}", parent.path, row.slug), parent.depth + 1),
+            None => (row.slug.clone(), 1),
+        };
+        let view = FolderViewRow {
+            id: row.id,
+            company_id: row.company_id,
+            kind: row.kind.clone(),
+            parent_id: row.parent_id,
+            name: row.name.clone(),
+            slug: row.slug.clone(),
+            system_key: row.system_key.clone(),
+            path,
+            depth,
+            color: row.color.clone(),
+            position: row.position,
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+        };
+        views.insert(view.id, view.clone());
+        Ok(view)
+    }
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut visiting = HashSet::new();
+        out.push(resolve(row, &by_id, &mut views, &mut visiting)?);
+    }
+    Ok(out)
+}
+
+/// `folder_id` plus every descendant id under `rows` (BFS over
+/// child edges); a repeated visit means the stored rows cycle.
+fn descendant_ids(
+    rows: &[FolderRow],
+    folder_id: Uuid,
+) -> Result<std::collections::HashSet<Uuid>, FolderMoveError> {
+    use std::collections::{HashMap, HashSet};
+    if !rows.iter().any(|row| row.id == folder_id) {
+        return Err(FolderMoveError::NotFound("Folder not found"));
+    }
+    let mut children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for row in rows {
+        if let Some(parent_id) = row.parent_id {
+            children.entry(parent_id).or_default().push(row.id);
+        }
+    }
+    let mut result: HashSet<Uuid> = HashSet::new();
+    result.insert(folder_id);
+    let mut queue = vec![folder_id];
+    let mut index = 0;
+    while index < queue.len() {
+        let current = queue[index];
+        index += 1;
+        if let Some(kids) = children.get(&current) {
+            for child in kids {
+                if !result.insert(*child) {
+                    return Err(FolderMoveError::Unprocessable(
+                        "Folder hierarchy contains a cycle",
+                    ));
+                }
+                queue.push(*child);
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Skill root slugs only the system folders may hold (P07a).
+const FOLDER_RESERVED_ROOT_SLUGS: [&str; 3] = ["bundled", "my", "projects"];
+/// Skill roots that may not gain user children (P07a).
+const FOLDER_RESERVED_CHILD_ROOTS: [&str; 2] = ["my", "projects"];
+const FOLDER_MAX_DEPTH: i64 = 4;
+
+/// ASCII folder-slug normalization (upstream `normalizeFolderSlug`
+/// minus NFKD diacritic stripping — P07a recorded divergence):
+/// lowercase ASCII letters/digits kept, runs of anything else
+/// become one `-`, edge `-` trimmed, empty reads `"folder"`.
+pub fn normalize_folder_slug(value: &str) -> String {
+    let mut slug = String::with_capacity(value.len());
+    let mut pending_dash = false;
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    if slug.is_empty() {
+        "folder".to_owned()
+    } else {
+        slug
+    }
+}
+
+fn folder_from(row: &sqlx::any::AnyRow) -> StoreResult<FolderRow> {
+    Ok(FolderRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        kind: text(row, "kind")?,
+        parent_id: match opt_text(row, "parent_id")? {
+            Some(raw) => Some(parse_uuid("parent_id", &raw)?),
+            None => None,
+        },
+        name: text(row, "name")?,
+        slug: text(row, "slug")?,
+        system_key: opt_text(row, "system_key")?,
+        color: opt_text(row, "color")?,
+        position: int(row, "position")?,
+        path: String::new(),
+        depth: 0,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// Fill `path`/`depth` over one `(company_id, kind)` row set:
+/// roots are `path = slug`, `depth = 1`; children extend the
+/// parent's path. A missing parent or a cycle in stored rows is
+/// `InvalidData`. Output order matches input order.
+fn build_folder_views(rows: &[FolderRow]) -> StoreResult<Vec<FolderRow>> {
+    use std::collections::{HashMap, HashSet};
+    let by_id: HashMap<Uuid, &FolderRow> = rows.iter().map(|row| (row.id, row)).collect();
+    let mut views: HashMap<Uuid, FolderRow> = HashMap::new();
+
+    fn resolve(
+        row: &FolderRow,
+        by_id: &HashMap<Uuid, &FolderRow>,
+        views: &mut HashMap<Uuid, FolderRow>,
+        visiting: &mut HashSet<Uuid>,
+    ) -> StoreResult<FolderRow> {
+        if let Some(view) = views.get(&row.id) {
+            return Ok(view.clone());
+        }
+        if !visiting.insert(row.id) {
+            return Err(StoreError::InvalidData(
+                "parent_id".to_owned(),
+                "folder hierarchy contains a cycle".to_owned(),
+            ));
+        }
+        let parent_view = match row.parent_id {
+            None => None,
+            Some(parent_id) => {
+                let parent = by_id.get(&parent_id).ok_or_else(|| {
+                    StoreError::InvalidData(
+                        "parent_id".to_owned(),
+                        "folder hierarchy contains an invalid parent".to_owned(),
+                    )
+                })?;
+                Some(resolve(parent, by_id, views, visiting)?)
+            }
+        };
+        visiting.remove(&row.id);
+        let mut view = row.clone();
+        match &parent_view {
+            Some(parent) => {
+                view.path = format!("{}/{}", parent.path, row.slug);
+                view.depth = parent.depth + 1;
+            }
+            None => {
+                view.path = row.slug.clone();
+                view.depth = 1;
+            }
+        }
+        views.insert(view.id, view.clone());
+        Ok(view)
+    }
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut visiting = HashSet::new();
+        out.push(resolve(row, &by_id, &mut views, &mut visiting)?);
+    }
+    Ok(out)
+}
+
+/// True when `folder_id` or any ancestor in `rows` carries
+/// `system_key = 'bundled'` (upstream `isBundledFolder`).
+fn folder_chain_is_bundled(rows: &[FolderRow], folder_id: Uuid) -> bool {
+    use std::collections::{HashMap, HashSet};
+    let by_id: HashMap<Uuid, &FolderRow> = rows.iter().map(|row| (row.id, row)).collect();
+    let mut visited: HashSet<Uuid> = HashSet::new();
+    let mut current = by_id.get(&folder_id);
+    while let Some(row) = current {
+        if row.system_key.as_deref() == Some("bundled") {
+            return true;
+        }
+        if !visited.insert(row.id) {
+            return false;
+        }
+        current = row.parent_id.and_then(|parent_id| by_id.get(&parent_id));
+    }
+    false
+}
+
+/// One personal sidebar order (P01, migration 0060): the parsed id list
+/// plus the row's `updated_at`. Stored text that is not a JSON list of
+/// strings reads as an empty list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarOrderRow {
+    pub ordered_ids: Vec<String>,
+    pub updated_at: String,
+}
+
+/// One hidden inbox item (P01, migration 0060).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxDismissalRow {
+    pub id: String,
+    pub company_id: String,
+    pub user_id: String,
+    pub item_key: String,
+    pub kind: String,
+    pub dismissed_at: String,
+    pub snoozed_until: Option<String>,
+    pub fingerprint: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn parse_sidebar_order(stored: &str) -> Vec<String> {
+    match serde_json::from_str::<Value>(stored) {
+        Ok(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<Vec<String>>>()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn sidebar_order_from(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<SidebarOrderRow> {
+    Ok(SidebarOrderRow {
+        ordered_ids: parse_sidebar_order(&text(row, column)?),
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+fn serialize_sidebar_order(ids: &[String]) -> StoreResult<String> {
+    serde_json::to_string(ids)
+        .map_err(|e| StoreError::InvalidJson("ordered_ids".to_owned(), e.to_string()))
+}
+
+fn inbox_dismissal_from(row: &sqlx::any::AnyRow) -> StoreResult<InboxDismissalRow> {
+    Ok(InboxDismissalRow {
+        id: text(row, "id")?,
+        company_id: text(row, "company_id")?,
+        user_id: text(row, "user_id")?,
+        item_key: text(row, "item_key")?,
+        kind: text(row, "kind")?,
+        dismissed_at: text(row, "dismissed_at")?,
+        snoozed_until: opt_text(row, "snoozed_until")?,
+        fingerprint: opt_text(row, "fingerprint")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// Most tasks one person keeps in Recents for one company (P02).
+pub const RECENT_TASKS_MAX_ENTRIES: usize = 200;
+
+/// One sidebar Recents row (P02, migration 0061): the task and when it
+/// was last recorded, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentTaskRow {
+    pub issue_id: Uuid,
+    pub recorded_at: String,
+}
+
+fn recent_task_from(row: &sqlx::any::AnyRow) -> StoreResult<RecentTaskRow> {
+    Ok(RecentTaskRow {
+        issue_id: parse_uuid("issue_id", &text(row, "issue_id")?)?,
+        recorded_at: text(row, "recorded_at")?,
+    })
+}
+
+/// Which membership table a choice belongs to (P03, migration 0062).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MembershipKind {
+    Project,
+    Agent,
+    Document,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceMembershipRow {
+    pub resource_id: Uuid,
+    /// `joined` or `left`; always `joined` for documents.
+    pub state: String,
+    pub starred_at: Option<String>,
+    pub updated_at: String,
+    /// The project is archived or the agent terminated: never listed as starred.
+    pub hidden_from_stars: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipChange {
+    pub state: String,
+    pub starred_at: Option<String>,
+    pub updated_at: String,
+    /// `joined`, `left`, `starred` or `unstarred`; `None` when nothing changed.
+    pub change_kind: Option<&'static str>,
+}
+
+/// Fixed table and resource column per kind; never from input (P03).
+fn membership_table(kind: MembershipKind) -> (&'static str, &'static str) {
+    match kind {
+        MembershipKind::Project => ("project_memberships", "project_id"),
+        MembershipKind::Agent => ("agent_memberships", "agent_id"),
+        MembershipKind::Document => ("document_memberships", "document_id"),
+    }
+}
+
+fn membership_state(stored: &str) -> String {
+    if stored == "left" {
+        "left".to_owned()
+    } else {
+        "joined".to_owned()
+    }
 }
 
 fn run_from(row: &sqlx::any::AnyRow) -> StoreResult<HeartbeatRun> {

@@ -1215,6 +1215,7 @@ async fn create_skill_managed(
                     "markdown",
                     "categories",
                     "sharingScope",
+                    "folderId",
                 ],
             )?;
             let name = match object.get("name") {
@@ -1261,6 +1262,32 @@ async fn create_skill_managed(
                 None | Some(Value::Null) => "company".to_owned(),
                 Some(value) => parse_sharing_scope_field(value)?,
             };
+            // P07a: optional folder attachment. The folder must
+            // exist in this company as a skill folder and must
+            // not be (or descend from) the bundled system folder.
+            let folder_id: Option<Uuid> = match object.get("folderId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => {
+                    let folder_uuid = Uuid::parse_str(text)
+                        .map_err(|_| ApiError::validation("field folderId must be a UUID"))?;
+                    match state.store.get_folder(company_id, folder_uuid).await? {
+                        Some(folder) if folder.kind == "skill" => {
+                            if folder.system_key.as_deref() == Some("bundled")
+                                || folder.path.starts_with("bundled/")
+                            {
+                                return Err(ApiError::forbidden("Bundled folders are read-only"));
+                            }
+                            Some(folder_uuid)
+                        }
+                        _ => return Err(ApiError::not_found("Skill folder not found")),
+                    }
+                }
+                Some(_) => {
+                    return Err(ApiError::validation(
+                        "field folderId must be a UUID or null",
+                    ));
+                }
+            };
             let key = format!("company/{company_id}/{slug}");
             let input = json!({
                 "key": key,
@@ -1270,6 +1297,7 @@ async fn create_skill_managed(
                 "markdown": markdown,
                 "categories": categories,
                 "sharingScope": sharing_scope,
+                "folderId": folder_id.map(|id| id.to_string()),
             });
             let row = state
                 .store
@@ -4597,10 +4625,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
 
-        // Loud fields -> 422 (folder/fork/idempotency/icons,
-        // public_link, unknown keys).
+        // Loud fields -> 422 (fork/idempotency/icons,
+        // public_link, unknown keys). `folderId` is allowed
+        // since P07a and answers 404 for a missing folder.
         for payload in [
-            json!({ "name": "X", "folderId": Uuid::new_v4() }),
             json!({ "name": "X", "forkedFromSkillId": Uuid::new_v4() }),
             json!({ "name": "X", "idempotencyKey": "k1" }),
             json!({ "name": "X", "iconUrl": "https://example.com/i.png" }),

@@ -27,7 +27,7 @@ use crate::error::ApiError;
 /// order `GET /api/adapters` returns (contract section 10.1). A type
 /// with no concrete implementation (`acpx_local` tombstone,
 /// `paperclip_runner`) is never listed here.
-const CONCRETE_TYPES: &[&str] = &[
+pub(crate) const CONCRETE_TYPES: &[&str] = &[
     "claude_local",
     "codex_local",
     "cursor",
@@ -246,7 +246,7 @@ fn common_cli_fields(command_default: &str, model_default: Option<&str>) -> Vec<
 
 /// Field descriptors for one concrete type (contract section 10.3,
 /// emitted order pinned). `None` for every non-concrete type.
-fn config_fields(type_id: &str) -> Option<Vec<Value>> {
+pub(crate) fn config_fields(type_id: &str) -> Option<Vec<Value>> {
     let fields = match type_id {
         "claude_local" => {
             let mut fields = common_cli_fields("claude", None);

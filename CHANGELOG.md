@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.53 — 2026-12-17
+
+- Parity lanes through migration 0074: personal views, recent
+  tasks, memberships, folders, routine notes, company artifacts
+  and feedback, work products, external objects, queued comments,
+  billing invoices, accounting health, environment leases,
+  instance lifecycle, server metrics, the models document,
+  a person's primary agent, and remote agent profile metadata.
+- The seven database tests that still expected 59 migrations now
+  expect 74, ending at remote agent profiles.
+- Sixteen small plans stay blocked. Each one needs a table or a
+  helper that has no plan file yet. Rust scenarios 10/10. The
+  TypeScript comparison is 8/10: the two failures are the original
+  refusing local execution once isolated workspaces are required.
+
 ## 0.1.52 — 2026-12-14
 
 - Docs: program for the 828 routes of the original that this

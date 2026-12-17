@@ -84,9 +84,7 @@ fn auto_app(id: Uuid, key: Option<&str>, name: &str) -> NewToolApplication {
 
 #[test]
 fn migration_0054_reaches_latest_and_check_constraints() {
-    // Phase 37: 0055 is now the latest ledger row; the
-    // latest-row assertion below tracks it (0054 shape
-    // checks unchanged).
+    // Latest ledger row is 0074; 0054 shape checks are unchanged.
     run(async {
         let store = Store::connect_memory().await.expect("memory store");
         let latest: String = sqlx::query_scalar(
@@ -95,7 +93,7 @@ fn migration_0054_reaches_latest_and_check_constraints() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0059_issue_tree_control");
+        assert_eq!(latest, "0074_remote_agent_profiles");
 
         for table in ["tool_applications", "tool_connections"] {
             let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")

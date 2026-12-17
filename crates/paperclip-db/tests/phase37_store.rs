@@ -127,7 +127,7 @@ fn migration_0055_reaches_latest_and_shape() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0059_issue_tree_control");
+        assert_eq!(latest, "0074_remote_agent_profiles");
 
         // Entries columns, in creation order.
         let entry_columns: Vec<String> = sqlx::query_scalar(

@@ -37,6 +37,12 @@ pub enum ApiError {
     /// Rate-limited (Phase 10 S8.2 webhook `none` fire cap).
     #[error("too many requests: {0}")]
     TooManyRequests(String),
+    /// Request body exceeds the route limit (413).
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
+    /// Request media type is not accepted (415).
+    #[error("unsupported media type: {0}")]
+    UnsupportedMediaType(String),
 }
 
 impl ApiError {
@@ -74,6 +80,14 @@ impl ApiError {
 
     pub fn too_many_requests(message: impl Into<String>) -> Self {
         Self::TooManyRequests(message.into())
+    }
+
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::PayloadTooLarge(message.into())
+    }
+
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        Self::UnsupportedMediaType(message.into())
     }
 
     pub(crate) async fn with_tree_access<T>(
@@ -116,6 +130,8 @@ impl ApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         }
     }
 }
@@ -180,6 +196,8 @@ impl IntoResponse for ApiError {
             | Self::Unauthorized(msg)
             | Self::Forbidden(msg)
             | Self::TooManyRequests(msg)
+            | Self::PayloadTooLarge(msg)
+            | Self::UnsupportedMediaType(msg)
             | Self::Validation(msg)
             | Self::BadRequest(msg) => msg.clone(),
         };

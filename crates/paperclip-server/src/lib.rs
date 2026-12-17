@@ -13,33 +13,60 @@ pub mod plugin_host;
 pub mod plugin_worker;
 pub mod responsibility_bars;
 pub mod routes_access;
+pub mod routes_accounting_health;
 pub mod routes_adapters;
 pub mod routes_auth;
+pub mod routes_billing_invoices;
 pub mod routes_case_annotations;
 pub mod routes_case_documents;
 pub mod routes_cases;
 pub mod routes_catalog;
 pub mod routes_chat;
+pub mod routes_chat_bootstrap;
+pub mod routes_chat_reads;
 pub mod routes_cimd;
+pub mod routes_company_artifacts_feedback;
+pub mod routes_company_overview;
+pub mod routes_company_search;
 pub mod routes_core;
 pub mod routes_decisions;
 pub mod routes_environments;
+pub mod routes_external_objects;
+pub mod routes_feedback_reads;
+pub mod routes_folders;
+pub mod routes_inbox_mine;
+pub mod routes_instance_lifecycle;
+pub mod routes_instance_server_metrics;
+pub mod routes_issue_summaries;
 pub mod routes_issues;
 pub mod routes_live;
+pub mod routes_llms;
 pub mod routes_mcp3;
 pub mod routes_mcp4;
 pub mod routes_mcp5;
+pub mod routes_org_chart;
+pub mod routes_personal_views;
 pub mod routes_plugins;
 pub mod routes_portability;
+pub mod routes_primary_agent;
+pub mod routes_project_side_panels;
+pub mod routes_queued_comments;
+pub mod routes_recent_tasks;
+pub mod routes_remote_agent_profiles;
+pub mod routes_resource_memberships;
 pub mod routes_responsibility;
+pub mod routes_routine_annotations;
 pub mod routes_routines;
 pub mod routes_runner;
+pub mod routes_scheduler_heartbeats;
 pub mod routes_secrets;
 pub mod routes_skill_policy;
 pub mod routes_skill_sources;
 pub mod routes_skills;
 pub mod routes_tool_connections;
 pub mod routes_tree_control;
+pub mod routes_user_profiles;
+pub mod routes_work_products;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
 pub mod services;
@@ -84,6 +111,10 @@ pub struct AppState {
     /// while `skill_scan` is still this Arc; tests assigning
     /// fakes by field mutation keep the slot path exactly.
     pub production_skill_scan: std::sync::Arc<services::skill_scan::SkillScanReaders>,
+    /// Opt-in instance server-metrics identity (W2-52): created
+    /// once in `AppState::new` when `PAPERCLIP_SERVER_METRICS`
+    /// enables the route; `None` keeps it concealed behind 404.
+    pub(crate) server_metrics: Option<routes_instance_server_metrics::ServerMetrics>,
     ready: watch::Sender<bool>,
 }
 
@@ -123,6 +154,9 @@ impl AppState {
             audit: std::sync::Arc::new(services::skill_audit::LocalSkillAudit),
         });
         let skill_scan = std::sync::Arc::clone(&production_skill_scan);
+        let server_metrics = config
+            .server_metrics_enabled
+            .then(routes_instance_server_metrics::ServerMetrics::new);
         Self {
             store,
             config,
@@ -132,6 +166,7 @@ impl AppState {
             skill_scan,
             skill_scan_shared,
             production_skill_scan,
+            server_metrics,
             ready: tx,
         }
     }
@@ -194,19 +229,46 @@ pub fn app(state: AppState) -> Router {
         .route("/api/auth/me", get(auth_me))
         .route("/api/openapi.json", get(openapi_json))
         .merge(routes_core::routes())
+        .merge(routes_instance_lifecycle::routes())
+        .merge(routes_instance_server_metrics::routes())
         .merge(routes_issues::routes())
+        .merge(routes_accounting_health::routes())
+        .merge(routes_billing_invoices::routes())
+        .merge(routes_feedback_reads::routes())
+        .merge(routes_queued_comments::routes())
+        .merge(routes_external_objects::routes())
+        .merge(routes_chat_bootstrap::routes())
+        .merge(routes_chat_reads::routes())
+        .merge(routes_inbox_mine::routes())
+        .merge(routes_company_search::routes())
+        .merge(routes_issue_summaries::routes())
         .merge(routes_tree_control::routes())
         .merge(routes_live::routes())
         .merge(routes_runner::routes())
         .merge(routes_routines::routes())
+        .merge(routes_routine_annotations::routes())
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
+        .merge(routes_llms::routes())
         .merge(routes_secrets::routes())
         .merge(routes_environments::routes())
         .merge(routes_mcp3::routes())
         .merge(routes_mcp4::routes())
+        .merge(routes_work_products::routes())
         .merge(routes_mcp5::routes())
         .merge(routes_workspace_preferences::routes())
+        .merge(routes_remote_agent_profiles::routes())
+        .merge(routes_primary_agent::routes())
+        .merge(routes_company_artifacts_feedback::routes())
+        .merge(routes_scheduler_heartbeats::routes())
+        .merge(routes_project_side_panels::routes())
+        .merge(routes_user_profiles::routes())
+        .merge(routes_company_overview::routes())
+        .merge(routes_folders::routes())
+        .merge(routes_personal_views::routes())
+        .merge(routes_recent_tasks::routes())
+        .merge(routes_resource_memberships::routes())
+        .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
@@ -710,9 +772,29 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get, update, or delete a company",
     ),
     (
+        "/api/companies/stats",
+        &["get"],
+        "Company agent and issue counts",
+    ),
+    (
+        "/api/companies/issues",
+        &["get"],
+        "Guard for a malformed company issues path",
+    ),
+    (
+        "/api/companies/{cid}/timeline",
+        &["get"],
+        "Company work timeline",
+    ),
+    (
         "/api/companies/{cid}/agents",
         &["get", "post"],
         "List and create agents in a company",
+    ),
+    (
+        "/api/companies/{cid}/org",
+        &["get"],
+        "Company org chart as a tree of agents",
     ),
     ("/api/agents/me", &["get"], "Current agent (by API key)"),
     (
@@ -850,6 +932,33 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List and create issues in a company",
     ),
     (
+        "/api/companies/{cid}/issues/summaries",
+        &["get"],
+        "Read issue summaries",
+    ),
+    (
+        "/api/companies/{cid}/issues/count",
+        &["get"],
+        "Count blocked issues",
+    ),
+    ("/api/companies/{cid}/search", &["get"], "Search a company"),
+    (
+        "/api/companies/{cid}/search/extract",
+        &["get"],
+        "Extract task text matches",
+    ),
+    (
+        "/api/companies/{cid}/inbox/mine",
+        &["get"],
+        "Read the board user's Mine snapshot",
+    ),
+    (
+        "/api/companies/by-prefix/{companyPrefix}/inbox/mine",
+        &["get"],
+        "Read the board user's Mine snapshot by company prefix",
+    ),
+    ("/api/issues", &["get"], "Explain the missing company path"),
+    (
         "/api/issues/{ref}",
         &["get", "patch", "delete"],
         "Get, update, or delete an issue",
@@ -887,6 +996,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Company cost summary",
     ),
     (
+        "/api/companies/{cid}/costs/by-user",
+        &["get"],
+        "Company costs grouped by responsible user",
+    ),
+    (
+        "/api/companies/{cid}/costs/data-quality",
+        &["get"],
+        "Company cost data-quality report",
+    ),
+    (
         "/api/companies/{cid}/costs/by-agent",
         &["get"],
         "Company costs grouped by agent",
@@ -920,6 +1039,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/issues/{issueId}/cost-summary",
         &["get"],
         "Direct cost summary for an issue",
+    ),
+    (
+        "/api/issues/{id}/cost-summary",
+        &["get"],
+        "Subtree cost summary for an issue",
+    ),
+    (
+        "/api/issues/{id}/feedback-votes",
+        &["get"],
+        "List the signed-in user's feedback votes on an issue",
+    ),
+    (
+        "/api/issues/{id}/feedback-traces",
+        &["get"],
+        "List feedback traces on an issue",
+    ),
+    (
+        "/api/feedback-traces/{traceId}",
+        &["get"],
+        "Get a feedback trace by id",
     ),
     (
         "/api/companies/{cid}/budgets/overview",
@@ -973,6 +1112,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Create a routine trigger",
     ),
     ("/api/routines/{id}/runs", &["get"], "List a routine's runs"),
+    (
+        "/api/routines/{id}/description/annotations",
+        &["get", "post"],
+        "List or create routine description annotation threads",
+    ),
+    (
+        "/api/routines/{id}/description/annotations/{threadId}",
+        &["get", "patch"],
+        "Get or update a routine description annotation thread",
+    ),
+    (
+        "/api/routines/{id}/description/annotations/{threadId}/comments",
+        &["post"],
+        "Add a comment to a routine description annotation thread",
+    ),
+    (
+        "/api/routines/{id}/description/annotations/{threadId}/comments/{commentId}/reactions/{reaction}",
+        &["put", "delete"],
+        "Set or clear a routine description annotation comment reaction",
+    ),
     (
         "/api/routine-triggers/public/{publicId}/fire",
         &["post"],
@@ -1188,6 +1347,17 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Adapter config field schema",
     ),
     (
+        "/api/llms/agent-configuration.txt",
+        &["get"],
+        "Agent configuration index",
+    ),
+    (
+        "/api/llms/agent-configuration/{adapterType}.txt",
+        &["get"],
+        "Agent configuration document",
+    ),
+    ("/api/llms/agent-icons.txt", &["get"], "Agent icon names"),
+    (
         "/api/companies/{cid}/environments",
         &["get", "post"],
         "List and create environments in a company",
@@ -1203,6 +1373,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get an environment's blast radius for deletion",
     ),
     (
+        "/api/environments/{id}/delete-blast-radius",
+        &["get"],
+        "Get an environment's delete blast radius",
+    ),
+    (
+        "/api/environments/{id}/leases",
+        &["get"],
+        "List environment leases",
+    ),
+    (
+        "/api/environment-leases/{leaseId}",
+        &["get"],
+        "Get an environment lease",
+    ),
+    (
         "/api/instance/settings",
         &["get", "patch"],
         "Get or update instance settings",
@@ -1211,6 +1396,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/instance/settings/experimental",
         &["get", "patch"],
         "Get or update experimental instance settings",
+    ),
+    (
+        "/api/instance/lifecycle",
+        &["get"],
+        "Get instance lifecycle status",
+    ),
+    (
+        "/api/instance/lifecycle/unarchive-primary",
+        &["post"],
+        "Unarchive the primary company",
+    ),
+    (
+        "/api/instance/server-metrics",
+        &["get"],
+        "Get instance server metrics",
+    ),
+    (
+        "/api/instance/settings/general",
+        &["get", "patch"],
+        "Get or update general instance settings",
+    ),
+    (
+        "/api/instance/scheduler-heartbeats",
+        &["get"],
+        "List scheduler heartbeat agents",
     ),
     (
         "/api/issues/{id}/approvals",
@@ -1266,6 +1476,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/documents/{key}/unlock",
         &["post"],
         "Unlock an issue document",
+    ),
+    (
+        "/api/companies/{cid}/issues/pull-request-work-products",
+        &["get"],
+        "List pull-request work products by issue",
+    ),
+    (
+        "/api/issues/{id}/work-products",
+        &["get", "post"],
+        "List or create issue work products",
+    ),
+    (
+        "/api/work-products/{id}",
+        &["patch", "delete"],
+        "Update or remove a work product",
+    ),
+    (
+        "/api/issues/{id}/work-products/{workProductId}/review-document",
+        &["post"],
+        "Materialize a work product review document",
     ),
     (
         "/api/issues/{id}/documents/{key}/annotations",
@@ -1403,9 +1633,124 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Current user's workspace preferences",
     ),
     (
+        "/api/companies/{cid}/project-environments",
+        &["get"],
+        "List compatible project environments and the caller's default",
+    ),
+    (
+        "/api/projects/{id}/external-object-summary",
+        &["get"],
+        "Get external object status summary for a project",
+    ),
+    (
         "/api/companies/{cid}/workspace-preferences/me",
         &["put"],
         "Update current user's workspace preferences in a company",
+    ),
+    (
+        "/api/companies/{cid}/remote-agent-profiles",
+        &["get", "post"],
+        "List or save remote agent profiles",
+    ),
+    (
+        "/api/companies/{cid}/primary-agent/me",
+        &["get", "put"],
+        "Read or set the personal primary agent",
+    ),
+    (
+        "/api/companies/{cid}/artifacts",
+        &["get"],
+        "List company artifacts",
+    ),
+    (
+        "/api/companies/{cid}/feedback-traces",
+        &["get"],
+        "List company feedback traces",
+    ),
+    (
+        "/api/companies/{cid}/users/{userSlug}/profile",
+        &["get"],
+        "User profile summary in a company",
+    ),
+    (
+        "/api/sidebar-preferences/me",
+        &["get", "put"],
+        "Get and update current user's sidebar company order",
+    ),
+    (
+        "/api/companies/{cid}/sidebar-preferences/me",
+        &["get", "put"],
+        "Get and update current user's sidebar project order in a company",
+    ),
+    (
+        "/api/companies/{cid}/inbox-dismissals",
+        &["get", "post"],
+        "List and add current user's hidden inbox items in a company",
+    ),
+    (
+        "/api/companies/{cid}/inbox-dismissals/{itemKey}",
+        &["delete"],
+        "Restore a hidden inbox item in a company",
+    ),
+    (
+        "/api/companies/{cid}/recent-tasks/me",
+        &["get", "post"],
+        "List and record current user's recent tasks in a company",
+    ),
+    (
+        "/api/companies/{cid}/recent-tasks/me/import",
+        &["post"],
+        "Import current user's recent tasks in a company",
+    ),
+    (
+        "/api/companies/{cid}/recent-tasks/me/{issueId}",
+        &["delete"],
+        "Remove a task from current user's recent tasks in a company",
+    ),
+    (
+        "/api/companies/{cid}/resource-memberships/me",
+        &["get"],
+        "Get current user's joined and starred resources in a company",
+    ),
+    (
+        "/api/companies/{cid}/resource-memberships/me/projects/{projectId}",
+        &["put"],
+        "Update current user's project membership in a company",
+    ),
+    (
+        "/api/companies/{cid}/resource-memberships/me/agents/{agentId}",
+        &["put"],
+        "Update current user's agent membership in a company",
+    ),
+    (
+        "/api/companies/{cid}/resource-memberships/me/documents/{documentId}",
+        &["put"],
+        "Update current user's document membership in a company",
+    ),
+    (
+        "/api/companies/{cid}/folders",
+        &["get", "post"],
+        "List and create routine and skill folders",
+    ),
+    (
+        "/api/companies/{cid}/folders/ensure-my",
+        &["post"],
+        "Ensure the caller's personal skill folder",
+    ),
+    (
+        "/api/companies/{cid}/folders/{folderId}",
+        &["patch", "delete"],
+        "Update and delete a routine or skill folder",
+    ),
+    (
+        "/api/companies/{cid}/folders/items/move",
+        &["post"],
+        "Move a routine or skill to a folder",
+    ),
+    (
+        "/api/companies/{cid}/folders/{folderId}/move",
+        &["post"],
+        "Reorder or reparent a folder",
     ),
     (
         "/api/companies/{cid}/events/ws",
@@ -1468,9 +1813,39 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List or record finance events (board-only)",
     ),
     (
+        "/api/companies/{cid}/accounting/invoices",
+        &["get", "post"],
+        "List or import billing invoices",
+    ),
+    (
+        "/api/companies/{cid}/accounting/invoices/{invoiceId}",
+        &["get"],
+        "Get a billing invoice with reconciliation",
+    ),
+    (
+        "/api/companies/{cid}/costs/finance-events",
+        &["get"],
+        "List finance events (costs alias)",
+    ),
+    (
         "/api/companies/{cid}/costs/finance-summary",
         &["get"],
         "Finance cost summary (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/accounting/health",
+        &["get"],
+        "Accounting health (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/accounting/inspect",
+        &["get"],
+        "Accounting inspection (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/accounting/repair",
+        &["post"],
+        "Record an accounting repair audit (board-only)",
     ),
     (
         "/api/companies/{cid}/costs/finance-by-biller",
@@ -2008,6 +2383,71 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{ref}/recent-comments",
         &["get"],
         "Recent comments for an issue",
+    ),
+    (
+        "/api/issues/{id}/external-objects",
+        &["get"],
+        "External objects linked to an issue",
+    ),
+    (
+        "/api/issues/{id}/external-object-summary",
+        &["get"],
+        "External object summary for an issue",
+    ),
+    (
+        "/api/companies/{companyId}/issues/external-object-summaries",
+        &["post"],
+        "Batch external object summaries for company issues",
+    ),
+    (
+        "/api/issues/{id}/external-objects/refresh",
+        &["post"],
+        "Refresh external objects linked to an issue",
+    ),
+    (
+        "/api/issues/{id}/queued-comments",
+        &["get"],
+        "Queued comments for an issue",
+    ),
+    (
+        "/api/issues/{id}/queued-comments/order",
+        &["put"],
+        "Reorder queued comments for an issue",
+    ),
+    (
+        "/api/issues/{id}/queued-comments/{commentId}",
+        &["patch", "delete"],
+        "Edit or discard a queued comment",
+    ),
+    (
+        "/api/companies/{cid}/issues/chat-bootstrap",
+        &["get"],
+        "Chat bootstrap for company issues",
+    ),
+    (
+        "/api/issues/{ref}/chat-bootstrap",
+        &["get"],
+        "Chat bootstrap for an issue",
+    ),
+    (
+        "/api/companies/{cid}/chats",
+        &["get"],
+        "List my company chats",
+    ),
+    (
+        "/api/issues/{id}/chat-handoffs",
+        &["get"],
+        "Chat handoffs for a conversation",
+    ),
+    (
+        "/api/issues/{id}/decision-receipts",
+        &["get"],
+        "Decision receipts for a conversation",
+    ),
+    (
+        "/api/issues/{id}/pending-questions",
+        &["get"],
+        "Pending questions for a conversation",
     ),
     (
         "/api/issues/{id}/read",

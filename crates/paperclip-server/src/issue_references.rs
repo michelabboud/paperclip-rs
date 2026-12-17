@@ -36,7 +36,7 @@ fn preserve_newlines_as_whitespace(value: &[char]) -> String {
 /// Replace fenced blocks and inline code spans with spaces
 /// (upstream `stripMarkdownCode`), preserving newlines so line
 /// structure survives for fence detection.
-fn strip_markdown_code(markdown: &str) -> String {
+pub(crate) fn strip_markdown_code(markdown: &str) -> String {
     let chars: Vec<char> = markdown.chars().collect();
     let inline_closers = inline_closers(&chars);
     let mut output: Vec<char> = Vec::with_capacity(chars.len());
@@ -155,7 +155,7 @@ fn inline_closers(chars: &[char]) -> Vec<usize> {
 
 /// Trim trailing punctuation and unbalanced closers (upstream
 /// `trimTrailingPunctuation`).
-fn trim_trailing_punctuation(token: &str) -> &str {
+pub(crate) fn trim_trailing_punctuation(token: &str) -> &str {
     let excess = |open: char, close: char| {
         token
             .matches(close)
@@ -205,7 +205,7 @@ fn normalize_issue_identifier(value: &str) -> Option<String> {
 
 /// Find an `/issues/{identifier}` segment pair in a URL or path
 /// token (upstream `parseIssueReferenceHref`, http/https only).
-fn parse_issue_reference_href(token: &str) -> Option<String> {
+pub(crate) fn parse_issue_reference_href(token: &str) -> Option<String> {
     let raw = token.trim();
     if raw.is_empty() {
         return None;

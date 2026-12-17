@@ -25,6 +25,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::skill_git_snapshot::{GitSnapshotOpenOptions, open_git_skill_snapshot};
 use super::skill_scan::{
@@ -89,6 +90,100 @@ impl SharedGitHubDeps {
 impl Default for SharedGitHubDeps {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl SharedGitHubDeps {
+    /// Bounded anonymous public GitHub detail lookup (W2-05):
+    /// fixed `api.github.com` host only (no redirects/proxy via
+    /// the shared client), 3-second per-request timeout, 1 MiB
+    /// decoded-body cap, and a limiter permit held through the
+    /// body read. Every failure — validation, permit,
+    /// transport, status, oversize, malformed JSON — is `None`.
+    pub async fn read_public_work_product_details(
+        &self,
+        company_id: Uuid,
+        caller_id: &str,
+        owner: &str,
+        repo: &str,
+        kind: &str,
+        reference: &str,
+    ) -> Option<Value> {
+        let (leaf, reference_text) = match kind {
+            "pull_request" => {
+                if !valid_owner_repo_segment(owner) || !valid_owner_repo_segment(repo) {
+                    return None;
+                }
+                let number = parse_safe_positive_decimal(reference)?;
+                ("pulls", number.to_string())
+            }
+            "commit" => {
+                if !valid_owner_repo_segment(owner) || !valid_owner_repo_segment(repo) {
+                    return None;
+                }
+                let len = reference.chars().count();
+                if !(7..=40).contains(&len) || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                ("commits", reference.to_ascii_lowercase())
+            }
+            _ => return None,
+        };
+        let mut url = Url::parse("https://api.github.com").ok()?;
+        {
+            let mut segments = url.path_segments_mut().ok()?;
+            segments
+                .push("repos")
+                .push(owner)
+                .push(repo)
+                .push(leaf)
+                .push(&reference_text);
+        }
+        let _permit = self
+            .limiter
+            .acquire(&company_id.to_string(), caller_id)
+            .ok()?;
+        let mut response = self
+            .client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "paperclip-work-product-resolver")
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        const CAP: usize = 1024 * 1024;
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            let chunk = response.chunk().await.ok()?;
+            match chunk {
+                Some(bytes) => {
+                    if bytes.len() > CAP - body.len() {
+                        return None;
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+                None => break,
+            }
+        }
+        let value: Value = serde_json::from_slice(&body).ok()?;
+        if value.is_object() { Some(value) } else { None }
+    }
+}
+
+fn parse_safe_positive_decimal(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = text.parse().ok()?;
+    if (1..=9_007_199_254_740_991).contains(&value) {
+        Some(value)
+    } else {
+        None
     }
 }
 
@@ -268,7 +363,7 @@ fn encode_api_path(api_path: &str) -> Result<String, ScanError> {
 }
 
 /// DB-owner charset (`[A-Za-z0-9_.-]+`, not `.`/`..`).
-fn valid_owner_repo_segment(segment: &str) -> bool {
+pub(crate) fn valid_owner_repo_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment != "."
         && segment != ".."

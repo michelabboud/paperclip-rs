@@ -4,14 +4,16 @@
 //! paths fetch first, then answer 404 to a cross-company agent (never a
 //! 403 existence oracle).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use axum::Json;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
+use paperclip_db::tree_control::TreeControlActor;
 use paperclip_db::{IssueUpdate, NewIssue};
 use paperclip_domain::{CostEvent, CostStatus, Issue, IssuePriority, IssueStatus, new_id, now};
 use serde::Deserialize;
@@ -19,7 +21,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 
 type HandlerResult = Result<Response, ApiError>;
@@ -51,6 +53,14 @@ pub fn routes() -> axum::Router<AppState> {
             post(force_release_issue),
         )
         .route("/api/companies/{cid}/costs/summary", get(cost_summary))
+        .route(
+            "/api/companies/{cid}/costs/by-user",
+            get(company_costs_by_user),
+        )
+        .route(
+            "/api/companies/{cid}/costs/data-quality",
+            get(company_cost_data_quality),
+        )
         .route("/api/companies/{cid}/costs/by-agent", get(costs_by_agent))
         // Phase 9 Tier B1 breakdown reads (board-only; legacy routes
         // above keep their exact gates/shapes).
@@ -75,6 +85,7 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/companies/{cid}/issues/{issueId}/cost-summary",
             get(issue_cost_summary),
         )
+        .route("/api/issues/{id}/cost-summary", get(issue_cost_subtree))
         .route(
             "/api/companies/{cid}/budgets/overview",
             get(budget_overview),
@@ -94,6 +105,10 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/companies/{cid}/finance-events",
             post(create_finance_event).get(list_finance_events_route),
+        )
+        .route(
+            "/api/companies/{cid}/costs/finance-events",
+            get(list_finance_events_route),
         )
         .route(
             "/api/companies/{cid}/costs/finance-summary",
@@ -436,6 +451,25 @@ async fn sync_issue_references(
         )
         .await
         .map_err(ApiError::from)?;
+    // W2-11: mirror external-object links for this source. Best
+    // effort only; the reference sync above already succeeded.
+    let external_source = match source_kind {
+        "title" => Some(paperclip_db::external_objects::ExternalSource::Title),
+        "description" => Some(paperclip_db::external_objects::ExternalSource::Description),
+        "comment" => Uuid::parse_str(source_record_id)
+            .ok()
+            .map(paperclip_db::external_objects::ExternalSource::Comment),
+        _ => None,
+    };
+    if let Some(source) = external_source {
+        crate::routes_external_objects::sync_external_source_safely(
+            state,
+            company_id,
+            source_issue_id,
+            source,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -1500,6 +1534,277 @@ fn parse_cost_limit(query: &HashMap<String, String>) -> Result<usize, ApiError> 
     }
 }
 
+/// Date bound for cost reports (W2-26): a calendar date lands at
+/// UTC midnight on either side; anything else must be RFC 3339
+/// with an offset. Failures are 400 `invalid '<field>' date`
+/// (unlike the finance parser's 422 end-of-day normalization).
+fn report_date_bound(raw: &str, field: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    let invalid = || ApiError::bad_request(format!("invalid '{field}' date"));
+    if trimmed.len() == 10
+        && let Ok(date) = time::Date::parse(
+            trimmed,
+            &time::macros::format_description!("[year]-[month]-[day]"),
+        )
+    {
+        return Ok(format!(
+            "{}T00:00:00.000Z",
+            date.format(&time::macros::format_description!("[year]-[month]-[day]"))
+                .map_err(|_| invalid())?
+        ));
+    }
+    let parsed =
+        time::OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc3339)
+            .map_err(|_| invalid())?;
+    Ok(fmt_cost_ts(parsed))
+}
+
+/// Range parser for the W2-26 cost reports: `period=all` forbids
+/// any `from`/`to` key (even empty); without explicit bounds the
+/// range defaults to the UTC month start through `as_of`; a
+/// single supplied bound leaves the other side unbounded. All
+/// failures are 400s with the TS texts.
+fn parse_cost_report_range(
+    query: &HashMap<String, String>,
+    as_of: time::OffsetDateTime,
+) -> Result<(Option<String>, Option<String>), ApiError> {
+    let period = match query.get("period") {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed == "all" {
+                Some("all")
+            } else if trimmed == "month" {
+                Some("month")
+            } else {
+                return Err(ApiError::bad_request("invalid 'period'"));
+            }
+        }
+    };
+    if period == Some("all") {
+        if query.contains_key("from") || query.contains_key("to") {
+            return Err(ApiError::bad_request(
+                "all-time period cannot have date bounds",
+            ));
+        }
+        return Ok((None, None));
+    }
+    let from = match query.get("from") {
+        None => None,
+        Some(raw) => Some(report_date_bound(raw, "from")?),
+    };
+    let to = match query.get("to") {
+        None => None,
+        Some(raw) => Some(report_date_bound(raw, "to")?),
+    };
+    if let (Some(f), Some(t)) = (&from, &to) {
+        let parse = |s: &str| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        };
+        if let (Ok(fp), Ok(tp)) = (parse(f), parse(t))
+            && fp > tp
+        {
+            return Err(ApiError::bad_request("from must not be after to"));
+        }
+    }
+    if from.is_none() && to.is_none() {
+        let first = time::Date::from_calendar_date(as_of.year(), as_of.month(), 1)
+            .map_err(|_| ApiError::bad_request("invalid 'period'"))?;
+        let start = first.with_time(time::Time::MIDNIGHT).assume_utc();
+        return Ok((Some(fmt_cost_ts(start)), Some(fmt_cost_ts(as_of))));
+    }
+    Ok((from, to))
+}
+
+fn cost_query_params(
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<HashMap<String, String>, ApiError> {
+    query
+        .map(|Query(params)| params)
+        .map_err(|_| ApiError::bad_request("Invalid cost query"))
+}
+
+/// Board + company gate for the cost reports (W2-26): parse the
+/// company id, require board, require company access, then
+/// require the company to exist. Absence is concealed as the
+/// same 404 `resource not found`.
+async fn require_cost_company(
+    state: &AppState,
+    actor: &Actor,
+    raw_cid: &str,
+) -> Result<Uuid, ApiError> {
+    let cid = path_uuid(raw_cid)?;
+    actor.require_board()?;
+    if !actor.can_access_company(cid) {
+        return Err(ApiError::not_found("resource not found"));
+    }
+    match state.store.get_company(cid).await {
+        Ok(_) => Ok(cid),
+        Err(paperclip_db::StoreError::NotFound(_)) => {
+            Err(ApiError::not_found("resource not found"))
+        }
+        Err(err) => Err(ApiError::from(err)),
+    }
+}
+
+/// `canRetry` for the data-quality report (W2-26): false only for
+/// a company viewer by active membership role.
+async fn cost_can_retry(state: &AppState, actor: &Actor, cid: Uuid) -> Result<bool, ApiError> {
+    let Actor::Board { user_id, .. } = actor else {
+        return Ok(true);
+    };
+    let role = state
+        .store
+        .get_active_user_company_role(cid, *user_id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(!matches!(&role, Some(Some(role)) if role == "viewer"))
+}
+
+/// Tree readability actor with the local-implicit board promoted
+/// to instance admin (the `routes_feedback_reads` pattern).
+fn cost_board_actor(actor: &Actor) -> Option<TreeControlActor> {
+    let Actor::Board {
+        source,
+        instance_admin,
+        ..
+    } = actor
+    else {
+        return None;
+    };
+    Some(TreeControlActor {
+        user_id: board_user_id(actor),
+        instance_admin: *instance_admin || matches!(source, BoardSource::LocalImplicit),
+    })
+}
+
+/// Readable included subtree for `root_id` (W2-26): traverse the
+/// cost tree, pruning every subtree whose root is unreadable.
+/// An unreadable or absent root is a 404; `exclude_root` drops
+/// the root itself after traversal.
+async fn readable_cost_issue_ids(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    root_id: Uuid,
+    exclude_root: bool,
+) -> Result<BTreeSet<Uuid>, ApiError> {
+    let board =
+        cost_board_actor(actor).ok_or_else(|| ApiError::forbidden("board access required"))?;
+    let pairs = state
+        .store
+        .issue_cost_tree(company_id, root_id)
+        .await
+        .map_err(ApiError::from)?;
+    if pairs.is_empty() {
+        return Err(cost_issue_not_found());
+    }
+    let candidates: BTreeSet<Uuid> = pairs.iter().map(|(id, _)| *id).collect();
+    let readable = state
+        .store
+        .readable_tree_issues(company_id, &board, &candidates)
+        .await
+        .map_err(ApiError::from)?;
+    if !readable.contains(&root_id) {
+        return Err(cost_issue_not_found());
+    }
+    let mut children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for (id, parent) in &pairs {
+        if let Some(parent_id) = parent {
+            children.entry(*parent_id).or_default().push(*id);
+        }
+    }
+    let mut included = BTreeSet::new();
+    let mut stack = vec![root_id];
+    while let Some(id) = stack.pop() {
+        if !readable.contains(&id) || !included.insert(id) {
+            continue;
+        }
+        if let Some(kids) = children.get(&id) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    if exclude_root {
+        included.remove(&root_id);
+    }
+    Ok(included)
+}
+
+fn cost_issue_not_found() -> ApiError {
+    ApiError::not_found("issue not found")
+}
+
+/// Resolve a UUID or issue identifier for the cost-summary routes
+/// (W2-26): trim + uppercase identifiers, validate the identifier
+/// shape, and answer every failure as 404 `issue not found`.
+async fn resolve_cost_issue(state: &AppState, raw_ref: &str) -> Result<Issue, ApiError> {
+    let normalized = raw_ref.trim().to_uppercase();
+    let found = if let Ok(id) = Uuid::parse_str(&normalized) {
+        state.store.get_issue(id).await
+    } else {
+        let valid_identifier = match normalized.split_once('-') {
+            Some((prefix, suffix)) => {
+                !prefix.is_empty()
+                    && prefix
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                    && prefix.chars().all(|c| c.is_ascii_alphanumeric())
+                    && !suffix.is_empty()
+                    && suffix.chars().all(|c| c.is_ascii_digit())
+            }
+            None => false,
+        };
+        if !valid_identifier {
+            return Err(cost_issue_not_found());
+        }
+        state.store.get_issue_by_ref(&normalized).await
+    };
+    found.map_err(|err| match err {
+        paperclip_db::StoreError::NotFound(_) => cost_issue_not_found(),
+        other => ApiError::from(other),
+    })
+}
+
+fn pick_rollup_keys(value: &Value, keys: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(object) = value.as_object() {
+        for key in keys {
+            if let Some(entry) = object.get(*key) {
+                out.insert((*key).to_owned(), entry.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+const COST_ROLLUP_ORIGINAL_KEYS: [&str; 11] = [
+    "issueId",
+    "issueCount",
+    "includeDescendants",
+    "eventCount",
+    "costCents",
+    "costCentsExact",
+    "inputTokens",
+    "cachedInputTokens",
+    "outputTokens",
+    "runCount",
+    "runtimeMs",
+];
+
+const COST_ROLLUP_LEGACY_KEYS: [&str; 10] = [
+    "issueId",
+    "issueCount",
+    "includeDescendants",
+    "eventCount",
+    "inputTokens",
+    "cachedInputTokens",
+    "outputTokens",
+    "amountSubCents",
+    "spendCentsExact",
+    "spendCents",
+];
+
 fn require_board_company(actor: &Actor, cid: Uuid) -> Result<(), ApiError> {
     actor.require_board()?;
     actor.require_company(cid)
@@ -1596,32 +1901,117 @@ async fn cost_window_spend(
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
+async fn company_costs_by_user(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> HandlerResult {
+    let cid = require_cost_company(&state, &actor, &cid).await?;
+    let params = cost_query_params(query)?;
+    let as_of = time::OffsetDateTime::now_utc();
+    let (from, to) = parse_cost_report_range(&params, as_of)?;
+    let report = state
+        .store
+        .costs_by_user(cid, from.as_deref(), to.as_deref())
+        .await
+        .map_err(ApiError::from)?;
+    Ok(json_response(StatusCode::OK, report))
+}
+
+async fn company_cost_data_quality(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> HandlerResult {
+    let cid = require_cost_company(&state, &actor, &cid).await?;
+    let params = cost_query_params(query)?;
+    let as_of = time::OffsetDateTime::now_utc();
+    let (from, to) = parse_cost_report_range(&params, as_of)?;
+    let can_retry = cost_can_retry(&state, &actor, cid).await?;
+    let report = state
+        .store
+        .cost_data_quality(cid, from.as_deref(), to.as_deref(), as_of, can_retry)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(json_response(StatusCode::OK, report))
+}
+
+async fn issue_cost_subtree(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> HandlerResult {
+    actor.require_board()?;
+    let issue = resolve_cost_issue(&state, &id).await?;
+    if !actor.can_access_company(issue.company_id) {
+        return Err(cost_issue_not_found());
+    }
+    let params = cost_query_params(query)?;
+    let exclude_root = params
+        .get("excludeRoot")
+        .is_some_and(|v| v == "true" || v == "1");
+    let included =
+        readable_cost_issue_ids(&state, &actor, issue.company_id, issue.id, exclude_root).await?;
+    let rollup = state
+        .store
+        .issue_cost_rollup(
+            issue.company_id,
+            issue.id,
+            &included,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .map_err(ApiError::from)?;
+    Ok(json_response(
+        StatusCode::OK,
+        pick_rollup_keys(&rollup, &COST_ROLLUP_ORIGINAL_KEYS),
+    ))
+}
+
 async fn issue_cost_summary(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, issue_id)): Path<(String, String)>,
-    Query(query): Query<HashMap<String, String>>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
-    let iid = path_uuid(&issue_id)?;
-    if query
+    let params = cost_query_params(query)?;
+    let issue = resolve_cost_issue(&state, &issue_id).await?;
+    if issue.company_id != cid {
+        return Err(cost_issue_not_found());
+    }
+    if params
         .get("excludeRoot")
         .is_some_and(|v| v == "true" || v == "1")
     {
-        return Err(validation("subtree cost summary deferred"));
+        let included = readable_cost_issue_ids(&state, &actor, cid, issue.id, true).await?;
+        let rollup = state
+            .store
+            .issue_cost_rollup(cid, issue.id, &included, time::OffsetDateTime::now_utc())
+            .await
+            .map_err(ApiError::from)?;
+        return Ok(json_response(
+            StatusCode::OK,
+            pick_rollup_keys(&rollup, &COST_ROLLUP_LEGACY_KEYS),
+        ));
     }
-    match state.store.get_issue(iid).await {
-        Ok(found) if found.company_id == cid => {}
-        Ok(_) => return Err(ApiError::not_found("issue not found")),
-        Err(paperclip_db::StoreError::NotFound(_)) => {
-            return Err(ApiError::not_found("issue not found"));
-        }
-        Err(err) => return Err(ApiError::from(err)),
+    let board =
+        cost_board_actor(&actor).ok_or_else(|| ApiError::forbidden("board access required"))?;
+    let readable = state
+        .store
+        .readable_tree_issues(cid, &board, &BTreeSet::from([issue.id]))
+        .await
+        .map_err(ApiError::from)?;
+    if !readable.contains(&issue.id) {
+        return Err(cost_issue_not_found());
     }
     let summary = state
         .store
-        .issue_cost_summary(cid, iid)
+        .issue_cost_summary(cid, issue.id)
         .await
         .map_err(ApiError::from)?;
     Ok(json_response(StatusCode::OK, summary))
@@ -3022,6 +3412,145 @@ fn p13_parse_uuid_list(raw: &str, field: &str) -> Result<Vec<Uuid>, Response> {
     Ok(out)
 }
 
+/// Comment-input facts selection (W2-08 step 1): earliest
+/// activity per (commentId, action) for the given ids.
+/// Empty ids return [] without touching the store.
+pub(crate) async fn read_issue_comment_input_facts(
+    state: &AppState,
+    issue: &Issue,
+    ids: &[Uuid],
+) -> Result<Vec<Value>, ApiError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let facts = state
+        .store
+        .input_facts_for_issue(issue.company_id, issue.id, ids)
+        .await
+        .map_err(p13_store_error)?;
+    let activity = facts
+        .get("activity")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let wanted: std::collections::BTreeSet<String> = ids.iter().map(Uuid::to_string).collect();
+    // Upstream `inputFactsForIssue`: actions
+    // queued_comment_steered/comment_added, details.commentId
+    // in the requested set, duplicate != true, distinct on
+    // (commentId, action) keeping the earliest row.
+    let mut picked: std::collections::BTreeMap<(String, String), Value> =
+        std::collections::BTreeMap::new();
+    for row in activity {
+        let action = row
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if action != "issue.queued_comment_steered" && action != "issue.comment_added" {
+            continue;
+        }
+        let details = row.get("details").cloned().unwrap_or(Value::Null);
+        let comment_id = details
+            .get("commentId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !wanted.contains(&comment_id) {
+            continue;
+        }
+        let duplicate = details.get("duplicate").cloned().unwrap_or(Value::Null);
+        if duplicate == json!(true) || duplicate == json!("true") {
+            continue;
+        }
+        let key = (comment_id, action.to_owned());
+        let created = row
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let replace = match picked.get(&key) {
+            None => true,
+            Some(existing) => {
+                let existing_created = existing
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                created.as_str() < existing_created
+                    || (created == existing_created
+                        && row.get("id").and_then(Value::as_str).unwrap_or_default()
+                            < existing
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default())
+            }
+        };
+        if replace {
+            picked.insert(key, row);
+        }
+    }
+    let mut rows: Vec<Value> = picked.into_values().collect();
+    rows.sort_by(|a, b| {
+        let ka = (
+            a.get("details")
+                .and_then(|d| d.get("commentId"))
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            a.get("action").and_then(Value::as_str).unwrap_or_default(),
+            a.get("createdAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            a.get("id").and_then(Value::as_str).unwrap_or_default(),
+        );
+        let kb = (
+            b.get("details")
+                .and_then(|d| d.get("commentId"))
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            b.get("action").and_then(Value::as_str).unwrap_or_default(),
+            b.get("createdAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            b.get("id").and_then(Value::as_str).unwrap_or_default(),
+        );
+        ka.cmp(&kb)
+    });
+    Ok(rows)
+}
+
+/// Latest issue activity rows with tree-reference
+/// filtering and actor names (W2-08 step 1).
+pub(crate) async fn read_issue_recent_activity(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    limit: i64,
+) -> Result<Vec<Value>, ApiError> {
+    let mut rows = state
+        .store
+        .list_issue_activity(issue.company_id, issue.id, limit)
+        .await
+        .map_err(p13_store_error)?;
+    let board = crate::routes_tree_control::tree_board_actor(actor);
+    let tree_details = rows
+        .iter_mut()
+        .filter_map(|row| {
+            let action = row.get("action")?.as_str()?;
+            if !action.starts_with("issue.tree_") {
+                return None;
+            }
+            row.get_mut("details")?.as_object_mut()
+        })
+        .collect();
+    crate::routes_tree_control::filter_tree_references(
+        state,
+        issue.company_id,
+        board.as_ref(),
+        tree_details,
+        Default::default(),
+    )
+    .await?;
+    p13_with_actor_names(state, issue, rows).await
+}
+
 async fn issue_activity(
     State(state): State<AppState>,
     actor: Actor,
@@ -3046,97 +3575,7 @@ async fn issue_activity(
         if raw_ids.is_empty() {
             return Ok(json_response(StatusCode::OK, json!([])));
         }
-        let facts = state
-            .store
-            .input_facts_for_issue(issue.company_id, issue.id, &raw_ids)
-            .await
-            .map_err(p13_store_error)?;
-        let activity = facts
-            .get("activity")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let wanted: std::collections::BTreeSet<String> =
-            raw_ids.iter().map(Uuid::to_string).collect();
-        // Upstream `inputFactsForIssue`: actions
-        // queued_comment_steered/comment_added, details.commentId
-        // in the requested set, duplicate != true, distinct on
-        // (commentId, action) keeping the earliest row.
-        let mut picked: std::collections::BTreeMap<(String, String), Value> =
-            std::collections::BTreeMap::new();
-        for row in activity {
-            let action = row
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if action != "issue.queued_comment_steered" && action != "issue.comment_added" {
-                continue;
-            }
-            let details = row.get("details").cloned().unwrap_or(Value::Null);
-            let comment_id = details
-                .get("commentId")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            if !wanted.contains(&comment_id) {
-                continue;
-            }
-            let duplicate = details.get("duplicate").cloned().unwrap_or(Value::Null);
-            if duplicate == json!(true) || duplicate == json!("true") {
-                continue;
-            }
-            let key = (comment_id, action.to_owned());
-            let created = row
-                .get("createdAt")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let replace = match picked.get(&key) {
-                None => true,
-                Some(existing) => {
-                    let existing_created = existing
-                        .get("createdAt")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    created.as_str() < existing_created
-                        || (created == existing_created
-                            && row.get("id").and_then(Value::as_str).unwrap_or_default()
-                                < existing
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default())
-                }
-            };
-            if replace {
-                picked.insert(key, row);
-            }
-        }
-        let mut rows: Vec<Value> = picked.into_values().collect();
-        rows.sort_by(|a, b| {
-            let ka = (
-                a.get("details")
-                    .and_then(|d| d.get("commentId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                a.get("action").and_then(Value::as_str).unwrap_or_default(),
-                a.get("createdAt")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                a.get("id").and_then(Value::as_str).unwrap_or_default(),
-            );
-            let kb = (
-                b.get("details")
-                    .and_then(|d| d.get("commentId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                b.get("action").and_then(Value::as_str).unwrap_or_default(),
-                b.get("createdAt")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                b.get("id").and_then(Value::as_str).unwrap_or_default(),
-            );
-            ka.cmp(&kb)
-        });
+        let rows = read_issue_comment_input_facts(&state, &issue, &raw_ids).await?;
         return Ok(json_response(StatusCode::OK, Value::Array(rows)));
     }
     // Upstream default view is unbounded; the store pins a cap
@@ -3146,31 +3585,7 @@ async fn issue_activity(
     } else {
         1000
     };
-    let mut rows = state
-        .store
-        .list_issue_activity(issue.company_id, issue.id, limit)
-        .await
-        .map_err(p13_store_error)?;
-    let board = crate::routes_tree_control::tree_board_actor(&actor);
-    let tree_details = rows
-        .iter_mut()
-        .filter_map(|row| {
-            let action = row.get("action")?.as_str()?;
-            if !action.starts_with("issue.tree_") {
-                return None;
-            }
-            row.get_mut("details")?.as_object_mut()
-        })
-        .collect();
-    crate::routes_tree_control::filter_tree_references(
-        &state,
-        issue.company_id,
-        board.as_ref(),
-        tree_details,
-        Default::default(),
-    )
-    .await?;
-    let rows = p13_with_actor_names(&state, &issue, rows).await?;
+    let rows = read_issue_recent_activity(&state, &actor, &issue, limit).await?;
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
@@ -3468,6 +3883,20 @@ async fn recent_comments(
         if !participant {
             return Err(ApiError::not_found("issue not found"));
         }
+    }
+    let value = read_issue_recent_comments(&state, &issue, exposure).await?;
+    Ok(json_response(StatusCode::OK, value))
+}
+
+/// Recent-comments projection shared with chat
+/// bootstrap (W2-08 step 1): conversation and ordinary
+/// branches, cursor/has-more semantics preserved.
+pub(crate) async fn read_issue_recent_comments(
+    state: &AppState,
+    issue: &Issue,
+    exposure: crate::services::trust_preset::Exposure,
+) -> Result<Value, ApiError> {
+    if issue.conversation_agent_id.is_some() {
         let fetched = state
             .store
             .list_comments_window(issue.company_id, issue.id, true, 21, false)
@@ -3484,15 +3913,12 @@ async fn recent_comments(
             .and_then(|c| c.get("id").cloned())
             .unwrap_or(Value::Null);
         let comments = redact_comment_values(comments, exposure);
-        return Ok(json_response(
-            StatusCode::OK,
-            json!({
+        return Ok(json!({
                 "comments": comments,
                 "latestCommentId": latest_comment_id,
                 "oldestCommentId": oldest_comment_id,
                 "hasMore": has_more,
-            }),
-        ));
+        }));
     }
     // Non-conversation branch (upstream `readRecentComments`):
     // recent desc 7 + latest human + first human when no
@@ -3558,14 +3984,11 @@ async fn recent_comments(
         .and_then(|c| c.get("id").cloned())
         .unwrap_or(Value::Null);
     let comments = redact_comment_values(comments, exposure);
-    Ok(json_response(
-        StatusCode::OK,
-        json!({
+    Ok(json!({
             "comments": comments,
             "latestCommentId": latest_comment_id,
             "hasMore": has_more,
-        }),
-    ))
+    }))
 }
 
 /// Presence board gate: agents 403, anon already 401s at load.
@@ -3574,7 +3997,7 @@ async fn recent_comments(
 /// non-local board actors (nil user id) answer 401 instead of
 /// sharing/mutating the local-board principal's read/archive
 /// state (secrets `me_owner` precedent).
-fn p13_presence_user(actor: &Actor) -> Result<String, ApiError> {
+pub(crate) fn p13_presence_user(actor: &Actor) -> Result<String, ApiError> {
     match actor {
         Actor::Board {
             source: crate::auth::BoardSource::LocalImplicit,

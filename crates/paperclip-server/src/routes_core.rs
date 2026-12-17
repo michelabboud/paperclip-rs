@@ -1583,6 +1583,14 @@ async fn agent_wakeup(
         {
             return Err(ApiError::not_found("Comment not found"));
         }
+        // W2-12: the verified board comment wake additionally needs
+        // issue read visibility before it may enter the queue.
+        crate::routes_queued_comments::load_queued_comment_issue(
+            &state,
+            &actor,
+            &issue_id.to_string(),
+        )
+        .await?;
         payload
     } else {
         json!({ "issueId": issue_id.map(|u| u.to_string()) })

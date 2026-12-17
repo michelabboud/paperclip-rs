@@ -15,6 +15,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
+use paperclip_db::NewIssue;
+use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
 use paperclip_server::AppState;
 use paperclip_server::auth::sha256_hex;
 use paperclip_server::config::Config;
@@ -1498,4 +1500,1809 @@ async fn instance_settings_gates_agent_403_anonymous_401() {
         let (status, resp) = send(router.clone(), anonymous_request(method, uri)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{resp}");
     }
+}
+
+// -- instance general settings (W2-14) ---------------------------------------
+
+fn general_local_config(extra: &[(&str, &str)]) -> Config {
+    let mut vars: HashMap<String, String> = HashMap::new();
+    vars.insert(
+        "PAPERCLIP_HOME".to_owned(),
+        std::env::temp_dir()
+            .join(format!(
+                "paperclip-general-route-test-{}",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned(),
+    );
+    for (key, value) in extra {
+        vars.insert((*key).to_owned(), (*value).to_owned());
+    }
+    Config::from_getter(|key| vars.get(key).cloned()).expect("general config")
+}
+
+fn general_router_with(store: &paperclip_db::Store, config: Config) -> Router {
+    let state = AppState::new(store.clone(), config);
+    routes_core::routes()
+        .merge(routes_environments::routes())
+        .with_state(state)
+}
+
+fn key_request(method: Method, uri: &str, key: &str, body: Option<Value>) -> Request<Body> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header(axum::http::header::AUTHORIZATION, format!("Bearer {key}"))
+        .body(match body {
+            Some(value) => Body::from(value.to_string()),
+            None => Body::empty(),
+        })
+        .expect("request");
+    req.extensions_mut().insert(ConnectInfo(peer(44)));
+    req
+}
+
+/// Seed a board user plus an unscoped board API key; returns
+/// `(user_id, raw_key)`. The unique one-admin index allows only one
+/// instance-admin user per store.
+async fn seed_general_board_user(
+    store: &paperclip_db::Store,
+    name: &str,
+    email: &str,
+    instance_admin: bool,
+) -> (String, String) {
+    let user = store
+        .create_user(name, email, Some("unused-password-hash"))
+        .await
+        .expect("seed user");
+    if instance_admin {
+        sqlx::query("UPDATE \"user\" SET is_instance_admin = 1 WHERE id = ?")
+            .bind(user.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("promote instance admin");
+    }
+    let raw_key = format!("general-test-key-{email}");
+    sqlx::query(
+        "INSERT INTO board_api_keys (id, user_id, company_id, name, key_hash, created_at) \
+         VALUES (?, ?, NULL, 'general-test', ?, '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(user.id.to_string())
+    .bind(sha256_hex(&raw_key))
+    .execute(store.pool())
+    .await
+    .expect("seed board key");
+    (user.id.to_string(), raw_key)
+}
+
+async fn general_audit_details(store: &paperclip_db::Store, cid: &str) -> Vec<Value> {
+    use sqlx::Row as _;
+    let rows = sqlx::query(
+        "SELECT details FROM activity_log \
+         WHERE company_id = ? AND action = 'instance.settings.general_updated'",
+    )
+    .bind(cid)
+    .fetch_all(store.pool())
+    .await
+    .expect("audit rows");
+    rows.iter()
+        .map(|row| {
+            serde_json::from_str::<Value>(&row.get::<String, _>("details")).expect("details json")
+        })
+        .collect()
+}
+
+async fn stored_general_raw(store: &paperclip_db::Store) -> Option<String> {
+    use sqlx::Row as _;
+    let row =
+        sqlx::query("SELECT general_json FROM instance_settings WHERE singleton_key = 'default'")
+            .fetch_optional(store.pool())
+            .await
+            .expect("stored general row");
+    row.map(|row| row.get::<String, _>("general_json"))
+}
+
+fn general_default_view() -> Value {
+    json!({
+        "censorUsernameInLogs": false,
+        "feedbackDataSharingPreference": "prompt",
+        "backupRetention": {"dailyDays": 7, "weeklyWeeks": 4, "monthlyMonths": 1},
+        "executionMode": null,
+    })
+}
+
+#[tokio::test]
+async fn general_defaults_and_repeated_reads() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    for _ in 0..2 {
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, "/api/instance/settings/general", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, general_default_view());
+    }
+    let raw = stored_general_raw(&store).await;
+    assert!(
+        matches!(raw.as_deref(), None | Some("{}")),
+        "reads must not write, stored={raw:?}"
+    );
+    use sqlx::Row as _;
+    let row = sqlx::query("SELECT COUNT(*) AS n FROM activity_log")
+        .fetch_one(store.pool())
+        .await
+        .expect("audit count");
+    assert_eq!(row.get::<i64, _>("n"), 0, "reads must not audit");
+}
+
+#[tokio::test]
+async fn general_patch_merges_and_audits_each_company() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let company_a = store
+        .create_company("Alpha", "GAL")
+        .await
+        .expect("company a");
+    let company_b = store
+        .create_company("Beta", "GBE")
+        .await
+        .expect("company b");
+    let env_id = seed_env(
+        &store,
+        "general-env",
+        "ssh",
+        json!({}),
+        json!({}),
+        json!({}),
+    )
+    .await;
+    store
+        .set_instance_default_environment(Some(Uuid::parse_str(&env_id).expect("env uuid")))
+        .await
+        .expect("seed default env");
+    store
+        .set_instance_experimental(&json!({ "enableCases": true }))
+        .await
+        .expect("seed experimental");
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "feedbackDataSharingPreference": "allowed" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["feedbackDataSharingPreference"], "allowed");
+    assert_eq!(body["censorUsernameInLogs"], false);
+    assert_eq!(body["executionMode"], Value::Null);
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "backupRetention": { "dailyDays": 14 } })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["backupRetention"],
+        json!({ "dailyDays": 14, "weeklyWeeks": 4, "monthlyMonths": 1 })
+    );
+    assert_eq!(
+        body["feedbackDataSharingPreference"], "allowed",
+        "preference stays set after retention patch"
+    );
+
+    for company in [&company_a, &company_b] {
+        let cid = company.id.to_string();
+        let details = general_audit_details(&store, &cid).await;
+        assert_eq!(details.len(), 2, "two patches audit once each: {details:?}");
+        let mut changed: Vec<Vec<String>> = details
+            .iter()
+            .map(|d| {
+                d["changedKeys"]
+                    .as_array()
+                    .expect("changedKeys array")
+                    .iter()
+                    .map(|k| k.as_str().expect("changed key").to_owned())
+                    .collect()
+            })
+            .collect();
+        changed.sort();
+        assert_eq!(
+            changed,
+            vec![
+                vec!["backupRetention".to_owned()],
+                vec!["feedbackDataSharingPreference".to_owned()],
+            ]
+        );
+        assert!(
+            details
+                .iter()
+                .all(|d| d["general"]["feedbackDataSharingPreference"] == "allowed"),
+            "audit details carry the effective view: {details:?}"
+        );
+    }
+    use sqlx::Row as _;
+    let row = sqlx::query(
+        "SELECT actor_type, actor_id, action, entity_type, entity_id FROM activity_log LIMIT 1",
+    )
+    .fetch_one(store.pool())
+    .await
+    .expect("audit row");
+    assert_eq!(row.get::<String, _>("actor_type"), "user");
+    assert_eq!(row.get::<String, _>("actor_id"), "local-board");
+    assert_eq!(
+        row.get::<String, _>("action"),
+        "instance.settings.general_updated"
+    );
+    assert_eq!(row.get::<String, _>("entity_type"), "instance_settings");
+    assert_eq!(row.get::<String, _>("entity_id"), "1");
+
+    let settings = store.get_instance_settings().await.expect("settings");
+    assert_eq!(settings["experimental"], json!({ "enableCases": true }));
+    assert_eq!(settings["defaultEnvironmentId"], env_id);
+}
+
+#[tokio::test]
+async fn general_reads_are_shared_and_company_admins_cannot_write() {
+    let (router, store) = auth_router().await;
+    let company_a = store
+        .create_company("Alpha", "GRA")
+        .await
+        .expect("company a");
+    let company_b = store
+        .create_company("Beta", "GRB")
+        .await
+        .expect("company b");
+    let (viewer_id, viewer_key) =
+        seed_general_board_user(&store, "Viewer", "viewer@example.com", false).await;
+    let (member_id, member_key) =
+        seed_general_board_user(&store, "Member", "member@example.com", false).await;
+    let (co_admin_id, co_admin_key) =
+        seed_general_board_user(&store, "CoAdmin", "coadmin@example.com", false).await;
+    let (_admin_id, instance_admin_key) =
+        seed_general_board_user(&store, "Root", "root@example.com", true).await;
+    store
+        .ensure_membership(company_a.id, "user", &viewer_id, Some("viewer"))
+        .await
+        .expect("viewer membership");
+    store
+        .ensure_membership(company_b.id, "user", &member_id, Some("member"))
+        .await
+        .expect("member membership");
+    store
+        .ensure_membership(company_b.id, "user", &co_admin_id, Some("admin"))
+        .await
+        .expect("company admin membership");
+
+    let (status, body) = send(
+        router.clone(),
+        key_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            &instance_admin_key,
+            Some(json!({ "censorUsernameInLogs": true })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["censorUsernameInLogs"], true);
+
+    let mut views = Vec::new();
+    for key in [&viewer_key, &member_key, &co_admin_key, &instance_admin_key] {
+        let (status, body) = send(
+            router.clone(),
+            key_request(Method::GET, "/api/instance/settings/general", key, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        views.push(body);
+    }
+    assert!(
+        views.windows(2).all(|pair| pair[0] == pair[1]),
+        "all board readers see the same view: {views:?}"
+    );
+
+    for key in [&viewer_key, &member_key, &co_admin_key] {
+        let (status, body) = send(
+            router.clone(),
+            key_request(
+                Method::PATCH,
+                "/api/instance/settings/general",
+                key,
+                Some(json!({ "censorUsernameInLogs": false })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "instance admin access required", "{body}");
+    }
+    let (status, body) = send(
+        router.clone(),
+        key_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            &instance_admin_key,
+            Some(json!({ "censorUsernameInLogs": false })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["censorUsernameInLogs"], false);
+}
+
+#[tokio::test]
+async fn general_refuses_agents_anonymous_and_unaffiliated_boards() {
+    // Agent + anonymous refusals on the local-trusted router.
+    let router = local_router().await;
+    let company_a = create_company(&router, "GAA").await;
+    let company_b = create_company(&router, "GAB").await;
+    let agent_key_a = agent_key(&router, &company_a).await;
+    let agent_key_b = agent_key(&router, &company_b).await;
+    for key in [&agent_key_a, &agent_key_b] {
+        let (status, body) = send(
+            router.clone(),
+            agent_request(Method::GET, "/api/instance/settings/general", key, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "board access required", "{body}");
+        let (status, body) = send(
+            router.clone(),
+            agent_request(
+                Method::PATCH,
+                "/api/instance/settings/general",
+                key,
+                Some(json!({ "censorUsernameInLogs": true })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "board access required", "{body}");
+    }
+    for method in [Method::GET, Method::PATCH] {
+        let (status, body) = send(
+            router.clone(),
+            anonymous_request(method, "/api/instance/settings/general"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "authentication required", "{body}");
+    }
+
+    // Board user with no membership and no instance authority.
+    let (router, store) = auth_router().await;
+    let (_id, key) = seed_general_board_user(&store, "Lone", "lone@example.com", false).await;
+    let (status, body) = send(
+        router.clone(),
+        key_request(Method::GET, "/api/instance/settings/general", &key, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"], "board organization access required",
+        "{body}"
+    );
+    let (status, body) = send(
+        router.clone(),
+        key_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            &key,
+            Some(json!({ "censorUsernameInLogs": true })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "instance admin access required", "{body}");
+}
+
+#[tokio::test]
+async fn general_validates_body_and_preserves_previous_values() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let company = store.create_company("Gamma", "GVA").await.expect("company");
+    let cid = company.id.to_string();
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "censorUsernameInLogs": true })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(general_audit_details(&store, &cid).await.len(), 1);
+
+    for payload in [
+        Value::Null,
+        json!({ "unknownField": true }),
+        json!({ "censorUsernameInLogs": 1 }),
+        json!({ "feedbackDataSharingPreference": "sometimes" }),
+        json!({ "backupRetention": null }),
+        json!({ "backupRetention": { "dailyDays": null } }),
+        json!({ "backupRetention": { "dailyDays": 8 } }),
+        json!({ "backupRetention": { "weeklyWeeks": 3 } }),
+        json!({ "executionMode": "docker" }),
+    ] {
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::PATCH,
+                "/api/instance/settings/general",
+                Some(payload),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, json!({ "error": "Validation error" }), "{body}");
+    }
+
+    // Malformed JSON syntax is the distinct 400.
+    let mut req = Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/instance/settings/general")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Body::from("{"))
+        .expect("request");
+    req.extensions_mut().insert(ConnectInfo(peer(46)));
+    let (status, body) = send(router.clone(), req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body, json!({ "error": "Invalid JSON body" }), "{body}");
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, "/api/instance/settings/general", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["censorUsernameInLogs"], true, "rejections keep values");
+    assert_eq!(body["feedbackDataSharingPreference"], "prompt");
+    assert_eq!(
+        general_audit_details(&store, &cid).await.len(),
+        1,
+        "rejections write no audit"
+    );
+
+    // Unknown nested retention keys are ignored, not rejected.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "backupRetention": { "dailyDays": 3, "bogus": 1 } })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["backupRetention"],
+        json!({ "dailyDays": 3, "weeklyWeeks": 4, "monthlyMonths": 1 })
+    );
+}
+
+#[tokio::test]
+async fn general_cloud_execution_mode_is_pinned() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    ensure_environments_table(&store).await;
+    let self_hosted = general_router_with(&store, local_config());
+    let cloud = general_router_with(&store, cloud_config());
+    let managed_body = json!({
+        "error": "executionMode is platform-managed on cloud-managed instances",
+        "details": { "code": "execution_mode_platform_managed" },
+    });
+
+    let (status, body) = send(
+        self_hosted.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "executionMode": "kubernetes" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["executionMode"], "kubernetes");
+
+    for payload in [
+        json!({ "executionMode": "any" }),
+        json!({ "executionMode": null }),
+    ] {
+        let (status, body) = send(
+            cloud.clone(),
+            board_request(
+                Method::PATCH,
+                "/api/instance/settings/general",
+                Some(payload),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, managed_body, "{body}");
+    }
+    let (status, body) = send(
+        cloud.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({
+                "executionMode": "kubernetes",
+                "censorUsernameInLogs": true,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["executionMode"], "kubernetes");
+    assert_eq!(body["censorUsernameInLogs"], true);
+
+    // Fresh cloud row: null and `any` compare equal; pinning fails.
+    let fresh_store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    ensure_environments_table(&fresh_store).await;
+    let fresh_cloud = general_router_with(&fresh_store, cloud_config());
+    let (status, body) = send(
+        fresh_cloud.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "executionMode": null })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["executionMode"], Value::Null);
+    let (status, body) = send(
+        fresh_cloud.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "executionMode": "kubernetes" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, managed_body, "{body}");
+}
+
+#[tokio::test]
+async fn general_operator_hidden_fields_allow_only_echoes() {
+    let config = general_local_config(&[(
+        "PAPERCLIP_HIDDEN_SETTINGS",
+        "instance.general.backupRetention,instance.general.censorUsernameInLogs",
+    )]);
+    let (router, _store) = local_router_with_store(config).await;
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "backupRetention": { "dailyDays": 14 } })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "error": "backupRetention is managed by the hosting operator on this instance",
+            "details": { "code": "settings_operator_managed" },
+        }),
+        "{body}"
+    );
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "censorUsernameInLogs": true })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "error": "censorUsernameInLogs is managed by the hosting operator on this instance",
+            "details": { "code": "settings_operator_managed" },
+        }),
+        "{body}"
+    );
+
+    // Same-value echoes (retention in a different key order) pass,
+    // and non-hidden changes in the same patch still apply.
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({
+                "monthlyMonths": 1,
+                "dailyDays": 7,
+                "weeklyWeeks": 4,
+                "censorUsernameInLogs": false,
+                "feedbackDataSharingPreference": "allowed",
+            })),
+        ),
+    )
+    .await;
+    // Note: retention members arrive at top level here only through
+    // the nested object below; this flat echo must 400 instead.
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({
+                "backupRetention": {
+                    "monthlyMonths": 1,
+                    "dailyDays": 7,
+                    "weeklyWeeks": 4,
+                },
+                "censorUsernameInLogs": false,
+                "feedbackDataSharingPreference": "allowed",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["feedbackDataSharingPreference"], "allowed");
+    assert_eq!(body["censorUsernameInLogs"], false);
+    assert_eq!(
+        body["backupRetention"],
+        json!({ "dailyDays": 7, "weeklyWeeks": 4, "monthlyMonths": 1 })
+    );
+}
+
+#[tokio::test]
+async fn general_operator_defaults_do_not_turn_into_stored_choices() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    ensure_environments_table(&store).await;
+    let overlay = general_router_with(
+        &store,
+        general_local_config(&[(
+            "PAPERCLIP_SETTING_DEFAULTS",
+            "{\"feedbackDataSharingPreference\":\"allowed\"}",
+        )]),
+    );
+    let plain = general_router_with(&store, general_local_config(&[]));
+
+    let (status, body) = send(
+        overlay.clone(),
+        board_request(Method::GET, "/api/instance/settings/general", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["feedbackDataSharingPreference"], "allowed");
+
+    for _ in 0..2 {
+        let (status, body) = send(
+            overlay.clone(),
+            board_request(
+                Method::PATCH,
+                "/api/instance/settings/general",
+                Some(json!({ "feedbackDataSharingPreference": "allowed" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["feedbackDataSharingPreference"], "allowed");
+    }
+    let raw = stored_general_raw(&store).await.expect("stored row");
+    let stored: Value = serde_json::from_str(&raw).expect("stored json");
+    assert_eq!(
+        stored["feedbackDataSharingPreference"], "prompt",
+        "echoes keep the stored default unchosen: {stored}"
+    );
+    let (status, body) = send(
+        plain.clone(),
+        board_request(Method::GET, "/api/instance/settings/general", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["feedbackDataSharingPreference"], "prompt");
+
+    let (status, body) = send(
+        plain.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "feedbackDataSharingPreference": "not_allowed" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for router in [&overlay, &plain] {
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, "/api/instance/settings/general", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["feedbackDataSharingPreference"], "not_allowed");
+    }
+
+    // Bad operator input fails configuration closed, fixed message.
+    for raw in [
+        "{broken",
+        "[1,2]",
+        "{\"feedbackDataSharingPreference\":\"banana\"}",
+        "{\"feedbackDataSharingPreference\":42}",
+    ] {
+        let err = Config::from_getter(|key| match key {
+            "PAPERCLIP_SETTING_DEFAULTS" => Some(raw.to_owned()),
+            _ => None,
+        })
+        .expect_err("bad operator defaults must fail");
+        assert!(
+            matches!(
+                err,
+                paperclip_server::config::ConfigError::InvalidGeneralSettingDefaults
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "invalid PAPERCLIP_SETTING_DEFAULTS: expected a JSON object with a valid feedbackDataSharingPreference"
+        );
+    }
+}
+
+#[tokio::test]
+async fn general_self_hosted_can_set_and_clear_execution_mode() {
+    let (router, _store) = local_router_with_store(local_config()).await;
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "executionMode": "kubernetes" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["executionMode"], "kubernetes");
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, "/api/instance/settings/general", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["executionMode"], "kubernetes");
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "executionMode": null })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["executionMode"], Value::Null);
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, "/api/instance/settings/general", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["executionMode"], Value::Null);
+}
+
+#[tokio::test]
+async fn general_simultaneous_partial_updates_keep_both_fields() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let company = store.create_company("Delta", "GPA").await.expect("company");
+    let cid = company.id.to_string();
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "censorUsernameInLogs": true })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        router.clone(),
+        board_request(
+            Method::PATCH,
+            "/api/instance/settings/general",
+            Some(json!({ "feedbackDataSharingPreference": "not_allowed" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["censorUsernameInLogs"], true, "first patch survives");
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, "/api/instance/settings/general", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["censorUsernameInLogs"], true);
+    assert_eq!(body["feedbackDataSharingPreference"], "not_allowed");
+
+    let details = general_audit_details(&store, &cid).await;
+    assert_eq!(details.len(), 2, "one audit row per patch: {details:?}");
+    let mut changed: Vec<String> = details
+        .iter()
+        .flat_map(|d| {
+            d["changedKeys"]
+                .as_array()
+                .expect("changedKeys array")
+                .iter()
+                .map(|k| k.as_str().expect("changed key").to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    changed.sort();
+    assert_eq!(
+        changed,
+        vec![
+            "censorUsernameInLogs".to_owned(),
+            "feedbackDataSharingPreference".to_owned(),
+        ]
+    );
+}
+
+// -- W2-35 environment lease fixtures ------------------------------------------
+
+fn local_router_for(store: &paperclip_db::Store) -> Router {
+    let state = AppState::new(store.clone(), local_config());
+    routes_core::routes()
+        .merge(routes_environments::routes())
+        .with_state(state)
+}
+
+async fn lease_agent(store: &paperclip_db::Store, cid: Uuid, name: &str) -> Uuid {
+    store
+        .create_agent(
+            cid,
+            name,
+            AgentRole::Engineer,
+            &AdapterType::new("process").expect("adapter type"),
+            &json!({}),
+            Some("user-1"),
+            false,
+        )
+        .await
+        .expect("seed agent")
+        .id
+}
+
+async fn seed_issue(
+    store: &paperclip_db::Store,
+    cid: Uuid,
+    creator: Option<&str>,
+    visibility: &str,
+    title: &str,
+) -> Uuid {
+    let issue = store
+        .create_issue(
+            cid,
+            NewIssue {
+                project_id: None,
+                goal_id: None,
+                parent_id: None,
+                title: title.to_owned(),
+                description: None,
+                priority: IssuePriority::Medium,
+                assignee_agent_id: None,
+                assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
+            },
+        )
+        .await
+        .expect("seed issue");
+    sqlx::query("UPDATE issues SET visibility = ?, created_by_user_id = ? WHERE id = ?")
+        .bind(visibility)
+        .bind(creator)
+        .bind(issue.id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("seed issue fields");
+    issue.id
+}
+
+async fn seed_ws(
+    store: &paperclip_db::Store,
+    cid: Uuid,
+    name: &str,
+    source_issue: Option<Uuid>,
+    metadata: Value,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO execution_workspaces \
+             (id, company_id, source_issue_id, name, metadata_json, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(id.to_string())
+    .bind(cid.to_string())
+    .bind(source_issue.map(|u| u.to_string()))
+    .bind(name)
+    .bind(metadata.to_string())
+    .execute(store.pool())
+    .await
+    .expect("seed workspace");
+    id
+}
+
+async fn seed_run_for_issue(
+    store: &paperclip_db::Store,
+    cid: Uuid,
+    agent_id: Uuid,
+    issue_id: Uuid,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO heartbeat_runs \
+             (id, company_id, agent_id, scope_kind, issue_id, status, created_at, updated_at) \
+         VALUES (?, ?, ?, 'issue', ?, 'succeeded', \
+                 '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(id.to_string())
+    .bind(cid.to_string())
+    .bind(agent_id.to_string())
+    .bind(issue_id.to_string())
+    .execute(store.pool())
+    .await
+    .expect("seed run");
+    id
+}
+
+/// Seed one lease row; `patch` overrides by camelCase key
+/// (status, leasePolicy, provider, providerLeaseId, acquiredAt,
+/// lastUsedAt, expiresAt, releasedAt, failureReason,
+/// cleanupStatus, metadata, executionWorkspaceId, issueId,
+/// heartbeatRunId; createdAt defaults to lastUsedAt).
+async fn seed_lease(
+    store: &paperclip_db::Store,
+    cid: Uuid,
+    env_id: Option<Uuid>,
+    patch: Value,
+) -> Uuid {
+    let str_field = |key: &str, fallback: &str| -> String {
+        patch
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    let opt_field = |key: &str| {
+        patch
+            .get(key)
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+    let uuid_field = |key: &str| {
+        patch
+            .get(key)
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+    let last_used = str_field("lastUsedAt", "2026-01-15T10:00:00.000Z");
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO environment_leases \
+             (id, company_id, environment_id, execution_workspace_id, issue_id, \
+              heartbeat_run_id, status, lease_policy, provider, provider_lease_id, \
+              acquired_at, last_used_at, expires_at, released_at, failure_reason, \
+              cleanup_status, metadata_json, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(cid.to_string())
+    .bind(env_id.map(|u| u.to_string()))
+    .bind(uuid_field("executionWorkspaceId"))
+    .bind(uuid_field("issueId"))
+    .bind(uuid_field("heartbeatRunId"))
+    .bind(str_field("status", "active"))
+    .bind(str_field("leasePolicy", "ephemeral"))
+    .bind(opt_field("provider"))
+    .bind(opt_field("providerLeaseId"))
+    .bind(str_field("acquiredAt", "2026-01-15T09:00:00.000Z"))
+    .bind(last_used.clone())
+    .bind(opt_field("expiresAt"))
+    .bind(opt_field("releasedAt"))
+    .bind(opt_field("failureReason"))
+    .bind(opt_field("cleanupStatus"))
+    .bind(
+        patch
+            .get("metadata")
+            .map(Value::to_string)
+            .unwrap_or_else(|| "{}".to_owned()),
+    )
+    .bind(str_field("createdAt", &last_used))
+    .bind(str_field("updatedAt", &last_used))
+    .execute(store.pool())
+    .await
+    .expect("seed lease");
+    id
+}
+
+fn lease_list_uri(env_id: &str) -> String {
+    format!("/api/environments/{env_id}/leases")
+}
+
+fn lease_detail_uri(lease_id: &str) -> String {
+    format!("/api/environment-leases/{lease_id}")
+}
+
+#[tokio::test]
+async fn lease_reads_filter_order_and_repeat() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let cid = store
+        .create_company("Alpha", "LRA")
+        .await
+        .expect("company")
+        .id;
+    let env = seed_env(&store, "lease-env", "ssh", json!({}), json!({}), json!({})).await;
+    let env_uuid = Uuid::parse_str(&env).expect("env uuid");
+    let l1 = seed_lease(
+        &store,
+        cid,
+        Some(env_uuid),
+        json!({ "status": "active", "lastUsedAt": "2026-01-02T00:00:00.000Z" }),
+    )
+    .await;
+    let l2 = seed_lease(
+        &store,
+        cid,
+        Some(env_uuid),
+        json!({
+            "status": "released",
+            "lastUsedAt": "2026-01-03T00:00:00.000Z",
+            "createdAt": "2026-01-03T00:00:00.000Z",
+        }),
+    )
+    .await;
+    let l3 = seed_lease(
+        &store,
+        cid,
+        Some(env_uuid),
+        json!({
+            "status": "active",
+            "lastUsedAt": "2026-01-03T00:00:00.000Z",
+            "createdAt": "2026-01-03T01:00:00.000Z",
+        }),
+    )
+    .await;
+
+    let uri = lease_list_uri(&env);
+    let (status, first) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let ids: Vec<&str> = first
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|row| row["id"].as_str().expect("lease id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            l3.to_string().as_str(),
+            l2.to_string().as_str(),
+            l1.to_string().as_str()
+        ]
+    );
+    let (status, repeat) = send(router.clone(), board_request(Method::GET, &uri, None)).await;
+    assert_eq!(status, StatusCode::OK, "{repeat}");
+    assert_eq!(repeat, first);
+
+    let (status, active) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("{uri}?status=active"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{active}");
+    let active_ids: Vec<&str> = active
+        .as_array()
+        .expect("active")
+        .iter()
+        .map(|row| row["id"].as_str().expect("lease id"))
+        .collect();
+    assert_eq!(
+        active_ids,
+        vec![l3.to_string().as_str(), l1.to_string().as_str()]
+    );
+
+    let (status, detail) = send(
+        router.clone(),
+        board_request(Method::GET, &lease_detail_uri(&l1.to_string()), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let expected_keys = [
+        "id",
+        "companyId",
+        "environmentId",
+        "executionWorkspaceId",
+        "issueId",
+        "heartbeatRunId",
+        "status",
+        "leasePolicy",
+        "provider",
+        "providerLeaseId",
+        "acquiredAt",
+        "lastUsedAt",
+        "expiresAt",
+        "releasedAt",
+        "failureReason",
+        "cleanupStatus",
+        "metadata",
+        "createdAt",
+        "updatedAt",
+    ];
+    for key in expected_keys {
+        assert!(detail.get(key).is_some(), "missing key {key}: {detail}");
+    }
+    assert_eq!(detail["environmentId"], env.as_str());
+    assert_eq!(detail["companyId"], cid.to_string());
+    assert_eq!(detail["status"], "active");
+    assert_eq!(detail["leasePolicy"], "ephemeral");
+    assert!(detail["providerLeaseId"].is_null());
+    assert!(detail["metadata"].is_null());
+    assert!(detail["failureReason"].is_null());
+    assert!(detail["expiresAt"].is_null());
+    assert!(detail["releasedAt"].is_null());
+    assert!(detail["cleanupStatus"].is_null());
+    assert!(detail["executionWorkspaceId"].is_null());
+    assert!(detail["issueId"].is_null());
+    assert!(detail["heartbeatRunId"].is_null());
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM environment_leases WHERE company_id = ?")
+            .bind(cid.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("lease count");
+    assert_eq!(count, 3);
+}
+
+#[tokio::test]
+async fn lease_reads_refuse_agents_and_unscoped_actors() {
+    let (router, store) = auth_router().await;
+    let local = local_router_for(&store);
+    let company_a = store
+        .create_company("Alpha", "LAA")
+        .await
+        .expect("company a");
+    let company_b = store
+        .create_company("Beta", "LAB")
+        .await
+        .expect("company b");
+    let (viewer_id, viewer_key) =
+        seed_general_board_user(&store, "Viewer", "lviewer@example.com", false).await;
+    let (member_id, member_key) =
+        seed_general_board_user(&store, "Member", "lmember@example.com", false).await;
+    let (_outsider_id, outsider_key) =
+        seed_general_board_user(&store, "Outsider", "loutsider@example.com", false).await;
+    let (_root_id, root_key) =
+        seed_general_board_user(&store, "Root", "lroot@example.com", true).await;
+    store
+        .ensure_membership(company_a.id, "user", &viewer_id, Some("viewer"))
+        .await
+        .expect("viewer membership");
+    store
+        .ensure_membership(company_a.id, "user", &member_id, Some("member"))
+        .await
+        .expect("member membership");
+
+    let env = seed_env(&store, "rights-env", "ssh", json!({}), json!({}), json!({})).await;
+    let env_uuid = Uuid::parse_str(&env).expect("env uuid");
+    let lease = seed_lease(&store, company_a.id, Some(env_uuid), json!({})).await;
+    let list_uri = lease_list_uri(&env);
+    let detail_uri = lease_detail_uri(&lease.to_string());
+    let blast_uri = format!("/api/environments/{env}/blast-radius");
+    let alias_uri = format!("/api/environments/{env}/delete-blast-radius");
+
+    // Anonymous: 401 everywhere.
+    for uri in [&list_uri, &detail_uri, &blast_uri, &alias_uri] {
+        let (status, body) = send(router.clone(), anonymous_request(Method::GET, uri)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "authentication required", "{body}");
+    }
+
+    // Agents of either company: 403 board access required.
+    let cid_a_str = company_a.id.to_string();
+    let cid_b_str = company_b.id.to_string();
+    let agent_a_key = agent_key(&local, &cid_a_str).await;
+    let agent_b_key = agent_key(&local, &cid_b_str).await;
+    for key in [&agent_a_key, &agent_b_key] {
+        for uri in [&list_uri, &detail_uri, &blast_uri, &alias_uri] {
+            let (status, body) =
+                send(router.clone(), agent_request(Method::GET, uri, key, None)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["error"], "board access required", "{body}");
+        }
+    }
+
+    // Board with no organization access: lease 403 org, blast 403 admin.
+    for uri in [&list_uri, &detail_uri] {
+        let (status, body) = send(
+            router.clone(),
+            key_request(Method::GET, uri, &outsider_key, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"], "board organization access required",
+            "{body}"
+        );
+    }
+    for uri in [&blast_uri, &alias_uri] {
+        let (status, body) = send(
+            router.clone(),
+            key_request(Method::GET, uri, &outsider_key, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "instance admin access required", "{body}");
+    }
+
+    // Viewer and member of A: leases 200, blast 403 instance admin.
+    for key in [&viewer_key, &member_key] {
+        let (status, body) = send(
+            router.clone(),
+            key_request(Method::GET, &list_uri, key, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("list").len(), 1);
+        let (status, body) = send(
+            router.clone(),
+            key_request(Method::GET, &detail_uri, key, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for uri in [&blast_uri, &alias_uri] {
+            let (status, body) =
+                send(router.clone(), key_request(Method::GET, uri, key, None)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["error"], "instance admin access required", "{body}");
+        }
+    }
+
+    // Instance admin: everything 200.
+    let (status, body) = send(
+        router.clone(),
+        key_request(Method::GET, &list_uri, &root_key, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        router.clone(),
+        key_request(Method::GET, &blast_uri, &root_key, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["environmentId"], env.as_str());
+}
+
+#[tokio::test]
+async fn lease_reads_keep_foreign_and_private_references_hidden() {
+    let (router, store) = auth_router().await;
+    let company_a = store
+        .create_company("Alpha", "LFA")
+        .await
+        .expect("company a");
+    let company_b = store
+        .create_company("Beta", "LFB")
+        .await
+        .expect("company b");
+    let (user1_id, key1) = seed_general_board_user(&store, "One", "lfone@example.com", false).await;
+    let (user2_id, key2) = seed_general_board_user(&store, "Two", "lftwo@example.com", false).await;
+    let (user_b_id, key_b) =
+        seed_general_board_user(&store, "Bee", "lfbee@example.com", false).await;
+    for (cid, uid) in [
+        (company_a.id, &user1_id),
+        (company_a.id, &user2_id),
+        (company_b.id, &user_b_id),
+    ] {
+        store
+            .ensure_membership(cid, "user", uid, Some("member"))
+            .await
+            .expect("membership");
+    }
+    let agent_a = lease_agent(&store, company_a.id, "AgentA").await;
+    let _agent_b = lease_agent(&store, company_b.id, "AgentB").await;
+    let open_issue = seed_issue(&store, company_a.id, None, "open", "Open issue").await;
+    let private_issue = seed_issue(
+        &store,
+        company_a.id,
+        Some(&user2_id),
+        "private",
+        "Private issue",
+    )
+    .await;
+    let run_private = seed_run_for_issue(&store, company_a.id, agent_a, private_issue).await;
+    let ws_private = seed_ws(
+        &store,
+        company_a.id,
+        "ws-priv",
+        Some(private_issue),
+        json!({}),
+    )
+    .await;
+    let ws_foreign = seed_ws(&store, company_b.id, "ws-foreign", None, json!({})).await;
+
+    let env = seed_env(&store, "shared-env", "ssh", json!({}), json!({}), json!({})).await;
+    let env_uuid = Uuid::parse_str(&env).expect("env uuid");
+    let la1 = seed_lease(
+        &store,
+        company_a.id,
+        Some(env_uuid),
+        json!({ "issueId": open_issue }),
+    )
+    .await;
+    let la2 = seed_lease(
+        &store,
+        company_a.id,
+        Some(env_uuid),
+        json!({ "heartbeatRunId": run_private, "lastUsedAt": "2026-01-16T10:00:00.000Z" }),
+    )
+    .await;
+    let la3 = seed_lease(
+        &store,
+        company_a.id,
+        Some(env_uuid),
+        json!({ "executionWorkspaceId": ws_private, "lastUsedAt": "2026-01-17T10:00:00.000Z" }),
+    )
+    .await;
+    let la4 = seed_lease(
+        &store,
+        company_a.id,
+        Some(env_uuid),
+        json!({ "executionWorkspaceId": ws_foreign, "lastUsedAt": "2026-01-18T10:00:00.000Z" }),
+    )
+    .await;
+    let lb1 = seed_lease(&store, company_b.id, Some(env_uuid), json!({})).await;
+    // Cross-company stored issue: excluded from both reads.
+    let lb2 = seed_lease(
+        &store,
+        company_b.id,
+        Some(env_uuid),
+        json!({ "issueId": open_issue, "lastUsedAt": "2026-01-19T10:00:00.000Z" }),
+    )
+    .await;
+
+    let list_ids = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .expect("list")
+            .iter()
+            .map(|row| row["id"].as_str().expect("lease id").to_owned())
+            .collect()
+    };
+    let uri = lease_list_uri(&env);
+    let (status, body) = send(router.clone(), key_request(Method::GET, &uri, &key1, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(list_ids(&body), vec![la4.to_string(), la1.to_string()]);
+    let (status, body) = send(router.clone(), key_request(Method::GET, &uri, &key2, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids2 = list_ids(&body);
+    assert!(ids2.contains(&la2.to_string()), "{ids2:?}");
+    assert!(ids2.contains(&la3.to_string()), "{ids2:?}");
+    assert!(ids2.contains(&la1.to_string()), "{ids2:?}");
+    assert!(!ids2.contains(&lb1.to_string()), "{ids2:?}");
+    let (status, body) = send(router.clone(), key_request(Method::GET, &uri, &key_b, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(list_ids(&body), vec![lb1.to_string()]);
+
+    // Private-linked detail: hidden from user1, visible to user2.
+    for (key, want) in [(&key1, StatusCode::NOT_FOUND), (&key2, StatusCode::OK)] {
+        let (status, body) = send(
+            router.clone(),
+            key_request(Method::GET, &lease_detail_uri(&la2.to_string()), key, None),
+        )
+        .await;
+        assert_eq!(status, want, "{body}");
+        if want == StatusCode::NOT_FOUND {
+            assert_eq!(body["error"], "environment lease not found", "{body}");
+        }
+    }
+    // Cross-company stored issue detail is concealed everywhere.
+    let (status, body) = send(
+        router.clone(),
+        key_request(
+            Method::GET,
+            &lease_detail_uri(&lb2.to_string()),
+            &key_b,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Foreign workspace reference projects as null.
+    let (status, body) = send(
+        router.clone(),
+        key_request(
+            Method::GET,
+            &lease_detail_uri(&la4.to_string()),
+            &key2,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["executionWorkspaceId"].is_null(), "{body}");
+}
+
+#[tokio::test]
+async fn lease_reads_reject_invalid_query_and_missing_ids() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let env = seed_env(&store, "query-env", "ssh", json!({}), json!({}), json!({})).await;
+    let uri = lease_list_uri(&env);
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("{uri}?status=bogus"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "Invalid environment lease status");
+
+    for bad_env in ["not-a-uuid", &Uuid::new_v4().to_string()] {
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &lease_list_uri(bad_env), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "environment not found", "{body}");
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                &format!("/api/environments/{bad_env}/delete-blast-radius"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "environment not found", "{body}");
+    }
+
+    for bad_lease in ["not-a-uuid", &Uuid::new_v4().to_string()] {
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &lease_detail_uri(bad_lease), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "environment lease not found", "{body}");
+    }
+}
+
+#[tokio::test]
+async fn lease_projection_omits_provider_context() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let cid = store
+        .create_company("Alpha", "LPC")
+        .await
+        .expect("company")
+        .id;
+    let env = seed_env(
+        &store,
+        "provider-env",
+        "ssh",
+        json!({}),
+        json!({}),
+        json!({}),
+    )
+    .await;
+    let env_uuid = Uuid::parse_str(&env).expect("env uuid");
+    let failed = seed_lease(
+        &store,
+        cid,
+        Some(env_uuid),
+        json!({
+            "status": "failed",
+            "provider": "acme",
+            "providerLeaseId": "prov-123",
+            "failureReason": "raw boom token=supersecretvalue",
+            "cleanupStatus": "failed",
+            "metadata": { "secret": "hidden" },
+        }),
+    )
+    .await;
+    let clean = seed_lease(
+        &store,
+        cid,
+        Some(env_uuid),
+        json!({ "status": "released", "failureReason": "   " }),
+    )
+    .await;
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, &lease_detail_uri(&failed.to_string()), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["provider"], "acme");
+    assert_eq!(body["status"], "failed");
+    assert_eq!(body["cleanupStatus"], "failed");
+    assert!(body["providerLeaseId"].is_null(), "{body}");
+    assert!(body["metadata"].is_null(), "{body}");
+    assert_eq!(body["failureReason"], "Environment lease operation failed");
+
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::GET, &lease_detail_uri(&clean.to_string()), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["failureReason"].is_null(), "{body}");
+}
+
+#[tokio::test]
+async fn blast_alias_reuses_report_and_enforces_lease_guards() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let cid = store
+        .create_company("Alpha", "LGB")
+        .await
+        .expect("company")
+        .id;
+    let agent = lease_agent(&store, cid, "Worker").await;
+    let env = seed_env(&store, "guard-env", "ssh", json!({}), json!({}), json!({})).await;
+    let env_uuid = Uuid::parse_str(&env).expect("env uuid");
+    let issue = seed_issue(&store, cid, None, "open", "Guarded issue").await;
+    let ws = seed_ws(
+        &store,
+        cid,
+        "ws-alpha",
+        Some(issue),
+        json!({ "environmentId": env }),
+    )
+    .await;
+    let _sel_ws = seed_ws(
+        &store,
+        cid,
+        "ws-select",
+        None,
+        json!({ "environmentId": env }),
+    )
+    .await;
+    sqlx::query("UPDATE agents SET default_environment_id = ? WHERE id = ?")
+        .bind(&env)
+        .bind(agent.to_string())
+        .execute(store.pool())
+        .await
+        .expect("agent default");
+
+    let active_eph = seed_lease(
+        &store,
+        cid,
+        Some(env_uuid),
+        json!({ "status": "active", "lastUsedAt": "2026-01-15T10:00:00.000Z" }),
+    )
+    .await;
+    let pending = seed_lease(
+        &store,
+        cid,
+        Some(env_uuid),
+        json!({ "status": "pending_cleanup", "lastUsedAt": "2026-01-15T11:00:00.000Z" }),
+    )
+    .await;
+    let holder = seed_lease(
+        &store,
+        cid,
+        Some(env_uuid),
+        json!({
+            "status": "retained",
+            "leasePolicy": "reuse_by_environment",
+            "executionWorkspaceId": ws,
+            "issueId": issue,
+            "lastUsedAt": "2026-01-15T12:00:00.000Z",
+        }),
+    )
+    .await;
+    let released_eph = seed_lease(
+        &store,
+        cid,
+        Some(env_uuid),
+        json!({ "status": "released", "lastUsedAt": "2026-01-15T13:00:00.000Z" }),
+    )
+    .await;
+    let _ = (active_eph, released_eph);
+
+    let blast_uri = format!("/api/environments/{env}/blast-radius");
+    let alias_uri = format!("/api/environments/{env}/delete-blast-radius");
+    let (status, blast) = send(router.clone(), board_request(Method::GET, &blast_uri, None)).await;
+    assert_eq!(status, StatusCode::OK, "{blast}");
+    let (status, alias) = send(router.clone(), board_request(Method::GET, &alias_uri, None)).await;
+    assert_eq!(status, StatusCode::OK, "{alias}");
+    assert_eq!(alias, blast);
+    assert_eq!(blast["environmentId"], env.as_str());
+    assert_eq!(blast["canDelete"], false);
+    assert_eq!(
+        blast["deleteBlockedReasons"],
+        json!([
+            "pending_sandbox_cleanup",
+            "reusable_sandbox_lease",
+            "active_lease"
+        ])
+    );
+    assert_eq!(blast["pendingCleanupLeaseCount"], 1);
+    assert_eq!(blast["reusableSandboxLeaseCount"], 1);
+    assert_eq!(blast["activeRuntimeUse"]["activeLeaseCount"], 1);
+    assert_eq!(blast["activeRuntimeUse"]["hasActiveRuntimeUse"], true);
+    assert!(blast["activeRuntimeUse"]["activeCustomImageSetupSessionCount"].is_null());
+    let holders = blast["reusableSandboxLeaseHolders"]
+        .as_array()
+        .expect("holders");
+    assert_eq!(holders.len(), 1);
+    assert_eq!(holders[0]["leaseId"], holder.to_string());
+    assert_eq!(holders[0]["leasePolicy"], "reuse_by_environment");
+    assert_eq!(holders[0]["executionWorkspaceId"], ws.to_string());
+    assert_eq!(holders[0]["executionWorkspaceName"], "ws-alpha");
+    assert_eq!(holders[0]["issueId"], issue.to_string());
+    assert!(holders[0]["issueIdentifier"].is_string(), "{holders:?}");
+    assert_eq!(holders[0]["issueTitle"], "Guarded issue");
+    let statics = &blast["staticReferences"];
+    assert_eq!(statics["isManagedLocal"], false);
+    assert_eq!(statics["isInstanceDefault"], false);
+    assert_eq!(statics["agentDefaultCount"], 1);
+    assert_eq!(statics["executionWorkspaceSelectionCount"], 2);
+    assert_eq!(statics["projectSelectionCount"], 0);
+    assert_eq!(statics["secretBindingCount"], 0);
+    assert!(statics["issueSelectionCount"].is_null());
+
+    // DELETE is blocked atomically; evidence stays intact.
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::DELETE, &format!("/api/environments/{env}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"],
+        "Cannot delete this environment while sandbox cleanup is pending."
+    );
+    assert_eq!(
+        body["deleteBlockedReasons"],
+        json!([
+            "pending_sandbox_cleanup",
+            "reusable_sandbox_lease",
+            "active_lease"
+        ])
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM environment_leases WHERE environment_id = ?")
+            .bind(&env)
+            .fetch_one(store.pool())
+            .await
+            .expect("lease count");
+    assert_eq!(count, 4);
+
+    // Clear every blocker, then deletion succeeds and the
+    // historical leases survive with a null environment.
+    for (lease_id, new_status) in [
+        (active_eph, "released"),
+        (pending, "expired"),
+        (holder, "expired"),
+    ] {
+        sqlx::query("UPDATE environment_leases SET status = ? WHERE id = ?")
+            .bind(new_status)
+            .bind(lease_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("clear blocker");
+    }
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::DELETE, &format!("/api/environments/{env}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "ok": true }));
+    let (status, _) = send(
+        router.clone(),
+        board_request(Method::GET, &format!("/api/environments/{env}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let orphaned: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM environment_leases \
+         WHERE company_id = ? AND environment_id IS NULL",
+    )
+    .bind(cid.to_string())
+    .fetch_one(store.pool())
+    .await
+    .expect("orphaned count");
+    assert_eq!(orphaned, 4);
+}
+
+#[tokio::test]
+async fn blast_existing_local_and_default_guards_still_apply() {
+    let (router, store) = local_router_with_store(local_config()).await;
+    let cid = create_company(&router, "LBL").await;
+    let (status, local) =
+        create_environment(&router, &cid, json!({ "name": "home2", "driver": "local" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{local}");
+    let local_id = env_id(&local);
+    let (status, ssh) =
+        create_environment(&router, &cid, json!({ "name": "remote2", "driver": "ssh" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{ssh}");
+    let ssh_id = env_id(&ssh);
+
+    let alias = |router: Router, id: String| async move {
+        send(
+            router,
+            board_request(
+                Method::GET,
+                &format!("/api/environments/{id}/delete-blast-radius"),
+                None,
+            ),
+        )
+        .await
+    };
+    let (status, body) = alias(router.clone(), local_id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleteBlockedReasons"], json!(["managed_local"]));
+    assert_eq!(body["canDelete"], false);
+    assert_eq!(body["staticReferences"]["isManagedLocal"], true);
+
+    store
+        .set_instance_default_environment(Some(Uuid::parse_str(&ssh_id).expect("uuid")))
+        .await
+        .expect("set default");
+    let (status, body) = alias(router.clone(), ssh_id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleteBlockedReasons"], json!(["instance_default"]));
+    assert_eq!(body["staticReferences"]["isInstanceDefault"], true);
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::DELETE, &format!("/api/environments/{ssh_id}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("instance default"))
+    );
+
+    store
+        .set_instance_default_environment(None)
+        .await
+        .expect("clear default");
+    let (status, body) = alias(router.clone(), ssh_id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["canDelete"], true);
+    assert_eq!(body["deleteBlockedReasons"], json!([]));
+    let (status, body) = alias(router.clone(), local_id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleteBlockedReasons"], json!(["managed_local"]));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM environments WHERE id = ?")
+        .bind(&ssh_id)
+        .fetch_one(store.pool())
+        .await
+        .expect("env count");
+    assert_eq!(count, 1);
 }

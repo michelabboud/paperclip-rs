@@ -563,7 +563,7 @@ pub(super) async fn active_pause(
         .transpose()
 }
 
-fn interaction_comment(payload: &Value, issue_id: Uuid) -> Option<Uuid> {
+pub(super) fn interaction_comment(payload: &Value, issue_id: Uuid) -> Option<Uuid> {
     if json_issue_id(payload) != Some(issue_id) {
         return None;
     }
@@ -612,6 +612,88 @@ pub(super) async fn verified_interaction(
             .await?
             .is_some(),
     )
+}
+
+/// Queue admission (W2-12): the verified board comment behind a
+/// wake payload, when the actor and comment checks pass.
+pub(super) async fn verified_queue_comment(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    issue_id: Uuid,
+    payload: &Value,
+    actor_type: Option<&str>,
+    actor_id: Option<&str>,
+) -> StoreResult<Option<VerifiedComment>> {
+    verified_comment(conn, company_id, issue_id, payload, actor_type, actor_id).await
+}
+
+/// Queue admission (W2-12): true when the comment is the verified
+/// anchor of a still-pending legacy wake (queued with its two-way
+/// linked queued run, or deferred) that has no index row yet.
+pub(super) async fn verified_legacy_queue_comment(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    comment_id: Uuid,
+) -> StoreResult<bool> {
+    let comment_row = sqlx::query(
+        "SELECT issue_id FROM issue_comments          WHERE id = ? AND company_id = ? AND deleted_at IS NULL",
+    )
+    .bind(comment_id.to_string())
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(comment_row) = comment_row else {
+        return Ok(false);
+    };
+    let issue_id = parse_uuid("issue_id", &text(&comment_row, "issue_id")?)?;
+    let wakes = sqlx::query(
+        "SELECT id, status, run_id, agent_id, payload,                 requested_by_actor_type AS atype,                 requested_by_actor_id AS aid          FROM agent_wakeup_requests          WHERE company_id = ? AND status IN ('queued', 'deferred_issue_execution')",
+    )
+    .bind(company_id.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    for wake in &wakes {
+        let Some(payload_text) = opt_text(wake, "payload")? else {
+            continue;
+        };
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_text) else {
+            continue;
+        };
+        if interaction_comment(&payload, issue_id) != Some(comment_id) {
+            continue;
+        }
+        let verified = verified_interaction(
+            conn,
+            company_id,
+            issue_id,
+            &payload,
+            opt_text(wake, "atype")?.as_deref(),
+            opt_text(wake, "aid")?.as_deref(),
+        )
+        .await?;
+        if !verified {
+            continue;
+        }
+        if text(wake, "status")? == "deferred_issue_execution" {
+            return Ok(true);
+        }
+        let Some(run_id) = opt_text(wake, "run_id")? else {
+            continue;
+        };
+        let linked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM heartbeat_runs              WHERE id = ? AND company_id = ? AND agent_id = ?                AND wakeup_request_id = ? AND status = 'queued'",
+        )
+        .bind(&run_id)
+        .bind(company_id.to_string())
+        .bind(text(wake, "agent_id")?)
+        .bind(text(wake, "id")?)
+        .fetch_one(&mut *conn)
+        .await?;
+        if linked > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Clone, PartialEq, Eq)]

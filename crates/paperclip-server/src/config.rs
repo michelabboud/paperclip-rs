@@ -57,6 +57,13 @@ pub enum ConfigError {
     /// and the parser reason only — never file contents.
     #[error("invalid instance config file {path}: {reason}")]
     InvalidConfigFile { path: String, reason: String },
+    /// `PAPERCLIP_SETTING_DEFAULTS` malformed or carrying an invalid
+    /// known value (W2-14). Deliberately carries no environment value:
+    /// boot fails closed without echoing operator input.
+    #[error(
+        "invalid PAPERCLIP_SETTING_DEFAULTS: expected a JSON object with a valid feedbackDataSharingPreference"
+    )]
+    InvalidGeneralSettingDefaults,
 }
 
 /// The known placeholder from example configs. Refused in every mode: a
@@ -109,6 +116,13 @@ pub struct Config {
     /// platform-provisioned environment floor only; the values
     /// themselves are never read here.
     pub cloud_managed: bool,
+    /// `PAPERCLIP_CLOUD_STACK_ID` (W2-50): trimmed stack identifier
+    /// pinning the Cloud primary company. Blank values normalize
+    /// to `None`; omitted from `Debug` like the secret fields.
+    pub cloud_stack_id: Option<String>,
+    /// `PAPERCLIP_SERVER_METRICS` (W2-52), default off: enables
+    /// the instance server-metrics snapshot route.
+    pub server_metrics_enabled: bool,
     /// `PAPERCLIP_GITHUB_API_BASE_URL`, default `https://api.github.com`
     /// (Phase 40 E40-16): operator-configured GitHub API base for
     /// the production skill-scan reader. Operator configuration,
@@ -119,6 +133,15 @@ pub struct Config {
     /// Secret: never formatted or logged (the `signing_secret`
     /// precedent).
     pub github_token: Option<String>,
+    /// `PAPERCLIP_HIDDEN_SETTINGS` general suffixes (W2-14): fields
+    /// of `instance.general` the hosting operator manages. Only the
+    /// three recognized field-backed keys are collected; all other
+    /// entries are ignored here.
+    pub general_hidden_fields: std::collections::BTreeSet<String>,
+    /// `PAPERCLIP_SETTING_DEFAULTS.feedbackDataSharingPreference`
+    /// (W2-14): read-time operator default for the feedback sharing
+    /// preference; never persisted.
+    pub general_feedback_default: Option<String>,
 }
 
 /// Manual `Debug` (latent-leak guard): the three secret
@@ -146,6 +169,8 @@ impl std::fmt::Debug for Config {
             .field("secrets_strict_mode", &self.secrets_strict_mode)
             .field("cloud_managed", &self.cloud_managed)
             .field("github_token", &self.github_token.is_some())
+            .field("general_hidden_fields", &self.general_hidden_fields)
+            .field("general_feedback_default", &self.general_feedback_default)
             .finish()
     }
 }
@@ -354,6 +379,52 @@ impl Config {
             .unwrap_or_else(|| "https://api.github.com".to_owned());
         let github_token = get("PAPERCLIP_GITHUB_TOKEN").map(|raw| raw.trim().to_owned());
 
+        // W2-14 operator inputs for instance general settings. The
+        // hidden-settings list is comma-separated and trimmed; only
+        // the three recognized `instance.general.*` field keys are
+        // collected here, everything else is ignored. Setting
+        // defaults must be a JSON object; unknown keys are ignored
+        // and a bad known value fails boot closed.
+        let general_hidden_fields: std::collections::BTreeSet<String> =
+            get("PAPERCLIP_HIDDEN_SETTINGS")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter_map(|entry| match entry {
+                            "instance.general.censorUsernameInLogs" => {
+                                Some("censorUsernameInLogs".to_owned())
+                            }
+                            "instance.general.backupRetention" => {
+                                Some("backupRetention".to_owned())
+                            }
+                            "instance.general.feedbackDataSharingPreference" => {
+                                Some("feedbackDataSharingPreference".to_owned())
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        let general_feedback_default = match get("PAPERCLIP_SETTING_DEFAULTS") {
+            None => None,
+            Some(raw) => {
+                let parsed: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|_| ConfigError::InvalidGeneralSettingDefaults)?;
+                let Some(object) = parsed.as_object() else {
+                    return Err(ConfigError::InvalidGeneralSettingDefaults);
+                };
+                match object.get("feedbackDataSharingPreference") {
+                    None => None,
+                    Some(serde_json::Value::String(value))
+                        if matches!(value.as_str(), "allowed" | "not_allowed" | "prompt") =>
+                    {
+                        Some(value.clone())
+                    }
+                    Some(_) => return Err(ConfigError::InvalidGeneralSettingDefaults),
+                }
+            }
+        };
+
         Ok(Self {
             port,
             host,
@@ -372,8 +443,23 @@ impl Config {
             secrets_strict_mode,
             cloud_managed: get("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN").is_some()
                 || get("PAPERCLIP_MANAGED_CONFIG").is_some(),
+            cloud_stack_id: get("PAPERCLIP_CLOUD_STACK_ID")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            server_metrics_enabled: {
+                let raw = get("PAPERCLIP_SERVER_METRICS").filter(|value| !value.trim().is_empty());
+                match parse_bool_env(raw, "PAPERCLIP_SERVER_METRICS") {
+                    Ok(value) => value.unwrap_or(false),
+                    Err(ConfigError::InvalidBoolEnv(key, _)) => {
+                        return Err(ConfigError::InvalidBoolEnv(key, "[REDACTED]".to_owned()));
+                    }
+                    Err(err) => return Err(err),
+                }
+            },
             github_api_base_url,
             github_token,
+            general_hidden_fields,
+            general_feedback_default,
         })
     }
 

@@ -198,7 +198,7 @@ fn migration_0059_and_company_scoping() {
             .fetch_one(a.store.pool())
             .await
             .unwrap();
-        assert_eq!(version, "0059_issue_tree_control");
+        assert_eq!(version, "0074_remote_agent_profiles");
     });
 }
 
