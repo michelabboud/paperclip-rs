@@ -1,10 +1,11 @@
 # Full handoff — parity lanes, second edition (W2 remainder + W3/W4 + scenarios)
 
 Coordinator pickup, 2026-12-17: the seven ledger tests now expect 74
-migrations ending at `0074_remote_agent_profiles`, and this batch is
-the 0.1.53 landing. Clippy cleanup and the strong prerequisites in
-§7 are still open. The sections below are the lane's record and
-were not rewritten.
+migrations ending at `0074_remote_agent_profiles`. That batch is
+commit `dff745a` (`checkpoint/0.1.53`). The clippy warnings named
+in §8 are cleared in 0.1.54. The strong prerequisites in §7 are
+still open. The sections below are the lane's record and were not
+rewritten.
 
 Date: 2026-12-17. Session: waxen-mirfak. Supersedes the state in
 `docs/handoffs/2026-12-16-handoff-parity-lanes.md` (read that first for

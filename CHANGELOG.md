@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.54 — 2026-12-17
+
+- Cleared the clippy warnings that came in with the parity
+  batch: twenty in the database library and five in the server
+  tests. Three test helpers that pass one argument per inserted
+  column keep an explicit allow.
+
 ## 0.1.53 — 2026-12-17
 
 - Parity lanes through migration 0074: personal views, recent

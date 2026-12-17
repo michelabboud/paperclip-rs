@@ -7329,18 +7329,19 @@ impl Store {
                 None
             };
 
-            if acknowledged && v2 {
-                if let Some(agent) = &agent_id {
-                    if !baseline_agents.contains(agent) && legacy_agents.insert(agent.clone()) {
-                        findings.push(serde_json::json!({
-                            "kind": "legacy_runtime",
-                            "entityId": agent,
-                            "repairable": false,
-                            "actual": { "baseline": "missing" },
-                            "expected": { "baseline": "reconciled" },
-                        }));
-                    }
-                }
+            if acknowledged
+                && v2
+                && let Some(agent) = &agent_id
+                && !baseline_agents.contains(agent)
+                && legacy_agents.insert(agent.clone())
+            {
+                findings.push(serde_json::json!({
+                    "kind": "legacy_runtime",
+                    "entityId": agent,
+                    "repairable": false,
+                    "actual": { "baseline": "missing" },
+                    "expected": { "baseline": "reconciled" },
+                }));
             }
             if usage.get("accountingLateReceiptPending") == Some(&Value::Bool(true)) {
                 let error = opt_text(row, "accounting_last_error")?
@@ -7374,71 +7375,71 @@ impl Store {
                     }));
                 }
             }
-            if acknowledged && v2 {
-                if let Some((event_count, cents, input, cached, output, sub_count)) = totals {
-                    if event_count >= 1 {
-                        let expected_token = |key: &str| -> String {
-                            match usage.get(key) {
-                                None | Some(Value::Null) => "0".to_owned(),
-                                Some(Value::Number(n)) => {
-                                    if let Some(i) = n.as_i64() {
-                                        if i >= 0 {
-                                            i.to_string()
-                                        } else {
-                                            "invalid receipt".to_owned()
-                                        }
-                                    } else if let Some(u) = n.as_u64() {
-                                        u.to_string()
-                                    } else {
-                                        "invalid receipt".to_owned()
-                                    }
+            if acknowledged
+                && v2
+                && let Some((event_count, cents, input, cached, output, sub_count)) = totals
+                && event_count >= 1
+            {
+                let expected_token = |key: &str| -> String {
+                    match usage.get(key) {
+                        None | Some(Value::Null) => "0".to_owned(),
+                        Some(Value::Number(n)) => {
+                            if let Some(i) = n.as_i64() {
+                                if i >= 0 {
+                                    i.to_string()
+                                } else {
+                                    "invalid receipt".to_owned()
                                 }
-                                Some(Value::String(s)) => match s.trim().parse::<i64>() {
-                                    Ok(i) if i >= 0 => i.to_string(),
-                                    _ => "invalid receipt".to_owned(),
-                                },
-                                _ => "invalid receipt".to_owned(),
+                            } else if let Some(u) = n.as_u64() {
+                                u.to_string()
+                            } else {
+                                "invalid receipt".to_owned()
                             }
-                        };
-                        let subscription = usage.get("billingType")
-                            == Some(&Value::String("subscription_included".to_owned()))
-                            || sub_count == event_count;
-                        let expected_cents = if subscription {
-                            cost_exact_cents(0)
-                        } else {
-                            let usage_value = ["cacheAdjustedCostUsd", "costUsdExact", "costUsd"]
-                                .iter()
-                                .find_map(|key| usage.get(*key))
-                                .filter(|value| !value.is_null());
-                            match usage_value {
-                                None => cost_exact_cents(0),
-                                Some(value) => Self::receipt_usd_sub_cents(value)
-                                    .map(cost_exact_cents)
-                                    .unwrap_or_else(|| "invalid receipt".to_owned()),
-                            }
-                        };
-                        let actual = serde_json::json!({
-                            "cents": cost_exact_cents(cents),
-                            "input": input.to_string(),
-                            "cached": cached.to_string(),
-                            "output": output.to_string(),
-                        });
-                        let expected = serde_json::json!({
-                            "cents": expected_cents,
-                            "input": expected_token("inputTokens"),
-                            "cached": expected_token("cachedInputTokens"),
-                            "output": expected_token("outputTokens"),
-                        });
-                        if actual != expected {
-                            findings.push(serde_json::json!({
-                                "kind": "receipt_mismatch",
-                                "entityId": run_id,
-                                "repairable": false,
-                                "actual": actual,
-                                "expected": expected,
-                            }));
                         }
+                        Some(Value::String(s)) => match s.trim().parse::<i64>() {
+                            Ok(i) if i >= 0 => i.to_string(),
+                            _ => "invalid receipt".to_owned(),
+                        },
+                        _ => "invalid receipt".to_owned(),
                     }
+                };
+                let subscription = usage.get("billingType")
+                    == Some(&Value::String("subscription_included".to_owned()))
+                    || sub_count == event_count;
+                let expected_cents = if subscription {
+                    cost_exact_cents(0)
+                } else {
+                    let usage_value = ["cacheAdjustedCostUsd", "costUsdExact", "costUsd"]
+                        .iter()
+                        .find_map(|key| usage.get(*key))
+                        .filter(|value| !value.is_null());
+                    match usage_value {
+                        None => cost_exact_cents(0),
+                        Some(value) => Self::receipt_usd_sub_cents(value)
+                            .map(cost_exact_cents)
+                            .unwrap_or_else(|| "invalid receipt".to_owned()),
+                    }
+                };
+                let actual = serde_json::json!({
+                    "cents": cost_exact_cents(cents),
+                    "input": input.to_string(),
+                    "cached": cached.to_string(),
+                    "output": output.to_string(),
+                });
+                let expected = serde_json::json!({
+                    "cents": expected_cents,
+                    "input": expected_token("inputTokens"),
+                    "cached": expected_token("cachedInputTokens"),
+                    "output": expected_token("outputTokens"),
+                });
+                if actual != expected {
+                    findings.push(serde_json::json!({
+                        "kind": "receipt_mismatch",
+                        "entityId": run_id,
+                        "repairable": false,
+                        "actual": actual,
+                        "expected": expected,
+                    }));
                 }
             }
         }
@@ -7468,7 +7469,7 @@ impl Store {
     /// (W2-28).
     pub async fn inspect_accounting(&self, company_id: Uuid) -> StoreResult<Value> {
         let mut tx = self.begin_cost_report_tx().await?;
-        let inspected = Self::inspect_accounting_on(&mut *tx, company_id).await?;
+        let inspected = Self::inspect_accounting_on(&mut tx, company_id).await?;
         tx.commit().await?;
         Ok(inspected)
     }
@@ -7509,7 +7510,7 @@ impl Store {
                     .execute(&mut *tx)
                     .await?;
             }
-            let inspected = match Self::inspect_accounting_on(&mut *tx, company_id).await {
+            let inspected = match Self::inspect_accounting_on(&mut tx, company_id).await {
                 Ok(value) => value,
                 Err(err) if attempt < 2 && is_retryable(&err) => continue,
                 Err(err) => return Err(err),
@@ -7518,7 +7519,7 @@ impl Store {
                 return Err(StoreError::Conflict(CONFLICT_TEXT.to_owned()));
             }
             self.log_activity_on(
-                &mut *tx,
+                &mut tx,
                 company_id,
                 "user",
                 actor_id,
@@ -8089,7 +8090,7 @@ impl Store {
     ) -> StoreResult<()> {
         let mut conn = self.pool.acquire().await?;
         self.log_activity_on(
-            &mut *conn,
+            &mut conn,
             company_id,
             actor_type,
             actor_id,
@@ -26704,7 +26705,7 @@ impl Store {
         company_id: Uuid,
     ) -> StoreResult<()> {
         let mut conn = self.pool.acquire().await?;
-        self.finance_belongs_to_company_on(&mut *conn, table, label, id, company_id)
+        self.finance_belongs_to_company_on(&mut conn, table, label, id, company_id)
             .await
     }
 
@@ -27067,9 +27068,9 @@ impl Store {
         input: &Value,
     ) -> StoreResult<Value> {
         let mut tx = self.begin_write().await?;
-        self.lock_invoice_company_on(&mut *tx, company_id).await?;
+        self.lock_invoice_company_on(&mut tx, company_id).await?;
         let value = self
-            .record_finance_event_on(&mut *tx, company_id, input)
+            .record_finance_event_on(&mut tx, company_id, input)
             .await?;
         tx.commit().await?;
         Ok(value)
@@ -27179,7 +27180,7 @@ impl Store {
                     "model": opt_text(row, "model")?,
                 });
                 candidates.push(
-                    invoice_cost_candidates_on(&mut *tx, company_id, &biller, &matching).await?,
+                    invoice_cost_candidates_on(&mut tx, company_id, &biller, &matching).await?,
                 );
             } else {
                 candidates.push(Vec::new());
@@ -27252,7 +27253,7 @@ impl Store {
     ) -> StoreResult<Value> {
         let normalized = normalize_invoice_input(input)?;
         let mut tx = self.begin_write().await?;
-        self.lock_invoice_company_on(&mut *tx, company_id).await?;
+        self.lock_invoice_company_on(&mut tx, company_id).await?;
 
         let existing = sqlx::query(
             "SELECT id, company_id, biller, external_id, currency, receipt_hash, \
@@ -27266,7 +27267,7 @@ impl Store {
         .await?;
         if let Some(row) = &existing {
             if text(row, "receipt_hash")? == normalized.receipt_hash {
-                return Ok(billing_invoice_header_value(row)?);
+                return billing_invoice_header_value(row);
             }
             return Err(StoreError::Conflict(
                 "Invoice identifier already has different contents".to_owned(),
@@ -27311,7 +27312,7 @@ impl Store {
                     "model": line.model,
                 });
                 candidates.push(
-                    invoice_cost_candidates_on(&mut *tx, company_id, &normalized.biller, &matching)
+                    invoice_cost_candidates_on(&mut tx, company_id, &normalized.biller, &matching)
                         .await?,
                 );
             } else {
@@ -27388,21 +27389,18 @@ impl Store {
         }
 
         for (line, cands) in normalized.lines.iter().zip(candidates.iter()) {
-            let chosen: Option<Uuid> = if line.kind == "inference" {
-                if cands.len() >= 2 {
-                    None
-                } else if cands.len() == 1
+            let ambiguous_match = cands.len() >= 2
+                || (cands.len() == 1
                     && sole_counts
                         .get(&cands[0].0.to_string())
                         .copied()
                         .unwrap_or(0)
-                        > 1
-                {
-                    None
-                } else {
-                    line.cost_event_id
-                        .or_else(|| cands.first().map(|candidate| candidate.0))
-                }
+                        > 1);
+            let chosen: Option<Uuid> = if line.kind == "inference" && ambiguous_match {
+                None
+            } else if line.kind == "inference" {
+                line.cost_event_id
+                    .or_else(|| cands.first().map(|candidate| candidate.0))
             } else {
                 line.cost_event_id
             };
@@ -27411,7 +27409,7 @@ impl Store {
             };
             if line.kind == "inference"
                 && Self::invoice_debit_suppressed_on(
-                    &mut *tx,
+                    &mut tx,
                     company_id,
                     &normalized.biller,
                     &normalized.currency,
@@ -27454,12 +27452,12 @@ impl Store {
                     "externalLineId": line.external_id,
                 },
             });
-            self.record_finance_event_on(&mut *tx, company_id, &finance_input)
+            self.record_finance_event_on(&mut tx, company_id, &finance_input)
                 .await?;
         }
 
         self.log_activity_on(
-            &mut *tx,
+            &mut tx,
             company_id,
             "user",
             actor_id,
@@ -38108,10 +38106,10 @@ fn environment_lease_read_row(row: &sqlx::any::AnyRow) -> StoreResult<Environmen
     let stored_issue_id = opt_text(row, "issue_id")?;
     let mut related_issue_ids = BTreeSet::new();
     for column in ["run_issue_id", "ws_issue_id"] {
-        if let Some(raw) = opt_text(row, column)? {
-            if let Ok(issue_id) = Uuid::parse_str(&raw) {
-                related_issue_ids.insert(issue_id);
-            }
+        if let Some(raw) = opt_text(row, column)?
+            && let Ok(issue_id) = Uuid::parse_str(&raw)
+        {
+            related_issue_ids.insert(issue_id);
         }
     }
     let has_failure = int(row, "has_failure")? != 0;

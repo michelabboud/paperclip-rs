@@ -700,6 +700,9 @@
   1,172 routes served). Program in five waves, a guide for small
   models and plan P01. The format is tested on one plan before
   the others are written.
+- 2026-12-17 — 0.1.54: clippy is clean on the database library
+  and on every server target. The twenty library warnings and
+  five server-test warnings from the parity batch are gone.
 - 2026-12-17 — 0.1.53: the small-model lanes built every startable
   parity plan, migrations 0060–0074. The coordinator pointed the
   seven stale migration-count tests at 74. Sixteen plans remain

@@ -1353,6 +1353,8 @@ mod tests {
         id
     }
 
+    // One argument per inserted column. A seed struct would only rename the same list.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_mention(
         state: &AppState,
         cid: Uuid,
@@ -1443,9 +1445,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    type RecordedCall = (String, Vec<(String, String)>);
+
     struct FakeTransport {
         responses: Mutex<VecDeque<Result<TransportResponse, TransportFailure>>>,
-        calls: Mutex<Vec<(String, Vec<(String, String)>)>>,
+        calls: Mutex<Vec<RecordedCall>>,
     }
 
     impl FakeTransport {

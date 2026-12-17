@@ -1734,11 +1734,10 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{item}");
             assert_eq!(item["attachments"], serde_json::json!([]));
             assert!(
-                item["issue"]["workProducts"]
+                !item["issue"]["workProducts"]
                     .as_array()
                     .expect("products")
-                    .len()
-                    >= 1
+                    .is_empty()
             );
             let (status, _, batch, _) = call_batch(
                 &state,

@@ -2652,6 +2652,8 @@ mod tests {
         .await;
     }
 
+    // One argument per inserted column. A seed struct would only rename the same list.
+    #[allow(clippy::too_many_arguments)]
     async fn seed_activity(
         state: &AppState,
         cid: Uuid,

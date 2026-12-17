@@ -726,6 +726,8 @@ mod tests {
         assert_eq!(body_ids(&body), vec![vote_elsewhere.to_string()]);
     }
 
+    // One argument per inserted column. A seed struct would only rename the same list.
+    #[allow(clippy::too_many_arguments)]
     async fn seed_trace_pair(
         store: &paperclip_db::Store,
         cid: Uuid,
