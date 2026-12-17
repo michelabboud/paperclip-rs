@@ -230,7 +230,7 @@ fn migration_0052_roundtrip_defaults_and_ledger() {
         .fetch_one(store.pool())
         .await
         .expect("latest");
-        assert_eq!(latest, "0059_issue_tree_control");
+        assert_eq!(latest, "0060_repair_skill_source_labels");
 
         let company_id = make_company(&store, "P32M").await;
         let id = Uuid::new_v4();
@@ -779,6 +779,7 @@ async fn publish_source_fixture(
         .publish_skill_source_scan(
             company_id,
             PublishSkillSourceScanInput {
+                authorized_skill_ids: None,
                 target: PublishSourceTarget::Insert(NewSkillSourceForPublish {
                     id: source_id,
                     // Per-repo id: the identity partial unique

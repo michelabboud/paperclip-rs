@@ -1061,6 +1061,7 @@ async fn create_skill_source(
     let outcome = publish_skill_source_scan(
         &state.store,
         crate::services::skill_publish::PublishServiceInput {
+            authorized_skill_ids: Some(Default::default()),
             company_id,
             target,
             scan,

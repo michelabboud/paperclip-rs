@@ -3479,7 +3479,7 @@ async fn import_managed_github(
                     )
                     .await?;
                 }
-                installed_by_path.insert(path.to_owned(), resource);
+                installed_by_path.insert(path.to_owned(), (skill_id, resource));
             }
             let excluded = serde_json::from_str::<Value>(&row.excluded_folders)
                 .ok()
@@ -3542,12 +3542,13 @@ async fn import_managed_github(
     // Authorize every candidate that publication can install or update,
     // including previously selected paths outside the newly requested subset.
     let selected_set: HashSet<&str> = selected_paths.iter().map(String::as_str).collect();
+    let mut authorized_skill_ids = HashMap::new();
     for skill in scan
         .skills
         .iter()
         .filter(|skill| selected_set.contains(skill.path.as_str()) && skill.error.is_none())
     {
-        if let Some(resource) = installed_by_path.get(&skill.path) {
+        if let Some((skill_id, resource)) = installed_by_path.get(&skill.path) {
             assert_skill_import_authorized(
                 &state.store,
                 actor,
@@ -3556,6 +3557,7 @@ async fn import_managed_github(
                 resource,
             )
             .await?;
+            authorized_skill_ids.insert(skill.path.clone(), *skill_id);
         } else {
             let skill_key = new_skill_key(
                 &scan.repository_id,
@@ -3581,6 +3583,7 @@ async fn import_managed_github(
     let outcome = publish_skill_source_scan(
         &state.store,
         PublishServiceInput {
+            authorized_skill_ids: Some(authorized_skill_ids),
             company_id,
             target,
             scan,

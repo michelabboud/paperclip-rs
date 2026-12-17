@@ -67,6 +67,8 @@ mod delegation_query_tests {
     }
 }
 
+const SKILL_SOURCE_LABEL_MIGRATION: &str = "0060_repair_skill_source_labels";
+
 /// Embedded migration set, applied in order; the ledger row name is the
 /// gate, so a database at 0001 picks up 0002+ on next connect.
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -294,6 +296,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0059_issue_tree_control",
         include_str!("../migrations/0059_issue_tree_control.sql"),
     ),
+    (
+        SKILL_SOURCE_LABEL_MIGRATION,
+        include_str!("../migrations/0060_repair_skill_source_labels.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -329,6 +335,8 @@ pub enum StoreError {
     /// skill. The route embeds them in the upstream-wording 422.
     #[error("skill in use by agents: {0:?}")]
     SkillInUse(Vec<String>),
+    #[error("installed skill changed after publication authorization")]
+    SkillPublicationAuthorizationChanged,
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -780,14 +788,70 @@ impl Store {
             // row commit together or not at all, so a crash mid-migration
             // can never leave half-applied schema behind a recorded
             // version (or applied schema with no ledger row).
-            let mut tx = self.pool.begin().await?;
-            (&mut *tx).execute(*sql).await?;
+            let repair_labels = *version == SKILL_SOURCE_LABEL_MIGRATION;
+            let mut tx = if repair_labels {
+                self.begin_write().await?
+            } else {
+                self.pool.begin().await?
+            };
+            if repair_labels {
+                Self::repair_skill_source_labels(&mut tx, sql).await?;
+            } else {
+                (&mut *tx).execute(*sql).await?;
+            }
             sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
                 .bind(version)
                 .bind(fmt_time(now()))
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+        }
+        Ok(())
+    }
+
+    /// Publication stamps the source id and entry path in the skill metadata.
+    /// Parse this TEXT column in Rust so the same migration works on both
+    /// databases and malformed legacy metadata can be skipped safely.
+    async fn repair_skill_source_labels(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        candidate_sql: &'static str,
+    ) -> StoreResult<()> {
+        let rows = sqlx::query(candidate_sql).fetch_all(&mut **tx).await?;
+        for row in rows {
+            let origin_id = text(&row, "origin_id")?;
+            let path = text(&row, "path")?;
+            let raw_metadata = text(&row, "source_metadata_json")?;
+            let Ok(Value::Object(metadata)) = serde_json::from_str(&raw_metadata) else {
+                continue;
+            };
+            // Legacy imports always write skillKey and can carry a prior label
+            // forward even when an upsert omits the original accessSourceId.
+            if metadata.contains_key("accessSourceId")
+                || metadata.contains_key("skillKey")
+                || metadata.get("sourceKind").and_then(Value::as_str) != Some("github")
+                || metadata.get("skillSourceId").and_then(Value::as_str) != Some(origin_id.as_str())
+                || metadata.get("skillSourcePath").and_then(Value::as_str) != Some(path.as_str())
+            {
+                continue;
+            }
+            let label = match text(&row, "origin_scope")?.as_str() {
+                "projects" => Some(origin_id),
+                "company" => None,
+                _ => continue,
+            };
+            sqlx::query(
+                "UPDATE company_skills SET access_source_id = ?
+                 WHERE id = ? AND company_id = ? AND access_source_id = ?
+                   AND source_type = 'github' AND source_locator = ? AND source_metadata_json = ?",
+            )
+            .bind(label)
+            .bind(text(&row, "skill_id")?)
+            .bind(text(&row, "company_id")?)
+            .bind(text(&row, "access_source_id")?)
+            .bind(text(&row, "source_locator")?)
+            .bind(raw_metadata)
+            .execute(&mut **tx)
+            .await?;
         }
         Ok(())
     }
@@ -19358,6 +19422,9 @@ pub enum PublishActor {
 }
 
 pub struct PublishSkillSourceScanInput {
+    /// The skill IDs that passed the per-path update check. A missing path in
+    /// the map passed the import check instead. None is for trusted callers.
+    pub authorized_skill_ids: Option<std::collections::HashMap<String, Uuid>>,
     pub target: PublishSourceTarget,
     pub stamp: PublishSourceStamp,
     pub candidates: Vec<PublishCandidateInput>,
@@ -26131,18 +26198,25 @@ impl Store {
     /// In-tx company-scoped skill read by id (E38-7);
     /// dangling or cross-company ids read as no current.
     async fn publish_current_skill(
+        &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
         company_id: Uuid,
         skill_id: Uuid,
     ) -> StoreResult<Option<PublishCurrentSkill>> {
-        let row = sqlx::query(
-            "SELECT id, current_version_id, access_source_id, source_metadata_json \
-             FROM company_skills WHERE company_id = ? AND id = ?",
-        )
-        .bind(company_id.to_string())
-        .bind(skill_id.to_string())
-        .fetch_optional(&mut **tx)
-        .await?;
+        // SQLite already holds the write lock. On PostgreSQL, also lock the
+        // skill so deletion cannot invalidate its identity after this read.
+        let query = if self.sqlite {
+            "SELECT id, current_version_id, access_source_id, source_metadata_json
+             FROM company_skills WHERE company_id = ? AND id = ?"
+        } else {
+            "SELECT id, current_version_id, access_source_id, source_metadata_json
+             FROM company_skills WHERE company_id = ? AND id = ? FOR UPDATE"
+        };
+        let row = sqlx::query(query)
+            .bind(company_id.to_string())
+            .bind(skill_id.to_string())
+            .fetch_optional(&mut **tx)
+            .await?;
         match row {
             Some(row) => Ok(Some(PublishCurrentSkill {
                 id: parse_uuid("id", &text(&row, "id")?)?,
@@ -26169,6 +26243,7 @@ impl Store {
         input: PublishSkillSourceScanInput,
     ) -> StoreResult<PublishSkillSourceScanOutcome> {
         let PublishSkillSourceScanInput {
+            authorized_skill_ids,
             target,
             stamp,
             candidates,
@@ -26425,7 +26500,8 @@ impl Store {
             let prev_skill_id = prev.get(&cand.path).and_then(|entry| entry.skill_id);
             let current = match prev_skill_id {
                 Some(skill_id) => {
-                    Self::publish_current_skill(&mut tx, company_id, skill_id).await?
+                    self.publish_current_skill(&mut tx, company_id, skill_id)
+                        .await?
                 }
                 None => None,
             };
@@ -26438,6 +26514,11 @@ impl Store {
             let mut entry_skill_id: Option<Uuid> = prev_skill_id;
             let kind: PublishCandidateKind;
             if cand.selection == "selected" && cand.error.is_none() {
+                if let Some(authorized) = &authorized_skill_ids
+                    && authorized.get(&cand.path).copied() != current.as_ref().map(|skill| skill.id)
+                {
+                    return Err(StoreError::SkillPublicationAuthorizationChanged);
+                }
                 // E38-9..E38-15 selected branch: fail loud on
                 // missing server-computed fields (section 3).
                 if cand.hash.is_none()
@@ -26759,8 +26840,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
             if let Some(prev_skill_id) = prev_entry.skill_id
-                && let Some(cur) =
-                    Self::publish_current_skill(&mut tx, company_id, prev_skill_id).await?
+                && let Some(cur) = self
+                    .publish_current_skill(&mut tx, company_id, prev_skill_id)
+                    .await?
             {
                 let mut meta = Self::publish_stored_metadata(&cur.metadata_json)?;
                 meta.insert(

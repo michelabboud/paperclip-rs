@@ -868,6 +868,8 @@ pub fn http_actor(actor: &Actor) -> DecideActor {
     }
 }
 
+pub(crate) const SKILL_ACTION_DENIED: &str = "Skill action denied by company policy";
+
 /// Skill-import authorize glue (E39-7, route layer,
 /// pre-publish): mirrors upstream
 /// `assertCanMutateCompanySkills` in order — (1) platform
@@ -945,7 +947,7 @@ pub async fn assert_skill_import_authorized(
     if verdict.get("allowed").and_then(Value::as_bool) == Some(true) {
         Ok(())
     } else {
-        Err(ApiError::forbidden("Skill action denied by company policy"))
+        Err(ApiError::forbidden(SKILL_ACTION_DENIED))
     }
 }
 

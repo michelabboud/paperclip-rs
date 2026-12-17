@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
+use crate::services::authorization::SKILL_ACTION_DENIED;
 use crate::services::skill_scan::{
     InspectionFile, InventoryFile, PackageMode, RepositoryPackage, ScanError, ScannedSkillSource,
     SkillPackageInspection, posix_dirname, skill_snapshot_hash,
@@ -35,6 +36,7 @@ pub enum PublishServiceError {
     Unprocessable(String),
     Conflict(String),
     BindingClaimLost,
+    AuthorizationChanged,
     NotFound(String),
     Store(String),
 }
@@ -47,6 +49,7 @@ impl std::fmt::Display for PublishServiceError {
             | PublishServiceError::NotFound(m)
             | PublishServiceError::Store(m) => write!(f, "{m}"),
             PublishServiceError::BindingClaimLost => f.write_str(SKILL_SOURCE_BINDING_CHANGED),
+            PublishServiceError::AuthorizationChanged => f.write_str(SKILL_ACTION_DENIED),
         }
     }
 }
@@ -78,6 +81,9 @@ fn map_store_error(error: StoreError) -> PublishServiceError {
         }
         StoreError::Conflict(msg) => PublishServiceError::Conflict(msg),
         StoreError::NotFound(msg) => PublishServiceError::NotFound(msg),
+        StoreError::SkillPublicationAuthorizationChanged => {
+            PublishServiceError::AuthorizationChanged
+        }
         other => PublishServiceError::Store(other.to_string()),
     }
 }
@@ -92,6 +98,7 @@ impl From<PublishServiceError> for ApiError {
             PublishServiceError::BindingClaimLost => {
                 ApiError::conflict(SKILL_SOURCE_BINDING_CHANGED)
             }
+            PublishServiceError::AuthorizationChanged => ApiError::forbidden(SKILL_ACTION_DENIED),
             PublishServiceError::NotFound(msg) => ApiError::not_found(msg),
             PublishServiceError::Store(msg) => ApiError::internal(msg),
         }
@@ -156,6 +163,9 @@ pub fn publish_actor(
 /// on create and `selection.is_some()` on refresh (E38-6;
 /// DL-C callers pass it).
 pub struct PublishServiceInput {
+    /// The installed identities that passed the update check, by path.
+    /// Production callers supply a map even for import-only scans.
+    pub authorized_skill_ids: Option<HashMap<String, Uuid>>,
     pub company_id: Uuid,
     pub target: PublishSourceTarget,
     pub scan: ScannedSkillSource,
@@ -406,6 +416,7 @@ pub async fn publish_skill_source_scan(
     input: PublishServiceInput,
 ) -> Result<PublishServiceOutcome, PublishServiceError> {
     let PublishServiceInput {
+        authorized_skill_ids,
         company_id,
         target,
         scan,
@@ -644,6 +655,7 @@ pub async fn publish_skill_source_scan(
         .publish_skill_source_scan(
             company_id,
             PublishSkillSourceScanInput {
+                authorized_skill_ids,
                 target,
                 stamp,
                 candidates,
@@ -770,6 +782,7 @@ mod tests {
         selected_paths: Vec<String>,
     ) -> PublishServiceInput {
         PublishServiceInput {
+            authorized_skill_ids: None,
             company_id,
             target,
             scan,
@@ -1416,6 +1429,12 @@ mod tests {
         assert_eq!(api.status(), StatusCode::NOT_FOUND);
         let api = ApiError::from(PublishServiceError::Store("secret detail".to_string()));
         assert_eq!(api.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let api = ApiError::from(map_store_error(
+            StoreError::SkillPublicationAuthorizationChanged,
+        ));
+        assert_eq!(api.status(), StatusCode::FORBIDDEN);
+        assert!(matches!(api, ApiError::Forbidden(message)
+            if message == "Skill action denied by company policy"));
     }
 
     #[test]

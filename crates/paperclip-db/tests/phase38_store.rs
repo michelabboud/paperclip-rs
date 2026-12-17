@@ -124,6 +124,7 @@ fn input(
         .map(|c| c.path.clone())
         .collect();
     PublishSkillSourceScanInput {
+        authorized_skill_ids: None,
         target,
         stamp: stamp(),
         candidates,
@@ -284,6 +285,64 @@ fn two_candidates(source_id: Uuid) -> Vec<PublishCandidateInput> {
         cand(source_id, "alpha/SKILL.md", "Alpha", "hash-alpha"),
         cand(source_id, "beta/SKILL.md", "Beta", "hash-beta"),
     ]
+}
+
+#[test]
+fn update_authorization_cannot_recreate_a_deleted_skill() {
+    run(async {
+        let (store, company_id, source_id, skill_id) = create_one().await;
+        let path = "alpha/SKILL.md";
+        store
+            .delete_company_skill(company_id, skill_id)
+            .await
+            .expect("delete after update authorization");
+        let audit_before = activity_details(&store, company_id).await;
+        let mut publish_input = input(
+            existing(source_id, 1),
+            vec![cand(source_id, path, "Alpha", "changed")],
+        );
+        publish_input.authorized_skill_ids = Some([(path.to_owned(), skill_id)].into());
+
+        let error = publish(&store, company_id, publish_input)
+            .await
+            .expect_err("update authorization cannot create a replacement");
+        assert!(matches!(
+            error,
+            StoreError::SkillPublicationAuthorizationChanged
+        ));
+        assert_eq!(skill_count(&store, company_id).await, 0);
+        assert_eq!(src_int(&store, source_id, "revision").await, Some(1));
+        assert_eq!(activity_details(&store, company_id).await, audit_before);
+    });
+}
+
+#[test]
+fn import_authorization_cannot_update_an_installed_skill() {
+    run(async {
+        let (store, company_id, source_id, skill_id) = create_one().await;
+        let path = "alpha/SKILL.md";
+        let before = store.get_company_skill(company_id, skill_id).await.unwrap();
+        let audit_before = activity_details(&store, company_id).await;
+        let mut publish_input = input(
+            existing(source_id, 1),
+            vec![cand(source_id, path, "Alpha Revised", "changed")],
+        );
+        publish_input.authorized_skill_ids = Some(Default::default());
+
+        let error = publish(&store, company_id, publish_input)
+            .await
+            .expect_err("import authorization cannot update an installed skill");
+        assert!(matches!(
+            error,
+            StoreError::SkillPublicationAuthorizationChanged
+        ));
+        assert_eq!(
+            store.get_company_skill(company_id, skill_id).await.unwrap(),
+            before
+        );
+        assert_eq!(src_int(&store, source_id, "revision").await, Some(1));
+        assert_eq!(activity_details(&store, company_id).await, audit_before);
+    });
 }
 
 #[test]

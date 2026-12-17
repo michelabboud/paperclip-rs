@@ -508,6 +508,7 @@ async fn stamp_source_error(
 /// arm's generic message.
 fn publish_stamp_message(err: &PublishServiceError, generic: &str) -> String {
     match err {
+        PublishServiceError::AuthorizationChanged => POLICY_DENY.to_owned(),
         PublishServiceError::Store(detail) => {
             tracing::error!(error = %detail, "skill source publish failed");
             generic.to_owned()
@@ -852,6 +853,7 @@ async fn finish_binding_scan(
         let published = publish_skill_source_scan(
             store,
             PublishServiceInput {
+                authorized_skill_ids: Some(Default::default()),
                 company_id: auth.company_id,
                 target,
                 scan,
@@ -1500,6 +1502,7 @@ async fn process_source(
     );
     let selected_set: std::collections::HashSet<&str> =
         selected_paths.iter().map(String::as_str).collect();
+    let mut authorized_skill_ids = std::collections::HashMap::new();
     for candidate in &scan.skills {
         if !selected_set.contains(candidate.path.as_str()) || candidate.error.is_some() {
             continue;
@@ -1519,11 +1522,11 @@ async fn process_source(
                     value
                         .get("key")
                         .and_then(Value::as_str)
-                        .map(|key| (skill_id.to_string(), key.to_owned()))
+                        .map(|key| (skill_id, key.to_owned()))
                 }),
             None => None,
         };
-        let (action, resource) = match installed_skill {
+        let (action, resource) = match &installed_skill {
             Some((skill_id, skill_key)) => (
                 "skills.update",
                 json!({
@@ -1551,6 +1554,9 @@ async fn process_source(
         if let Err(message) = authorize_skill_candidate(policy, &principal, action, resource) {
             fail!(message, None);
         }
+        if let Some((skill_id, _)) = installed_skill {
+            authorized_skill_ids.insert(candidate.path.clone(), skill_id);
+        }
     }
     // 9. Publish Existing under the claim CAS (db guard
     // authoritative; success stamp clears the lease).
@@ -1565,6 +1571,7 @@ async fn process_source(
     let published = publish_skill_source_scan(
         store,
         PublishServiceInput {
+            authorized_skill_ids: Some(authorized_skill_ids),
             company_id: src.company_id,
             target: PublishSourceTarget::Existing {
                 source_id: src.source_id,
