@@ -36,7 +36,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::auth::UNKNOWN_RESPONSIBLE_USER;
+use crate::auth::{RESPONSIBLE_USER_UNAVAILABLE, UNKNOWN_RESPONSIBLE_USER};
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
 
@@ -644,6 +644,34 @@ fn env_key_skipped(key: &str) -> bool {
         || key == "PAPERCLIP_RUN_ID"
 }
 
+/// The user-secret binding allowlist of a low-trust run (upstream
+/// `run-preparation.ts`: `boundary.allowedSecretBindingIds ?? []`).
+/// `None` for a standard run (no allowlist); an absent or empty list
+/// on a low-trust run admits no declared binding. The boundary was
+/// validated as GUIDs when resolved; an entry that does not parse
+/// admits nothing.
+fn low_trust_allowed_binding_ids(
+    resolution: &crate::services::trust_preset::TrustPresetResolution,
+) -> Option<Vec<Uuid>> {
+    match resolution {
+        crate::services::trust_preset::TrustPresetResolution::LowTrustReview {
+            boundary, ..
+        } => Some(
+            boundary
+                .get("allowedSecretBindingIds")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|id| Uuid::parse_str(id).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+        _ => None,
+    }
+}
+
 /// Heartbeat declarations guard (Phase 23 E2, guard-only):
 /// resolve agent `env` entries of shape
 /// `{type:"user_secret_ref", key, version?, required?,
@@ -663,6 +691,17 @@ fn env_key_skipped(key: &str) -> bool {
 /// company `secret_ref` env resolution is a separate slice and
 /// no value is ever invented for them. Route declaration-sync
 /// writers stay deferred loud; nothing here writes declarations.
+///
+/// Two run-identity checks sit on top of upstream's order:
+/// a responsible user named by a UUID must still be an active
+/// member of the company when the value is read (the run-identity
+/// plan's "checked whenever it is used"; legacy free-form labels
+/// keep the extractor's skip), and `allowed_binding_ids` is the
+/// low-trust boundary's `allowedSecretBindingIds` (upstream
+/// `run-preparation.ts` `lowTrustAllowedBindingIds`): `Some`
+/// admits only declarations whose id it lists, and a declared
+/// binding outside it fails the run even when optional
+/// (upstream `binding_not_allowed`).
 #[allow(clippy::too_many_arguments)]
 async fn resolve_user_secret_env(
     store: &Store,
@@ -671,6 +710,7 @@ async fn resolve_user_secret_env(
     agent_id: Uuid,
     run_id: Uuid,
     responsible_user_id: Option<&str>,
+    allowed_binding_ids: Option<&[Uuid]>,
     env_config: &Value,
     out: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
@@ -805,6 +845,39 @@ async fn resolve_user_secret_env(
                 "Responsible user is required for user secret resolution".to_owned()
             )
         };
+        // Step 3b: the named person is still an active member.
+        if let Ok(user_id) = Uuid::parse_str(responsible.trim()) {
+            match store
+                .get_active_user_company_role(company_id, user_id)
+                .await
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    fail!(
+                        "responsible_user_missing",
+                        RESPONSIBLE_USER_UNAVAILABLE.to_owned()
+                    )
+                }
+                Err(err) => {
+                    record_guard_access_event(
+                        store,
+                        company_id,
+                        agent_id,
+                        run_id,
+                        responsible_user_id,
+                        definition_id,
+                        secret_id,
+                        secret_version,
+                        &provider_name,
+                        &config_path,
+                        "failure",
+                        Some("provider_error"),
+                    )
+                    .await;
+                    return Err(err.to_string());
+                }
+            }
+        }
         // Step 4: declaration for the exact tuple.
         let declaration = match store
             .get_user_secret_declaration(
@@ -836,10 +909,32 @@ async fn resolve_user_secret_env(
                 return Err(err.to_string());
             }
         };
-        if declaration.is_none() {
+        let Some(declaration) = declaration else {
             fail!(
                 "binding_missing",
                 format!("User secret is not declared for agent:{agent_id} at env.{env_key}")
+            )
+        };
+        // Step 4b: low-trust boundary. Fatal even for an optional
+        // binding (upstream throws before its optional checks).
+        if allowed_binding_ids.is_some_and(|allowed| !allowed.contains(&declaration.id)) {
+            record_guard_access_event(
+                store,
+                company_id,
+                agent_id,
+                run_id,
+                responsible_user_id,
+                definition_id,
+                secret_id,
+                secret_version,
+                &provider_name,
+                &config_path,
+                "failure",
+                Some("binding_not_allowed"),
+            )
+            .await;
+            return Err(
+                "User secret declaration is outside the active low-trust boundary".to_owned(),
             );
         }
         // Step 5: owner value.
@@ -1183,43 +1278,46 @@ async fn prepare_heartbeat_execution(
     // sourceTrust retain (Phase 11 S1.2): resolve the run preset
     // from server sources and overwrite the snapshot policy for
     // low-trust runs before budget/checkout/adapter/token. Denied
-    // settles Failed and the adapter never executes.
-    match crate::services::trust_preset::resolve_and_retain_run_trust_preset(
-        store,
-        run.company_id,
-        agent_id,
-        run.id,
-    )
-    .await
-    {
-        Ok(_) => {}
-        Err(
-            err @ (crate::services::trust_preset::RetainError::Denied { .. }
-            | crate::services::trust_preset::RetainError::Conflict(_)),
-        ) => {
-            let settled = store
-                .settle_run(
-                    run.id,
-                    HeartbeatRunStatus::Failed,
-                    None,
-                    None,
-                    Some(&err.to_string()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .await?;
-            return Ok(ControlFlow::Break(RunOutcome {
-                run: settled,
-                budget_blocked: false,
-            }));
-        }
-        Err(crate::services::trust_preset::RetainError::Store(err)) => {
-            return Err(ServiceError::Store(err));
-        }
-    }
+    // settles Failed and the adapter never executes. A low-trust run
+    // keeps its boundary's secret-binding allowlist for the user
+    // secret guard below.
+    let low_trust_binding_ids =
+        match crate::services::trust_preset::resolve_and_retain_run_trust_preset(
+            store,
+            run.company_id,
+            agent_id,
+            run.id,
+        )
+        .await
+        {
+            Ok(retained) => low_trust_allowed_binding_ids(&retained.resolution),
+            Err(
+                err @ (crate::services::trust_preset::RetainError::Denied { .. }
+                | crate::services::trust_preset::RetainError::Conflict(_)),
+            ) => {
+                let settled = store
+                    .settle_run(
+                        run.id,
+                        HeartbeatRunStatus::Failed,
+                        None,
+                        None,
+                        Some(&err.to_string()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                return Ok(ControlFlow::Break(RunOutcome {
+                    run: settled,
+                    budget_blocked: false,
+                }));
+            }
+            Err(crate::services::trust_preset::RetainError::Store(err)) => {
+                return Err(ServiceError::Store(err));
+            }
+        };
 
     // Budget admission, company axis only (Phase 1; no policy scopes yet).
     let company = store.get_company(run.company_id).await?;
@@ -1409,6 +1507,7 @@ async fn prepare_heartbeat_execution(
         agent_id,
         run.id,
         responsible_raw.as_deref(),
+        low_trust_binding_ids.as_deref(),
         &env_config,
         &mut ctx.env,
     )
@@ -2619,8 +2718,8 @@ mod tests {
         store
             .create_secret_wide(NewSecret {
                 company_id,
-                name: format!("value-{definition_id}"),
-                key: Some(format!("value-{definition_id}")),
+                name: format!("value-{definition_id}-{owner}"),
+                key: Some(format!("value-{definition_id}-{owner}")),
                 scope: "user".to_owned(),
                 ciphertext: ciphertext.clone(),
                 created_by_user_id: Some("user-1".to_owned()),
@@ -2742,6 +2841,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &env_config,
             &mut out,
         )
@@ -2772,6 +2872,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &env_config,
             &mut out,
         )
@@ -2809,6 +2910,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &env_config,
             &mut out,
         )
@@ -2843,6 +2945,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &env_config,
             &mut out,
         )
@@ -2873,6 +2976,7 @@ mod tests {
             agent_id,
             run_id,
             None,
+            None,
             &required_env,
             &mut out,
         )
@@ -2898,6 +3002,7 @@ mod tests {
             agent_id,
             run_id,
             None,
+            None,
             &optional_env,
             &mut out,
         )
@@ -2922,6 +3027,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &missing_env,
             &mut out,
         )
@@ -2937,6 +3043,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &inactive_env,
             &mut out,
         )
@@ -2954,6 +3061,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &optional_env,
             &mut out,
         )
@@ -2994,6 +3102,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &env_config,
             &mut out,
         )
@@ -3015,6 +3124,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &pinned_env,
             &mut out,
         )
@@ -3029,6 +3139,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &env_config,
             &mut out,
         )
@@ -3056,6 +3167,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &optional_env,
             &mut out,
         )
@@ -3098,6 +3210,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &env_config,
             &mut out,
         )
@@ -3210,5 +3323,220 @@ mod tests {
         assert_eq!(outcome.run.status, HeartbeatRunStatus::Succeeded);
         assert!(marker.exists(), "adapter must execute when ref optional");
         let _ = std::fs::remove_file(&marker);
+    }
+
+    async fn guard_member(
+        store: &Store,
+        company_id: Uuid,
+        name: &str,
+        role: &str,
+    ) -> (Uuid, Value) {
+        let user = store
+            .create_user(name, &format!("{name}@example.test"), None)
+            .await
+            .expect("user");
+        let membership = store
+            .ensure_membership(company_id, "user", &user.id.to_string(), Some(role))
+            .await
+            .expect("membership");
+        (user.id, membership)
+    }
+
+    #[tokio::test]
+    async fn guard_t10_responsible_user_must_still_be_an_active_member() {
+        let (store, company_id, agent_id) = seeded(json!({})).await;
+        let provider = guard_provider();
+        let elsewhere = store
+            .create_company("Elsewhere", "ELS")
+            .await
+            .expect("other company")
+            .id;
+        let (operator, _) = guard_member(&store, company_id, "operator", "operator").await;
+        let (viewer, _) = guard_member(&store, company_id, "viewer", "viewer").await;
+        let (removed, membership) = guard_member(&store, company_id, "removed", "operator").await;
+        store
+            .archive_member_tx(
+                company_id,
+                membership["id"].as_str().unwrap().parse().unwrap(),
+            )
+            .await
+            .expect("archive");
+        let (outsider, _) = guard_member(&store, elsewhere, "outsider", "owner").await;
+        let definition_id = guard_definition(&store, company_id, "api_key", "active").await;
+        guard_declare(&store, company_id, agent_id, definition_id, "env.MY_KEY").await;
+        for person in [operator, viewer, removed, outsider] {
+            let ciphertext = provider
+                .encrypt(&company_id.to_string(), &format!("value-of-{person}"))
+                .expect("encrypt");
+            guard_value_raw(
+                &store,
+                company_id,
+                definition_id,
+                &person.to_string(),
+                ciphertext,
+            )
+            .await;
+        }
+        let run_id = guard_run_id(&store, company_id, agent_id).await;
+        let required = json!({ "MY_KEY": user_ref("api_key") });
+        // A viewer is an active member: its own secret reaches the run.
+        for (person, active) in [
+            (operator, true),
+            (viewer, true),
+            (removed, false),
+            (outsider, false),
+        ] {
+            let person_text = person.to_string();
+            let mut out = BTreeMap::new();
+            let result = resolve_user_secret_env(
+                &store,
+                Some(&provider),
+                company_id,
+                agent_id,
+                run_id,
+                Some(&person_text),
+                None,
+                &required,
+                &mut out,
+            )
+            .await;
+            let events = guard_events(&store, run_id).await;
+            let last = events.last().expect("event");
+            if active {
+                result.unwrap_or_else(|err| panic!("{person}: {err}"));
+                assert_eq!(out["MY_KEY"], format!("value-of-{person}"));
+                assert_eq!(last["outcome"], "success");
+            } else {
+                assert_eq!(
+                    result.expect_err("inactive person"),
+                    RESPONSIBLE_USER_UNAVAILABLE
+                );
+                assert!(out.is_empty());
+                assert_eq!(last["errorCode"], "responsible_user_missing");
+                assert_eq!(last["responsibleUserId"], person_text);
+            }
+        }
+        // An optional binding is omitted instead.
+        let optional = json!({
+            "MY_KEY": { "type": "user_secret_ref", "key": "api_key", "required": false },
+        });
+        let removed_text = removed.to_string();
+        let mut out = BTreeMap::new();
+        resolve_user_secret_env(
+            &store,
+            Some(&provider),
+            company_id,
+            agent_id,
+            run_id,
+            Some(&removed_text),
+            None,
+            &optional,
+            &mut out,
+        )
+        .await
+        .expect("optional ref of a removed person omits");
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn guard_t11_low_trust_boundary_admits_only_listed_declarations() {
+        let (store, company_id, agent_id) = seeded(json!({})).await;
+        let provider = guard_provider();
+        let definition_id = guard_definition(&store, company_id, "api_key", "active").await;
+        let ciphertext = provider
+            .encrypt(&company_id.to_string(), "s3cr3t-value")
+            .expect("encrypt");
+        guard_value_raw(&store, company_id, definition_id, "user-1", ciphertext).await;
+        guard_declare(&store, company_id, agent_id, definition_id, "env.MY_KEY").await;
+        let declaration = store
+            .get_user_secret_declaration(
+                company_id,
+                definition_id,
+                "agent",
+                &agent_id.to_string(),
+                "env.MY_KEY",
+            )
+            .await
+            .expect("load declaration")
+            .expect("declaration");
+        let run_id = guard_run_id(&store, company_id, agent_id).await;
+        let required = json!({ "MY_KEY": user_ref("api_key") });
+        let optional = json!({
+            "MY_KEY": { "type": "user_secret_ref", "key": "api_key", "required": false },
+        });
+        let unrelated = [Uuid::new_v4()];
+        // Outside the boundary fails the run, optional or not.
+        for (env, allowed) in [
+            (&required, &[][..]),
+            (&optional, &[][..]),
+            (&required, &unrelated[..]),
+        ] {
+            let mut out = BTreeMap::new();
+            let err = resolve_user_secret_env(
+                &store,
+                Some(&provider),
+                company_id,
+                agent_id,
+                run_id,
+                Some("user-1"),
+                Some(allowed),
+                env,
+                &mut out,
+            )
+            .await
+            .expect_err("outside the low-trust boundary");
+            assert_eq!(
+                err,
+                "User secret declaration is outside the active low-trust boundary"
+            );
+            assert!(out.is_empty());
+            let events = guard_events(&store, run_id).await;
+            assert_eq!(
+                events.last().expect("event")["errorCode"],
+                "binding_not_allowed"
+            );
+        }
+        let mut out = BTreeMap::new();
+        resolve_user_secret_env(
+            &store,
+            Some(&provider),
+            company_id,
+            agent_id,
+            run_id,
+            Some("user-1"),
+            Some(&[declaration.id]),
+            &required,
+            &mut out,
+        )
+        .await
+        .expect("listed declaration resolves");
+        assert_eq!(out.get("MY_KEY").map(String::as_str), Some("s3cr3t-value"));
+    }
+
+    #[test]
+    fn low_trust_allowlist_is_read_from_the_boundary() {
+        use crate::services::trust_preset::TrustPresetResolution;
+        let id = Uuid::new_v4();
+        let low = |boundary: Value| TrustPresetResolution::LowTrustReview {
+            boundary,
+            source_presets: BTreeMap::new(),
+        };
+        assert_eq!(
+            low_trust_allowed_binding_ids(&TrustPresetResolution::Standard {
+                source_presets: BTreeMap::new(),
+            }),
+            None
+        );
+        assert_eq!(
+            low_trust_allowed_binding_ids(&low(json!({
+                "mode": "low_trust_review",
+                "allowedSecretBindingIds": [id.to_string().to_uppercase()],
+            }))),
+            Some(vec![id])
+        );
+        assert_eq!(
+            low_trust_allowed_binding_ids(&low(json!({ "mode": "low_trust_review" }))),
+            Some(Vec::new())
+        );
     }
 }

@@ -459,6 +459,10 @@ pub(crate) fn forbid_restricted_agent_key_manager(actor: &Actor) -> Result<(), A
 /// What a run token carries when its run names no responsible user.
 pub(crate) const UNKNOWN_RESPONSIBLE_USER: &str = "unknown";
 
+/// Refusal when an agent's person is no longer an active member.
+pub(crate) const RESPONSIBLE_USER_UNAVAILABLE: &str =
+    "Responsible user is unavailable for this company";
+
 /// The port's human principals are UUID users. Older keys may carry a
 /// free-form attribution label, including the trusted "local-board" identity.
 pub(crate) async fn require_agent_key_delegation(
@@ -474,9 +478,7 @@ pub(crate) async fn require_agent_key_delegation(
         .get_active_user_company_role(company_id, user_id)
         .await?
     {
-        None => Err(ApiError::forbidden(
-            "Responsible user is unavailable for this company",
-        )),
+        None => Err(ApiError::forbidden(RESPONSIBLE_USER_UNAVAILABLE)),
         Some(role) if is_mutating(method) && role.as_deref() == Some("viewer") => Err(
             ApiError::forbidden("Responsible user is not authorized for write access"),
         ),
@@ -596,17 +598,20 @@ async fn run_token_actor(
     if expires_at <= paperclip_domain::now() {
         return Err(invalid());
     }
-    // Production does not yet populate heartbeat_runs.responsible_user_id.
-    // Runs without a named user retain their existing token behavior.
-    if let Some(responsible_user_id) = &row.responsible_user_id {
-        require_agent_key_delegation(
-            &app.store,
-            row.company_id,
-            responsible_user_id,
-            &parts.method,
-        )
-        .await?;
-    }
+    // The person the actor carries: the run row first, else the signed
+    // claim. Its membership is checked whichever one names it; "unknown"
+    // (a run without a person) is not a UUID and keeps today's behavior.
+    let responsible_user_id = row
+        .responsible_user_id
+        .clone()
+        .unwrap_or(claims.responsible_user_id);
+    require_agent_key_delegation(
+        &app.store,
+        row.company_id,
+        &responsible_user_id,
+        &parts.method,
+    )
+    .await?;
 
     // A caller that names a different run in the header is signalling a
     // replay/mix-up: record it, then refuse with 422.
@@ -639,8 +644,7 @@ async fn run_token_actor(
         parts,
         row.agent_id,
         row.company_id,
-        row.responsible_user_id
-            .unwrap_or(claims.responsible_user_id),
+        responsible_user_id,
         Some(run_id),
     )
     .await

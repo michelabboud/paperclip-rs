@@ -104,8 +104,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{
-    Actor, BoardSource, UNKNOWN_RESPONSIBLE_USER, forbid_restricted_agent_key_manager,
-    require_agent_key_delegation, sha256_hex,
+    Actor, BoardSource, forbid_restricted_agent_key_manager, require_agent_key_delegation,
+    sha256_hex,
 };
 use crate::config::Config;
 use crate::error::ApiError;
@@ -2026,22 +2026,18 @@ async fn approve_join_request(
         approve_human_join_from_invite(&state, &invite, &join, company_id).await?
     } else {
         forbid_restricted_agent_key_manager(&actor)?;
+        // Upstream (`access.ts` approve, then claim) records only an
+        // approving user: an agent approver, whatever person its key or
+        // run names, stamps none, so the claimed key's person is the
+        // one who asked to join. An agent's person never becomes the
+        // sponsor of a key it approves.
         let responsible = match &actor {
-            Actor::Agent {
-                responsible_user_id,
-                agent_id,
-                ..
-            } => {
-                let unattributed =
-                    matches!(responsible_user_id.trim(), "" | UNKNOWN_RESPONSIBLE_USER);
-                let responsible = if unattributed {
-                    join.get("requestingUserId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                } else {
-                    responsible_user_id
-                }
-                .trim();
+            Actor::Agent { agent_id, .. } => {
+                let responsible = join
+                    .get("requestingUserId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
                 if responsible.is_empty() || Uuid::parse_str(responsible).ok() == Some(*agent_id) {
                     return Err(ApiError::forbidden(
                         "Agent join approval requires a responsible user",

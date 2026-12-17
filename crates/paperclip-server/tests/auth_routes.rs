@@ -208,12 +208,43 @@ async fn run_token_requires_the_named_responsible_users_active_membership() {
         "Responsible user is unavailable for this company"
     );
 
+    // A row without a person falls back to the token's signed claim,
+    // and the person it names is checked the same way.
     sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = NULL WHERE id = ?")
         .bind(run.to_string())
         .execute(store.pool())
         .await
         .unwrap();
-    let (status, body, _) = send(router, get()).await;
+    let (status, body, _) = send(router.clone(), get()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // A run without a person (the heartbeat mints "unknown") keeps
+    // today's token behavior.
+    let unattributed = paperclip_server::services::run_token::mint_run_token(
+        TEST_SECRET.as_bytes(),
+        "default",
+        agent.id,
+        company.id,
+        run,
+        "unknown",
+    );
+    store
+        .set_run_token(
+            run,
+            &sha256_hex(&unattributed),
+            paperclip_domain::now() + time::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+    let (status, body, _) = send(
+        router,
+        with_header(
+            request("GET", &format!("/api/agents/{}", agent.id), peer(80)),
+            "authorization",
+            &format!("Bearer {unattributed}"),
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 

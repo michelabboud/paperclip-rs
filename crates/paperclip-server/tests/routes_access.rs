@@ -1462,12 +1462,18 @@ async fn use_claimed_agent_key(seed: &Seed, claimed: &Value, responsible: &str) 
 }
 
 #[tokio::test]
-async fn agent_approver_delegates_from_its_responsible_user_or_requester() {
+async fn agent_approver_sponsors_the_requester_never_its_own_person() {
     let seed = seeded().await;
     let user = make_user(&seed.store, "Member", "member@example.test").await;
     let user_id = user.id.to_string();
     seed.store
         .ensure_membership(seed.company_id, "user", &user_id, Some("operator"))
+        .await
+        .unwrap();
+    let key_person = make_user(&seed.store, "Key person", "key-person@example.test").await;
+    let key_person_id = key_person.id.to_string();
+    seed.store
+        .ensure_membership(seed.company_id, "user", &key_person_id, Some("owner"))
         .await
         .unwrap();
     let approver_id = seed.ceo_id.to_string();
@@ -1482,8 +1488,10 @@ async fn agent_approver_delegates_from_its_responsible_user_or_requester() {
         .await
         .unwrap();
 
+    // Upstream records no approver for an agent: the claimed key's
+    // person is the requester, whatever person the approving key names.
     for (approval_responsible, requester) in [
-        (&*user_id, None),
+        (&*key_person_id, Some(user.id)),
         ("", Some(user.id)),
         ("unknown", Some(user.id)),
     ] {
@@ -1514,23 +1522,32 @@ async fn agent_approver_delegates_from_its_responsible_user_or_requester() {
         assert_eq!(event["actorId"], approver_id);
     }
 
-    // A run token names "unknown" when its run has no responsible user.
-    let token = format!("pc_test_join_{}", Uuid::new_v4().simple());
-    seed.store
-        .insert_agent_key(
-            seed.ceo_id,
-            seed.company_id,
-            "unattributed approver",
-            &hash_agent_key(&token),
-            "unknown",
-        )
-        .await
-        .unwrap();
-    let join = pending_agent_join(&seed, None).await;
-    let (status, refused) = approve_agent_join(&seed, join, None, Some(&token)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-    let pending = seed.store.get_join_request(join).await.unwrap().unwrap();
-    assert_eq!(pending["status"], "pending_approval");
+    // Without a requester there is nobody to sponsor the key: refused
+    // before any side effect, also when the approving key names an
+    // active person ("unknown" is what a run without a person carries).
+    for approval_responsible in [&*key_person_id, "unknown"] {
+        let token = format!("pc_test_join_{}", Uuid::new_v4().simple());
+        seed.store
+            .insert_agent_key(
+                seed.ceo_id,
+                seed.company_id,
+                "approver without requester",
+                &hash_agent_key(&token),
+                approval_responsible,
+            )
+            .await
+            .unwrap();
+        let join = pending_agent_join(&seed, None).await;
+        let (status, refused) = approve_agent_join(&seed, join, None, Some(&token)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(
+            refused["error"],
+            "Agent join approval requires a responsible user"
+        );
+        let pending = seed.store.get_join_request(join).await.unwrap().unwrap();
+        assert_eq!(pending["status"], "pending_approval");
+        assert_eq!(pending["createdAgentId"], Value::Null);
+    }
 }
 
 #[tokio::test]

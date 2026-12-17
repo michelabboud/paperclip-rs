@@ -142,6 +142,10 @@ enum LiveCredential {
         run_id: Uuid,
         agent_id: Uuid,
         company_id: Uuid,
+        /// The person the actor carried at the handshake: the
+        /// fallback when the run row names none (the extractor's
+        /// row-then-claim order).
+        responsible_user_id: String,
     },
     /// Loopback implicit board: no DB credential exists to revoke.
     LocalImplicit,
@@ -208,6 +212,7 @@ impl LiveCredential {
                 run_id,
                 agent_id,
                 company_id: own,
+                responsible_user_id: carried,
             } => {
                 let Ok(Some(row)) = store.get_run_token_row(*run_id).await else {
                     return false;
@@ -233,15 +238,15 @@ impl LiveCredential {
                 if expires <= paperclip_domain::now() {
                     return false;
                 }
-                if let Some(responsible_user_id) = &row.responsible_user_id
-                    && crate::auth::require_agent_key_delegation(
-                        store,
-                        company_id,
-                        responsible_user_id,
-                        &Method::GET,
-                    )
-                    .await
-                    .is_err()
+                let responsible_user_id = row.responsible_user_id.as_deref().unwrap_or(carried);
+                if crate::auth::require_agent_key_delegation(
+                    store,
+                    company_id,
+                    responsible_user_id,
+                    &Method::GET,
+                )
+                .await
+                .is_err()
                 {
                     return false;
                 }
@@ -287,6 +292,7 @@ fn credential_for(parts: &Parts, actor: &Actor) -> LiveCredential {
                 Actor::Agent {
                     agent_id,
                     company_id,
+                    responsible_user_id,
                     ..
                 } => peek_run_id(raw).map_or(LiveCredential::Invalid, |run_id| {
                     LiveCredential::RunToken {
@@ -294,6 +300,7 @@ fn credential_for(parts: &Parts, actor: &Actor) -> LiveCredential {
                         run_id,
                         agent_id: *agent_id,
                         company_id: *company_id,
+                        responsible_user_id: responsible_user_id.clone(),
                     }
                 }),
                 _ => LiveCredential::Invalid,
@@ -998,6 +1005,7 @@ mod tests {
             run_id,
             agent_id: agent.id,
             company_id: company.id,
+            responsible_user_id: "unknown".to_owned(),
         };
         assert!(credential.still_valid(&store, company.id).await);
         let membership_id = membership["id"].as_str().unwrap().parse().unwrap();
@@ -1012,6 +1020,84 @@ mod tests {
             .await
             .unwrap();
         assert!(credential.still_valid(&store, company.id).await);
+    }
+
+    #[tokio::test]
+    async fn run_token_revalidation_checks_viewers_foreigners_and_the_carried_person() {
+        let store = paperclip_db::Store::connect_memory().await.unwrap();
+        let company = store.create_company("Runs", "RUNS").await.unwrap();
+        let elsewhere = store.create_company("Other", "OTHR").await.unwrap();
+        let viewer = store
+            .create_user("Viewer", "viewer@example.test", None)
+            .await
+            .unwrap();
+        store
+            .ensure_membership(company.id, "user", &viewer.id.to_string(), Some("viewer"))
+            .await
+            .unwrap();
+        let outsider = store
+            .create_user("Outsider", "outsider@example.test", None)
+            .await
+            .unwrap();
+        store
+            .ensure_membership(
+                elsewhere.id,
+                "user",
+                &outsider.id.to_string(),
+                Some("owner"),
+            )
+            .await
+            .unwrap();
+        let agent = store
+            .create_agent(
+                company.id,
+                "Runner",
+                paperclip_domain::AgentRole::Engineer,
+                &paperclip_domain::AdapterType::new("process").unwrap(),
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let credential_for_run = |row_person: Option<Uuid>, carried: String| {
+            let store = store.clone();
+            async move {
+                let run_id = Uuid::new_v4();
+                sqlx::query("INSERT INTO heartbeat_runs (id, company_id, agent_id, status, responsible_user_id, created_at, updated_at)
+                             VALUES (?, ?, ?, 'running', ?, ?, ?)")
+                    .bind(run_id.to_string()).bind(company.id.to_string()).bind(agent.id.to_string())
+                    .bind(row_person.map(|id| id.to_string()))
+                    .bind("2026-01-01T00:00:00Z").bind("2026-01-01T00:00:00Z").execute(store.pool()).await.unwrap();
+                let token_hash = sha256_hex(&format!("fixture-run-token-{run_id}"));
+                store
+                    .set_run_token(
+                        run_id,
+                        &token_hash,
+                        paperclip_domain::now() + time::Duration::hours(1),
+                    )
+                    .await
+                    .unwrap();
+                LiveCredential::RunToken {
+                    token_hash,
+                    run_id,
+                    agent_id: agent.id,
+                    company_id: company.id,
+                    responsible_user_id: carried,
+                }
+            }
+        };
+        // The live stream is a read: a viewer's run keeps it.
+        let viewer_run = credential_for_run(Some(viewer.id), viewer.id.to_string()).await;
+        assert!(viewer_run.still_valid(&store, company.id).await);
+        let foreign_run = credential_for_run(Some(outsider.id), outsider.id.to_string()).await;
+        assert!(!foreign_run.still_valid(&store, company.id).await);
+        // A row without a person falls back to the person the actor
+        // carried at the handshake, as the extractor does.
+        let carried = credential_for_run(None, outsider.id.to_string()).await;
+        assert!(!carried.still_valid(&store, company.id).await);
+        let unknown = credential_for_run(None, "unknown".to_owned()).await;
+        assert!(unknown.still_valid(&store, company.id).await);
     }
 
     #[test]
@@ -1054,7 +1140,7 @@ mod tests {
         let parts = parts_with(&[("authorization", &format!("Bearer {token}"))]);
         assert!(matches!(
             credential_for(&parts, &agent_actor),
-            LiveCredential::RunToken { ref token_hash, run_id: rid, agent_id: aid, company_id: own }
+            LiveCredential::RunToken { ref token_hash, run_id: rid, agent_id: aid, company_id: own, .. }
                 if *token_hash == sha256_hex(&token) && rid == run_id && aid == agent_id && own == cid
         ));
 
