@@ -361,6 +361,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0075_issue_recovery_actions",
         include_str!("../migrations/0075_issue_recovery_actions.sql"),
     ),
+    (
+        "0076_tool_applications_columns",
+        include_str!("../migrations/0076_tool_applications_columns.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -10099,12 +10103,21 @@ pub struct ToolApplicationRow {
     pub company_id: Uuid,
     pub application_key: Option<String>,
     pub name: String,
+    pub description: Option<String>,
     pub type_: String,
     pub status: String,
+    pub plugin_id: Option<String>,
+    pub owner_agent_id: Option<Uuid>,
+    pub owner_user_id: Option<String>,
     pub metadata: String,
+    pub archived_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
+
+const TOOL_APPLICATION_COLUMNS: &str = "id, company_id, application_key, name, \
+    description, type, status, plugin_id, owner_agent_id, owner_user_id, \
+    metadata, archived_at, created_at, updated_at";
 
 fn tool_application_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolApplicationRow> {
     Ok(ToolApplicationRow {
@@ -10112,9 +10125,16 @@ fn tool_application_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolApplication
         company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
         application_key: opt_text(row, "application_key")?,
         name: text(row, "name")?,
+        description: opt_text(row, "description")?,
         type_: text(row, "type")?,
         status: text(row, "status")?,
+        plugin_id: opt_text(row, "plugin_id")?,
+        owner_agent_id: opt_text(row, "owner_agent_id")?
+            .map(|raw| parse_uuid("owner_agent_id", &raw))
+            .transpose()?,
+        owner_user_id: opt_text(row, "owner_user_id")?,
         metadata: text(row, "metadata")?,
+        archived_at: opt_text(row, "archived_at")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })
@@ -10318,6 +10338,44 @@ pub struct NewToolApplication {
     pub application_key: Option<String>,
     pub name: String,
     pub type_: String,
+}
+
+/// Standalone create params (W3-06): the route layer owns all
+/// validation/defaults; `metadata` is serialized JSON object text.
+pub struct NewToolApplicationFull {
+    pub application_key: Option<String>,
+    pub name: String,
+    pub type_: String,
+    pub status: String,
+    pub description: Option<String>,
+    pub plugin_id: Option<String>,
+    pub owner_agent_id: Option<Uuid>,
+    pub owner_user_id: Option<String>,
+    pub metadata: String,
+}
+
+/// PATCH params (W3-06): `None` keeps the existing value (TS
+/// null-never-clears is enforced by the route, which only sets
+/// Some for non-null JSON). `type`/`application_key` are not
+/// patchable and absent here by design.
+#[derive(Default)]
+pub struct ToolApplicationPatch {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub plugin_id: Option<String>,
+    pub owner_agent_id: Option<Uuid>,
+    pub owner_user_id: Option<String>,
+    pub metadata: Option<String>,
+}
+
+/// Outcome of `delete_tool_application` (W3-06).
+pub enum DeleteToolApplicationOutcome {
+    Deleted(Box<ToolApplicationRow>),
+    /// Some(count) from the pre-check; None when the FK backstop
+    /// fired on a racing connection insert.
+    Blocked(Option<i64>),
+    NotFound,
 }
 
 /// Connection params for `create_tool_connection`
@@ -14948,11 +15006,10 @@ impl Store {
         company_id: Uuid,
         id: Uuid,
     ) -> StoreResult<Option<ToolApplicationRow>> {
-        let row = sqlx::query(
-            "SELECT id, company_id, application_key, name, type, status, \
-             metadata, created_at, updated_at FROM tool_applications \
-             WHERE company_id = ? AND id = ?",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_APPLICATION_COLUMNS} FROM tool_applications \
+             WHERE company_id = ? AND id = ?"
+        )))
         .bind(company_id.to_string())
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -14961,6 +15018,219 @@ impl Store {
             Some(row) => Ok(Some(tool_application_from(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// One `tool_applications` row by id in ANY company
+    /// (W3-06): exists solely so single-item routes can
+    /// load-before-gate and mask cross-company existence.
+    /// Callers must gate on the returned `company_id` before
+    /// exposing anything.
+    pub async fn find_tool_application(&self, id: Uuid) -> StoreResult<Option<ToolApplicationRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_APPLICATION_COLUMNS} FROM tool_applications WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_application_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Standalone application create (W3-06). Duplicate
+    /// `(company, name)` or `(company, application_key)`
+    /// (pre-checked, plus unique-violation backstop) ⇒
+    /// `Conflict` with the upstream-verbatim message.
+    pub async fn create_tool_application(
+        &self,
+        company_id: Uuid,
+        new: &NewToolApplicationFull,
+    ) -> StoreResult<ToolApplicationRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        let mut tx = self.begin_write().await?;
+        let name_taken = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM tool_applications \
+             WHERE company_id = ? AND name = ? LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(&new.name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if name_taken.is_some() {
+            return Err(StoreError::Conflict(TOOL_ACCESS_NAME_CONFLICT.to_owned()));
+        }
+        if let Some(key) = &new.application_key {
+            let key_taken = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM tool_applications \
+                 WHERE company_id = ? AND application_key = ? LIMIT 1",
+            )
+            .bind(company_id.to_string())
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if key_taken.is_some() {
+                return Err(StoreError::Conflict(TOOL_ACCESS_NAME_CONFLICT.to_owned()));
+            }
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO tool_applications \
+             (id, company_id, application_key, name, description, type, status, \
+              plugin_id, owner_agent_id, owner_user_id, metadata, archived_at, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(new.application_key.as_deref())
+        .bind(&new.name)
+        .bind(new.description.as_deref())
+        .bind(&new.type_)
+        .bind(&new.status)
+        .bind(new.plugin_id.as_deref())
+        .bind(new.owner_agent_id.map(|v| v.to_string()))
+        .bind(new.owner_user_id.as_deref())
+        .bind(&new.metadata)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await;
+        if let Err(err) = inserted {
+            return Err(tool_access_unique_conflict(err));
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_APPLICATION_COLUMNS} FROM tool_applications WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved = tool_application_from(&row)?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    /// Application patch (W3-06): `None` patch fields keep the
+    /// existing values; missing or cross-company ⇒ `Ok(None)`.
+    /// A rename onto another application's name ⇒ `Conflict`.
+    pub async fn update_tool_application(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        patch: &ToolApplicationPatch,
+    ) -> StoreResult<Option<ToolApplicationRow>> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_APPLICATION_COLUMNS} FROM tool_applications \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(existing_row) = existing else {
+            return Ok(None);
+        };
+        let existing = tool_application_from(&existing_row)?;
+        if let Some(name) = &patch.name
+            && name != &existing.name
+        {
+            let taken = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM tool_applications \
+                 WHERE company_id = ? AND name = ? AND id <> ? LIMIT 1",
+            )
+            .bind(company_id.to_string())
+            .bind(name)
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if taken.is_some() {
+                return Err(StoreError::Conflict(TOOL_ACCESS_NAME_CONFLICT.to_owned()));
+            }
+        }
+        let updated = sqlx::query(
+            "UPDATE tool_applications SET \
+             name = COALESCE(?, name), \
+             description = COALESCE(?, description), \
+             status = COALESCE(?, status), \
+             plugin_id = COALESCE(?, plugin_id), \
+             owner_agent_id = COALESCE(?, owner_agent_id), \
+             owner_user_id = COALESCE(?, owner_user_id), \
+             metadata = COALESCE(?, metadata), \
+             updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(patch.name.as_deref())
+        .bind(patch.description.as_deref())
+        .bind(patch.status.as_deref())
+        .bind(patch.plugin_id.as_deref())
+        .bind(patch.owner_agent_id.map(|v| v.to_string()))
+        .bind(patch.owner_user_id.as_deref())
+        .bind(patch.metadata.as_deref())
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await;
+        if let Err(err) = updated {
+            return Err(tool_access_unique_conflict(err));
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_APPLICATION_COLUMNS} FROM tool_applications WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved = tool_application_from(&row)?;
+        tx.commit().await?;
+        Ok(Some(saved))
+    }
+
+    /// Hard delete (W3-06): blocked while any connection row
+    /// references the application (all statuses counted). The
+    /// FK backstop maps a racing insert to `Blocked(None)`.
+    pub async fn delete_tool_application(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<DeleteToolApplicationOutcome> {
+        let mut tx = self.begin_write().await?;
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_APPLICATION_COLUMNS} FROM tool_applications \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(existing_row) = existing else {
+            return Ok(DeleteToolApplicationOutcome::NotFound);
+        };
+        let existing = tool_application_from(&existing_row)?;
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM tool_connections WHERE application_id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if count > 0 {
+            return Ok(DeleteToolApplicationOutcome::Blocked(Some(count)));
+        }
+        let deleted = sqlx::query("DELETE FROM tool_applications WHERE company_id = ? AND id = ?")
+            .bind(company_id.to_string())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await;
+        if let Err(err) = deleted {
+            let message = err.to_string();
+            if message.contains("FOREIGN KEY") {
+                return Ok(DeleteToolApplicationOutcome::Blocked(None));
+            }
+            return Err(err.into());
+        }
+        tx.commit().await?;
+        Ok(DeleteToolApplicationOutcome::Deleted(Box::new(existing)))
     }
 
     /// Create one connection, optionally auto-creating
@@ -15196,8 +15466,9 @@ impl Store {
         if sibling_alive.is_none() {
             sqlx::query(
                 "UPDATE tool_applications SET status = 'archived', \
-                 updated_at = ? WHERE id = ?",
+                 archived_at = ?, updated_at = ? WHERE id = ?",
             )
+            .bind(&stamp)
             .bind(&stamp)
             .bind(&application_id)
             .execute(&mut *tx)
