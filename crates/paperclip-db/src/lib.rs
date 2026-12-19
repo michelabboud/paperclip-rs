@@ -373,6 +373,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0078_tool_connection_content_deletions",
         include_str!("../migrations/0078_tool_connection_content_deletions.sql"),
     ),
+    (
+        "0079_tool_profiles",
+        include_str!("../migrations/0079_tool_profiles.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -6068,6 +6072,765 @@ impl Store {
         Ok(AddProjectAccessOutcome::Added { next, added })
     }
 
+    /// All profiles in a company, newest-updated first (W3-17).
+    pub async fn list_tool_profiles(&self, company_id: Uuid) -> StoreResult<Vec<ToolProfileRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_COLUMNS} FROM tool_profiles \
+             WHERE company_id = ? ORDER BY updated_at DESC, id DESC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_profile_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// One profile by id in ANY company (W3-17): load-before-gate
+    /// for single-item routes; callers fence on `company_id`.
+    pub async fn find_tool_profile(&self, id: Uuid) -> StoreResult<Option<ToolProfileRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_COLUMNS} FROM tool_profiles WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_profile_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Entries of one profile, TS order `created_at ASC, id ASC`.
+    pub async fn list_profile_entries(
+        &self,
+        profile_id: Uuid,
+    ) -> StoreResult<Vec<ToolProfileEntryRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_ENTRY_COLUMNS} FROM tool_profile_entries \
+             WHERE profile_id = ? ORDER BY created_at ASC, id ASC"
+        )))
+        .bind(profile_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_profile_entry_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// One entry by id in ANY company (W3-17 load-before-gate).
+    pub async fn find_profile_entry(&self, id: Uuid) -> StoreResult<Option<ToolProfileEntryRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_ENTRY_COLUMNS} FROM tool_profile_entries WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_profile_entry_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Bindings of one profile, TS order `priority ASC, created_at ASC`.
+    pub async fn list_profile_bindings(
+        &self,
+        profile_id: Uuid,
+    ) -> StoreResult<Vec<ToolProfileBindingRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_BINDING_COLUMNS} FROM tool_profile_bindings \
+             WHERE profile_id = ? ORDER BY priority ASC, created_at ASC, id ASC"
+        )))
+        .bind(profile_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_profile_binding_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// The company-default profile id via its company binding
+    /// (W3-17): binding (company, target_type='company',
+    /// target_id=company_id), if any.
+    pub async fn company_default_profile_id(&self, company_id: Uuid) -> StoreResult<Option<Uuid>> {
+        let row = sqlx::query(
+            "SELECT profile_id FROM tool_profile_bindings \
+             WHERE company_id = ? AND target_type = 'company' AND target_id = ? \
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(parse_uuid("profile_id", &text(&row, "profile_id")?)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// All catalog entries in a company (W3-17 summary/pending input).
+    pub async fn list_company_catalog_entries(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ToolCatalogEntryRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CATALOG_ENTRY_COLUMNS} FROM tool_catalog_entries \
+             WHERE company_id = ? ORDER BY connection_id ASC, name ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_catalog_entry_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Agent ids of a company (W3-17 summary `appliesToAgentCount`).
+    pub async fn list_company_agent_ids(&self, company_id: Uuid) -> StoreResult<Vec<Uuid>> {
+        let rows = sqlx::query("SELECT id FROM agents WHERE company_id = ? ORDER BY id ASC")
+            .bind(company_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(parse_uuid("id", &text(row, "id")?)?);
+        }
+        Ok(out)
+    }
+
+    async fn profile_name_conflict_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        profile_key: &str,
+        name: &str,
+        exclude_id: Option<Uuid>,
+    ) -> StoreResult<bool> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM tool_profiles \
+             WHERE company_id = ? AND (profile_key = ? OR name = ?) \
+             AND (? IS NULL OR id <> ?)",
+        )
+        .bind(company_id.to_string())
+        .bind(profile_key)
+        .bind(name)
+        .bind(exclude_id.map(|u| u.to_string()))
+        .bind(exclude_id.map(|u| u.to_string()))
+        .fetch_optional(&mut *conn)
+        .await?;
+        match row {
+            Some(row) => Ok(int(&row, "n")? > 0),
+            None => Ok(false),
+        }
+    }
+
+    async fn insert_profile_entries_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        profile_id: Uuid,
+        entries: &[NewToolProfileEntry],
+        stamp: &str,
+    ) -> StoreResult<()> {
+        for entry in entries {
+            sqlx::query(
+                "INSERT INTO tool_profile_entries \
+                 (id, company_id, profile_id, selector_type, effect, application_id, \
+                  connection_id, catalog_entry_id, tool_name, risk_level, conditions, \
+                  created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(profile_id.to_string())
+            .bind(&entry.selector_type)
+            .bind(&entry.effect)
+            .bind(entry.application_id.map(|u| u.to_string()))
+            .bind(entry.connection_id.map(|u| u.to_string()))
+            .bind(entry.catalog_entry_id.map(|u| u.to_string()))
+            .bind(&entry.tool_name)
+            .bind(&entry.risk_level)
+            .bind(entry.conditions.as_ref().map(Value::to_string))
+            .bind(stamp)
+            .bind(stamp)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Create one profile with its entries in ONE tx (W3-17).
+    /// Duplicate (company,profile_key) or (company,name) →
+    /// `Conflict(TOOL_PROFILE_NAME_CONFLICT)` pre-check.
+    pub async fn create_tool_profile(
+        &self,
+        company_id: Uuid,
+        input: &NewToolProfile,
+    ) -> StoreResult<ToolProfileRow> {
+        let mut tx = self.begin_write().await?;
+        if Self::profile_name_conflict_on(
+            &mut tx,
+            company_id,
+            &input.profile_key,
+            &input.name,
+            None,
+        )
+        .await?
+        {
+            return Err(StoreError::Conflict(TOOL_PROFILE_NAME_CONFLICT.to_owned()));
+        }
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_profiles \
+             (id, company_id, profile_key, name, description, status, default_action, \
+              new_tools_reviewed_at, metadata, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(&input.profile_key)
+        .bind(&input.name)
+        .bind(&input.description)
+        .bind(&input.status)
+        .bind(&input.default_action)
+        .bind(input.metadata.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        Self::insert_profile_entries_on(&mut tx, company_id, id, &input.entries, &stamp).await?;
+        tx.commit().await?;
+        self.find_tool_profile(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool profile {id}")))
+    }
+
+    /// Patch one profile (W3-17): `Some` fields apply (TS `??`
+    /// keep semantics resolved by the caller); `entries: Some`
+    /// replaces wholesale (delete + reinsert) in the same tx.
+    /// Name/key collisions → the shared Conflict. `updated_at`
+    /// always bumps on success.
+    pub async fn update_tool_profile(
+        &self,
+        id: Uuid,
+        patch: &ToolProfilePatch,
+    ) -> StoreResult<ToolProfileRow> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_COLUMNS} FROM tool_profiles WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound(format!("tool profile {id}")));
+        };
+        let current = tool_profile_from(&row)?;
+        let new_key = patch
+            .profile_key
+            .clone()
+            .unwrap_or_else(|| current.profile_key.clone());
+        let new_name = patch.name.clone().unwrap_or_else(|| current.name.clone());
+        if Self::profile_name_conflict_on(
+            &mut tx,
+            current.company_id,
+            &new_key,
+            &new_name,
+            Some(id),
+        )
+        .await?
+        {
+            return Err(StoreError::Conflict(TOOL_PROFILE_NAME_CONFLICT.to_owned()));
+        }
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE tool_profiles SET profile_key = ?, name = ?, description = ?, \
+             status = ?, default_action = ?, metadata = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&new_key)
+        .bind(&new_name)
+        .bind(
+            patch
+                .description
+                .clone()
+                .or_else(|| current.description.clone()),
+        )
+        .bind(
+            patch
+                .status
+                .clone()
+                .unwrap_or_else(|| current.status.clone()),
+        )
+        .bind(
+            patch
+                .default_action
+                .clone()
+                .unwrap_or_else(|| current.default_action.clone()),
+        )
+        .bind(
+            patch
+                .metadata
+                .clone()
+                .unwrap_or_else(|| current.metadata.clone())
+                .to_string(),
+        )
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if let Some(entries) = &patch.entries {
+            sqlx::query("DELETE FROM tool_profile_entries WHERE profile_id = ?")
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            Self::insert_profile_entries_on(&mut tx, current.company_id, id, entries, &stamp)
+                .await?;
+        }
+        tx.commit().await?;
+        self.find_tool_profile(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool profile {id}")))
+    }
+
+    /// Duplicate one profile (W3-17) in ONE tx (TS is non-tx;
+    /// frozen decision 4): key = `normalizeKey(name + "-" + uuid8)`,
+    /// status forced `active`, entries copied verbatim, bindings
+    /// copied only when `include_assignments`.
+    pub async fn duplicate_tool_profile(
+        &self,
+        source_id: Uuid,
+        name: &str,
+        include_assignments: bool,
+    ) -> StoreResult<ToolProfileRow> {
+        let source = self
+            .find_tool_profile(source_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool profile {source_id}")))?;
+        let entries = self.list_profile_entries(source_id).await?;
+        let bindings = self.list_profile_bindings(source_id).await?;
+        let suffix: String = new_id().simple().to_string().chars().take(8).collect();
+        let profile_key = normalize_profile_key(&format!("{name}-{suffix}"));
+        let mut tx = self.begin_write().await?;
+        if Self::profile_name_conflict_on(&mut tx, source.company_id, &profile_key, name, None)
+            .await?
+        {
+            return Err(StoreError::Conflict(TOOL_PROFILE_NAME_CONFLICT.to_owned()));
+        }
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_profiles \
+             (id, company_id, profile_key, name, description, status, default_action, \
+              new_tools_reviewed_at, metadata, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(source.company_id.to_string())
+        .bind(&profile_key)
+        .bind(name)
+        .bind(&source.description)
+        .bind(&source.default_action)
+        .bind(source.new_tools_reviewed_at.clone())
+        .bind(source.metadata.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        for entry in &entries {
+            sqlx::query(
+                "INSERT INTO tool_profile_entries \
+                 (id, company_id, profile_id, selector_type, effect, application_id, \
+                  connection_id, catalog_entry_id, tool_name, risk_level, conditions, \
+                  created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(source.company_id.to_string())
+            .bind(id.to_string())
+            .bind(&entry.selector_type)
+            .bind(&entry.effect)
+            .bind(entry.application_id.map(|u| u.to_string()))
+            .bind(entry.connection_id.map(|u| u.to_string()))
+            .bind(entry.catalog_entry_id.map(|u| u.to_string()))
+            .bind(&entry.tool_name)
+            .bind(&entry.risk_level)
+            .bind(&entry.conditions)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if include_assignments {
+            for binding in &bindings {
+                sqlx::query(
+                    "INSERT INTO tool_profile_bindings \
+                     (id, company_id, profile_id, target_type, target_id, priority, \
+                      metadata, created_by_agent_id, created_by_user_id, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(source.company_id.to_string())
+                .bind(id.to_string())
+                .bind(&binding.target_type)
+                .bind(&binding.target_id)
+                .bind(binding.priority)
+                .bind(binding.metadata.to_string())
+                .bind(binding.created_by_agent_id.map(|u| u.to_string()))
+                .bind(&binding.created_by_user_id)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        self.find_tool_profile(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool profile {id}")))
+    }
+
+    /// Delete one profile (W3-17) in ONE tx, TS guard order:
+    /// force+reassign → company-default → self-reassign → target
+    /// existence → inactive target. Reassign copies
+    /// non-colliding bindings (same target tuple on target profile
+    /// skipped); entries/bindings cascade with the profile row.
+    pub async fn delete_tool_profile(
+        &self,
+        id: Uuid,
+        force: bool,
+        reassign_to: Option<Uuid>,
+    ) -> StoreResult<DeleteToolProfileOutcome> {
+        if force && reassign_to.is_some() {
+            return Ok(DeleteToolProfileOutcome::ForceAndReassign);
+        }
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_COLUMNS} FROM tool_profiles WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(DeleteToolProfileOutcome::NotFound);
+        };
+        let profile = tool_profile_from(&row)?;
+        if !force && reassign_to.is_none() {
+            let default_row = sqlx::query(
+                "SELECT COUNT(*) AS n FROM tool_profile_bindings \
+                 WHERE profile_id = ? AND target_type = 'company' AND target_id = ?",
+            )
+            .bind(id.to_string())
+            .bind(profile.company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = default_row
+                && int(&row, "n")? > 0
+            {
+                return Ok(DeleteToolProfileOutcome::CompanyDefault);
+            }
+        }
+        let mut reassigned_binding_count: i64 = 0;
+        if let Some(target_id) = reassign_to {
+            if target_id == id {
+                return Ok(DeleteToolProfileOutcome::SelfReassign);
+            }
+            let target_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {TOOL_PROFILE_COLUMNS} FROM tool_profiles WHERE id = ? AND company_id = ?"
+            )))
+            .bind(target_id.to_string())
+            .bind(profile.company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(target_row) = target_row else {
+                return Ok(DeleteToolProfileOutcome::TargetNotFound);
+            };
+            let target = tool_profile_from(&target_row)?;
+            if target.status != "active" {
+                return Ok(DeleteToolProfileOutcome::InactiveReassign);
+            }
+            let bindings = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {TOOL_PROFILE_BINDING_COLUMNS} FROM tool_profile_bindings \
+                 WHERE profile_id = ? ORDER BY priority ASC, created_at ASC, id ASC"
+            )))
+            .bind(id.to_string())
+            .fetch_all(&mut *tx)
+            .await?;
+            let stamp = fmt_time(now());
+            for binding_row in &bindings {
+                let binding = tool_profile_binding_from(binding_row)?;
+                let clash = sqlx::query(
+                    "SELECT COUNT(*) AS n FROM tool_profile_bindings \
+                     WHERE company_id = ? AND target_type = ? AND target_id = ? AND profile_id = ?",
+                )
+                .bind(profile.company_id.to_string())
+                .bind(&binding.target_type)
+                .bind(&binding.target_id)
+                .bind(target_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+                let clashed = clash.as_ref().is_some_and(|r| int(r, "n").unwrap_or(0) > 0);
+                if clashed {
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT INTO tool_profile_bindings \
+                     (id, company_id, profile_id, target_type, target_id, priority, \
+                      metadata, created_by_agent_id, created_by_user_id, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(profile.company_id.to_string())
+                .bind(target_id.to_string())
+                .bind(&binding.target_type)
+                .bind(&binding.target_id)
+                .bind(binding.priority)
+                .bind(binding.metadata.to_string())
+                .bind(binding.created_by_agent_id.map(|u| u.to_string()))
+                .bind(&binding.created_by_user_id)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+                reassigned_binding_count += 1;
+            }
+        }
+        sqlx::query("DELETE FROM tool_profiles WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(DeleteToolProfileOutcome::Deleted {
+            profile: Box::new(profile),
+            reassigned_to: reassign_to,
+            reassigned_binding_count,
+        })
+    }
+
+    /// Add one entry (W3-17) and bump the parent profile stamp.
+    pub async fn add_profile_entry(
+        &self,
+        profile_id: Uuid,
+        entry: &NewToolProfileEntry,
+    ) -> StoreResult<ToolProfileEntryRow> {
+        let profile = self
+            .find_tool_profile(profile_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool profile {profile_id}")))?;
+        let mut tx = self.begin_write().await?;
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_profile_entries \
+             (id, company_id, profile_id, selector_type, effect, application_id, \
+              connection_id, catalog_entry_id, tool_name, risk_level, conditions, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(profile.company_id.to_string())
+        .bind(profile_id.to_string())
+        .bind(&entry.selector_type)
+        .bind(&entry.effect)
+        .bind(entry.application_id.map(|u| u.to_string()))
+        .bind(entry.connection_id.map(|u| u.to_string()))
+        .bind(entry.catalog_entry_id.map(|u| u.to_string()))
+        .bind(&entry.tool_name)
+        .bind(&entry.risk_level)
+        .bind(entry.conditions.as_ref().map(Value::to_string))
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE tool_profiles SET updated_at = ? WHERE id = ?")
+            .bind(&stamp)
+            .bind(profile_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.find_profile_entry(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool profile entry {id}")))
+    }
+
+    /// Patch one entry (`??` keep semantics resolved by caller;
+    /// `None` fields keep stored values) and bump the parent stamp.
+    pub async fn update_profile_entry(
+        &self,
+        entry_id: Uuid,
+        patch: &NewToolProfileEntry,
+    ) -> StoreResult<ToolProfileEntryRow> {
+        let existing = self
+            .find_profile_entry(entry_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool profile entry {entry_id}")))?;
+        let mut tx = self.begin_write().await?;
+        let stamp = fmt_time(now());
+        // Selector fields merge `input ?? existing`: a None input
+        // keeps the stored value, EXCEPT the selector id matching
+        // the (possibly new) selector_type which the caller has
+        // already resolved into `patch` — non-selector fields that
+        // are None in the input clear to NULL only when the caller
+        // explicitly cleared them via a dedicated marker; here the
+        // caller passes the fully merged row (see server merge), so
+        // every field is written as given.
+        let _ = &existing;
+        sqlx::query(
+            "UPDATE tool_profile_entries SET selector_type = ?, effect = ?, \
+             application_id = ?, connection_id = ?, catalog_entry_id = ?, \
+             tool_name = ?, risk_level = ?, conditions = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&patch.selector_type)
+        .bind(&patch.effect)
+        .bind(patch.application_id.map(|u| u.to_string()))
+        .bind(patch.connection_id.map(|u| u.to_string()))
+        .bind(patch.catalog_entry_id.map(|u| u.to_string()))
+        .bind(&patch.tool_name)
+        .bind(&patch.risk_level)
+        .bind(patch.conditions.as_ref().map(Value::to_string))
+        .bind(&stamp)
+        .bind(entry_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE tool_profiles SET updated_at = ? WHERE id = ?")
+            .bind(&stamp)
+            .bind(existing.profile_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.find_profile_entry(entry_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool profile entry {entry_id}")))
+    }
+
+    /// Delete one entry and bump the parent stamp (W3-17).
+    pub async fn delete_profile_entry(
+        &self,
+        entry_id: Uuid,
+    ) -> StoreResult<Option<ToolProfileEntryRow>> {
+        let Some(existing) = self.find_profile_entry(entry_id).await? else {
+            return Ok(None);
+        };
+        let mut tx = self.begin_write().await?;
+        let stamp = fmt_time(now());
+        sqlx::query("DELETE FROM tool_profile_entries WHERE id = ?")
+            .bind(entry_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE tool_profiles SET updated_at = ? WHERE id = ?")
+            .bind(&stamp)
+            .bind(existing.profile_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(existing))
+    }
+
+    /// Apply a new-tools review (W3-17) in ONE tx (frozen
+    /// decision 4): validates pending coverage exactly once,
+    /// inserts include catalog-entry entries for allows
+    /// (application/connection denormalized from the catalog row),
+    /// stamps catalog rows reviewed, sets the profile watermark.
+    pub async fn apply_profile_new_tools_review(
+        &self,
+        profile_id: Uuid,
+        decisions: &[(Uuid, bool)],
+        reviewed_by_user_id: Option<&str>,
+        reviewed_by_agent_id: Option<Uuid>,
+    ) -> StoreResult<ReviewNewToolsOutcome> {
+        let profile = self
+            .find_tool_profile(profile_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool profile {profile_id}")))?;
+        let entries = self.list_profile_entries(profile_id).await?;
+        let catalog = self
+            .list_company_catalog_entries(profile.company_id)
+            .await?;
+        let pending = pending_catalog_entries(&profile, &entries, &catalog);
+        if pending.is_empty() {
+            return Ok(ReviewNewToolsOutcome::NoPending);
+        }
+        let mut seen: Vec<Uuid> = Vec::new();
+        for (id, _) in decisions {
+            if seen.contains(id) {
+                return Ok(ReviewNewToolsOutcome::DuplicateDecisions);
+            }
+            seen.push(*id);
+        }
+        let pending_ids: std::collections::HashSet<Uuid> =
+            pending.iter().map(|row| row.id).collect();
+        if seen.len() != pending_ids.len() || seen.iter().any(|id| !pending_ids.contains(id)) {
+            return Ok(ReviewNewToolsOutcome::CoverageMismatch);
+        }
+        let mut tx = self.begin_write().await?;
+        let stamp = fmt_time(now());
+        let mut allowed: Vec<String> = Vec::new();
+        let mut kept_blocked: Vec<String> = Vec::new();
+        let mut entries_created: usize = 0;
+        for (catalog_entry_id, allow) in decisions {
+            let row = pending
+                .iter()
+                .find(|row| row.id == *catalog_entry_id)
+                .expect("coverage checked");
+            sqlx::query(
+                "UPDATE tool_catalog_entries SET reviewed_at = ?, \
+                 reviewed_by_user_id = ?, reviewed_by_agent_id = ?, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(&stamp)
+            .bind(reviewed_by_user_id)
+            .bind(reviewed_by_agent_id.map(|u| u.to_string()))
+            .bind(&stamp)
+            .bind(catalog_entry_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            if *allow {
+                allowed.push(catalog_entry_id.to_string());
+                sqlx::query(
+                    "INSERT INTO tool_profile_entries \
+                     (id, company_id, profile_id, selector_type, effect, application_id, \
+                      connection_id, catalog_entry_id, tool_name, risk_level, conditions, \
+                      created_at, updated_at) \
+                     VALUES (?, ?, ?, 'catalog_entry', 'include', ?, ?, ?, NULL, NULL, NULL, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(profile.company_id.to_string())
+                .bind(profile_id.to_string())
+                .bind(row.application_id.map(|u| u.to_string()))
+                .bind(row.connection_id.to_string())
+                .bind(catalog_entry_id.to_string())
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+                entries_created += 1;
+            } else {
+                kept_blocked.push(catalog_entry_id.to_string());
+            }
+        }
+        sqlx::query(
+            "UPDATE tool_profiles SET new_tools_reviewed_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(profile_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ReviewNewToolsOutcome::Reviewed {
+            allowed,
+            kept_blocked,
+            entries_created,
+            reviewed_at: stamp,
+        })
+    }
+
     pub async fn link_issue_approval(
         &self,
         issue_id: Uuid,
@@ -10518,6 +11281,31 @@ pub fn parse_trust_policy(perms: &Value) -> Option<TrustPolicyParse> {
     })
 }
 
+/// Duplicate-key normalization (W3-17, TS `identifiers.ts:4-13`):
+/// lowercase, non `[a-z0-9._:-]` → `-`, trim `-`, slice 160,
+/// fallback `"tool"`.
+pub fn normalize_profile_key(raw: &str) -> String {
+    let mapped: String = raw
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() || matches!(lower, '.' | '_' | ':' | '-') {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = mapped.trim_matches('-');
+    let sliced: String = trimmed.chars().take(160).collect();
+    let sliced = sliced.trim_end_matches('-');
+    if sliced.is_empty() {
+        "tool".to_owned()
+    } else {
+        sliced.to_owned()
+    }
+}
+
 /// Outcome of `add_agent_project_access` (W3-05).
 #[derive(Debug, Clone)]
 pub enum AddProjectAccessOutcome {
@@ -10671,6 +11459,127 @@ fn tool_connection_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConnectionRo
 /// One `tool_catalog_entries` row (W3-09, migration 0077).
 /// JSON columns stay verbatim TEXT (the route layer owns the
 /// lenient projection fallbacks); booleans decode INTEGER 0/1.
+/// One `tool_profiles` row (W3-17, migration 0079).
+#[derive(Debug, Clone)]
+pub struct ToolProfileRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub profile_key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub default_action: String,
+    pub new_tools_reviewed_at: Option<String>,
+    pub metadata: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One `tool_profile_entries` row (W3-17). `conditions` stays raw
+/// JSON text verbatim (or NULL); evaluated only by the future
+/// policy decide (W3-19), never at write.
+#[derive(Debug, Clone)]
+pub struct ToolProfileEntryRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub profile_id: Uuid,
+    pub selector_type: String,
+    pub effect: String,
+    pub application_id: Option<Uuid>,
+    pub connection_id: Option<Uuid>,
+    pub catalog_entry_id: Option<Uuid>,
+    pub tool_name: Option<String>,
+    pub risk_level: Option<String>,
+    pub conditions: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One `tool_profile_bindings` row (W3-17).
+#[derive(Debug, Clone)]
+pub struct ToolProfileBindingRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub profile_id: Uuid,
+    pub target_type: String,
+    pub target_id: String,
+    pub priority: i64,
+    pub metadata: Value,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Validated entry input (W3-17): shape/ref checks are the
+/// server's job; the store persists verbatim.
+#[derive(Debug, Clone)]
+pub struct NewToolProfileEntry {
+    pub selector_type: String,
+    pub effect: String,
+    pub application_id: Option<Uuid>,
+    pub connection_id: Option<Uuid>,
+    pub catalog_entry_id: Option<Uuid>,
+    pub tool_name: Option<String>,
+    pub risk_level: Option<String>,
+    pub conditions: Option<Value>,
+}
+
+/// Profile create input (W3-17).
+#[derive(Debug, Clone)]
+pub struct NewToolProfile {
+    pub profile_key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub default_action: String,
+    pub metadata: Value,
+    pub entries: Vec<NewToolProfileEntry>,
+}
+
+/// Profile patch input (W3-17): `Some` applies, `None` keeps
+/// (TS `??` merge); `entries: Some(..)` replaces wholesale.
+#[derive(Debug, Clone, Default)]
+pub struct ToolProfilePatch {
+    pub profile_key: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub default_action: Option<String>,
+    pub metadata: Option<Value>,
+    pub entries: Option<Vec<NewToolProfileEntry>>,
+}
+
+/// Outcome of `delete_tool_profile` (W3-17 guard order).
+#[derive(Debug, Clone)]
+pub enum DeleteToolProfileOutcome {
+    Deleted {
+        profile: Box<ToolProfileRow>,
+        reassigned_to: Option<Uuid>,
+        reassigned_binding_count: i64,
+    },
+    ForceAndReassign,
+    CompanyDefault,
+    SelfReassign,
+    InactiveReassign,
+    TargetNotFound,
+    NotFound,
+}
+
+/// Outcome of `apply_profile_new_tools_review` (W3-17).
+#[derive(Debug, Clone)]
+pub enum ReviewNewToolsOutcome {
+    Reviewed {
+        allowed: Vec<String>,
+        kept_blocked: Vec<String>,
+        entries_created: usize,
+        reviewed_at: String,
+    },
+    NoPending,
+    DuplicateDecisions,
+    CoverageMismatch,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolCatalogEntryRow {
     pub id: Uuid,
@@ -10774,6 +11683,140 @@ pub struct StoredContentCounts {
     pub app_views: i64,
     pub runs: i64,
     pub runs_in_progress: i64,
+}
+
+const TOOL_PROFILE_COLUMNS: &str = "id, company_id, profile_key, name, \
+    description, status, default_action, new_tools_reviewed_at, metadata, \
+    created_at, updated_at";
+
+const TOOL_PROFILE_ENTRY_COLUMNS: &str = "id, company_id, profile_id, \
+    selector_type, effect, application_id, connection_id, catalog_entry_id, \
+    tool_name, risk_level, conditions, created_at, updated_at";
+
+const TOOL_PROFILE_BINDING_COLUMNS: &str = "id, company_id, profile_id, \
+    target_type, target_id, priority, metadata, created_by_agent_id, \
+    created_by_user_id, created_at, updated_at";
+
+fn tool_profile_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolProfileRow> {
+    Ok(ToolProfileRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        profile_key: text(row, "profile_key")?,
+        name: text(row, "name")?,
+        description: opt_text(row, "description")?,
+        status: text(row, "status")?,
+        default_action: text(row, "default_action")?,
+        new_tools_reviewed_at: opt_text(row, "new_tools_reviewed_at")?,
+        metadata: json_text(row, "metadata")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+fn tool_profile_entry_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolProfileEntryRow> {
+    Ok(ToolProfileEntryRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        profile_id: parse_uuid("profile_id", &text(row, "profile_id")?)?,
+        selector_type: text(row, "selector_type")?,
+        effect: text(row, "effect")?,
+        application_id: opt_uuid(row, "application_id")?,
+        connection_id: opt_uuid(row, "connection_id")?,
+        catalog_entry_id: opt_uuid(row, "catalog_entry_id")?,
+        tool_name: opt_text(row, "tool_name")?,
+        risk_level: opt_text(row, "risk_level")?,
+        conditions: opt_text(row, "conditions")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+fn tool_profile_binding_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolProfileBindingRow> {
+    Ok(ToolProfileBindingRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        profile_id: parse_uuid("profile_id", &text(row, "profile_id")?)?,
+        target_type: text(row, "target_type")?,
+        target_id: text(row, "target_id")?,
+        priority: int(row, "priority")?,
+        metadata: json_text(row, "metadata")?,
+        created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// TS name-conflict message shared by create/update/duplicate
+/// routes (W3-17): unique violations on (company,key)/(company,name)
+/// surface as this exact store Conflict; routes add the code.
+pub const TOOL_PROFILE_NAME_CONFLICT: &str = "A tool access record with that name already exists";
+
+/// Pending new-tool catalog rows for one profile (W3-17):
+/// active+deny profile, `first_seen_at` past the review watermark
+/// (`newToolsReviewedAt ?? createdAt`), inside include application/
+/// connection coverage, not explicitly matched by any entry.
+/// Catalog `status = 'active'` only (service query fidelity).
+pub fn pending_catalog_entries(
+    profile: &ToolProfileRow,
+    entries: &[ToolProfileEntryRow],
+    catalog: &[ToolCatalogEntryRow],
+) -> Vec<ToolCatalogEntryRow> {
+    if profile.status != "active" || profile.default_action != "deny" {
+        return Vec::new();
+    }
+    let watermark = profile
+        .new_tools_reviewed_at
+        .as_deref()
+        .unwrap_or(&profile.created_at);
+    let by_id: std::collections::HashMap<Uuid, &ToolCatalogEntryRow> =
+        catalog.iter().map(|row| (row.id, row)).collect();
+    let mut covered_apps: Vec<Option<Uuid>> = Vec::new();
+    let mut covered_conns: Vec<Option<Uuid>> = Vec::new();
+    for entry in entries.iter().filter(|e| e.effect == "include") {
+        match entry.selector_type.as_str() {
+            "application" => covered_apps.push(entry.application_id),
+            "connection" => covered_conns.push(entry.connection_id),
+            "catalog_entry" => {
+                if let Some(scoped) = entry
+                    .catalog_entry_id
+                    .and_then(|id| by_id.get(&id).copied())
+                {
+                    covered_conns.push(Some(scoped.connection_id));
+                    if scoped.application_id.is_some() {
+                        covered_apps.push(scoped.application_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if covered_apps.is_empty() && covered_conns.is_empty() {
+        return Vec::new();
+    }
+    let explicitly_matched = |row: &ToolCatalogEntryRow| {
+        entries
+            .iter()
+            .any(|entry| match entry.selector_type.as_str() {
+                "application" => entry.application_id == row.application_id,
+                "connection" => entry.connection_id == Some(row.connection_id),
+                "catalog_entry" => entry.catalog_entry_id == Some(row.id),
+                "tool_name" => entry.tool_name.as_deref() == Some(row.tool_name.as_str()),
+                "risk_level" => entry.risk_level.as_deref() == Some(row.risk_level.as_str()),
+                _ => false,
+            })
+    };
+    catalog
+        .iter()
+        .filter(|row| {
+            row.status == "active"
+                && row.first_seen_at.as_str() > watermark
+                && (covered_apps.contains(&row.application_id)
+                    || covered_conns.contains(&Some(row.connection_id)))
+                && !explicitly_matched(row)
+        })
+        .cloned()
+        .collect()
 }
 
 fn tool_catalog_entry_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolCatalogEntryRow> {

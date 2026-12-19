@@ -73,6 +73,7 @@ pub mod routes_tool_applications_list;
 pub mod routes_tool_catalog;
 pub mod routes_tool_connections;
 pub mod routes_tool_content_deletion;
+pub mod routes_tool_profiles;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
 pub mod routes_work_products;
@@ -297,6 +298,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_content_deletion::routes())
         .merge(routes_agent_interactions::routes())
         .merge(routes_agent_project_access::routes())
+        .merge(routes_tool_profiles::routes())
         .merge(routes_tool_applications::routes())
         .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
@@ -2154,6 +2156,51 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-connections/{id}/stored-content/deletion",
         &["get", "post"],
         "Request or read a stored-content deletion",
+    ),
+    (
+        "/api/companies/{cid}/tools/profiles",
+        &["get", "post"],
+        "List or create tool profiles in a company",
+    ),
+    (
+        "/api/companies/{cid}/tools/profiles/summary",
+        &["get"],
+        "Tool profile summaries for a company",
+    ),
+    (
+        "/api/tool-connections/{id}/profile-configuration",
+        &["get"],
+        "Saved profile configuration for a tool connection",
+    ),
+    (
+        "/api/tool-profiles/{id}/new-tools",
+        &["get"],
+        "Pending new tools for a tool profile",
+    ),
+    (
+        "/api/tool-profiles/{id}",
+        &["patch", "delete"],
+        "Update or delete a tool profile",
+    ),
+    (
+        "/api/tool-profiles/{id}/duplicate",
+        &["post"],
+        "Duplicate a tool profile",
+    ),
+    (
+        "/api/tool-profiles/{id}/new-tools/review",
+        &["post"],
+        "Review pending new tools for a tool profile",
+    ),
+    (
+        "/api/tool-profiles/{id}/entries",
+        &["post"],
+        "Add an entry to a tool profile",
+    ),
+    (
+        "/api/tool-profile-entries/{id}",
+        &["patch", "delete"],
+        "Update or delete a tool profile entry",
     ),
     (
         "/api/companies/{cid}/tools/applications",

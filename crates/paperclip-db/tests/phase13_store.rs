@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 78);
+        assert_eq!(versions.len(), 79);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -324,6 +324,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[75], "0076_tool_applications_columns");
         assert_eq!(versions[76], "0077_tool_catalog_health");
         assert_eq!(versions[77], "0078_tool_connection_content_deletions");
+        assert_eq!(versions[78], "0079_tool_profiles");
     });
 }
 
