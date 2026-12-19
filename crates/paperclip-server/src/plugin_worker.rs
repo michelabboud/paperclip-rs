@@ -1288,6 +1288,21 @@ impl PluginManager {
         Ok(())
     }
 
+    /// In-memory capability probe (W3-41 plan step 2): true
+    /// only when the instance incarnation is Running with a
+    /// live session advertising `method`. Sends nothing, does
+    /// no discovery. A company incarnation alone gives false.
+    pub(crate) async fn instance_supports_method(&self, plugin_key: &str, method: &str) -> bool {
+        let key = WorkerKey::instance(plugin_key);
+        let workers = self.workers.lock().await;
+        let Some(record) = workers.get(&key) else {
+            return false;
+        };
+        record.state == WorkerState::Running
+            && record.session.is_some()
+            && record.supported_methods.iter().any(|m| m == method)
+    }
+
     pub async fn state(&self, plugin_id: &str) -> Option<WorkerState> {
         self.supervisor()
             .state_for(&WorkerKey::instance(plugin_id))
@@ -2400,5 +2415,100 @@ for line in sys.stdin:
         ids.sort();
         assert_eq!(ids, vec!["acme.one".to_owned(), "acme.two".to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W3-41 pin: instance capability probe reads only the
+    /// in-memory instance record (Running + session + advertised).
+    #[tokio::test]
+    async fn instance_method_uses_only_a_running_instance() {
+        use std::sync::atomic::AtomicI64;
+        let manager = PluginManager::new(None);
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "acme.probe",
+            "apiVersion": 1,
+            "entrypoints": { "worker": "worker.py" }
+        }))
+        .expect("manifest");
+        let (tx, mut rx) = mpsc::channel(4);
+        let session = Arc::new(Session {
+            tx,
+            next_id: AtomicI64::new(1),
+            pid: None,
+            shared: Arc::new(Shared::new()),
+        });
+        let company_record = WorkerRecord {
+            state: WorkerState::Running,
+            company_id: Some(uuid::Uuid::new_v4()),
+            manifest: manifest.clone(),
+            root: PathBuf::from("."),
+            worker_path: PathBuf::from("worker.py"),
+            supported_methods: vec!["validateConfig".to_owned()],
+            session: Some(Arc::clone(&session)),
+            crashes: Vec::new(),
+            consecutive: 0,
+        };
+        {
+            let mut workers = manager.workers.lock().await;
+            workers.insert(
+                WorkerKey::company("acme.probe", company_record.company_id.expect("cid")),
+                company_record,
+            );
+        }
+        // Company incarnation alone never counts.
+        assert!(
+            !manager
+                .instance_supports_method("acme.probe", "validateConfig")
+                .await
+        );
+        // Stopped instance with session + method advertised: false.
+        {
+            let mut workers = manager.workers.lock().await;
+            workers.insert(
+                WorkerKey::instance("acme.probe"),
+                WorkerRecord {
+                    state: WorkerState::Stopped,
+                    company_id: None,
+                    manifest: manifest.clone(),
+                    root: PathBuf::from("."),
+                    worker_path: PathBuf::from("worker.py"),
+                    supported_methods: vec!["validateConfig".to_owned()],
+                    session: Some(Arc::clone(&session)),
+                    crashes: Vec::new(),
+                    consecutive: 0,
+                },
+            );
+        }
+        assert!(
+            !manager
+                .instance_supports_method("acme.probe", "validateConfig")
+                .await
+        );
+        // Running but unadvertised: false.
+        {
+            let mut workers = manager.workers.lock().await;
+            if let Some(record) = workers.get_mut(&WorkerKey::instance("acme.probe")) {
+                record.state = WorkerState::Running;
+                record.supported_methods = vec!["health".to_owned()];
+            }
+        }
+        assert!(
+            !manager
+                .instance_supports_method("acme.probe", "validateConfig")
+                .await
+        );
+        // Running + session + advertised: true.
+        {
+            let mut workers = manager.workers.lock().await;
+            if let Some(record) = workers.get_mut(&WorkerKey::instance("acme.probe")) {
+                record.supported_methods = vec!["validateConfig".to_owned()];
+            }
+        }
+        assert!(
+            manager
+                .instance_supports_method("acme.probe", "validateConfig")
+                .await
+        );
+        // Probe sent nothing to the worker channel.
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -16,7 +16,7 @@
 //! `authentication required` (TS assertBoard would 403); the
 //! disk-shape `GET /api/plugins` list is replaced by the TS DB
 //! registry list; POST /upgrade performs no version fetch;
-//! `supportsConfigTest` derives from disk discovery capabilities.
+//! `supportsConfigTest` derives from the in-memory instance worker record (W3-41).
 
 use axum::Json;
 use axum::body::Bytes;
@@ -106,6 +106,7 @@ pub fn routes() -> axum::Router<AppState> {
             post(webhook_route),
         )
         .route("/api/plugins/{plugin_id}/dashboard", get(dashboard_route))
+        .route("/api/plugins/{plugin_id}/jobs", get(list_plugin_jobs_route))
         .route(
             "/api/plugins/{plugin_id}/companies/{company_id}/local-folders",
             get(list_local_folders_route),
@@ -352,19 +353,13 @@ async fn get_plugin(
     let Some(row) = resolve(&state, &plugin_id).await? else {
         return Ok(plugin_not_found());
     };
-    let supports = supports_config_test(&state, &row).await;
+    let supports = state
+        .plugins
+        .instance_supports_method(&row.plugin_key, "validateConfig")
+        .await;
     let mut body = plugin_record(&row);
     body["supportsConfigTest"] = json!(supports);
     Ok(Json(body).into_response())
-}
-
-async fn supports_config_test(state: &AppState, row: &PluginRow) -> bool {
-    let Ok(manifests) = state.plugins.discover().await else {
-        return false;
-    };
-    manifests
-        .iter()
-        .any(|m| m.id == row.plugin_key && m.capabilities.iter().any(|c| c == "validateConfig"))
 }
 
 async fn get_plugin_health(
@@ -3023,6 +3018,63 @@ async fn configure_local_folder_route(
     Ok(Json(status).into_response())
 }
 
+/// TS `PluginJobRecord` wire shape (W3-41 jobs list).
+fn plugin_job_record(row: &paperclip_db::PluginJobRow) -> Value {
+    json!({
+        "id": row.id,
+        "pluginId": row.plugin_id,
+        "jobKey": row.job_key,
+        "schedule": row.schedule,
+        "status": row.status,
+        "lastRunAt": row.last_run_at,
+        "nextRunAt": row.next_run_at,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+    })
+}
+
+/// GET /plugins/:pluginId/jobs (plugins.ts:2634-2662; W3-41):
+/// board-org -> plugin 404 -> status validation -> rows.
+/// Repeated `status` params join with "," in the 400 message
+/// (TS Express array coercion).
+async fn list_plugin_jobs_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path(plugin_id): Path<String>,
+    Query(query): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    gate!(board_org_gate(&state, &actor, &uri));
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let statuses: Vec<&str> = query
+        .iter()
+        .filter(|(name, _)| name == "status")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    let filter: Option<&str> = match statuses.as_slice() {
+        [] => None,
+        [single] => {
+            if !matches!(*single, "active" | "paused" | "failed") {
+                return Ok(bad_request(format!(
+                    "Invalid status '{single}'. Must be one of: active, paused, failed"
+                )));
+            }
+            Some(single)
+        }
+        many => {
+            return Ok(bad_request(format!(
+                "Invalid status '{}'. Must be one of: active, paused, failed",
+                many.join(",")
+            )));
+        }
+    };
+    let jobs = state.store.list_jobs(row.id, filter).await?;
+    let out: Vec<Value> = jobs.iter().map(plugin_job_record).collect();
+    Ok(Json(out).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5254,6 +5306,169 @@ for line in sys.stdin:
                 .as_str()
                 .is_some_and(|m| m.starts_with("folderKey must start with")),
             "{body}"
+        );
+    }
+
+    /// W3-41: GET /jobs gate order, status validation shapes,
+    /// plugin isolation, stable repeat order.
+    #[tokio::test]
+    async fn plugin_jobs_list_lane() {
+        let (_router, state) = local_router().await;
+        let row = seed_plugin(&state, "acme.jobs", "ready", "{}").await;
+        let other_row = seed_plugin(&state, "acme.other", "ready", "{}").await;
+        state
+            .store
+            .sync_job_declarations(
+                row.id,
+                &[
+                    paperclip_db::PluginJobDeclaration {
+                        job_key: "sync".to_owned(),
+                        schedule: Some("0 * * * *".to_owned()),
+                    },
+                    paperclip_db::PluginJobDeclaration {
+                        job_key: "old".to_owned(),
+                        schedule: None,
+                    },
+                ],
+            )
+            .await
+            .expect("sync");
+        // Pause "old", add a failed row via SQL (store has no
+        // failed-status writer in the read lane surface).
+        sqlx::query(
+            "UPDATE plugin_jobs SET status = 'failed' WHERE plugin_id = ? AND job_key = 'old'",
+        )
+        .bind(row.id.to_string())
+        .execute(state.store.pool())
+        .await
+        .expect("mark failed");
+        state
+            .store
+            .sync_job_declarations(
+                other_row.id,
+                &[paperclip_db::PluginJobDeclaration {
+                    job_key: "foreign".to_owned(),
+                    schedule: None,
+                }],
+            )
+            .await
+            .expect("sync other");
+        let admin = session_board(Uuid::now_v7(), vec![], true);
+        let uri = Uri::from_static("/api/plugins/acme.jobs/jobs");
+        let q = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let call = |plugin: &str, query: Vec<(String, String)>| {
+            let state = state.clone();
+            let admin = admin.clone();
+            let uri = uri.clone();
+            let plugin = plugin.to_owned();
+            async move {
+                list_plugin_jobs_route(State(state), admin, uri, Path(plugin), Query(query))
+                    .await
+                    .expect("call")
+            }
+        };
+
+        // Agent gate precedes plugin lookup and validation.
+        let resp = list_plugin_jobs_route(
+            State(state.clone()),
+            agent_actor(),
+            uri.clone(),
+            Path("acme.missing".to_string()),
+            Query(q(&[("status", "bogus")])),
+        )
+        .await
+        .expect("call");
+        let (status, _) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Plugin 404 beats status validation.
+        let resp = call("acme.missing", q(&[("status", "bogus")])).await;
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Plugin not found"));
+        // Single invalid + blank + repeated messages.
+        let resp = call("acme.jobs", q(&[("status", "bogus")])).await;
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Invalid status 'bogus'. Must be one of: active, paused, failed")
+        );
+        let resp = call("acme.jobs", q(&[("status", "")])).await;
+        let (_status, body) = response_json(resp).await;
+        assert_eq!(
+            body["error"],
+            json!("Invalid status ''. Must be one of: active, paused, failed")
+        );
+        let resp = call(
+            "acme.jobs",
+            q(&[("status", "active"), ("status", "paused")]),
+        )
+        .await;
+        let (_status, body) = response_json(resp).await;
+        assert_eq!(
+            body["error"],
+            json!("Invalid status 'active,paused'. Must be one of: active, paused, failed")
+        );
+        // Unfiltered: both rows, stable on repeat, exact shape.
+        let resp = call("acme.jobs", q(&[])).await;
+        let (status, first) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let resp = call("acme.jobs", q(&[])).await;
+        let (_, second) = response_json(resp).await;
+        assert_eq!(first, second, "stable order on repeat");
+        let jobs = first.as_array().expect("jobs");
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0]["jobKey"], json!("old"));
+        assert_eq!(jobs[0]["status"], json!("failed"));
+        assert_eq!(jobs[0]["lastRunAt"], Value::Null);
+        assert_eq!(jobs[0]["pluginId"], json!(row.id.to_string()));
+        // Filtered views.
+        let resp = call("acme.jobs", q(&[("status", "active")])).await;
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("jobs").len(), 1);
+        assert_eq!(body[0]["jobKey"], json!("sync"));
+        assert_eq!(body[0]["schedule"], json!("0 * * * *"));
+        let resp = call("acme.jobs", q(&[("status", "paused")])).await;
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!([]));
+        // Other plugin isolation.
+        let resp = call("acme.other", q(&[])).await;
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.as_array().expect("jobs").len(), 1);
+        assert_eq!(body[0]["jobKey"], json!("foreign"));
+    }
+
+    /// W3-41 ordering pin: install_order nulls last (PG asc
+    /// semantics), contributions follow store order.
+    #[tokio::test]
+    async fn plugin_list_null_install_order_last() {
+        let (_router, state) = local_router().await;
+        seed_plugin(&state, "ord-a", "ready", "{}").await;
+        seed_plugin(&state, "ord-b", "ready", "{}").await;
+        seed_plugin(&state, "ord-c", "ready", "{}").await;
+        // Force orders: a=2, b=NULL, c=1 via bound SQL.
+        for (key, order) in [("ord-a", Some(2)), ("ord-b", None), ("ord-c", Some(1))] {
+            sqlx::query("UPDATE plugins SET install_order = ? WHERE plugin_key = ?")
+                .bind(order)
+                .bind(key)
+                .execute(state.store.pool())
+                .await
+                .expect("set order");
+        }
+        let rows = state.store.list_plugins(Some("ready")).await.expect("list");
+        let keys: Vec<&str> = rows.iter().map(|r| r.plugin_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["ord-c", "ord-a", "ord-b"],
+            "null install_order last"
         );
     }
 }

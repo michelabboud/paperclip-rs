@@ -1922,6 +1922,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get aggregated plugin dashboard data",
     ),
     (
+        "/api/plugins/{pluginId}/jobs",
+        &["get"],
+        "List plugin job definitions",
+    ),
+    (
         "/api/plugins/{pluginId}/companies/{companyId}/local-folders",
         &["get"],
         "List plugin trusted local folders",

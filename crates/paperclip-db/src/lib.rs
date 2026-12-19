@@ -7929,7 +7929,8 @@ impl Store {
             Some(status) => {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {PLUGIN_COLUMNS} FROM plugins WHERE status = ? \
-                     ORDER BY install_order, id"
+                     ORDER BY CASE WHEN install_order IS NULL THEN 1 ELSE 0 END, \
+                     install_order, id"
                 )))
                 .bind(status)
                 .fetch_all(&self.pool)
@@ -7937,7 +7938,9 @@ impl Store {
             }
             None => {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SELECT {PLUGIN_COLUMNS} FROM plugins ORDER BY install_order, id"
+                    "SELECT {PLUGIN_COLUMNS} FROM plugins \
+                     ORDER BY CASE WHEN install_order IS NULL THEN 1 ELSE 0 END, \
+                     install_order, id"
                 )))
                 .fetch_all(&self.pool)
                 .await?
