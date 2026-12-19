@@ -52,6 +52,7 @@ pub mod routes_primary_agent;
 pub mod routes_project_side_panels;
 pub mod routes_queued_comments;
 pub mod routes_recent_tasks;
+pub mod routes_recovery_actions;
 pub mod routes_remote_agent_profiles;
 pub mod routes_resource_memberships;
 pub mod routes_responsibility;
@@ -258,6 +259,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_mcp5::routes())
         .merge(routes_workspace_preferences::routes())
         .merge(routes_remote_agent_profiles::routes())
+        .merge(routes_recovery_actions::routes())
         .merge(routes_primary_agent::routes())
         .merge(routes_company_artifacts_feedback::routes())
         .merge(routes_scheduler_heartbeats::routes())
@@ -1651,6 +1653,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/remote-agent-profiles",
         &["get", "post"],
         "List or save remote agent profiles",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions",
+        &["get"],
+        "List recovery actions for an issue",
     ),
     (
         "/api/companies/{cid}/primary-agent/me",

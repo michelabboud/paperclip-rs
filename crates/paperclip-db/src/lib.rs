@@ -357,6 +357,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0074_remote_agent_profiles",
         include_str!("../migrations/0074_remote_agent_profiles.sql"),
     ),
+    (
+        "0075_issue_recovery_actions",
+        include_str!("../migrations/0075_issue_recovery_actions.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -22042,6 +22046,668 @@ impl Store {
         }))
     }
 
+    // -- issue recovery actions (W2-42, migration 0075) -----------------------
+    // Store + GET reads only: creation sweeps/watchdogs, the resolve
+    // HTTP transaction and the six workspace POSTs belong to later
+    // plans (see docs/plans/parity/w2-42-recovery-actions.md).
+
+    pub async fn upsert_source_scoped_recovery_action(
+        &self,
+        input: &UpsertIssueRecoveryAction,
+    ) -> StoreResult<Value> {
+        check_recovery_set(&input.kind, &RECOVERY_KINDS, "kind")?;
+        if let Some(owner_type) = &input.owner_type {
+            check_recovery_set(owner_type, &RECOVERY_OWNER_TYPES, "owner_type")?;
+        }
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let existing =
+            Self::active_recovery_row_on(&mut tx, input.company_id, input.source_issue_id).await?;
+        if let Some(existing) = &existing
+            && input.create_only
+        {
+            let out = recovery_action_value(existing);
+            tx.commit().await?;
+            return Ok(out);
+        }
+        if existing.is_none() {
+            let source_status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM issues WHERE company_id = ? AND id = ?")
+                    .bind(input.company_id.to_string())
+                    .bind(input.source_issue_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if matches!(source_status.as_deref(), Some("done") | Some("cancelled")) {
+                let settled = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT {RECOVERY_ACTION_COLUMNS} FROM issue_recovery_actions \
+                     WHERE company_id = ? AND source_issue_id = ? AND status = 'resolved' \
+                     AND cause = ? AND fingerprint = ? AND resolution_note = ? LIMIT 1"
+                )))
+                .bind(input.company_id.to_string())
+                .bind(input.source_issue_id.to_string())
+                .bind(&input.cause)
+                .bind(&input.fingerprint)
+                .bind(RECOVERY_SOURCE_TERMINAL_NOTE)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(row) = settled {
+                    let settled = recovery_action_row_from(&row)?;
+                    let out = recovery_action_value(&settled);
+                    tx.commit().await?;
+                    return Ok(out);
+                }
+            }
+        }
+        let owner_type = match &input.owner_type {
+            Some(owner_type) => owner_type.clone(),
+            None if input.owner_agent_id.is_some() => "agent".to_owned(),
+            None => "board".to_owned(),
+        };
+
+        if let Some(existing) = &existing
+            && input.supersede_on_identity_change
+            && (existing.cause != input.cause || existing.fingerprint != input.fingerprint)
+        {
+            sqlx::query(
+                "UPDATE issue_recovery_actions SET status = 'cancelled', outcome = 'cancelled', \
+                 resolution_note = ?, resolved_at = ?, updated_at = ? \
+                 WHERE id = ? AND status IN ('active', 'escalated')",
+            )
+            .bind(RECOVERY_SUPERSEDED_NOTE)
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(existing.id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            let created =
+                Self::insert_recovery_action_on(&mut tx, input, &owner_type, &stamp).await?;
+            let out = recovery_action_value(&created);
+            tx.commit().await?;
+            return Ok(out);
+        }
+
+        if let Some(existing) = &existing {
+            if recovery_budget_exhausted(&existing.evidence) {
+                if existing.cause == "native_workspace_finalization_owner_unverified"
+                    && input.cause == existing.cause
+                    && input.fingerprint == existing.fingerprint
+                    && existing
+                        .evidence
+                        .get("workspaceOwnerStop")
+                        .is_none_or(|v| v.is_null())
+                    && existing.next_action != input.next_action
+                {
+                    let refreshed = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE issue_recovery_actions SET next_action = ?, updated_at = ? \
+                         WHERE id = ? AND status IN ('active', 'escalated') \
+                         AND (evidence NOT LIKE '%\"workspaceOwnerStop\"%' OR evidence LIKE '%\"workspaceOwnerStop\":null%') \
+                         RETURNING {RECOVERY_ACTION_COLUMNS}"
+                    )))
+                    .bind(&input.next_action)
+                    .bind(&stamp)
+                    .bind(existing.id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(row) = refreshed {
+                        let refreshed = recovery_action_row_from(&row)?;
+                        let out = recovery_action_value(&refreshed);
+                        tx.commit().await?;
+                        return Ok(out);
+                    }
+                }
+                let out = recovery_action_value(existing);
+                tx.commit().await?;
+                return Ok(out);
+            }
+
+            let next_attempt = input.attempt_count.unwrap_or(existing.attempt_count + 1);
+            let effective_max: Option<i64> = if input.preserve_existing_owner {
+                existing.max_attempts
+            } else {
+                match &input.max_attempts {
+                    None => existing.max_attempts,
+                    Some(max) => *max,
+                }
+            };
+            if let Some(max) = effective_max
+                && next_attempt >= max
+            {
+                let attempts_used = existing.attempt_count.max(next_attempt.min(max));
+                let mut evidence = merge_evidence(&existing.evidence, input.evidence.as_ref());
+                if let Some(object) = evidence.as_object_mut() {
+                    object.insert(
+                        "recoveryBudget".to_owned(),
+                        serde_json::json!({
+                            "state": "exhausted",
+                            "attemptsUsed": attempts_used,
+                            "maxAttempts": max,
+                            "exhaustedAt": stamp,
+                            "cause": existing.cause,
+                            "fingerprint": existing.fingerprint,
+                        }),
+                    );
+                }
+                let owner_type = if existing.owner_type == "system"
+                    || input.owner_type.as_deref() == Some("system")
+                {
+                    "system"
+                } else {
+                    "board"
+                };
+                let next_action = if existing.cause
+                    == "native_workspace_finalization_owner_unverified"
+                {
+                    input.next_action.clone()
+                } else {
+                    format!(
+                        "Automatic recovery exhausted after {attempts_used}/{max} attempts. Review the infrastructure failure and explicitly choose a replacement run or provider configuration."
+                    )
+                };
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE issue_recovery_actions SET status = 'escalated', owner_type = ?, \
+                     owner_agent_id = NULL, owner_user_id = NULL, previous_owner_agent_id = ?, \
+                     return_owner_agent_id = ?, evidence = ?, next_action = ?, wake_policy = NULL, \
+                     monitor_policy = NULL, attempt_count = ?, max_attempts = ?, timeout_at = NULL, \
+                     last_attempt_at = ?, outcome = 'escalated', resolution_note = NULL, \
+                     resolved_at = NULL, updated_at = ? \
+                     WHERE id = ? AND status IN ('active', 'escalated') \
+                     RETURNING {RECOVERY_ACTION_COLUMNS}"
+                )))
+                .bind(owner_type)
+                .bind(existing.owner_agent_id.or(existing.previous_owner_agent_id).map(|id| id.to_string()))
+                .bind(
+                    input
+                        .return_owner_agent_id
+                        .or(existing.return_owner_agent_id)
+                        .or(existing.owner_agent_id)
+                        .map(|id| id.to_string()),
+                )
+                .bind(serde_json::to_string(&evidence).map_err(|e| {
+                    StoreError::InvalidData("evidence".to_owned(), e.to_string())
+                })?)
+                .bind(&next_action)
+                .bind(attempts_used)
+                .bind(max)
+                .bind(input.last_attempt_at.as_deref().unwrap_or(&stamp))
+                .bind(&stamp)
+                .bind(existing.id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+                let exhausted = recovery_action_row_from(&row)?;
+                let out = recovery_action_value(&exhausted);
+                tx.commit().await?;
+                return Ok(out);
+            }
+
+            let preserve = input.preserve_existing_owner;
+            let evidence = if preserve {
+                merge_evidence(&existing.evidence, input.evidence.as_ref())
+            } else {
+                input
+                    .evidence
+                    .clone()
+                    .unwrap_or_else(|| existing.evidence.clone())
+            };
+            let last_attempt_at: Option<String> = if preserve {
+                existing.last_attempt_at.clone()
+            } else {
+                Some(
+                    input
+                        .last_attempt_at
+                        .clone()
+                        .unwrap_or_else(|| stamp.clone()),
+                )
+            };
+            let wake_policy = opt_json_text(if preserve {
+                &existing.wake_policy
+            } else {
+                &input.wake_policy
+            })?;
+            let monitor_policy = opt_json_text(if preserve {
+                &existing.monitor_policy
+            } else {
+                &input.monitor_policy
+            })?;
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE issue_recovery_actions SET recovery_issue_id = ?, kind = ?, status = ?, \
+                 owner_type = ?, owner_agent_id = ?, owner_user_id = ?, \
+                 previous_owner_agent_id = ?, return_owner_agent_id = ?, cause = ?, \
+                 fingerprint = ?, evidence = ?, next_action = ?, wake_policy = ?, \
+                 monitor_policy = ?, attempt_count = ?, max_attempts = ?, timeout_at = ?, \
+                 last_attempt_at = ?, outcome = ?, resolution_note = ?, resolved_at = NULL, \
+                 updated_at = ? \
+                 WHERE id = ? AND status IN ('active', 'escalated') \
+                 RETURNING {RECOVERY_ACTION_COLUMNS}"
+            )))
+            .bind(
+                if preserve {
+                    existing.recovery_issue_id
+                } else {
+                    input.recovery_issue_id
+                }
+                .map(|id| id.to_string()),
+            )
+            .bind(if preserve {
+                &existing.kind
+            } else {
+                &input.kind
+            })
+            .bind(if preserve {
+                existing.status.as_str()
+            } else {
+                "active"
+            })
+            .bind(if preserve {
+                existing.owner_type.as_str()
+            } else {
+                owner_type.as_str()
+            })
+            .bind(
+                if preserve {
+                    existing.owner_agent_id
+                } else {
+                    input.owner_agent_id
+                }
+                .map(|id| id.to_string()),
+            )
+            .bind(if preserve {
+                existing.owner_user_id.clone()
+            } else {
+                input.owner_user_id.clone()
+            })
+            .bind(
+                if preserve {
+                    existing.previous_owner_agent_id
+                } else {
+                    input
+                        .previous_owner_agent_id
+                        .or(existing.previous_owner_agent_id)
+                }
+                .map(|id| id.to_string()),
+            )
+            .bind(
+                if preserve {
+                    existing.return_owner_agent_id
+                } else {
+                    input
+                        .return_owner_agent_id
+                        .or(existing.return_owner_agent_id)
+                }
+                .map(|id| id.to_string()),
+            )
+            .bind(if preserve {
+                &existing.cause
+            } else {
+                &input.cause
+            })
+            .bind(if preserve {
+                &existing.fingerprint
+            } else {
+                &input.fingerprint
+            })
+            .bind(
+                serde_json::to_string(&evidence)
+                    .map_err(|e| StoreError::InvalidData("evidence".to_owned(), e.to_string()))?,
+            )
+            .bind(if preserve {
+                &existing.next_action
+            } else {
+                &input.next_action
+            })
+            .bind(&wake_policy)
+            .bind(&monitor_policy)
+            .bind(next_attempt)
+            .bind(if preserve {
+                existing.max_attempts
+            } else {
+                effective_max
+            })
+            .bind(if preserve {
+                &existing.timeout_at
+            } else {
+                &input.timeout_at
+            })
+            .bind(&last_attempt_at)
+            .bind(if preserve {
+                &existing.outcome
+            } else {
+                &None::<String>
+            })
+            .bind(if preserve {
+                &existing.resolution_note
+            } else {
+                &None::<String>
+            })
+            .bind(&stamp)
+            .bind(existing.id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            let updated = recovery_action_row_from(&row)?;
+            let out = recovery_action_value(&updated);
+            tx.commit().await?;
+            return Ok(out);
+        }
+
+        let created = Self::insert_recovery_action_on(&mut tx, input, &owner_type, &stamp).await?;
+        let out = recovery_action_value(&created);
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    async fn insert_recovery_action_on(
+        conn: &mut sqlx::AnyConnection,
+        input: &UpsertIssueRecoveryAction,
+        owner_type: &str,
+        stamp: &str,
+    ) -> StoreResult<IssueRecoveryActionRow> {
+        let mut evidence = merge_evidence(&serde_json::json!({}), input.evidence.as_ref());
+        if let Some(on_create) = &input.evidence_on_create
+            && let (Some(base), Some(extra)) =
+                (evidence.as_object().cloned(), on_create.as_object())
+        {
+            let mut merged = base;
+            for (key, value) in extra {
+                merged.insert(key.clone(), value.clone());
+            }
+            evidence = Value::Object(merged);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO issue_recovery_actions (id, company_id, source_issue_id, recovery_issue_id, \
+             kind, status, owner_type, owner_agent_id, owner_user_id, previous_owner_agent_id, \
+             return_owner_agent_id, cause, fingerprint, evidence, next_action, wake_policy, \
+             monitor_policy, attempt_count, max_attempts, timeout_at, last_attempt_at, \
+             outcome, resolution_note, resolved_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?) \
+             RETURNING {RECOVERY_ACTION_COLUMNS}"
+        )))
+        .bind(new_id().to_string())
+        .bind(input.company_id.to_string())
+        .bind(input.source_issue_id.to_string())
+        .bind(input.recovery_issue_id.map(|id| id.to_string()))
+        .bind(&input.kind)
+        .bind(owner_type)
+        .bind(input.owner_agent_id.map(|id| id.to_string()))
+        .bind(input.owner_user_id.clone())
+        .bind(input.previous_owner_agent_id.map(|id| id.to_string()))
+        .bind(input.return_owner_agent_id.map(|id| id.to_string()))
+        .bind(&input.cause)
+        .bind(&input.fingerprint)
+        .bind(serde_json::to_string(&evidence).map_err(|e| {
+            StoreError::InvalidData("evidence".to_owned(), e.to_string())
+        })?)
+        .bind(&input.next_action)
+        .bind(opt_json_text(&input.wake_policy)?)
+        .bind(opt_json_text(&input.monitor_policy)?)
+        .bind(input.attempt_count.unwrap_or(1))
+        .bind(input.max_attempts.flatten())
+        .bind(&input.timeout_at)
+        .bind(input.last_attempt_at.as_deref().unwrap_or(stamp))
+        .bind(stamp)
+        .bind(stamp)
+        .fetch_one(&mut *conn)
+        .await?;
+        recovery_action_row_from(&row)
+    }
+
+    async fn active_recovery_row_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        source_issue_id: Uuid,
+    ) -> StoreResult<Option<IssueRecoveryActionRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RECOVERY_ACTION_COLUMNS} FROM issue_recovery_actions \
+             WHERE company_id = ? AND source_issue_id = ? \
+             AND status IN ('active', 'escalated') \
+             ORDER BY updated_at DESC, id DESC LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(source_issue_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(recovery_action_row_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn resolve_active_recovery_action(
+        &self,
+        input: &ResolveIssueRecoveryAction,
+    ) -> StoreResult<Option<Value>> {
+        check_recovery_set(&input.status, &["resolved", "cancelled"], "status")?;
+        check_recovery_set(&input.outcome, &RECOVERY_OUTCOMES, "outcome")?;
+        if let Some(kind) = &input.kind {
+            check_recovery_set(kind, &RECOVERY_KINDS, "kind")?;
+        }
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let mut sql = "SELECT id FROM issue_recovery_actions \
+             WHERE company_id = ? AND source_issue_id = ? AND status IN ('active', 'escalated')"
+            .to_owned();
+        if input.action_id.is_some() {
+            sql.push_str(" AND id = ?");
+        }
+        if input.kind.is_some() {
+            sql.push_str(" AND kind = ?");
+        }
+        if input.cause.is_some() {
+            sql.push_str(" AND cause = ?");
+        }
+        if input.fingerprint.is_some() {
+            sql.push_str(" AND fingerprint = ?");
+        }
+        sql.push_str(" ORDER BY updated_at DESC, id DESC LIMIT 1");
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(input.company_id.to_string())
+            .bind(input.source_issue_id.to_string());
+        if let Some(action_id) = input.action_id {
+            query = query.bind(action_id.to_string());
+        }
+        if let Some(kind) = &input.kind {
+            query = query.bind(kind);
+        }
+        if let Some(cause) = &input.cause {
+            query = query.bind(cause);
+        }
+        if let Some(fingerprint) = &input.fingerprint {
+            query = query.bind(fingerprint);
+        }
+        let candidate = query.fetch_optional(&mut *tx).await?;
+        let Some(candidate_id) = candidate else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let terminal_guard = if input.source_terminal {
+            " AND EXISTS (SELECT 1 FROM issues WHERE issues.id = issue_recovery_actions.source_issue_id \
+             AND issues.company_id = issue_recovery_actions.company_id \
+             AND issues.status IN ('done', 'cancelled'))"
+        } else {
+            ""
+        };
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE issue_recovery_actions SET status = ?, outcome = ?, resolution_note = ?, \
+             resolved_at = ?, updated_at = ? WHERE id = ?{terminal_guard} \
+             RETURNING {RECOVERY_ACTION_COLUMNS}"
+        )))
+        .bind(&input.status)
+        .bind(&input.outcome)
+        .bind(&input.resolution_note)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&candidate_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        match row {
+            Some(row) => Ok(Some(recovery_action_value(&recovery_action_row_from(
+                &row,
+            )?))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_active_recovery_action(
+        &self,
+        company_id: Uuid,
+        source_issue_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let mut conn = self.pool.acquire().await?;
+        let row = Self::active_recovery_row_on(&mut conn, company_id, source_issue_id).await?;
+        Ok(row.as_ref().map(recovery_action_value))
+    }
+
+    pub async fn list_active_recovery_actions(
+        &self,
+        company_id: Uuid,
+        source_issue_ids: &[Uuid],
+    ) -> StoreResult<std::collections::HashMap<Uuid, Value>> {
+        let mut out: std::collections::HashMap<Uuid, Value> = std::collections::HashMap::new();
+        if source_issue_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut deduped: Vec<Uuid> = Vec::new();
+        for id in source_issue_ids {
+            if !deduped.contains(id) {
+                deduped.push(*id);
+            }
+        }
+        let placeholders = deduped.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT {RECOVERY_ACTION_COLUMNS} FROM issue_recovery_actions \
+             WHERE company_id = ? AND source_issue_id IN ({placeholders}) \
+             AND status IN ('active', 'escalated') \
+             ORDER BY updated_at DESC, id DESC"
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(company_id.to_string());
+        for id in &deduped {
+            query = query.bind(id.to_string());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        for row in &rows {
+            let parsed = recovery_action_row_from(row)?;
+            out.entry(parsed.source_issue_id)
+                .or_insert_with(|| recovery_action_value(&parsed));
+        }
+        Ok(out)
+    }
+
+    pub async fn list_recovery_actions_for_issue(
+        &self,
+        company_id: Uuid,
+        source_issue_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RECOVERY_ACTION_COLUMNS} FROM issue_recovery_actions \
+             WHERE company_id = ? AND source_issue_id = ? \
+             ORDER BY created_at DESC, id DESC"
+        )))
+        .bind(company_id.to_string())
+        .bind(source_issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            let parsed = recovery_action_row_from(row)?;
+            if self.is_retained_recovery_hold(&parsed).await? {
+                out.push(recovery_action_value(&parsed));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_recovery_actions_by_source_run(
+        &self,
+        company_id: Uuid,
+        source_issue_id: Uuid,
+        run_id: Uuid,
+        action_id: Option<Uuid>,
+    ) -> StoreResult<Vec<Value>> {
+        let mut sql = format!(
+            "SELECT {RECOVERY_ACTION_COLUMNS} FROM issue_recovery_actions \
+             WHERE company_id = ? AND source_issue_id = ?"
+        );
+        if action_id.is_some() {
+            sql.push_str(" AND id = ?");
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(company_id.to_string())
+            .bind(source_issue_id.to_string());
+        if let Some(action_id) = action_id {
+            query = query.bind(action_id.to_string());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let run_text = run_id.to_string();
+        let mut out = Vec::new();
+        for row in &rows {
+            let parsed = recovery_action_row_from(row)?;
+            if parsed.evidence.get("runId").and_then(Value::as_str) == Some(run_text.as_str()) {
+                out.push(recovery_action_value(&parsed));
+            }
+        }
+        out.truncate(if action_id.is_some() { 1 } else { 20 });
+        Ok(out)
+    }
+
+    /// Retained-holds predicate (plan Step 2): native-export branch
+    /// (with the failed-run EXISTS narrowed to company+id+status —
+    /// the native runtime columns TS checks do not exist here),
+    /// replay-blocked, legacy restore schema, or a reconciliation
+    /// cause. Evidence is parsed per row.
+    async fn is_retained_recovery_hold(&self, row: &IssueRecoveryActionRow) -> StoreResult<bool> {
+        let evidence = &row.evidence;
+        let text_at = |path: &[&str]| -> Option<&str> {
+            let mut cur = evidence;
+            for key in path {
+                cur = cur.get(*key)?;
+            }
+            cur.as_str()
+        };
+        if text_at(&["automaticRecovery", "replay"]) == Some("blocked")
+            || text_at(&["workspaceRestoreRecovery", "schema"])
+                == Some("paperclip.workspace-restore-recovery.v1")
+            || RECOVERY_RECONCILIATION_CAUSES.contains(&row.cause.as_str())
+        {
+            return Ok(true);
+        }
+        if !matches!(
+            row.cause.as_str(),
+            "native_workspace_sync_out_unrecoverable" | "native_workspace_sync_out_retry_exhausted"
+        ) {
+            return Ok(false);
+        }
+        let ws_reconstruction = evidence
+            .get("executionReconciliation")
+            .and_then(|recon| recon.get("workspaceReconstruction"));
+        let recon_absent = ws_reconstruction.is_none_or(Value::is_null);
+        let active_branch = (row.status == "active"
+            || row.status == "escalated"
+            || (row.status == "resolved"
+                && row.resolution_note.as_deref() == Some("new_source_execution_path")))
+            && recon_absent;
+        let settled_branch = row.status == "resolved"
+            && text_at(&[
+                "executionReconciliation",
+                "workspaceReconstruction",
+                "schema",
+            ]) == Some("paperclip.workspace-reconstruction.v1")
+            && text_at(&["continuationDelivery"]) == Some("pending");
+        if !active_branch && !settled_branch {
+            return Ok(false);
+        }
+        let Some(run_id) = text_at(&["runId"]) else {
+            return Ok(false);
+        };
+        let failed_run: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND id = ? AND status = 'failed'",
+        )
+        .bind(row.company_id.to_string())
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(failed_run.is_some())
+    }
+
     pub async fn list_scheduler_heartbeat_agents(
         &self,
     ) -> StoreResult<Vec<SchedulerHeartbeatAgentRow>> {
@@ -38292,6 +38958,80 @@ pub struct PutRemoteAgentProfile {
     pub revision: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpsertIssueRecoveryAction {
+    pub company_id: Uuid,
+    pub source_issue_id: Uuid,
+    pub recovery_issue_id: Option<Uuid>,
+    pub kind: String,
+    pub owner_type: Option<String>,
+    pub owner_agent_id: Option<Uuid>,
+    pub owner_user_id: Option<String>,
+    pub previous_owner_agent_id: Option<Uuid>,
+    pub return_owner_agent_id: Option<Uuid>,
+    pub cause: String,
+    pub fingerprint: String,
+    pub evidence: Option<Value>,
+    pub evidence_on_create: Option<Value>,
+    pub next_action: String,
+    pub wake_policy: Option<Value>,
+    pub monitor_policy: Option<Value>,
+    pub max_attempts: Option<Option<i64>>,
+    pub timeout_at: Option<String>,
+    pub last_attempt_at: Option<String>,
+    pub attempt_count: Option<i64>,
+    pub supersede_on_identity_change: bool,
+    pub create_only: bool,
+    pub preserve_existing_owner: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolveIssueRecoveryAction {
+    pub company_id: Uuid,
+    pub source_issue_id: Uuid,
+    pub action_id: Option<Uuid>,
+    pub kind: Option<String>,
+    pub cause: Option<String>,
+    pub fingerprint: Option<String>,
+    pub status: String,
+    pub outcome: String,
+    pub resolution_note: Option<String>,
+    pub source_terminal: bool,
+}
+
+/// Typed row for `issue_recovery_actions` (W2-42, migration 0075).
+/// `evidence`/`wake_policy`/`monitor_policy` are parsed JSON;
+/// timestamps are `fmt_time` UTC text passthrough.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IssueRecoveryActionRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub source_issue_id: Uuid,
+    pub recovery_issue_id: Option<Uuid>,
+    pub kind: String,
+    pub status: String,
+    pub owner_type: String,
+    pub owner_agent_id: Option<Uuid>,
+    pub owner_user_id: Option<String>,
+    pub previous_owner_agent_id: Option<Uuid>,
+    pub return_owner_agent_id: Option<Uuid>,
+    pub cause: String,
+    pub fingerprint: String,
+    pub evidence: Value,
+    pub next_action: String,
+    pub wake_policy: Option<Value>,
+    pub monitor_policy: Option<Value>,
+    pub attempt_count: i64,
+    pub max_attempts: Option<i64>,
+    pub timeout_at: Option<String>,
+    pub last_attempt_at: Option<String>,
+    pub outcome: Option<String>,
+    pub resolution_note: Option<String>,
+    pub resolved_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspacePreferenceRow {
     pub id: Uuid,
@@ -38313,6 +39053,392 @@ fn workspace_preference_from(row: &sqlx::any::AnyRow) -> StoreResult<WorkspacePr
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })
+}
+
+// -- issue recovery actions helpers (W2-42, migration 0075) -------------------
+
+const RECOVERY_ACTION_COLUMNS: &str = "id, company_id, source_issue_id, recovery_issue_id, kind, \
+    status, owner_type, owner_agent_id, owner_user_id, previous_owner_agent_id, \
+    return_owner_agent_id, cause, fingerprint, evidence, next_action, wake_policy, \
+    monitor_policy, attempt_count, max_attempts, timeout_at, last_attempt_at, outcome, \
+    resolution_note, resolved_at, created_at, updated_at";
+const RECOVERY_KINDS: [&str; 7] = [
+    "missing_disposition",
+    "deliberate_wait_without_target",
+    "stranded_assigned_issue",
+    "workspace_validation",
+    "configuration_validation",
+    "active_run_watchdog",
+    "issue_graph_liveness",
+];
+const RECOVERY_OWNER_TYPES: [&str; 4] = ["agent", "user", "board", "system"];
+const RECOVERY_OUTCOMES: [&str; 8] = [
+    "restored",
+    "handed_back",
+    "owner_completed",
+    "delegated",
+    "false_positive",
+    "blocked",
+    "escalated",
+    "cancelled",
+];
+const RECOVERY_RECONCILIATION_CAUSES: [&str; 19] = [
+    "uncertain_provider_action",
+    "uncertain_external_action",
+    "uncertain_control_plane_action",
+    "completed_action_context_missing",
+    "continuation_evidence_incomplete",
+    "execution_finalization_deadline_exceeded",
+    "execution_recovery_budget_exhausted",
+    "provider_effect_inventory_unavailable",
+    "provider_failure_meaning_unverified",
+    "provider_ownership_unverified",
+    "native_provider_terminal_failed",
+    "native_governed_wait_settlement_pending",
+    "native_event_replay_conflict",
+    "native_session_cleanup_quarantined",
+    "native_session_retry_exhausted",
+    "native_restart_recovery_blocked",
+    "native_continuation_requires_reconciliation",
+    "native_provider_side_effect_pending",
+    "legacy_execution_requires_reconciliation",
+];
+const RECOVERY_SUPERSEDED_NOTE: &str =
+    "A new failure with a different identity superseded this recovery action.";
+const RECOVERY_SOURCE_TERMINAL_NOTE: &str = "source_terminal";
+
+fn check_recovery_set(value: &str, set: &[&str], what: &str) -> StoreResult<()> {
+    if set.contains(&value) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidData(
+            what.to_owned(),
+            format!("unknown {what}: {value}"),
+        ))
+    }
+}
+
+fn opt_json_text(value: &Option<Value>) -> StoreResult<Option<String>> {
+    match value {
+        Some(value) => {
+            Ok(Some(serde_json::to_string(value).map_err(|e| {
+                StoreError::InvalidData("json".to_owned(), e.to_string())
+            })?))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Shallow object merge: overlay keys win; a None overlay keeps the
+/// base verbatim.
+fn merge_evidence(base: &Value, overlay: Option<&Value>) -> Value {
+    let Some(overlay) = overlay else {
+        return base.clone();
+    };
+    match (base.as_object(), overlay.as_object()) {
+        (Some(base_map), Some(overlay_map)) => {
+            let mut merged = base_map.clone();
+            for (key, value) in overlay_map {
+                merged.insert(key.clone(), value.clone());
+            }
+            Value::Object(merged)
+        }
+        _ => overlay.clone(),
+    }
+}
+
+fn recovery_budget_exhausted(evidence: &Value) -> bool {
+    evidence
+        .get("recoveryBudget")
+        .and_then(|budget| budget.get("state"))
+        .and_then(Value::as_str)
+        == Some("exhausted")
+}
+
+fn recovery_action_row_from(row: &sqlx::any::AnyRow) -> StoreResult<IssueRecoveryActionRow> {
+    Ok(IssueRecoveryActionRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        source_issue_id: parse_uuid("source_issue_id", &text(row, "source_issue_id")?)?,
+        recovery_issue_id: opt_uuid(row, "recovery_issue_id")?,
+        kind: text(row, "kind")?,
+        status: text(row, "status")?,
+        owner_type: text(row, "owner_type")?,
+        owner_agent_id: opt_uuid(row, "owner_agent_id")?,
+        owner_user_id: opt_text(row, "owner_user_id")?,
+        previous_owner_agent_id: opt_uuid(row, "previous_owner_agent_id")?,
+        return_owner_agent_id: opt_uuid(row, "return_owner_agent_id")?,
+        cause: text(row, "cause")?,
+        fingerprint: text(row, "fingerprint")?,
+        evidence: json_text(row, "evidence")?,
+        next_action: text(row, "next_action")?,
+        wake_policy: opt_json(row, "wake_policy")?,
+        monitor_policy: opt_json(row, "monitor_policy")?,
+        attempt_count: int(row, "attempt_count")?,
+        max_attempts: opt_int(row, "max_attempts")?,
+        timeout_at: opt_text(row, "timeout_at")?,
+        last_attempt_at: opt_text(row, "last_attempt_at")?,
+        outcome: opt_text(row, "outcome")?,
+        resolution_note: opt_text(row, "resolution_note")?,
+        resolved_at: opt_text(row, "resolved_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// Read-model projection (26 keys). `nextAction` is rewritten for
+/// an exhausted system recovery with saved-work evidence, exactly
+/// like TS `readModelNextAction`.
+fn recovery_action_value(row: &IssueRecoveryActionRow) -> Value {
+    let next_action = match read_system_recovery(&row.evidence) {
+        Some(state)
+            if state.state == "exhausted"
+                && row
+                    .evidence
+                    .get("workspaceRecovery")
+                    .is_some_and(|v| !v.is_null()) =>
+        {
+            exhausted_system_recovery_action(&state, &row.evidence)
+        }
+        _ => row.next_action.clone(),
+    };
+    serde_json::json!({
+        "id": row.id.to_string(),
+        "companyId": row.company_id.to_string(),
+        "sourceIssueId": row.source_issue_id.to_string(),
+        "recoveryIssueId": row.recovery_issue_id.map(|id| id.to_string()),
+        "kind": row.kind,
+        "status": row.status,
+        "ownerType": row.owner_type,
+        "ownerAgentId": row.owner_agent_id.map(|id| id.to_string()),
+        "ownerUserId": row.owner_user_id,
+        "previousOwnerAgentId": row.previous_owner_agent_id.map(|id| id.to_string()),
+        "returnOwnerAgentId": row.return_owner_agent_id.map(|id| id.to_string()),
+        "cause": row.cause,
+        "fingerprint": row.fingerprint,
+        "evidence": row.evidence,
+        "nextAction": next_action,
+        "wakePolicy": row.wake_policy,
+        "monitorPolicy": row.monitor_policy,
+        "attemptCount": row.attempt_count,
+        "maxAttempts": row.max_attempts,
+        "timeoutAt": row.timeout_at,
+        "lastAttemptAt": row.last_attempt_at,
+        "outcome": row.outcome,
+        "resolutionNote": row.resolution_note,
+        "resolvedAt": row.resolved_at,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+    })
+}
+
+/// Light structural parse of `evidence.systemRecovery` (TS zod
+/// schema equivalent for the fields the exhausted-text branches
+/// read; anything malformed parses to None).
+#[derive(Debug, Clone, PartialEq)]
+struct SystemRecoveryRead {
+    state: String,
+    phase: String,
+    attempts: i64,
+    retries_used: i64,
+    fresh_attempt_run_id: Option<String>,
+    preservation_count: usize,
+    failure_code: Option<String>,
+    failure_retry_class: Option<String>,
+    failure_cause_label: Option<String>,
+    failure_source_reason: Option<String>,
+}
+
+fn read_system_recovery(evidence: &Value) -> Option<SystemRecoveryRead> {
+    let raw = evidence.get("systemRecovery")?.as_object()?;
+    if raw.get("schema").and_then(Value::as_str) != Some("paperclip.system-recovery.v1") {
+        return None;
+    }
+    if raw.get("policyVersion").and_then(Value::as_i64) != Some(1) {
+        return None;
+    }
+    let state = raw.get("state").and_then(Value::as_str)?;
+    if !matches!(
+        state,
+        "scheduled" | "running" | "awaiting_evidence" | "exhausted" | "complete"
+    ) {
+        return None;
+    }
+    let phase = raw.get("phase").and_then(Value::as_str)?;
+    if !matches!(
+        phase,
+        "verify_execution" | "preserve_files" | "reconcile_effects" | "settle_result_or_dispatch"
+    ) {
+        return None;
+    }
+    let attempts = raw.get("attempts").and_then(Value::as_i64)?;
+    if attempts < 0 {
+        return None;
+    }
+    let retries_used = raw.get("retriesUsed").and_then(Value::as_i64)?;
+    let preservation_count = raw.get("preservationOperationIds")?.as_array()?.len();
+    let fresh_attempt_run_id = match raw.get("freshAttemptRunId") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Null) => None,
+        _ => return None,
+    };
+    let (failure_code, failure_retry_class, failure_cause_label, failure_source_reason) =
+        match raw.get("failure") {
+            None | Some(Value::Null) => (None, None, None, None),
+            Some(failure) => {
+                let failure = failure.as_object()?;
+                let code = failure.get("code").and_then(Value::as_str)?;
+                if !matches!(
+                    code,
+                    "historical_source_missing"
+                        | "source_binding_invalid"
+                        | "allocation_ownership_ambiguous"
+                        | "agent_stop_unconfirmed"
+                        | "copyback_stop_unconfirmed"
+                        | "workspace_writer_active"
+                        | "provider_unavailable"
+                        | "export_interrupted"
+                        | "archive_unsafe"
+                        | "snapshot_verification_failed"
+                        | "source_unavailable"
+                        | "effect_unresolved"
+                ) {
+                    return None;
+                }
+                let retry_class = failure.get("retryClass").and_then(Value::as_str)?;
+                if !matches!(
+                    retry_class,
+                    "retry_transient"
+                        | "recheck_evidence"
+                        | "use_alternative_strategy"
+                        | "service_required"
+                        | "user_action_required"
+                ) {
+                    return None;
+                }
+                let label = failure
+                    .get("cause")
+                    .and_then(|cause| cause.get("label"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let reason = failure
+                    .get("sourceVerification")
+                    .and_then(|sv| sv.get("reason"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                (
+                    Some(code.to_owned()),
+                    Some(retry_class.to_owned()),
+                    label,
+                    reason,
+                )
+            }
+        };
+    Some(SystemRecoveryRead {
+        state: state.to_owned(),
+        phase: phase.to_owned(),
+        attempts,
+        retries_used,
+        fresh_attempt_run_id,
+        preservation_count,
+        failure_code,
+        failure_retry_class,
+        failure_cause_label,
+        failure_source_reason,
+    })
+}
+
+fn exhausted_system_recovery_action(state: &SystemRecoveryRead, evidence: &Value) -> String {
+    if state.failure_code.as_deref() == Some("copyback_stop_unconfirmed") {
+        return "Recovery of saved work is waiting for the previous server's file copy to stop. Recovery resumes once Paperclip can confirm that it stopped. No provider turn is submitted.".to_owned();
+    }
+    let stop_proof_wait = state.failure_code.as_deref() == Some("agent_stop_unconfirmed")
+        && state.failure_retry_class.as_deref() == Some("recheck_evidence");
+    let rearms = evidence
+        .get("stopProofRecovery")
+        .filter(|marker| {
+            marker.get("schema").and_then(Value::as_str) == Some("paperclip.stop-proof-recovery.v1")
+        })
+        .and_then(|marker| marker.get("rearms"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if stop_proof_wait && rearms < 4 {
+        return "Recovery of saved work is waiting to confirm that the previous run stopped. Paperclip tries again automatically, and the agent will not repeat its work.".to_owned();
+    }
+    if state.failure_cause_label.as_deref() == Some("sandbox_disk_full") {
+        return "Saving the agent's files stopped because the sandbox disk is full. Paperclip automatically reclaims safe tool and dependency caches, and that did not free enough space. Automatic recovery does not repeat a save that fails the same way. Retry saves the files again. The agent's result is kept, and the agent will not repeat its work.".to_owned();
+    }
+    if state.failure_cause_label.as_deref() == Some("git_operation_in_progress") {
+        return "Saving the agent's files stopped because a Git operation (such as a merge or rebase) is still in progress in the workspace. Automatic recovery does not repeat a save that fails the same way. Finish or abort the Git operation, then use Retry to save the files again. The agent's result is kept, and the agent will not repeat its work.".to_owned();
+    }
+    let can_adopt = state.failure_code.as_deref() == Some("source_binding_invalid")
+        && state.phase == "verify_execution"
+        && state.attempts == 1
+        && state.retries_used == 0
+        && matches!(
+            state.failure_source_reason.as_deref(),
+            None | Some("lease_policy_not_retained")
+        )
+        && state.preservation_count == 0
+        && state.fresh_attempt_run_id.is_none();
+    let unrecoverable = state.fresh_attempt_run_id.is_none()
+        && !can_adopt
+        && matches!(
+            state.failure_code.as_deref(),
+            Some(
+                "allocation_ownership_ambiguous"
+                    | "source_unavailable"
+                    | "historical_source_missing"
+            )
+        )
+        && matches!(
+            state.failure_retry_class.as_deref(),
+            Some("service_required" | "use_alternative_strategy")
+        );
+    if unrecoverable {
+        return format!(
+            "Paperclip cannot recover the unsaved files from the previous run: {}. Retry continues the task in a new workspace from its recorded work, without those files. The agent will not repeat its completed actions.",
+            recovery_refusal_reason(state.failure_code.as_deref())
+        );
+    }
+    if state.failure_retry_class.as_deref() == Some("service_required") {
+        return format!(
+            "Paperclip refused to recover the saved files: {}. Automatic recovery does not repeat this check, because the same saved state gives the same result. Retry runs the check again. The agent's result is saved, and the agent will not repeat its work.",
+            recovery_refusal_reason(state.failure_code.as_deref())
+        );
+    }
+    let tries = if state.attempts > 1 {
+        format!(" after {} tries", state.attempts)
+    } else {
+        String::new()
+    };
+    format!(
+        "Paperclip could not recover the agent's saved files{tries}. Press Retry to try again; the agent will not repeat its work."
+    )
+}
+
+fn recovery_refusal_reason(code: Option<&str>) -> &'static str {
+    match code {
+        Some("allocation_ownership_ambiguous") => {
+            "Paperclip cannot prove which runs used the sandbox that holds the saved files"
+        }
+        Some("source_binding_invalid") => {
+            "the recorded source of the saved files does not match the run that saved them"
+        }
+        Some("snapshot_verification_failed") => {
+            "the saved snapshot of the files did not pass verification"
+        }
+        Some("archive_unsafe") => {
+            "the saved file archive contains entries that are not safe to apply"
+        }
+        Some("source_unavailable") => {
+            "the saved files are no longer available where the run recorded them"
+        }
+        Some("historical_source_missing") => {
+            "Paperclip has no record of where the run kept the saved files"
+        }
+        _ => "a safety check on the saved files did not pass",
+    }
 }
 
 /// One company user membership joined to its user row (P09,

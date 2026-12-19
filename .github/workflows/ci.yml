@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "lane/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy (db + server)
+        run: cargo clippy -j 8 -p paperclip-db -p paperclip-server --all-targets -- -D warnings
+      - name: DB ledger + recovery store tests
+        run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store
+      - name: Recovery route tests
+        run: cargo test -j 8 -p paperclip-server --lib routes_recovery_actions
