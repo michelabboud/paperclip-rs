@@ -393,6 +393,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0083_plugin_config_rows",
         include_str!("../migrations/0083_plugin_config_rows.sql"),
     ),
+    (
+        "0084_plugin_jobs_webhooks_logs",
+        include_str!("../migrations/0084_plugin_jobs_webhooks_logs.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -8079,6 +8083,585 @@ impl Store {
         }
     }
 
+    /// Sync declared jobs into `plugin_jobs` (W3-39; TS
+    /// `syncJobDeclarations`, plugin-job-store.ts:145-209):
+    /// unknown plugin -> NotFound (TS `Plugin not found: {id}`);
+    /// new -> `active`, next_run_at null; changed schedule
+    /// clears next_run_at; re-declared `paused` -> `active`;
+    /// undeclared -> `paused` (rows never deleted).
+    pub async fn sync_job_declarations(
+        &self,
+        plugin_id: Uuid,
+        declarations: &[PluginJobDeclaration],
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM plugins WHERE id = ?")
+            .bind(plugin_id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(StoreError::NotFound(format!(
+                "Plugin not found: {plugin_id}"
+            )));
+        }
+        let existing_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {PLUGIN_JOB_COLUMNS} FROM plugin_jobs WHERE plugin_id = ?"
+        )))
+        .bind(plugin_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut existing_by_key: std::collections::HashMap<String, PluginJobRow> =
+            std::collections::HashMap::new();
+        for row in &existing_rows {
+            let job = plugin_job_from(row)?;
+            existing_by_key.insert(job.job_key.clone(), job);
+        }
+        let mut declared_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for decl in declarations {
+            declared_keys.insert(decl.job_key.clone());
+            let schedule = decl.schedule.as_deref().unwrap_or("");
+            match existing_by_key.get(&decl.job_key) {
+                Some(existing) => {
+                    let mut sets: Vec<&str> = vec!["updated_at = ?"];
+                    let mut binds: Vec<String> = vec![stamp.clone()];
+                    if existing.schedule != schedule {
+                        sets.push("schedule = ?");
+                        binds.push(schedule.to_owned());
+                        sets.push("next_run_at = NULL");
+                    }
+                    if existing.status == "paused" {
+                        sets.push("status = 'active'");
+                    }
+                    let sql = format!("UPDATE plugin_jobs SET {} WHERE id = ?", sets.join(", "));
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+                    for value in &binds {
+                        query = query.bind(value);
+                    }
+                    query = query.bind(existing.id.to_string());
+                    query.execute(&mut *tx).await?;
+                }
+                None => {
+                    sqlx::query(
+                        "INSERT INTO plugin_jobs \
+                         (id, plugin_id, job_key, schedule, status, last_run_at, \
+                          next_run_at, created_at, updated_at) \
+                         VALUES (?, ?, ?, ?, 'active', NULL, NULL, ?, ?)",
+                    )
+                    .bind(new_id().to_string())
+                    .bind(plugin_id.to_string())
+                    .bind(&decl.job_key)
+                    .bind(schedule)
+                    .bind(&stamp)
+                    .bind(&stamp)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+        for existing in existing_by_key.values() {
+            if !declared_keys.contains(&existing.job_key) && existing.status != "paused" {
+                sqlx::query(
+                    "UPDATE plugin_jobs SET status = 'paused', updated_at = ? WHERE id = ?",
+                )
+                .bind(&stamp)
+                .bind(existing.id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// List jobs for a plugin, optionally status-filtered
+    /// (W3-39; TS `listJobs`, plugin-wide — never company scoped).
+    pub async fn list_jobs(
+        &self,
+        plugin_id: Uuid,
+        status: Option<&str>,
+    ) -> StoreResult<Vec<PluginJobRow>> {
+        let mut sql = format!("SELECT {PLUGIN_JOB_COLUMNS} FROM plugin_jobs WHERE plugin_id = ?");
+        if status.is_some() {
+            sql.push_str(" AND status = ?");
+        }
+        sql.push_str(" ORDER BY job_key ASC");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(plugin_id.to_string());
+        if let Some(status) = status {
+            query = query.bind(status);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.iter().map(plugin_job_from).collect()
+    }
+
+    pub async fn get_job_by_id(&self, job_id: Uuid) -> StoreResult<Option<PluginJobRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {PLUGIN_JOB_COLUMNS} FROM plugin_jobs WHERE id = ?"
+        )))
+        .bind(job_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(plugin_job_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Plugin-scoped job fetch (W3-39; TS `getJobByIdForPlugin`).
+    pub async fn get_job_by_id_for_plugin(
+        &self,
+        plugin_id: Uuid,
+        job_id: Uuid,
+    ) -> StoreResult<Option<PluginJobRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {PLUGIN_JOB_COLUMNS} FROM plugin_jobs WHERE id = ? AND plugin_id = ?"
+        )))
+        .bind(job_id.to_string())
+        .bind(plugin_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(plugin_job_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn update_job_status(&self, job_id: Uuid, status: &str) -> StoreResult<()> {
+        sqlx::query("UPDATE plugin_jobs SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(status)
+            .bind(fmt_time(now()))
+            .bind(job_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Scheduler advance (W3-39; TS `updateRunTimestamps`).
+    pub async fn update_run_timestamps(
+        &self,
+        job_id: Uuid,
+        last_run_at: &str,
+        next_run_at: Option<&str>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE plugin_jobs SET last_run_at = ?, next_run_at = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(last_run_at)
+        .bind(next_run_at)
+        .bind(fmt_time(now()))
+        .bind(job_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Persist a computed next run without touching last_run_at
+    /// (W3-39 scheduler tick; TS refresh persists nextRunAt).
+    pub async fn set_job_next_run_at(
+        &self,
+        job_id: Uuid,
+        next_run_at: Option<&str>,
+    ) -> StoreResult<()> {
+        sqlx::query("UPDATE plugin_jobs SET next_run_at = ?, updated_at = ? WHERE id = ?")
+            .bind(next_run_at)
+            .bind(fmt_time(now()))
+            .bind(job_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Delete all jobs (runs cascade) for a plugin (W3-39;
+    /// TS `deleteAllJobs`, uninstall removeData path).
+    pub async fn delete_all_jobs(&self, plugin_id: Uuid) -> StoreResult<()> {
+        sqlx::query("DELETE FROM plugin_jobs WHERE plugin_id = ?")
+            .bind(plugin_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Create a job run in `queued` (W3-39; TS `createRun`).
+    /// `company_id` is NULL for instance-level jobs.
+    pub async fn create_plugin_job_run(
+        &self,
+        job_id: Uuid,
+        plugin_id: Uuid,
+        company_id: Option<Uuid>,
+        trigger: &str,
+    ) -> StoreResult<PluginJobRunRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO plugin_job_runs \
+             (id, job_id, plugin_id, company_id, trigger, status, duration_ms, \
+              error, logs, started_at, finished_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, 'queued', NULL, NULL, '[]', NULL, NULL, ?)",
+        )
+        .bind(id.to_string())
+        .bind(job_id.to_string())
+        .bind(plugin_id.to_string())
+        .bind(company_id.map(|c| c.to_string()))
+        .bind(trigger)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        match self.get_plugin_job_run_by_id(id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound(format!("plugin job run {id}"))),
+        }
+    }
+
+    pub async fn mark_plugin_job_run_running(&self, run_id: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE plugin_job_runs SET status = 'running', started_at = ? WHERE id = ?")
+            .bind(fmt_time(now()))
+            .bind(run_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Complete a run (W3-39; TS `completeRun`).
+    pub async fn complete_plugin_job_run(
+        &self,
+        run_id: Uuid,
+        status: &str,
+        error: Option<&str>,
+        duration_ms: Option<i64>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE plugin_job_runs SET status = ?, error = ?, duration_ms = ?, \
+             finished_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(error)
+        .bind(duration_ms)
+        .bind(fmt_time(now()))
+        .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_plugin_job_run_by_id(
+        &self,
+        run_id: Uuid,
+    ) -> StoreResult<Option<PluginJobRunRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {PLUGIN_JOB_RUN_COLUMNS} FROM plugin_job_runs WHERE id = ?"
+        )))
+        .bind(run_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(plugin_job_run_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Company-scope fragment shared by run/delivery/log lists
+    /// (W3-39 Q5): `None` = instance-wide, `Some(ids)` = IN list
+    /// (empty handled by callers returning `[]` first, TS parity).
+    fn company_scope_sql(company_ids: Option<&[Uuid]>) -> String {
+        match company_ids {
+            None => String::new(),
+            Some(ids) => {
+                let marks = vec!["?"; ids.len()].join(", ");
+                format!(" AND company_id IN ({marks})")
+            }
+        }
+    }
+
+    /// Runs for one job, newest first (W3-39; TS `listRunsByJob`).
+    pub async fn list_plugin_job_runs_by_job(
+        &self,
+        job_id: Uuid,
+        limit: i64,
+        company_ids: Option<&[Uuid]>,
+    ) -> StoreResult<Vec<PluginJobRunRow>> {
+        if matches!(company_ids, Some(ids) if ids.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {PLUGIN_JOB_RUN_COLUMNS} FROM plugin_job_runs \
+             WHERE job_id = ?{} ORDER BY created_at DESC, id DESC LIMIT ?",
+            Self::company_scope_sql(company_ids)
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(job_id.to_string());
+        if let Some(ids) = company_ids {
+            for cid in ids {
+                query = query.bind(cid.to_string());
+            }
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
+        rows.iter().map(plugin_job_run_from).collect()
+    }
+
+    /// Runs for a plugin, newest first (W3-39; TS
+    /// `listRunsByPlugin`).
+    pub async fn list_plugin_job_runs_by_plugin(
+        &self,
+        plugin_id: Uuid,
+        status: Option<&str>,
+        limit: i64,
+        company_ids: Option<&[Uuid]>,
+    ) -> StoreResult<Vec<PluginJobRunRow>> {
+        if matches!(company_ids, Some(ids) if ids.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let mut sql = format!(
+            "SELECT {PLUGIN_JOB_RUN_COLUMNS} FROM plugin_job_runs \
+             WHERE plugin_id = ?"
+        );
+        if status.is_some() {
+            sql.push_str(" AND status = ?");
+        }
+        sql.push_str(&Self::company_scope_sql(company_ids));
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(plugin_id.to_string());
+        if let Some(status) = status {
+            query = query.bind(status);
+        }
+        if let Some(ids) = company_ids {
+            for cid in ids {
+                query = query.bind(cid.to_string());
+            }
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
+        rows.iter().map(plugin_job_run_from).collect()
+    }
+
+    /// Count of non-terminal runs for a job (W3-39 scheduler
+    /// outstanding check: pending|queued|running).
+    pub async fn count_outstanding_plugin_job_runs(&self, job_id: Uuid) -> StoreResult<i64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM plugin_job_runs \
+             WHERE job_id = ? AND status IN ('pending', 'queued', 'running')",
+        )
+        .bind(job_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// Active jobs of ready plugins (W3-39 scheduler tick load;
+    /// TS `listActiveJobsForReadyPlugins` semantics).
+    pub async fn list_active_jobs_for_ready_plugins(&self) -> StoreResult<Vec<PluginJobRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {PLUGIN_JOB_COLUMNS} FROM plugin_jobs \
+             WHERE status = 'active' \
+             AND plugin_id IN (SELECT id FROM plugins WHERE status = 'ready') \
+             ORDER BY next_run_at ASC, id ASC"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(plugin_job_from).collect()
+    }
+
+    /// Insert a webhook delivery as `pending` (W3-39 Q10; the
+    /// TS route inserts directly, bypassing registry helpers).
+    pub async fn create_plugin_webhook_delivery(
+        &self,
+        plugin_id: Uuid,
+        company_id: Option<Uuid>,
+        webhook_key: &str,
+        external_id: Option<&str>,
+        payload_json: &str,
+        headers_json: &str,
+        started_at: &str,
+    ) -> StoreResult<PluginWebhookDeliveryRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO plugin_webhook_deliveries \
+             (id, plugin_id, company_id, webhook_key, external_id, status, \
+              duration_ms, error, payload, headers, started_at, finished_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?, NULL, ?)",
+        )
+        .bind(id.to_string())
+        .bind(plugin_id.to_string())
+        .bind(company_id.map(|c| c.to_string()))
+        .bind(webhook_key)
+        .bind(external_id)
+        .bind(payload_json)
+        .bind(headers_json)
+        .bind(started_at)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        match self.get_plugin_webhook_delivery_by_id(id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound(format!(
+                "plugin webhook delivery {id}"
+            ))),
+        }
+    }
+
+    /// Settle a delivery (W3-39; TS route update at
+    /// plugins.ts:2894-2918).
+    pub async fn complete_plugin_webhook_delivery(
+        &self,
+        delivery_id: Uuid,
+        status: &str,
+        error: Option<&str>,
+        duration_ms: Option<i64>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE plugin_webhook_deliveries SET status = ?, error = ?, \
+             duration_ms = ?, finished_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(error)
+        .bind(duration_ms)
+        .bind(fmt_time(now()))
+        .bind(delivery_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_plugin_webhook_delivery_by_id(
+        &self,
+        delivery_id: Uuid,
+    ) -> StoreResult<Option<PluginWebhookDeliveryRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {PLUGIN_WEBHOOK_DELIVERY_COLUMNS} \
+             FROM plugin_webhook_deliveries WHERE id = ?"
+        )))
+        .bind(delivery_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(plugin_webhook_delivery_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Recent deliveries for a plugin, newest first (W3-39
+    /// dashboard; company-scoped per Q5).
+    pub async fn list_plugin_webhook_deliveries_by_plugin(
+        &self,
+        plugin_id: Uuid,
+        limit: i64,
+        company_ids: Option<&[Uuid]>,
+    ) -> StoreResult<Vec<PluginWebhookDeliveryRow>> {
+        if matches!(company_ids, Some(ids) if ids.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {PLUGIN_WEBHOOK_DELIVERY_COLUMNS} \
+             FROM plugin_webhook_deliveries WHERE plugin_id = ?{} \
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+            Self::company_scope_sql(company_ids)
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(plugin_id.to_string());
+        if let Some(ids) = company_ids {
+            for cid in ids {
+                query = query.bind(cid.to_string());
+            }
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
+        rows.iter().map(plugin_webhook_delivery_from).collect()
+    }
+
+    /// Insert one `plugin_logs` row (W3-39 Q11; host log RPC).
+    pub async fn insert_plugin_log(
+        &self,
+        plugin_id: Uuid,
+        company_id: Option<Uuid>,
+        level: &str,
+        message: &str,
+        meta_json: Option<&str>,
+    ) -> StoreResult<PluginLogRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO plugin_logs \
+             (id, plugin_id, company_id, level, message, meta, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(plugin_id.to_string())
+        .bind(company_id.map(|c| c.to_string()))
+        .bind(level)
+        .bind(message)
+        .bind(meta_json)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        Ok(PluginLogRow {
+            id,
+            plugin_id,
+            company_id,
+            level: level.to_owned(),
+            message: message.to_owned(),
+            meta: meta_json.map(str::to_owned),
+            created_at: stamp,
+        })
+    }
+
+    /// Logs for a plugin, newest first (W3-39; TS logs route
+    /// query: level equality, since lower bound, limit).
+    pub async fn list_plugin_logs(
+        &self,
+        plugin_id: Uuid,
+        level: Option<&str>,
+        since: Option<&str>,
+        limit: i64,
+        company_ids: Option<&[Uuid]>,
+    ) -> StoreResult<Vec<PluginLogRow>> {
+        if matches!(company_ids, Some(ids) if ids.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let mut sql = format!("SELECT {PLUGIN_LOG_COLUMNS} FROM plugin_logs WHERE plugin_id = ?");
+        if level.is_some() {
+            sql.push_str(" AND level = ?");
+        }
+        if since.is_some() {
+            sql.push_str(" AND created_at >= ?");
+        }
+        sql.push_str(&Self::company_scope_sql(company_ids));
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(plugin_id.to_string());
+        if let Some(level) = level {
+            query = query.bind(level);
+        }
+        if let Some(since) = since {
+            query = query.bind(since);
+        }
+        if let Some(ids) = company_ids {
+            for cid in ids {
+                query = query.bind(cid.to_string());
+            }
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
+        rows.iter().map(plugin_log_from).collect()
+    }
+
+    /// Retention prune (W3-39 Q11; TS plugin-log-retention.ts:
+    /// 23-52 — batches of 5000, at most 100 iterations).
+    /// Returns rows deleted. Ships as an op only; the hourly
+    /// ticker is deferred loudly (TS never starts it).
+    pub async fn prune_plugin_logs(&self, cutoff: &str) -> StoreResult<i64> {
+        let mut total: i64 = 0;
+        for _ in 0..100 {
+            let result = sqlx::query(
+                "DELETE FROM plugin_logs WHERE id IN \
+                 (SELECT id FROM plugin_logs WHERE created_at < ? LIMIT 5000)",
+            )
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+            let deleted = result.rows_affected() as i64;
+            total += deleted;
+            if deleted < 5000 {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     pub async fn link_issue_approval(
         &self,
         issue_id: Uuid,
@@ -12891,6 +13474,79 @@ pub struct PluginCompanySettingsRow {
     pub updated_at: String,
 }
 
+/// One `plugin_jobs` row (W3-39, migration 0084).
+#[derive(Debug, Clone)]
+pub struct PluginJobRow {
+    pub id: Uuid,
+    pub plugin_id: Uuid,
+    pub job_key: String,
+    pub schedule: String,
+    pub status: String,
+    pub last_run_at: Option<String>,
+    pub next_run_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Job declaration input for `sync_job_declarations` (W3-39):
+/// `{jobKey, schedule?}` from the manifest; `None` schedule
+/// stores `""` (TS `decl.schedule ?? ""`).
+#[derive(Debug, Clone)]
+pub struct PluginJobDeclaration {
+    pub job_key: String,
+    pub schedule: Option<String>,
+}
+
+/// One `plugin_job_runs` row (W3-39, 0084). `logs` stays
+/// verbatim JSON text (TS `string[]`, default `[]`).
+#[derive(Debug, Clone)]
+pub struct PluginJobRunRow {
+    pub id: Uuid,
+    pub job_id: Uuid,
+    pub plugin_id: Uuid,
+    pub company_id: Option<Uuid>,
+    pub trigger: String,
+    pub status: String,
+    pub duration_ms: Option<i64>,
+    pub error: Option<String>,
+    pub logs: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+}
+
+/// One `plugin_webhook_deliveries` row (W3-39, 0084). `payload`
+/// and `headers` stay verbatim JSON text.
+#[derive(Debug, Clone)]
+pub struct PluginWebhookDeliveryRow {
+    pub id: Uuid,
+    pub plugin_id: Uuid,
+    pub company_id: Option<Uuid>,
+    pub webhook_key: String,
+    pub external_id: Option<String>,
+    pub status: String,
+    pub duration_ms: Option<i64>,
+    pub error: Option<String>,
+    pub payload: String,
+    pub headers: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+}
+
+/// One `plugin_logs` row (W3-39, 0084). `meta` stays verbatim
+/// JSON text when present.
+#[derive(Debug, Clone)]
+pub struct PluginLogRow {
+    pub id: Uuid,
+    pub plugin_id: Uuid,
+    pub company_id: Option<Uuid>,
+    pub level: String,
+    pub message: String,
+    pub meta: Option<String>,
+    pub created_at: String,
+}
+
 /// One `plugin_configs` row (W3-37, migration 0083). `plugin_id`
 /// is the TEXT storage key (manifest/plugin key); `id` is the
 /// row's own uuid (nullable only for pre-0083 disk-only orphans).
@@ -13272,6 +13928,79 @@ fn plugin_settings_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginCompanySet
         last_error: opt_text(row, "last_error")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
+    })
+}
+
+const PLUGIN_JOB_COLUMNS: &str = "id, plugin_id, job_key, schedule, status, last_run_at, \
+    next_run_at, created_at, updated_at";
+
+fn plugin_job_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginJobRow> {
+    Ok(PluginJobRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        plugin_id: parse_uuid("plugin_id", &text(row, "plugin_id")?)?,
+        job_key: text(row, "job_key")?,
+        schedule: text(row, "schedule")?,
+        status: text(row, "status")?,
+        last_run_at: opt_text(row, "last_run_at")?,
+        next_run_at: opt_text(row, "next_run_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+const PLUGIN_JOB_RUN_COLUMNS: &str = "id, job_id, plugin_id, company_id, trigger, status, \
+    duration_ms, error, logs, started_at, finished_at, created_at";
+
+fn plugin_job_run_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginJobRunRow> {
+    Ok(PluginJobRunRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        job_id: parse_uuid("job_id", &text(row, "job_id")?)?,
+        plugin_id: parse_uuid("plugin_id", &text(row, "plugin_id")?)?,
+        company_id: opt_uuid(row, "company_id")?,
+        trigger: text(row, "trigger")?,
+        status: text(row, "status")?,
+        duration_ms: opt_int(row, "duration_ms")?,
+        error: opt_text(row, "error")?,
+        logs: text(row, "logs")?,
+        started_at: opt_text(row, "started_at")?,
+        finished_at: opt_text(row, "finished_at")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+const PLUGIN_WEBHOOK_DELIVERY_COLUMNS: &str = "id, plugin_id, company_id, webhook_key, \
+    external_id, status, duration_ms, error, payload, headers, started_at, finished_at, \
+    created_at";
+
+fn plugin_webhook_delivery_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginWebhookDeliveryRow> {
+    Ok(PluginWebhookDeliveryRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        plugin_id: parse_uuid("plugin_id", &text(row, "plugin_id")?)?,
+        company_id: opt_uuid(row, "company_id")?,
+        webhook_key: text(row, "webhook_key")?,
+        external_id: opt_text(row, "external_id")?,
+        status: text(row, "status")?,
+        duration_ms: opt_int(row, "duration_ms")?,
+        error: opt_text(row, "error")?,
+        payload: text(row, "payload")?,
+        headers: text(row, "headers")?,
+        started_at: opt_text(row, "started_at")?,
+        finished_at: opt_text(row, "finished_at")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+const PLUGIN_LOG_COLUMNS: &str = "id, plugin_id, company_id, level, message, meta, created_at";
+
+fn plugin_log_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginLogRow> {
+    Ok(PluginLogRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        plugin_id: parse_uuid("plugin_id", &text(row, "plugin_id")?)?,
+        company_id: opt_uuid(row, "company_id")?,
+        level: text(row, "level")?,
+        message: text(row, "message")?,
+        meta: opt_text(row, "meta")?,
+        created_at: text(row, "created_at")?,
     })
 }
 

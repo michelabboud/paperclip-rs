@@ -194,11 +194,42 @@ async fn main() -> Result<()> {
         std::time::Duration::from_secs(5),
     );
 
+    // Plugin job scheduler ticker (W3-39): 30 s poll mirroring
+    // TS tickIntervalMs; aborted on shutdown below.
+    let plugin_job_ticker = paperclip_server::plugin_jobs::spawn_ticker(
+        std::sync::Arc::clone(&state.plugin_jobs),
+        std::sync::Arc::clone(&state.plugins),
+        std::time::Duration::from_secs(30),
+    );
+
     // Plugin boot seed (Phase 9 contract 3.1): spawn a detached task
     // that starts every configured per-company plugin incarnation.
     // Never-reject: per-plugin failures are logged, boot never fails.
     let boot_plugins = std::sync::Arc::clone(&state.plugins);
+    let boot_store = state.store.clone();
     tokio::spawn(async move {
+        // W3-39 boot seed: sync declared jobs for every
+        // registry row (covers plugins never started at boot);
+        // disk-start syncs again idempotently.
+        match boot_store.list_plugins(None).await {
+            Ok(rows) => {
+                for row in rows {
+                    let declarations =
+                        paperclip_server::plugin_jobs::declarations_from_manifest_json(
+                            &row.manifest_json,
+                        );
+                    if let Err(err) = boot_store
+                        .sync_job_declarations(row.id, &declarations)
+                        .await
+                    {
+                        tracing::warn!(plugin = %row.plugin_key, error = %err, "boot job declaration sync failed");
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "boot job declaration sync list failed");
+            }
+        }
         for plugin_id in boot_plugins.discovered_plugin_ids().await {
             if let Err(err) = boot_plugins.start_configured_companies(&plugin_id).await {
                 tracing::error!(%err, %plugin_id, "plugin boot seed failed");
@@ -217,6 +248,7 @@ async fn main() -> Result<()> {
     ticker.abort();
     skill_source_ticker.abort();
     content_deletion_ticker.abort();
+    plugin_job_ticker.abort();
     let drained = dispatcher.await;
     watchdog.abort();
     signals.abort();

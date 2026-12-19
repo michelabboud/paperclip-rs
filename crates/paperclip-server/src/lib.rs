@@ -11,6 +11,7 @@ pub mod error;
 pub mod issue_references;
 pub mod plugin_config_validator;
 pub mod plugin_host;
+pub mod plugin_jobs;
 pub mod plugin_worker;
 pub mod responsibility_bars;
 pub mod routes_access;
@@ -109,6 +110,10 @@ pub struct AppState {
     pub store: paperclip_db::Store,
     pub config: Config,
     pub plugins: std::sync::Arc<plugin_worker::PluginManager>,
+    /// W3-39 plugin job scheduler (tick contention state lives
+    /// here; manager passed per call so tests can swap
+    /// `plugins`).
+    pub plugin_jobs: std::sync::Arc<plugin_jobs::PluginJobScheduler>,
     pub runner: std::sync::Arc<routes_runner::RunnerRegistry>,
     pub decision_signing_secret: String,
     /// Skill-scan reader/audit injection slot (E39-1, E40-16):
@@ -143,6 +148,7 @@ impl AppState {
                 Some(store.clone()),
                 services::secrets::global_provider(&config).ok(),
             ));
+        let plugin_jobs = plugin_jobs::PluginJobScheduler::new(store.clone());
         let decision_signing_secret = decision_secret_for_state(&config);
         // Phase 40 E40-16: production skill-scan readers (GitHub
         // HTTP reader + local audit together) from operator
@@ -177,6 +183,7 @@ impl AppState {
             store,
             config,
             plugins,
+            plugin_jobs,
             runner: std::sync::Arc::new(routes_runner::RunnerRegistry::new()),
             decision_signing_secret,
             skill_scan,
@@ -1890,14 +1897,34 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Plugin bridge SSE stream (unwired)",
     ),
     (
+        "/api/plugins/{pluginId}/logs",
+        &["get"],
+        "List plugin log entries",
+    ),
+    (
+        "/api/plugins/{pluginId}/jobs/{jobId}/runs",
+        &["get"],
+        "List plugin job runs",
+    ),
+    (
+        "/api/plugins/{pluginId}/jobs/{jobId}/trigger",
+        &["post"],
+        "Trigger a plugin job manually",
+    ),
+    (
+        "/api/plugins/{pluginId}/webhooks/{endpointKey}",
+        &["post"],
+        "Receive a plugin webhook delivery",
+    ),
+    (
+        "/api/plugins/{pluginId}/dashboard",
+        &["get"],
+        "Get aggregated plugin dashboard data",
+    ),
+    (
         "/api/plugins/{id}/start",
         &["post"],
         "Start a plugin worker",
-    ),
-    (
-        "/api/plugins/{id}/config",
-        &["put"],
-        "Write per-company plugin config",
     ),
     ("/api/plugins/{id}/stop", &["post"], "Stop a plugin worker"),
     (

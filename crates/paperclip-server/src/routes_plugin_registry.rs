@@ -19,8 +19,9 @@
 //! `supportsConfigTest` derives from disk discovery capabilities.
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::PluginRow;
@@ -91,6 +92,20 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/plugins/{plugin_id}/bridge/stream/{channel}",
             get(bridge_stream),
         )
+        .route("/api/plugins/{plugin_id}/logs", get(list_plugin_logs_route))
+        .route(
+            "/api/plugins/{plugin_id}/jobs/{job_id}/runs",
+            get(list_job_runs_route),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/jobs/{job_id}/trigger",
+            post(trigger_job_route),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/webhooks/{endpoint_key}",
+            post(webhook_route),
+        )
+        .route("/api/plugins/{plugin_id}/dashboard", get(dashboard_route))
 }
 
 // -- gates (TS authz.ts shapes) ------------------------------------------------
@@ -346,6 +361,13 @@ async fn get_plugin_health(
     let Some(row) = resolve(&state, &plugin_id).await? else {
         return Ok(plugin_not_found());
     };
+    Ok(Json(plugin_health_body(&row)).into_response())
+}
+
+/// Shared health body (W3-39 U5: TS dashboard reuses the same
+/// checks as GET /health — registry/manifest/status, plus
+/// error_state only when lastError is set).
+fn plugin_health_body(row: &PluginRow) -> Value {
     let manifest = json_text(&row.manifest_json);
     let has_valid_manifest = manifest
         .as_object()
@@ -378,7 +400,7 @@ async fn get_plugin_health(
     if let Some(last_error) = &row.last_error {
         body["lastError"] = json!(last_error);
     }
-    Ok(Json(body).into_response())
+    body
 }
 
 async fn list_ui_contributions(
@@ -894,6 +916,16 @@ async fn enable_plugin(
         .update_plugin_status_if(row.id, &row.status, "ready", None)
         .await?
         .ok_or_else(|| ApiError::internal("plugin status changed concurrently"))?;
+    // W3-39 Q6 enable sync hook: declarations from the stored
+    // manifest, no worker needed. Warn-only (never blocks enable).
+    let declarations = crate::plugin_jobs::declarations_from_manifest_json(&result.manifest_json);
+    if let Err(err) = state
+        .store
+        .sync_job_declarations(result.id, &declarations)
+        .await
+    {
+        tracing::warn!(plugin = %result.plugin_key, error = %err, "enable job declaration sync failed");
+    }
     log_plugin_activity(
         &state,
         &actor,
@@ -1652,6 +1684,463 @@ async fn bridge_stream(
         "Plugin stream bridge is not enabled",
     ))
 }
+// -- W3-39 operational reads (logs/runs/trigger/webhooks/dashboard) ---------
+
+/// TS `pluginOperationalReadCompanyIds` (plugins.ts:721-729)
+/// mapped onto `Actor::Board`: local-implicit or instance
+/// admin -> instance-wide (`None`); other board -> own
+/// memberships; non-board -> empty scope.
+fn operational_company_ids(actor: &Actor) -> Option<Vec<Uuid>> {
+    match actor {
+        Actor::Board {
+            source,
+            instance_admin,
+            memberships,
+            ..
+        } => {
+            if *source == BoardSource::LocalImplicit || *instance_admin {
+                None
+            } else {
+                Some(memberships.clone())
+            }
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+/// TS `assertInstanceAdmin` without the management-hidden
+/// check (trigger route, plugins.ts:2733 — unlike writes).
+fn instance_admin_gate(state: &AppState, actor: &Actor, uri: &Uri) -> Result<(), Response> {
+    match actor {
+        Actor::None => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "authentication required" })),
+        )
+            .into_response()),
+        Actor::Agent { .. } => Err(board_access_required(state, uri)),
+        Actor::Board {
+            source,
+            instance_admin,
+            ..
+        } => {
+            if *source == BoardSource::LocalImplicit || *instance_admin {
+                Ok(())
+            } else {
+                Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "Instance admin access required" })),
+                )
+                    .into_response())
+            }
+        }
+    }
+}
+
+fn plugin_log_record(row: &paperclip_db::PluginLogRow) -> Value {
+    json!({
+        "id": row.id,
+        "pluginId": row.plugin_id,
+        "companyId": row.company_id,
+        "level": row.level,
+        "message": row.message,
+        "meta": row.meta.as_deref().map(json_text).unwrap_or(Value::Null),
+        "createdAt": row.created_at,
+    })
+}
+
+fn plugin_job_run_record(row: &paperclip_db::PluginJobRunRow) -> Value {
+    json!({
+        "id": row.id,
+        "jobId": row.job_id,
+        "pluginId": row.plugin_id,
+        "companyId": row.company_id,
+        "trigger": row.trigger,
+        "status": row.status,
+        "durationMs": row.duration_ms,
+        "error": row.error,
+        "logs": json_text(&row.logs),
+        "startedAt": row.started_at,
+        "finishedAt": row.finished_at,
+        "createdAt": row.created_at,
+    })
+}
+
+fn query_value<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    query
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+/// GET /plugins/:pluginId/logs (plugins.ts:2256-2296): board-org
+/// -> 404 -> clamp-never-400 limit, level equality, since
+/// lower bound (invalid ignored), company-scoped.
+async fn list_plugin_logs_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path(plugin_id): Path<String>,
+    Query(query): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    gate!(board_org_gate(&state, &actor, &uri));
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let parsed = query_value(&query, "limit").and_then(|raw| raw.parse::<i64>().ok());
+    let limit = match parsed {
+        None | Some(0) => 25,
+        Some(n) => n.clamp(1, 500),
+    };
+    let level = query_value(&query, "level").filter(|text| !text.is_empty());
+    let since = query_value(&query, "since")
+        .and_then(crate::plugin_jobs::parse_iso)
+        .map(crate::plugin_jobs::fmt_iso);
+    let scope = operational_company_ids(&actor);
+    let rows = state
+        .store
+        .list_plugin_logs(row.id, level, since.as_deref(), limit, scope.as_deref())
+        .await?;
+    let out: Vec<Value> = rows.iter().map(plugin_log_record).collect();
+    Ok(Json(out).into_response())
+}
+
+/// GET /plugins/:pluginId/jobs/:jobId/runs (plugins.ts:2681-2710):
+/// board-org -> plugin 404 -> job 404 -> limit 400 -> rows.
+async fn list_job_runs_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path((plugin_id, job_id)): Path<(String, String)>,
+    Query(query): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    gate!(board_org_gate(&state, &actor, &uri));
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let parsed_job = Uuid::parse_str(&job_id).ok();
+    let job = match parsed_job {
+        Some(id) => state.store.get_job_by_id_for_plugin(row.id, id).await?,
+        None => None,
+    };
+    let Some(job) = job else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Job not found" })),
+        )
+            .into_response());
+    };
+    let limit = match query_value(&query, "limit") {
+        None => 25,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(n) if (1..=500).contains(&n) => n,
+            _ => {
+                return Ok(bad_request(
+                    "limit must be a number between 1 and 500".to_owned(),
+                ));
+            }
+        },
+    };
+    let scope = operational_company_ids(&actor);
+    let runs = state
+        .store
+        .list_plugin_job_runs_by_job(job.id, limit, scope.as_deref())
+        .await?;
+    let out: Vec<Value> = runs.iter().map(plugin_job_run_record).collect();
+    Ok(Json(out).into_response())
+}
+
+/// POST /plugins/:pluginId/jobs/:jobId/trigger
+/// (plugins.ts:2732-2758): instance-admin gate (before any
+/// store call) -> plugin 404 -> job 404 -> dispatch; any
+/// scheduler failure -> 400 with the TS message.
+async fn trigger_job_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path((plugin_id, job_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    gate!(instance_admin_gate(&state, &actor, &uri));
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let parsed_job = Uuid::parse_str(&job_id).ok();
+    let job = match parsed_job {
+        Some(id) => state.store.get_job_by_id_for_plugin(row.id, id).await?,
+        None => None,
+    };
+    let Some(job) = job else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Job not found" })),
+        )
+            .into_response());
+    };
+    match state.plugin_jobs.trigger_job(&state.plugins, job.id).await {
+        Ok(triggered) => Ok(Json(json!({
+            "runId": triggered.run_id,
+            "jobId": triggered.job_id,
+        }))
+        .into_response()),
+        Err(message) => Ok(bad_request(message)),
+    }
+}
+
+/// TS `pluginWebhookJsonbValue` (plugins.ts:490-497) value-level
+/// port: U+0000 dropped from strings (recursively). Lone
+/// surrogates cannot exist in Rust strings; paired escapes
+/// already decoded by the JSON parser (TS parity).
+fn webhook_jsonb_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(text.chars().filter(|c| *c != '\0').collect()),
+        Value::Array(items) => Value::Array(items.iter().map(webhook_jsonb_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), webhook_jsonb_value(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn rpc_error_message(err: &crate::plugin_worker::PluginError) -> String {
+    match err {
+        crate::plugin_worker::PluginError::Rpc { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// POST /plugins/:pluginId/webhooks/:endpointKey
+/// (plugins.ts:2800-2918): NO gate. 404 plugin -> 400 not
+/// ready -> 400 manifest missing -> 400 capability -> 404
+/// undeclared endpoint -> insert pending -> handleWebhook ->
+/// 200 success / 502 failed.
+async fn webhook_route(
+    State(state): State<AppState>,
+    Path((plugin_id, endpoint_key)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    if row.status != "ready" {
+        return Ok(bad_request(format!(
+            "Plugin is not ready (current status: {})",
+            row.status
+        )));
+    }
+    let manifest = json_text(&row.manifest_json);
+    if manifest.is_null() {
+        return Ok(bad_request("Plugin manifest is missing".to_owned()));
+    }
+    let capabilities: Vec<String> = manifest
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !capabilities.iter().any(|cap| cap == "webhooks.receive") {
+        return Ok(bad_request(
+            "Plugin does not have the webhooks.receive capability".to_owned(),
+        ));
+    }
+    let declared = manifest.get("webhooks").and_then(Value::as_array);
+    let is_declared = declared.is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("endpointKey").and_then(Value::as_str) == Some(endpoint_key.as_str())
+        })
+    });
+    if !is_declared {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": format!("Webhook endpoint '{endpoint_key}' is not declared by this plugin")
+            })),
+        )
+            .into_response());
+    }
+    // Stored headers: multi-values joined ", " (U2 resolved
+    // from plugins.ts:2841-2848); RPC forwards string|string[].
+    let mut stored_headers = serde_json::Map::new();
+    let mut rpc_headers = serde_json::Map::new();
+    for (name, value) in headers.iter() {
+        let key = name.as_str().to_owned();
+        let joined = value.to_str().unwrap_or_default().to_owned();
+        let existing = rpc_headers.get_mut(&key);
+        match existing {
+            None => {
+                stored_headers.insert(key.clone(), json!(joined.clone()));
+                rpc_headers.insert(key, json!(joined));
+            }
+            Some(Value::String(first)) => {
+                let first = first.clone();
+                stored_headers.insert(key.clone(), json!(format!("{first}, {joined}")));
+                *existing.unwrap() = json!([first, joined]);
+            }
+            Some(Value::Array(items)) => {
+                items.push(json!(joined));
+                if let Some(Value::String(stored)) = stored_headers.get_mut(&key) {
+                    *stored = format!(
+                        "{stored}, {}",
+                        items.last().and_then(Value::as_str).unwrap_or_default()
+                    );
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    let raw_body = String::from_utf8_lossy(&body).into_owned();
+    let parsed_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let payload = webhook_jsonb_value(&parsed_body);
+    let stored = webhook_jsonb_value(&Value::Object(stored_headers));
+    let request_id = Uuid::new_v4().to_string();
+    let started_at = time::OffsetDateTime::now_utc();
+    let delivery = state
+        .store
+        .create_plugin_webhook_delivery(
+            row.id,
+            None,
+            &endpoint_key,
+            None,
+            &payload.to_string(),
+            &stored.to_string(),
+            &crate::plugin_jobs::fmt_iso(started_at),
+        )
+        .await?;
+    let params = json!({
+        "endpointKey": endpoint_key,
+        "headers": Value::Object(rpc_headers),
+        "rawBody": raw_body,
+        "parsedBody": parsed_body,
+        "requestId": request_id,
+    });
+    let call_started = std::time::Instant::now();
+    match state
+        .plugins
+        .call(&row.plugin_key, None, "handleWebhook", params, None)
+        .await
+    {
+        Ok(_) => {
+            let duration_ms = call_started.elapsed().as_millis() as i64;
+            state
+                .store
+                .complete_plugin_webhook_delivery(delivery.id, "success", None, Some(duration_ms))
+                .await?;
+            Ok(Json(json!({ "deliveryId": delivery.id, "status": "success" })).into_response())
+        }
+        Err(err) => {
+            let message = rpc_error_message(&err);
+            let duration_ms = call_started.elapsed().as_millis() as i64;
+            state
+                .store
+                .complete_plugin_webhook_delivery(
+                    delivery.id,
+                    "failed",
+                    Some(&message),
+                    Some(duration_ms),
+                )
+                .await?;
+            Ok((
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "deliveryId": delivery.id,
+                    "status": "failed",
+                    "error": message,
+                })),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// GET /plugins/:pluginId/dashboard (plugins.ts:3086-3262):
+/// board-org -> 404 -> never-501 sections degrading to
+/// `[]`/`null`; runs enriched with jobKey, deliveries trimmed.
+async fn dashboard_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path(plugin_id): Path<String>,
+) -> Result<Response, ApiError> {
+    gate!(board_org_gate(&state, &actor, &uri));
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let scope = operational_company_ids(&actor);
+    let worker = state.plugins.diagnostics(&row.plugin_key).await;
+    let recent_job_runs: Vec<Value> = match state
+        .store
+        .list_plugin_job_runs_by_plugin(row.id, None, 10, scope.as_deref())
+        .await
+    {
+        Ok(runs) => {
+            let job_key_map: std::collections::HashMap<Uuid, String> = state
+                .store
+                .list_jobs(row.id, None)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|job| (job.id, job.job_key))
+                .collect();
+            runs.iter()
+                .map(|run| {
+                    let mut record = json!({
+                        "id": run.id,
+                        "jobId": run.job_id,
+                        "trigger": run.trigger,
+                        "status": run.status,
+                        "durationMs": run.duration_ms,
+                        "error": run.error,
+                        "startedAt": run.started_at,
+                        "finishedAt": run.finished_at,
+                        "createdAt": run.created_at,
+                    });
+                    if let Some(job_key) = job_key_map.get(&run.job_id) {
+                        record["jobKey"] = json!(job_key);
+                    }
+                    record
+                })
+                .collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    let recent_webhook_deliveries: Vec<Value> = match state
+        .store
+        .list_plugin_webhook_deliveries_by_plugin(row.id, 10, scope.as_deref())
+        .await
+    {
+        Ok(deliveries) => deliveries
+            .iter()
+            .map(|delivery| {
+                json!({
+                    "id": delivery.id,
+                    "webhookKey": delivery.webhook_key,
+                    "status": delivery.status,
+                    "durationMs": delivery.duration_ms,
+                    "error": delivery.error,
+                    "startedAt": delivery.started_at,
+                    "finishedAt": delivery.finished_at,
+                    "createdAt": delivery.created_at,
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    Ok(Json(json!({
+        "pluginId": row.id,
+        "worker": worker,
+        "recentJobRuns": recent_job_runs,
+        "recentWebhookDeliveries": recent_webhook_deliveries,
+        "health": plugin_health_body(&row),
+        "checkedAt": crate::plugin_jobs::fmt_iso(time::OffsetDateTime::now_utc()),
+    }))
+    .into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2714,6 +3203,456 @@ for line in sys.stdin:
         let (status, body) = response_json(resp).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
         assert_eq!(body["error"], json!("Plugin stream bridge is not enabled"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W3-39 lane: logs/runs/trigger/webhook/dashboard gate
+    /// order, tenant scope, sanitizer, shapes.
+    #[tokio::test]
+    async fn operational_lane_logs_runs_trigger_webhook_dashboard() {
+        let (_router, mut state) = local_router().await;
+        let company = state
+            .store
+            .create_company("OpsCo", "OPS")
+            .await
+            .expect("company");
+        let cid = company.id;
+        let other = state
+            .store
+            .create_company("OtherCo", "OTH")
+            .await
+            .expect("other");
+        let manifest = json!({
+            "id": "acme.ops",
+            "apiVersion": 1,
+            "capabilities": ["webhooks.receive"],
+            "entrypoints": { "worker": "worker.py" },
+            "webhooks": [{ "endpointKey": "push" }, { "endpointKey": "boom" }],
+            "jobs": [{ "jobKey": "nightly", "schedule": "*/30 * * * *" }]
+        });
+        let row = seed_plugin(&state, "acme.ops", "ready", &manifest.to_string()).await;
+        state
+            .store
+            .sync_job_declarations(
+                row.id,
+                &[paperclip_db::PluginJobDeclaration {
+                    job_key: "nightly".to_owned(),
+                    schedule: Some("*/30 * * * *".to_owned()),
+                }],
+            )
+            .await
+            .expect("sync");
+        let job = state.store.list_jobs(row.id, None).await.expect("jobs")[0].clone();
+        let admin = session_board(Uuid::now_v7(), vec![], true);
+        let member = session_board(Uuid::now_v7(), vec![cid], false);
+        let agent = agent_actor();
+        let uri = Uri::from_static("/api/plugins/acme.ops/logs");
+        let q = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+
+        // Seed logs: own, other-company, instance.
+        for (company_id, level, message) in [
+            (Some(cid), "info", "own-line"),
+            (Some(other.id), "error", "other-line"),
+            (None, "info", "instance-line"),
+        ] {
+            state
+                .store
+                .insert_plugin_log(row.id, company_id, level, message, None)
+                .await
+                .expect("log");
+        }
+        // Agent gate + missing plugin.
+        let resp = list_plugin_logs_route(
+            State(state.clone()),
+            agent.clone(),
+            uri.clone(),
+            Path("acme.ops".to_string()),
+            Query(q(&[])),
+        )
+        .await
+        .expect("call");
+        let (status, _) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let resp = list_plugin_logs_route(
+            State(state.clone()),
+            member.clone(),
+            uri.clone(),
+            Path("acme.missing".to_string()),
+            Query(q(&[])),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Member sees own only; level + clamp + bad-since.
+        let resp = list_plugin_logs_route(
+            State(state.clone()),
+            member.clone(),
+            uri.clone(),
+            Path("acme.ops".to_string()),
+            Query(q(&[("limit", "0"), ("since", "not-a-date")])),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let messages: Vec<&str> = body
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|r| r["message"].as_str().expect("message"))
+            .collect();
+        assert_eq!(
+            messages,
+            vec!["own-line"],
+            "limit=0 clamps to default, bad since ignored: {body}"
+        );
+        let resp = list_plugin_logs_route(
+            State(state.clone()),
+            admin.clone(),
+            uri.clone(),
+            Path("acme.ops".to_string()),
+            Query(q(&[("limit", "999"), ("level", "error")])),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body.as_array().expect("array").len(),
+            1,
+            "clamp never 400: {body}"
+        );
+        assert_eq!(body[0]["companyId"], json!(other.id.to_string()));
+
+        // Runs: job 404 precedes limit 400; then limit 400; then scoped rows.
+        let runs_uri = Uri::from_static("/api/plugins/acme.ops/jobs/x/runs");
+        let resp = list_job_runs_route(
+            State(state.clone()),
+            member.clone(),
+            runs_uri.clone(),
+            Path(("acme.ops".to_string(), Uuid::new_v4().to_string())),
+            Query(q(&[("limit", "0")])),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Job not found"));
+        let resp = list_job_runs_route(
+            State(state.clone()),
+            member.clone(),
+            runs_uri.clone(),
+            Path(("acme.ops".to_string(), job.id.to_string())),
+            Query(q(&[("limit", "501")])),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("limit must be a number between 1 and 500")
+        );
+        let own_run = state
+            .store
+            .create_plugin_job_run(job.id, row.id, Some(cid), "manual")
+            .await
+            .expect("own run");
+        state
+            .store
+            .complete_plugin_job_run(own_run.id, "succeeded", None, Some(3))
+            .await
+            .expect("complete own");
+        let instance_run = state
+            .store
+            .create_plugin_job_run(job.id, row.id, None, "schedule")
+            .await
+            .expect("instance run");
+        state
+            .store
+            .complete_plugin_job_run(instance_run.id, "failed", Some("seed"), None)
+            .await
+            .expect("settle instance run");
+        let resp = list_job_runs_route(
+            State(state.clone()),
+            member.clone(),
+            runs_uri.clone(),
+            Path(("acme.ops".to_string(), job.id.to_string())),
+            Query(q(&[])),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body.as_array().expect("array").len(),
+            1,
+            "member scoped: {body}"
+        );
+        assert_eq!(body[0]["id"], json!(own_run.id.to_string()));
+
+        // Trigger: non-admin 403 even for unknown job (gate first).
+        let trig_uri = Uri::from_static("/api/plugins/acme.ops/jobs/x/trigger");
+        let resp = trigger_job_route(
+            State(state.clone()),
+            member.clone(),
+            trig_uri.clone(),
+            Path(("acme.ops".to_string(), Uuid::new_v4().to_string())),
+        )
+        .await
+        .expect("call");
+        let (status, _) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "403 before store");
+        let resp = trigger_job_route(
+            State(state.clone()),
+            admin.clone(),
+            trig_uri.clone(),
+            Path(("acme.ops".to_string(), Uuid::new_v4().to_string())),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Job not found"));
+        // No worker running -> 400 TS message.
+        let resp = trigger_job_route(
+            State(state.clone()),
+            admin.clone(),
+            trig_uri.clone(),
+            Path(("acme.ops".to_string(), job.id.to_string())),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            json!(format!("Worker for plugin \"{}\" is not running", row.id))
+        );
+
+        // Fake worker for trigger success + webhook dispatch.
+        let dir = std::env::temp_dir().join(format!(
+            "paperclip-ops-lane-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let root = dir.join("acme.ops");
+        std::fs::create_dir_all(&root).expect("root");
+        let script = root.join("worker.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "method" not in msg:
+        continue
+    m = msg.get("method"); mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True, "supportedMethods": ["initialize", "health", "shutdown", "runJob", "handleWebhook"]}}), flush=True)
+    elif m == "handleWebhook":
+        params = msg.get("params", {}) or {}
+        if params.get("endpointKey") == "boom":
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32001, "message": "webhook boom"}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True, "echo": params}}), flush=True)
+    elif m == "shutdown":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}), flush=True)
+        break
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}), flush=True)
+"#,
+        )
+        .expect("worker");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        std::fs::write(
+            root.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("manifest json"),
+        )
+        .expect("manifest file");
+        state.plugins = std::sync::Arc::new(crate::plugin_worker::PluginManager::new_with_store(
+            Some(dir.clone()),
+            Some(state.store.clone()),
+        ));
+        state.plugins.start("acme.ops").await.expect("start");
+        // Start-sync kept the seeded declaration (disk manifest matches).
+        assert_eq!(
+            state
+                .store
+                .list_jobs(row.id, None)
+                .await
+                .expect("jobs")
+                .len(),
+            1
+        );
+
+        let resp = trigger_job_route(
+            State(state.clone()),
+            admin.clone(),
+            trig_uri.clone(),
+            Path(("acme.ops".to_string(), job.id.to_string())),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["jobId"], json!(job.id.to_string()));
+        let run_id: Uuid = body["runId"]
+            .as_str()
+            .expect("runId")
+            .parse()
+            .expect("uuid");
+        for _ in 0..100 {
+            let run = state
+                .store
+                .get_plugin_job_run_by_id(run_id)
+                .await
+                .expect("run")
+                .expect("run");
+            if run.status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let run = state
+            .store
+            .get_plugin_job_run_by_id(run_id)
+            .await
+            .expect("run")
+            .expect("run");
+        assert_eq!(run.status, "succeeded", "{run:?}");
+
+        // Webhook chain: undeclared 404, push success (+NUL sanitised), boom 502.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-sig", "v1".parse().expect("header"));
+        let resp = webhook_route(
+            State(state.clone()),
+            Path(("acme.ops".to_string(), "nope".to_string())),
+            headers.clone(),
+            Bytes::from("{}"),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Webhook endpoint 'nope' is not declared by this plugin")
+        );
+        let resp = webhook_route(
+            State(state.clone()),
+            Path(("acme.ops".to_string(), "push".to_string())),
+            headers.clone(),
+            Bytes::from("{\"note\":\"a\\u0000b\"}"),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], json!("success"));
+        let delivery_id: Uuid = body["deliveryId"]
+            .as_str()
+            .expect("deliveryId")
+            .parse()
+            .expect("uuid");
+        let delivery = state
+            .store
+            .get_plugin_webhook_delivery_by_id(delivery_id)
+            .await
+            .expect("delivery")
+            .expect("delivery");
+        assert_eq!(delivery.status, "success");
+        assert_eq!(
+            delivery.payload, "{\"note\":\"ab\"}",
+            "NUL dropped by sanitizer"
+        );
+        let resp = webhook_route(
+            State(state.clone()),
+            Path(("acme.ops".to_string(), "boom".to_string())),
+            headers,
+            Bytes::from("{}"),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["status"], json!("failed"));
+        assert_eq!(body["error"], json!("webhook boom"));
+
+        // Dashboard: worker diagnostics present, jobKey enrichment,
+        // trimmed deliveries (no payload key), health checks.
+        let dash_uri = Uri::from_static("/api/plugins/acme.ops/dashboard");
+        let resp = dashboard_route(
+            State(state.clone()),
+            member.clone(),
+            dash_uri,
+            Path("acme.ops".to_string()),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["pluginId"], json!(row.id.to_string()));
+        assert_eq!(body["worker"]["status"], json!("running"), "{body}");
+        assert!(body["worker"]["pid"].is_number(), "{body}");
+        assert_eq!(body["worker"]["uptime"], Value::Null, "U1: no Rust source");
+        let runs = body["recentJobRuns"].as_array().expect("runs");
+        assert!(!runs.is_empty());
+        assert!(
+            runs.iter().all(|r| r["jobKey"] == json!("nightly")),
+            "{body}"
+        );
+        let deliveries = body["recentWebhookDeliveries"]
+            .as_array()
+            .expect("deliveries");
+        assert_eq!(
+            deliveries.len(),
+            0,
+            "member scope excludes NULL-company deliveries: {body}"
+        );
+        let resp = dashboard_route(
+            State(state.clone()),
+            admin.clone(),
+            Uri::from_static("/api/plugins/acme.ops/dashboard"),
+            Path("acme.ops".to_string()),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["recentWebhookDeliveries"]
+                .as_array()
+                .expect("deliveries")
+                .len(),
+            2,
+            "instance admin sees NULL-company deliveries: {body}"
+        );
+        assert!(
+            deliveries.iter().all(|d| d.get("payload").is_none()),
+            "trimmed: {body}"
+        );
+        let check_names: Vec<&str> = body["health"]["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .map(|c| c["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(check_names, vec!["registry", "manifest", "status"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

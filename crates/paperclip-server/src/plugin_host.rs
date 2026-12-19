@@ -333,6 +333,12 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
+    /// Store clone for host-adjacent subsystems (W3-39 job
+    /// declaration sync at worker start).
+    pub fn store(&self) -> Option<paperclip_db::Store> {
+        self.store.clone()
+    }
+
     pub fn new(config: Value) -> Self {
         Self::with_store(config, None)
     }
@@ -467,20 +473,30 @@ impl PluginHost {
         match method {
             "config.get" => self.handle_config_get(plugin_id, company_id, &params).await,
             "log" => {
-                let message = params
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let message = log_message_text(params.get("message"));
+                let truncated = truncate_log_text(&message, 10_000);
                 let level = params
                     .get("level")
                     .and_then(Value::as_str)
                     .unwrap_or("info");
                 match level {
-                    "error" => tracing::error!(plugin = %plugin_id, "{message}"),
-                    "warn" => tracing::warn!(plugin = %plugin_id, "{message}"),
-                    "debug" => tracing::debug!(plugin = %plugin_id, "{message}"),
-                    _ => tracing::info!(plugin = %plugin_id, "{message}"),
+                    "error" => tracing::error!(plugin = %plugin_id, "{truncated}"),
+                    "warn" => tracing::warn!(plugin = %plugin_id, "{truncated}"),
+                    "debug" => tracing::debug!(plugin = %plugin_id, "{truncated}"),
+                    _ => tracing::info!(plugin = %plugin_id, "{truncated}"),
                 }
+                // W3-39 Q11: also persist to plugin_logs (TS
+                // buffered flush; direct insert here — recorded
+                // divergence). Insert failure warns, never fails
+                // the call (TS flush swallows).
+                self.persist_plugin_log(
+                    plugin_id,
+                    company_id,
+                    level,
+                    &truncated,
+                    params.get("meta"),
+                )
+                .await;
                 ok_envelope(Value::Null)
             }
             "state.get" | "state.set" | "state.delete" => {
@@ -521,6 +537,40 @@ impl PluginHost {
     /// reads the global seeded config exactly as before — a
     /// params `companyId` never falls through to a per-company
     /// row.
+    /// W3-39 Q11: persist one worker log line to
+    /// `plugin_logs` when the host carries a store and the
+    /// plugin resolves to a registry row. Company comes from
+    /// the bound call context (TS host-injected companyId).
+    async fn persist_plugin_log(
+        &self,
+        plugin_id: &str,
+        company_id: Option<uuid::Uuid>,
+        level: &str,
+        message: &str,
+        meta: Option<&Value>,
+    ) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let row = match store.resolve_plugin(plugin_id).await {
+            Ok(row) => row,
+            Err(err) => {
+                tracing::warn!(plugin = %plugin_id, error = %err, "plugin log persist resolve failed");
+                return;
+            }
+        };
+        let Some(row) = row else {
+            return;
+        };
+        let meta_json = sanitise_log_meta(meta).map(|value| value.to_string());
+        if let Err(err) = store
+            .insert_plugin_log(row.id, company_id, level, message, meta_json.as_deref())
+            .await
+        {
+            tracing::warn!(plugin = %plugin_id, error = %err, "plugin log persist failed");
+        }
+    }
+
     async fn handle_config_get(
         &self,
         plugin_id: &str,
@@ -1737,15 +1787,51 @@ pub fn manifest_declared_tool_names(manifest: &PluginManifest) -> Vec<String> {
         .collect()
 }
 
-/// Declared job keys for `GET /api/plugins` (Phase 10 S5.3):
-/// `jobs[].jobKey` strings only.
-pub fn manifest_declared_job_keys(manifest: &PluginManifest) -> Vec<String> {
-    manifest
-        .jobs
+/// TS `String(params.message ?? "")` coercion for log lines.
+fn log_message_text(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| log_message_text(Some(item)))
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::Object(_)) => "[object Object]".to_owned(),
+    }
+}
+
+/// TS `truncStr`: cap at `max` chars plus a truncation marker.
+fn truncate_log_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{head}...[truncated]")
+}
+
+/// TS `sanitiseMeta`: strip pino reserved keys, enforce the
+/// 50k serialised-size cap with the `_sanitised` marker shape.
+fn sanitise_log_meta(meta: Option<&Value>) -> Option<Value> {
+    let Value::Object(map) = meta? else {
+        return None;
+    };
+    const RESERVED: [&str; 6] = ["level", "time", "pid", "hostname", "msg", "v"];
+    let cleaned: serde_json::Map<String, Value> = map
         .iter()
-        .filter_map(|job| job.get("jobKey").and_then(Value::as_str))
-        .map(str::to_owned)
-        .collect()
+        .filter(|(key, _)| !RESERVED.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let cleaned = Value::Object(cleaned);
+    if cleaned.to_string().chars().count() > 50_000 {
+        return Some(serde_json::json!({
+            "_sanitised": true,
+            "_error": "meta exceeded 50000 chars",
+        }));
+    }
+    Some(cleaned)
 }
 
 fn is_known_ungated(method: &str) -> bool {
@@ -2846,7 +2932,8 @@ mod tests {
             )
             .await;
         assert_eq!(ctx_miss["result"], json!({}), "{ctx_miss}");
-        // Params spoof against a Some context is UNKNOWN_ERROR.
+        // Params spoof against a Some context is
+        // INVOCATION_SCOPE_DENIED (W3-37 Q10, TS parity).
         let spoof = host
             .handle_request_with_ctx(
                 WorkerHostCallContext::new("acme.test", Some(company)),
@@ -2854,7 +2941,7 @@ mod tests {
                 json!({ "companyId": other.to_string() }),
             )
             .await;
-        assert_eq!(error_code(&spoof), UNKNOWN_ERROR, "{spoof}");
+        assert_eq!(error_code(&spoof), INVOCATION_SCOPE_DENIED, "{spoof}");
         // None context never falls through to params: global wins
         // even when a per-company row exists (worker-initiated pin).
         let none_ctx = host
@@ -3338,5 +3425,62 @@ mod tests {
             row == json!({ "v": 1 }) || row == json!({ "v": 2 }),
             "row: {row}"
         );
+    }
+
+    #[tokio::test]
+    async fn log_rpc_persists_rows_with_truncation_and_meta_sanitise() {
+        let (host, store) = host_with_store(&[]).await;
+        let plugin = store
+            .install_plugin(&paperclip_db::NewPlugin {
+                plugin_key: "acme.test".to_owned(),
+                package_name: "acme.test".to_owned(),
+                version: "1.0.0".to_owned(),
+                api_version: 1,
+                categories_json: "[]".to_owned(),
+                manifest_json: "{}".to_owned(),
+                package_path: None,
+            })
+            .await
+            .expect("seed plugin");
+        let company = store.create_company("LogCo", "LOG").await.expect("company");
+        let long_message = "x".repeat(10_005);
+        let reply = host
+            .handle_request_with_ctx(
+                WorkerHostCallContext::new("acme.test", Some(company.id)),
+                "log",
+                json!({
+                    "level": "warn",
+                    "message": long_message,
+                    "meta": { "level": "spoof", "keep": 1 }
+                }),
+            )
+            .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let rows = store
+            .list_plugin_logs(plugin.id, None, None, 10, None)
+            .await
+            .expect("logs");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].level, "warn");
+        assert_eq!(rows[0].company_id, Some(company.id));
+        assert!(
+            rows[0].message.ends_with("...[truncated]"),
+            "truncated marker"
+        );
+        assert_eq!(
+            rows[0].message.chars().count(),
+            10_000 + "...[truncated]".len()
+        );
+        let meta: Value =
+            serde_json::from_str(rows[0].meta.as_deref().expect("meta")).expect("meta json");
+        assert_eq!(meta, json!({ "keep": 1 }), "reserved keys stripped");
+
+        // No-store host still answers ok (tracing-only).
+        let bare = PluginHost::new(json!({}));
+        bare.register(manifest(&[]));
+        let reply = bare
+            .handle_request("acme.test", "log", json!({ "message": "hi" }))
+            .await;
+        assert_eq!(reply["ok"], true, "{reply}");
     }
 }

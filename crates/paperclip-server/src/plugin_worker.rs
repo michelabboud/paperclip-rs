@@ -518,12 +518,43 @@ impl Supervisor {
             record.session = None;
         }
         match self.spawn_and_handshake(key, &discovered).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.sync_job_declarations(&discovered).await;
+                Ok(())
+            }
             Err(err) => {
                 self.record_crash_for(key, None).await;
                 self.set_state(key, WorkerState::Crashed).await;
                 Err(err)
             }
+        }
+    }
+
+    /// W3-39 Q6 disk-start sync hook: after a successful
+    /// handshake, sync the discovered manifest's declared
+    /// jobs into `plugin_jobs` (TS loader/start sync). Never
+    /// fails the start: disk-only plugins without a registry
+    /// row warn and skip (loader registration deferred,
+    /// W3-36), store errors warn.
+    async fn sync_job_declarations(&self, discovered: &Discovered) {
+        let Some(store) = self.host.store() else {
+            return;
+        };
+        let plugin_key = discovered.manifest.id.as_str();
+        let row = match store.resolve_plugin(plugin_key).await {
+            Ok(row) => row,
+            Err(err) => {
+                tracing::warn!(plugin = %plugin_key, error = %err, "job declaration sync resolve failed");
+                return;
+            }
+        };
+        let Some(row) = row else {
+            tracing::warn!(plugin = %plugin_key, "job declaration sync skipped: no registry row");
+            return;
+        };
+        let declarations = crate::plugin_jobs::declarations_from_manifest(&discovered.manifest);
+        if let Err(err) = store.sync_job_declarations(row.id, &declarations).await {
+            tracing::warn!(plugin = %plugin_key, error = %err, "job declaration sync failed");
         }
     }
 
@@ -1261,6 +1292,51 @@ impl PluginManager {
         self.supervisor()
             .state_for(&WorkerKey::instance(plugin_id))
             .await
+    }
+
+    /// Instance-incarnation liveness (W3-39 scheduler gates;
+    /// TS `workerManager.isRunning`).
+    pub async fn is_running(&self, plugin_id: &str) -> bool {
+        matches!(self.state(plugin_id).await, Some(WorkerState::Running))
+    }
+
+    /// Instance-incarnation diagnostics for the dashboard
+    /// (W3-39 U1; TS `handle.diagnostics()`). Fields with no
+    /// Rust source yet — `uptime`, `nextRestartAt` — are null.
+    /// `None` when no incarnation record exists (TS: no handle).
+    pub async fn diagnostics(&self, plugin_id: &str) -> Option<serde_json::Value> {
+        let key = WorkerKey::instance(plugin_id);
+        let workers = self.workers.lock().await;
+        let record = workers.get(&key)?;
+        let (pid, pending) = match &record.session {
+            Some(session) => (
+                session.pid,
+                session
+                    .shared
+                    .pending
+                    .lock()
+                    .expect("pending lock poisoned")
+                    .len(),
+            ),
+            None => (None, 0),
+        };
+        let last_crash_ms = record.crashes.last().map(|instant| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            now_ms - instant.elapsed().as_millis() as i64
+        });
+        Some(serde_json::json!({
+            "status": record.state.as_str(),
+            "pid": pid,
+            "uptime": null,
+            "consecutiveCrashes": record.consecutive,
+            "totalCrashes": record.crashes.len(),
+            "pendingRequests": pending,
+            "lastCrashAt": last_crash_ms,
+            "nextRestartAt": null,
+        }))
     }
 
     /// State of one company's bound incarnation (Phase 8
