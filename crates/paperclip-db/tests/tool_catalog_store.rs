@@ -242,10 +242,7 @@ fn catalog_list_orders_updated_desc_id_desc() {
         b.status = "quarantined".to_owned();
         let mut c = entry(cid, conn.id, "tie2", "2026-06-02T12:00:00.000Z");
         c.id = tie_low;
-        store
-            .apply_catalog_chunk(&[a, b, c])
-            .await
-            .expect("apply");
+        store.apply_catalog_chunk(&[a, b, c]).await.expect("apply");
         let rows = store
             .list_tool_catalog_entries(cid, conn.id)
             .await
