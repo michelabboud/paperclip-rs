@@ -631,7 +631,7 @@ pub(crate) async fn effective_grant_keys(
 /// first (404 fence), then LocalImplicit | instance-admin |
 /// role-default grants | explicit null-scope grant row. A key
 /// held only via a non-null-scope row denies loud.
-async fn assert_company_permission(
+pub(crate) async fn assert_company_permission(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,

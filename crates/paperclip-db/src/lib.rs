@@ -5778,6 +5778,128 @@ impl Store {
         json_text(&row, "permissions")
     }
 
+    /// Raw stored interaction-permission state for one agent (W3-04):
+    /// company fence + masked-404 resolution are the route's job; this
+    /// loads by id only and returns the raw `permissions` text so the
+    /// caller shares one corruption rule with the patch path below.
+    pub async fn get_agent_interaction_state(
+        &self,
+        agent_id: Uuid,
+    ) -> StoreResult<Option<AgentInteractionState>> {
+        let row = sqlx::query("SELECT company_id, status, permissions FROM agents WHERE id = ?")
+            .bind(agent_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(AgentInteractionState {
+                company_id: parse_uuid("company_id", &text(&row, "company_id")?)?,
+                status: text(&row, "status")?,
+                permissions: row
+                    .try_get::<String, _>("permissions")
+                    .unwrap_or_else(|_| "{}".to_owned()),
+            })),
+        }
+    }
+
+    /// Apply one validated interaction-permissions merge patch (W3-04):
+    /// per-key set/delete over the `interactions` sub-object of
+    /// `agents.permissions`, sibling keys preserved, empty result
+    /// deletes the `interactions` key entirely. The UPDATE and the
+    /// `agent.interaction_permissions_updated` activity row commit in
+    /// one transaction (TS service parity). `actor_user_id` is the
+    /// audit actor (route passes the board user id or "local-board").
+    pub async fn apply_agent_interaction_patch(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        patch: &[(String, Option<bool>)],
+        actor_user_id: &str,
+    ) -> StoreResult<ApplyInteractionsOutcome> {
+        let mut tx = self.begin_write().await?;
+        let row =
+            sqlx::query("SELECT status, permissions FROM agents WHERE id = ? AND company_id = ?")
+                .bind(agent_id.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(row) = row else {
+            return Ok(ApplyInteractionsOutcome::NotFound);
+        };
+        if row
+            .try_get::<String, _>("status")
+            .unwrap_or_default()
+            .as_str()
+            == AgentStatus::PendingApproval.as_str()
+        {
+            return Ok(ApplyInteractionsOutcome::PendingApproval);
+        }
+        let raw = row
+            .try_get::<String, _>("permissions")
+            .unwrap_or_else(|_| "{}".to_owned());
+        let Ok(mut perms) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(ApplyInteractionsOutcome::CorruptStored);
+        };
+        let Some(perms_obj) = perms.as_object_mut() else {
+            return Ok(ApplyInteractionsOutcome::CorruptStored);
+        };
+        let before = match perms_obj.get("interactions") {
+            None => serde_json::Map::new(),
+            Some(value) => match parse_interactions_object(value) {
+                Some(map) => map,
+                None => return Ok(ApplyInteractionsOutcome::CorruptStored),
+            },
+        };
+        let mut merged = before.clone();
+        for (key, change) in patch {
+            match change {
+                Some(flag) => {
+                    merged.insert(key.clone(), Value::Bool(*flag));
+                }
+                None => {
+                    merged.remove(key);
+                }
+            }
+        }
+        let after = if merged.is_empty() {
+            perms_obj.remove("interactions");
+            serde_json::Map::new()
+        } else {
+            perms_obj.insert("interactions".to_owned(), Value::Object(merged.clone()));
+            merged
+        };
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE agents SET permissions = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(perms.to_string())
+        .bind(&stamp)
+        .bind(agent_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let before_value = Value::Object(before);
+        let after_value = Value::Object(after);
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_user_id,
+            "agent.interaction_permissions_updated",
+            "agent",
+            &agent_id.to_string(),
+            Some(agent_id),
+            None,
+            &serde_json::json!({ "before": before_value, "after": after_value }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ApplyInteractionsOutcome::Updated {
+            before: before_value,
+            after: after_value,
+        })
+    }
+
     pub async fn link_issue_approval(
         &self,
         issue_id: Uuid,
@@ -10098,6 +10220,50 @@ fn company_skill_source_detail_from(
         lease_token: opt_text(row, "lease_token")?,
         lease_expires_at: opt_time(row, "lease_expires_at")?,
     })
+}
+
+/// Raw stored interaction-permission state for one agent (W3-04).
+#[derive(Debug, Clone)]
+pub struct AgentInteractionState {
+    pub company_id: Uuid,
+    pub status: String,
+    /// Raw `agents.permissions` JSON text (unparsed by design).
+    pub permissions: String,
+}
+
+/// Outcome of `apply_agent_interaction_patch` (W3-04). `Updated`
+/// carries the sparse `interactions` sub-objects before/after.
+#[derive(Debug, Clone)]
+pub enum ApplyInteractionsOutcome {
+    Updated { before: Value, after: Value },
+    PendingApproval,
+    CorruptStored,
+    NotFound,
+}
+
+/// Validate a stored `interactions` sub-value (W3-04): must be an
+/// object whose every value is a boolean. Unknown keys are kept
+/// verbatim (they survive merges in the stored JSON).
+fn parse_interactions_object(value: &Value) -> Option<serde_json::Map<String, Value>> {
+    let object = value.as_object()?;
+    if object.values().all(|v| v.is_boolean()) {
+        Some(object.clone())
+    } else {
+        None
+    }
+}
+
+/// Extract the sparse `interactions` overrides from a parsed
+/// `agents.permissions` value (W3-04): `{}` when the key is absent,
+/// `None` on any corruption (non-object root, non-object
+/// `interactions`, non-boolean value). Shared by the server GET
+/// route so both paths apply one corruption rule.
+pub fn parse_stored_interactions(perms: &Value) -> Option<serde_json::Map<String, Value>> {
+    let object = perms.as_object()?;
+    match object.get("interactions") {
+        None => Some(serde_json::Map::new()),
+        Some(value) => parse_interactions_object(value),
+    }
 }
 
 /// One `tool_applications` row over the 0054 parent
