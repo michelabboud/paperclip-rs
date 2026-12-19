@@ -66,6 +66,31 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/plugins/{plugin_id}/enable", post(enable_plugin))
         .route("/api/plugins/{plugin_id}/disable", post(disable_plugin))
         .route("/api/plugins/{plugin_id}/upgrade", post(upgrade_plugin))
+        .route(
+            "/api/plugins/{plugin_id}/config",
+            get(get_plugin_config).post(save_plugin_config),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/config/test",
+            post(test_plugin_config),
+        )
+        .route("/api/plugins/{plugin_id}/bridge/data", post(bridge_data))
+        .route(
+            "/api/plugins/{plugin_id}/bridge/action",
+            post(bridge_action),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/data/{key}",
+            post(bridge_data_keyed),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/actions/{key}",
+            post(bridge_action_keyed),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/bridge/stream/{channel}",
+            get(bridge_stream),
+        )
 }
 
 // -- gates (TS authz.ts shapes) ------------------------------------------------
@@ -919,6 +944,266 @@ async fn disable_plugin(
     Ok(Json(plugin_record(&result)).into_response())
 }
 
+// -- config + bridge helpers (W3-37) -------------------------------------------
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+/// TS `assertCompanyAccess` (board/agent message split).
+fn company_access_denied(actor: &Actor, cid: Option<Uuid>) -> Option<Response> {
+    match actor {
+        Actor::None => Some(json_error(StatusCode::UNAUTHORIZED, "Unauthorized")),
+        Actor::Agent { company_id, .. } => {
+            if cid == Some(*company_id) {
+                None
+            } else {
+                Some(json_error(
+                    StatusCode::FORBIDDEN,
+                    "Agent key cannot access another company",
+                ))
+            }
+        }
+        Actor::Board { .. } => {
+            let allowed = cid.is_some_and(|cid| actor.can_access_company(cid));
+            if allowed {
+                None
+            } else {
+                Some(json_error(
+                    StatusCode::FORBIDDEN,
+                    "User does not have access to this company",
+                ))
+            }
+        }
+    }
+}
+
+/// TS `requirePluginConfigCompanyId`: required non-blank string,
+/// trimmed, then company access.
+fn require_config_company(actor: &Actor, raw: Option<&Value>) -> Result<Uuid, Response> {
+    let Some(text) = raw.and_then(Value::as_str) else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "\"companyId\" is required and must be a non-empty string",
+        ));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "\"companyId\" is required and must be a non-empty string",
+        ));
+    }
+    let parsed = Uuid::parse_str(trimmed).ok();
+    if let Some(denied) = company_access_denied(actor, parsed) {
+        return Err(denied);
+    }
+    parsed.ok_or_else(|| {
+        json_error(
+            StatusCode::FORBIDDEN,
+            "User does not have access to this company",
+        )
+    })
+}
+
+/// TS `assertPluginBridgeScope`.
+fn bridge_scope(
+    state: &AppState,
+    actor: &Actor,
+    uri: &Uri,
+    raw: Option<&Value>,
+) -> Result<Option<Uuid>, Response> {
+    match raw {
+        None | Some(Value::Null) => match actor {
+            Actor::Agent { .. } => Err(board_access_required(state, uri)),
+            Actor::Board {
+                source,
+                instance_admin,
+                ..
+            } => {
+                if *source == BoardSource::LocalImplicit || *instance_admin {
+                    Ok(None)
+                } else {
+                    Err(json_error(
+                        StatusCode::FORBIDDEN,
+                        "Instance admin access required",
+                    ))
+                }
+            }
+            Actor::None => Err(json_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication required",
+            )),
+        },
+        Some(text) => {
+            let Some(text) = text.as_str() else {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "\"companyId\" must be a non-empty string when provided",
+                ));
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "\"companyId\" must be a non-empty string when provided",
+                ));
+            }
+            let parsed = Uuid::parse_str(trimmed).ok();
+            if let Some(denied) = company_access_denied(actor, parsed) {
+                return Err(denied);
+            }
+            parsed
+                .ok_or_else(|| {
+                    json_error(
+                        StatusCode::FORBIDDEN,
+                        "User does not have access to this company",
+                    )
+                })
+                .map(Some)
+        }
+    }
+}
+
+fn bridge_error_response(code: &str, message: &str) -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({ "code": code, "message": message })),
+    )
+        .into_response()
+}
+
+/// TS `mapRpcErrorToBridgeError` (no `details` data in Rust RPC
+/// errors, so the field is omitted).
+fn map_bridge_error(err: &crate::plugin_worker::PluginError) -> Response {
+    use crate::plugin_worker::PluginError;
+    let (code, message): (&str, String) = match err {
+        PluginError::Rpc { code, message } => {
+            let mapped = match *code {
+                -32000 => "WORKER_UNAVAILABLE",
+                -32001 => "CAPABILITY_DENIED",
+                -32005 => "INVOCATION_SCOPE_DENIED",
+                -32003 => "TIMEOUT",
+                -32002 => "WORKER_ERROR",
+                _ => "UNKNOWN",
+            };
+            (mapped, message.clone())
+        }
+        PluginError::WorkerUnavailable(message) => ("WORKER_UNAVAILABLE", message.clone()),
+        PluginError::NotRunning(id) => (
+            "WORKER_UNAVAILABLE",
+            format!("plugin worker {id} is not running"),
+        ),
+        PluginError::NotFound(id) => (
+            "WORKER_UNAVAILABLE",
+            format!("plugin worker {id} is not running"),
+        ),
+        PluginError::Timeout(method) => (
+            "TIMEOUT",
+            format!("timeout waiting for worker reply to {method}"),
+        ),
+        other => ("UNKNOWN", other.to_string()),
+    };
+    bridge_error_response(code, &message)
+}
+
+fn perform_action_actor_context(actor: &Actor, scoped_company: Option<Uuid>) -> Value {
+    let company = scoped_company.map(|cid| json!(cid.to_string()));
+    match actor {
+        Actor::Agent {
+            agent_id, run_id, ..
+        } => json!({
+            "type": "agent",
+            "userId": Value::Null,
+            "agentId": agent_id,
+            "runId": run_id.map(|id| json!(id.to_string())).unwrap_or(Value::Null),
+            "companyId": company.unwrap_or(Value::Null),
+        }),
+        Actor::Board { user_id, .. } => json!({
+            "type": "user",
+            "userId": if user_id.is_nil() { Value::Null } else { json!(user_id.to_string()) },
+            "agentId": Value::Null,
+            "runId": Value::Null,
+            "companyId": company.unwrap_or(Value::Null),
+        }),
+        Actor::None => json!({
+            "type": "system",
+            "userId": Value::Null,
+            "agentId": Value::Null,
+            "runId": Value::Null,
+            "companyId": company.unwrap_or(Value::Null),
+        }),
+    }
+}
+
+fn config_record(plugin_row_id: Uuid, row: &paperclip_db::PluginConfigRow) -> Value {
+    json!({
+        "id": row.id,
+        "pluginId": plugin_row_id,
+        "companyId": row.company_id,
+        "configJson": row.config_json,
+        "lastError": row.last_error,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+    })
+}
+
+fn instance_config_schema(row: &PluginRow) -> Option<Value> {
+    let manifest = json_text(&row.manifest_json);
+    let schema = manifest.get("instanceConfigSchema")?;
+    match schema.as_object() {
+        Some(obj) if !obj.is_empty() => Some(schema.clone()),
+        _ => None,
+    }
+}
+
+fn schema_rejection(errors: &[crate::plugin_config_validator::ConfigFieldError]) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "Configuration does not match the plugin's instanceConfigSchema",
+            "fieldErrors": errors
+                .iter()
+                .map(|e| json!({ "field": e.field, "message": e.message }))
+                .collect::<Vec<_>>(),
+        })),
+    )
+        .into_response()
+}
+
+/// TS `validatePluginSecretRefsForCompany` (deduped by secret).
+async fn validate_secret_refs_for_company(
+    state: &AppState,
+    company_id: Uuid,
+    refs: &[crate::plugin_host::plugin_secrets::PluginConfigSecretRefBinding],
+) -> Result<(), String> {
+    let mut checked: Vec<Uuid> = Vec::new();
+    for binding in refs {
+        if checked.contains(&binding.secret_id) {
+            continue;
+        }
+        checked.push(binding.secret_id);
+        let secret = state
+            .store
+            .get_secret(binding.secret_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        match secret {
+            Some(secret) if secret.company_id == company_id => {
+                if secret.status == "deleted" {
+                    return Err("Plugin config references a deleted secret".to_owned());
+                }
+            }
+            _ => {
+                return Err(
+                    "Plugin config references a secret outside the selected company".to_owned(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn upgrade_plugin(
     State(state): State<AppState>,
     actor: Actor,
@@ -957,6 +1242,416 @@ async fn upgrade_plugin(
     Ok(Json(plugin_record(&row)).into_response())
 }
 
+// -- config handlers (W3-37) -----------------------------------------------------
+
+fn query_company_value(query: &[(String, String)]) -> Option<Value> {
+    query
+        .iter()
+        .find(|(key, _)| key == "companyId")
+        .map(|(_, value)| Value::String(value.clone()))
+}
+
+async fn get_plugin_config(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path(plugin_id): Path<String>,
+    Query(query): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    gate!(board_org_gate(&state, &actor, &uri));
+    let company_id = match require_config_company(&actor, query_company_value(&query).as_ref()) {
+        Ok(cid) => cid,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let cfg = state
+        .store
+        .get_plugin_config_row(&row.plugin_key, company_id)
+        .await?;
+    match cfg {
+        Some(cfg) => Ok(Json(config_record(row.id, &cfg)).into_response()),
+        None => Ok(Json(Value::Null).into_response()),
+    }
+}
+
+fn config_object(body: &Value) -> Result<Value, Response> {
+    match body.get("configJson") {
+        Some(value @ Value::Object(_)) => Ok(value.clone()),
+        _ => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "\"configJson\" is required and must be an object",
+        )),
+    }
+}
+
+async fn save_plugin_config(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path(plugin_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    gate!(write_gate(&state, &actor, &uri));
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let company_id = match require_config_company(&actor, body.get("companyId")) {
+        Ok(cid) => cid,
+        Err(resp) => return Ok(resp),
+    };
+    let mut config = match config_object(&body) {
+        Ok(cfg) => cfg,
+        Err(resp) => return Ok(resp),
+    };
+    // devUiUrl strip predicate (TS): kept only for board
+    // instance admins — write_gate already narrowed to that set.
+    let keep_dev_ui_url = matches!(&actor, Actor::Board { source, instance_admin, .. }
+        if *source == BoardSource::LocalImplicit || *instance_admin);
+    if !keep_dev_ui_url && let Some(obj) = config.as_object_mut() {
+        obj.remove("devUiUrl");
+    }
+    let schema = instance_config_schema(&row);
+    if let Some(schema) = &schema
+        && let Err(errors) =
+            crate::plugin_config_validator::validate_instance_config(&config, schema)
+    {
+        return Ok(schema_rejection(&errors));
+    }
+    // TS catch-all: every error inside this block becomes 400.
+    let saved: Result<Value, String> = async {
+        let refs = crate::plugin_host::plugin_secrets::extract_secret_ref_bindings(
+            &config,
+            schema.as_ref(),
+        )?;
+        validate_secret_refs_for_company(&state, company_id, &refs).await?;
+        let secret_ref_count = refs.len();
+        let ref_values: Vec<Value> = refs.iter().map(|binding| binding.to_value()).collect();
+        state
+            .store
+            .sync_and_set_plugin_config(&row.plugin_key, company_id, &config, &ref_values)
+            .await
+            .map_err(|err| err.to_string())?;
+        let stored = state
+            .store
+            .get_plugin_config_row(&row.plugin_key, company_id)
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "plugin config row missing after upsert".to_owned())?;
+        let config_key_count = config.as_object().map(|obj| obj.len()).unwrap_or(0);
+        log_plugin_activity(
+            &state,
+            &actor,
+            "plugin.config.updated",
+            row.id,
+            json!({
+                "pluginId": row.id,
+                "pluginKey": row.plugin_key,
+                "companyId": company_id,
+                "secretRefCount": secret_ref_count,
+                "configKeyCount": config_key_count,
+            }),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        Ok(config_record(row.id, &stored))
+    }
+    .await;
+    let record = match saved {
+        Ok(record) => record,
+        Err(message) => return Ok(bad_request(message)),
+    };
+    // configChanged delivery is non-fatal (TS), restart on
+    // METHOD_NOT_IMPLEMENTED handled inside notify.
+    let _ = state
+        .plugins
+        .notify_config_changed(&row.plugin_key, company_id, &config)
+        .await;
+    Ok(Json(record).into_response())
+}
+
+async fn test_plugin_config(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path(plugin_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    gate!(board_org_gate(&state, &actor, &uri));
+    if plugins_hidden(&state) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Plugin management is managed by the hosting operator on this instance",
+                "code": "settings_operator_managed",
+            })),
+        )
+            .into_response());
+    }
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    if row.status != "ready" {
+        return Ok(bad_request(format!(
+            "Plugin is not ready (current status: {})",
+            row.status
+        )));
+    }
+    let company_id = match require_config_company(&actor, body.get("companyId")) {
+        Ok(cid) => cid,
+        Err(resp) => return Ok(resp),
+    };
+    let config = match config_object(&body) {
+        Ok(cfg) => cfg,
+        Err(resp) => return Ok(resp),
+    };
+    let schema = instance_config_schema(&row);
+    if let Some(schema) = &schema
+        && let Err(errors) =
+            crate::plugin_config_validator::validate_instance_config(&config, schema)
+    {
+        return Ok(schema_rejection(&errors));
+    }
+    // Secret extract+validate only (no sync/upsert/activity).
+    // Failures here land in the 502 UNKNOWN mapping (TS-derived).
+    let checked: Result<(), String> = async {
+        let refs = crate::plugin_host::plugin_secrets::extract_secret_ref_bindings(
+            &config,
+            schema.as_ref(),
+        )?;
+        validate_secret_refs_for_company(&state, company_id, &refs).await
+    }
+    .await;
+    if let Err(message) = checked {
+        return Ok(bridge_error_response("UNKNOWN", &message));
+    }
+    match state
+        .plugins
+        .call(
+            &row.plugin_key,
+            None,
+            "validateConfig",
+            json!({ "config": config }),
+            None,
+        )
+        .await
+    {
+        Ok(result) => {
+            if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                let mut body = json!({ "valid": true });
+                if let Some(Value::Array(warnings)) = result.get("warnings")
+                    && !warnings.is_empty()
+                {
+                    let joined = warnings
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    body["message"] = json!(format!("Warnings: {joined}"));
+                }
+                Ok(Json(body).into_response())
+            } else {
+                let message = result
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .map(|errors| {
+                        let joined = errors
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        if joined.is_empty() {
+                            "Configuration validation failed.".to_owned()
+                        } else {
+                            joined
+                        }
+                    })
+                    .unwrap_or_else(|| "Configuration validation failed.".to_owned());
+                Ok(Json(json!({ "valid": false, "message": message })).into_response())
+            }
+        }
+        Err(crate::plugin_worker::PluginError::Rpc { code, .. })
+            if code == crate::plugin_host::METHOD_NOT_IMPLEMENTED =>
+        {
+            Ok(Json(json!({
+                "valid": false,
+                "supported": false,
+                "message": "This plugin does not support configuration testing.",
+            }))
+            .into_response())
+        }
+        Err(err) => Ok(map_bridge_error(&err)),
+    }
+}
+
+// -- bridge handlers (W3-37) -------------------------------------------------------
+
+fn ready_gate(row: &PluginRow) -> Result<(), Response> {
+    if row.status == "ready" {
+        Ok(())
+    } else {
+        Err(bridge_error_response(
+            "WORKER_UNAVAILABLE",
+            &format!("Plugin is not ready (current status: {})", row.status),
+        ))
+    }
+}
+
+async fn bridge_data_inner(
+    state: &AppState,
+    actor: &Actor,
+    uri: &Uri,
+    plugin_ref: &str,
+    key: Option<String>,
+    body: &Value,
+) -> Result<Response, ApiError> {
+    gate!(board_org_gate(state, actor, uri));
+    let Some(row) = resolve(state, plugin_ref).await? else {
+        return Ok(plugin_not_found());
+    };
+    if let Err(resp) = ready_gate(&row) {
+        return Ok(resp);
+    }
+    let Some(key) = key.filter(|key| !key.is_empty()) else {
+        return Ok(json_error(
+            StatusCode::BAD_REQUEST,
+            "\"key\" is required and must be a string",
+        ));
+    };
+    let company_id = match bridge_scope(state, actor, uri, body.get("companyId")) {
+        Ok(cid) => cid,
+        Err(resp) => return Ok(resp),
+    };
+    let mut params = json!({ "key": key });
+    if let Some(cid) = company_id {
+        params["companyId"] = json!(cid.to_string());
+    }
+    params["params"] = body.get("params").cloned().unwrap_or_else(|| json!({}));
+    params["renderEnvironment"] = body
+        .get("renderEnvironment")
+        .cloned()
+        .unwrap_or(Value::Null);
+    match state
+        .plugins
+        .call(&row.plugin_key, company_id, "getData", params, None)
+        .await
+    {
+        Ok(data) => Ok(Json(json!({ "data": data })).into_response()),
+        Err(err) => Ok(map_bridge_error(&err)),
+    }
+}
+
+async fn bridge_data(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path(plugin_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let key = body.get("key").and_then(Value::as_str).map(str::to_owned);
+    bridge_data_inner(&state, &actor, &uri, &plugin_id, key, &body).await
+}
+
+async fn bridge_data_keyed(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path((plugin_id, key)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    bridge_data_inner(&state, &actor, &uri, &plugin_id, Some(key), &body).await
+}
+
+async fn bridge_action_inner(
+    state: &AppState,
+    actor: &Actor,
+    uri: &Uri,
+    plugin_ref: &str,
+    key: Option<String>,
+    body: &Value,
+) -> Result<Response, ApiError> {
+    if matches!(actor, Actor::None) {
+        return Ok(json_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication required",
+        ));
+    }
+    let Some(row) = resolve(state, plugin_ref).await? else {
+        return Ok(plugin_not_found());
+    };
+    if let Err(resp) = ready_gate(&row) {
+        return Ok(resp);
+    }
+    let Some(key) = key.filter(|key| !key.is_empty()) else {
+        return Ok(json_error(
+            StatusCode::BAD_REQUEST,
+            "\"key\" is required and must be a string",
+        ));
+    };
+    let company_id = match bridge_scope(state, actor, uri, body.get("companyId")) {
+        Ok(cid) => cid,
+        Err(resp) => return Ok(resp),
+    };
+    let mut action_params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+    if let Some(cid) = company_id
+        && let Some(obj) = action_params.as_object_mut()
+    {
+        obj.insert("companyId".to_owned(), json!(cid.to_string()));
+    }
+    let params = json!({
+        "key": key,
+        "params": action_params,
+        "actorContext": perform_action_actor_context(actor, company_id),
+        "renderEnvironment": body.get("renderEnvironment").cloned().unwrap_or(Value::Null),
+    });
+    match state
+        .plugins
+        .call(&row.plugin_key, company_id, "performAction", params, None)
+        .await
+    {
+        Ok(data) => Ok(Json(json!({ "data": data })).into_response()),
+        Err(err) => Ok(map_bridge_error(&err)),
+    }
+}
+
+async fn bridge_action(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path(plugin_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let key = body.get("key").and_then(Value::as_str).map(str::to_owned);
+    bridge_action_inner(&state, &actor, &uri, &plugin_id, key, &body).await
+}
+
+async fn bridge_action_keyed(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path((plugin_id, key)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    bridge_action_inner(&state, &actor, &uri, &plugin_id, Some(key), &body).await
+}
+
+/// TS-prod parity: the stream bus is never wired upstream, so
+/// after the board-org gate this always answers 501. The
+/// companyId/resolve/access steps behind it are unreachable
+/// until a wired-bus follow-up lands.
+async fn bridge_stream(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path((_plugin_id, _channel)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    gate!(board_org_gate(&state, &actor, &uri));
+    Ok(json_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "Plugin stream bridge is not enabled",
+    ))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1653,5 +2348,372 @@ mod tests {
             .expect("audit count");
             assert!(count >= 1, "audit {action} count {count}");
         }
+    }
+
+    /// W3-37 lane: config GET/POST/test gates + schema rejection,
+    /// bridge data/action gates and scope overwrite, SSE 501.
+    #[tokio::test]
+    async fn config_bridge_and_stream_lane() {
+        let (_router, mut state) = local_router().await;
+        let company = state
+            .store
+            .create_company("CfgCo", "CFG")
+            .await
+            .expect("company");
+        let cid = company.id;
+        let other = state
+            .store
+            .create_company("OtherCo", "OTH")
+            .await
+            .expect("other company");
+        // Fake worker echoing bridge methods; key "boom" -> -32004.
+        let dir = std::env::temp_dir().join(format!(
+            "paperclip-cfg-bridge-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let root = dir.join("acme.cfg");
+        std::fs::create_dir_all(&root).expect("plugin root");
+        let script = root.join("worker.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "method" not in msg:
+        continue
+    m = msg.get("method"); mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True, "supportedMethods": ["initialize", "health", "shutdown", "configChanged", "getData", "performAction", "validateConfig"]}}), flush=True)
+    elif m in ("getData", "performAction"):
+        params = msg.get("params", {}) or {}
+        if params.get("key") == "boom":
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32004, "message": "no such method"}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"echoMethod": m, "params": params}}), flush=True)
+    elif m == "validateConfig":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}), flush=True)
+    elif m == "shutdown":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}), flush=True)
+        break
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}), flush=True)
+"#,
+        )
+        .expect("worker script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let manifest = json!({
+            "id": "acme.cfg",
+            "apiVersion": 1,
+            "capabilities": [],
+            "entrypoints": { "worker": "worker.py" },
+            "apiRoutes": true,
+            "instanceConfigSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "apiKey": { "format": "secret-ref" },
+                    "retries": { "type": "integer" }
+                }
+            }
+        });
+        std::fs::write(
+            root.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("manifest json"),
+        )
+        .expect("manifest file");
+        state.plugins = std::sync::Arc::new(crate::plugin_worker::PluginManager::new_with_store(
+            Some(dir.clone()),
+            Some(state.store.clone()),
+        ));
+        let row = seed_plugin(&state, "acme.cfg", "ready", &manifest.to_string()).await;
+        let secret_id = state
+            .store
+            .create_secret(cid, "api-key", "company", "cipher", Some("user-1"))
+            .await
+            .expect("secret");
+        let admin = session_board(Uuid::now_v7(), vec![], true);
+        let member = session_board(Uuid::now_v7(), vec![cid], false);
+        let agent = agent_actor();
+        let uri = Uri::from_static("/api/plugins/acme.cfg/config");
+
+        // --- GET gates
+        let resp = get_plugin_config(
+            State(state.clone()),
+            agent.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Query(vec![("companyId".into(), cid.to_string())]),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let resp = get_plugin_config(
+            State(state.clone()),
+            member.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Query(vec![]),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("\"companyId\" is required and must be a non-empty string")
+        );
+        let resp = get_plugin_config(
+            State(state.clone()),
+            member.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Query(vec![("companyId".into(), other.id.to_string())]),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("User does not have access to this company")
+        );
+
+        // --- POST save gates + schema + happy path
+        let resp = save_plugin_config(
+            State(state.clone()),
+            member.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({ "companyId": cid.to_string(), "configJson": {} })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let resp = save_plugin_config(
+            State(state.clone()),
+            admin.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({ "companyId": cid.to_string(), "configJson": { "retries": "x" } })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Configuration does not match the plugin's instanceConfigSchema")
+        );
+        assert_eq!(body["fieldErrors"][0]["field"], json!("/retries"), "{body}");
+        assert_eq!(
+            body["fieldErrors"][0]["message"],
+            json!("must be integer"),
+            "{body}"
+        );
+        let resp = save_plugin_config(
+            State(state.clone()),
+            admin.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({
+                "companyId": cid.to_string(),
+                "configJson": { "apiKey": { "type": "secret_ref", "secretId": secret_id.to_string() } }
+            })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["pluginId"], json!(row.id.to_string()), "{body}");
+        assert_eq!(body["companyId"], json!(cid.to_string()), "{body}");
+        assert_eq!(body["lastError"], Value::Null, "{body}");
+        let resp = get_plugin_config(
+            State(state.clone()),
+            member.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Query(vec![("companyId".into(), cid.to_string())]),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["configJson"]["apiKey"]["secretId"],
+            json!(secret_id.to_string()),
+            "{body}"
+        );
+
+        // --- POST test: 502 before start, 200 valid after instance start
+        let resp = test_plugin_config(
+            State(state.clone()),
+            member.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({ "companyId": cid.to_string(), "configJson": {} })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        state
+            .plugins
+            .start("acme.cfg")
+            .await
+            .expect("instance start");
+        state
+            .plugins
+            .start_for_company("acme.cfg", cid)
+            .await
+            .expect("company start");
+        let resp = test_plugin_config(
+            State(state.clone()),
+            member.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({ "companyId": cid.to_string(), "configJson": {} })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["valid"], json!(true), "{body}");
+
+        // --- Bridge data: instance scope denied for non-admin;
+        // -32004 -> 502 UNKNOWN; scoped echo success.
+        let resp = bridge_data(
+            State(state.clone()),
+            member.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({ "key": "dash", "params": {} })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let resp = bridge_data(
+            State(state.clone()),
+            admin.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({ "key": "boom", "companyId": cid.to_string(), "params": {} })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["code"], json!("UNKNOWN"), "{body}");
+        let resp = bridge_data(
+            State(state.clone()),
+            admin.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({
+                "key": "dash",
+                "companyId": cid.to_string(),
+                "params": { "companyId": other.id.to_string(), "q": 1 }
+            })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["echoMethod"], json!("getData"), "{body}");
+        assert_eq!(
+            body["data"]["params"]["companyId"],
+            json!(cid.to_string()),
+            "spoofed params.companyId overwritten: {body}"
+        );
+
+        // --- Bridge action: agent scoped to its own company,
+        // params.companyId spoof overwritten.
+        let scoped_agent = Actor::Agent {
+            agent_id: Uuid::now_v7(),
+            company_id: cid,
+            responsible_user_id: "user-1".to_string(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        // Agent without companyId: instance scope requires an
+        // instance admin (TS assertInstanceAdmin) -> 403.
+        let resp = bridge_action(
+            State(state.clone()),
+            scoped_agent.clone(),
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({ "key": "act", "params": {} })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let resp = bridge_action(
+            State(state.clone()),
+            scoped_agent,
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({
+                "key": "act",
+                "companyId": cid.to_string(),
+                "params": { "companyId": other.id.to_string(), "x": 2 }
+            })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["echoMethod"], json!("performAction"), "{body}");
+        assert_eq!(
+            body["data"]["params"]["params"]["companyId"],
+            json!(cid.to_string()),
+            "spoofed params.companyId overwritten: {body}"
+        );
+        let resp = bridge_action(
+            State(state.clone()),
+            Actor::None,
+            uri.clone(),
+            Path("acme.cfg".to_string()),
+            Json(json!({ "key": "act", "params": {} })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        // --- SSE parity-501 after board-org gate
+        let resp = bridge_stream(
+            State(state.clone()),
+            agent.clone(),
+            uri.clone(),
+            Path(("acme.cfg".to_string(), "chan".to_string())),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let resp = bridge_stream(
+            State(state.clone()),
+            admin.clone(),
+            uri.clone(),
+            Path(("acme.cfg".to_string(), "chan".to_string())),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+        assert_eq!(body["error"], json!("Plugin stream bridge is not enabled"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

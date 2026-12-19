@@ -389,6 +389,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0082_plugin_registry",
         include_str!("../migrations/0082_plugin_registry.sql"),
     ),
+    (
+        "0083_plugin_config_rows",
+        include_str!("../migrations/0083_plugin_config_rows.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -12882,6 +12886,20 @@ pub struct PluginCompanySettingsRow {
     pub plugin_id: Uuid,
     pub enabled: bool,
     pub settings_json: String,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One `plugin_configs` row (W3-37, migration 0083). `plugin_id`
+/// is the TEXT storage key (manifest/plugin key); `id` is the
+/// row's own uuid (nullable only for pre-0083 disk-only orphans).
+#[derive(Debug, Clone)]
+pub struct PluginConfigRow {
+    pub id: Option<Uuid>,
+    pub plugin_id: String,
+    pub company_id: Uuid,
+    pub config_json: Value,
     pub last_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -26058,12 +26076,14 @@ impl Store {
         // insert-only; conflict updates config + `updated_at`.
         sqlx::query(
             "INSERT INTO plugin_configs \
-                 (plugin_id, company_id, config_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?) \
+                 (id, plugin_id, company_id, config_json, last_error, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, NULL, ?, ?) \
              ON CONFLICT (plugin_id, company_id) DO UPDATE SET \
-                 config_json = excluded.config_json, \
+                 id = COALESCE(plugin_configs.id, excluded.id), \
+                 config_json = excluded.config_json, last_error = NULL, \
                  updated_at = excluded.updated_at",
         )
+        .bind(new_id().to_string())
         .bind(plugin_id)
         .bind(&company_text)
         .bind(&encoded)
@@ -26072,6 +26092,36 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Full config row read (W3-37): `None` = no row for
+    /// (plugin key, company).
+    pub async fn get_plugin_config_row(
+        &self,
+        plugin_id: &str,
+        company_id: Uuid,
+    ) -> StoreResult<Option<PluginConfigRow>> {
+        let row = sqlx::query(
+            "SELECT id, plugin_id, company_id, config_json, last_error, \
+             created_at, updated_at FROM plugin_configs \
+             WHERE plugin_id = ? AND company_id = ?",
+        )
+        .bind(plugin_id)
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(PluginConfigRow {
+                id: opt_uuid(&row, "id")?,
+                plugin_id: text(&row, "plugin_id")?,
+                company_id: parse_uuid("company_id", &text(&row, "company_id")?)?,
+                config_json: json_text(&row, "config_json")?,
+                last_error: opt_text(&row, "last_error")?,
+                created_at: text(&row, "created_at")?,
+                updated_at: text(&row, "updated_at")?,
+            })),
+            None => Ok(None),
+        }
     }
 
     /// Every company holding a config row for `plugin_id`,
@@ -37260,11 +37310,15 @@ impl Store {
         }
         let encoded = p10_encode(config)?;
         sqlx::query(
-            "INSERT INTO plugin_configs (plugin_id, company_id, config_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?) \
+            "INSERT INTO plugin_configs \
+             (id, plugin_id, company_id, config_json, last_error, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, NULL, ?, ?) \
              ON CONFLICT (plugin_id, company_id) DO UPDATE SET \
-                 config_json = excluded.config_json, updated_at = excluded.updated_at",
+                 id = COALESCE(plugin_configs.id, excluded.id), \
+                 config_json = excluded.config_json, last_error = NULL, \
+                 updated_at = excluded.updated_at",
         )
+        .bind(new_id().to_string())
         .bind(plugin_id)
         .bind(&company_text)
         .bind(&encoded)

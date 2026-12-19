@@ -9,6 +9,7 @@ pub mod config;
 pub mod document_anchors;
 pub mod error;
 pub mod issue_references;
+pub mod plugin_config_validator;
 pub mod plugin_host;
 pub mod plugin_worker;
 pub mod responsibility_bars;
@@ -1852,6 +1853,41 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/plugins/{pluginId}/upgrade",
         &["post"],
         "Upgrade a plugin",
+    ),
+    (
+        "/api/plugins/{pluginId}/config",
+        &["get", "post"],
+        "Get or save plugin config",
+    ),
+    (
+        "/api/plugins/{pluginId}/config/test",
+        &["post"],
+        "Test plugin config against its worker",
+    ),
+    (
+        "/api/plugins/{pluginId}/bridge/data",
+        &["post"],
+        "Fetch plugin bridge data",
+    ),
+    (
+        "/api/plugins/{pluginId}/bridge/action",
+        &["post"],
+        "Run a plugin bridge action",
+    ),
+    (
+        "/api/plugins/{pluginId}/data/{key}",
+        &["post"],
+        "Fetch plugin bridge data by key",
+    ),
+    (
+        "/api/plugins/{pluginId}/actions/{key}",
+        &["post"],
+        "Run a plugin bridge action by key",
+    ),
+    (
+        "/api/plugins/{pluginId}/bridge/stream/{channel}",
+        &["get"],
+        "Plugin bridge SSE stream (unwired)",
     ),
     (
         "/api/plugins/{id}/start",

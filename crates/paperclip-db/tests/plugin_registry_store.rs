@@ -232,3 +232,84 @@ fn status_cas_and_company_settings_upsert() {
         assert_eq!(second.last_error.as_deref(), Some("boom"));
     });
 }
+
+#[test]
+fn plugin_config_row_id_and_last_error_lifecycle() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let cid = store
+            .create_company("Company PC", "PC")
+            .await
+            .expect("company")
+            .id;
+        let plugin = store
+            .install_plugin(&plugin("a-key", "1.0.0"))
+            .await
+            .expect("install");
+        // Legacy row without id (pre-0083 shape): route upsert
+        // fills it via COALESCE; registry join backfill happens
+        // only at migration time, so seed one directly.
+        sqlx::query(
+            "INSERT INTO plugin_configs \
+             (plugin_id, company_id, config_json, last_error, created_at, updated_at) \
+             VALUES ('a-key', ?, '{}', 'stale error', ?, ?)",
+        )
+        .bind(cid.to_string())
+        .bind("2026-06-01T12:00:00.000Z")
+        .bind("2026-06-01T12:00:00.000Z")
+        .execute(store.pool())
+        .await
+        .expect("seed legacy row");
+        let legacy = store
+            .get_plugin_config_row("a-key", cid)
+            .await
+            .expect("get row")
+            .expect("row");
+        assert_eq!(legacy.id, None, "orphan legacy row has no id yet");
+        assert_eq!(legacy.last_error.as_deref(), Some("stale error"));
+        // Plain set fills id and clears last_error.
+        store
+            .set_plugin_config("a-key", cid, &serde_json::json!({ "x": 1 }))
+            .await
+            .expect("set config");
+        let filled = store
+            .get_plugin_config_row("a-key", cid)
+            .await
+            .expect("get row")
+            .expect("row");
+        let filled_id = filled.id.expect("id filled on upsert");
+        assert_eq!(filled.last_error, None, "upsert clears last_error");
+        assert_eq!(filled.config_json, serde_json::json!({ "x": 1 }));
+        // Second upsert preserves the same id.
+        store
+            .set_plugin_config("a-key", cid, &serde_json::json!({ "x": 2 }))
+            .await
+            .expect("set again");
+        let again = store
+            .get_plugin_config_row("a-key", cid)
+            .await
+            .expect("get row")
+            .expect("row");
+        assert_eq!(again.id, Some(filled_id), "id stable across upserts");
+        // Fresh insert gets a generated id distinct from the plugin row id.
+        store
+            .set_plugin_config("b-key", cid, &serde_json::json!({}))
+            .await
+            .expect("set b");
+        let brow = store
+            .get_plugin_config_row("b-key", cid)
+            .await
+            .expect("get b")
+            .expect("row");
+        assert!(brow.id.is_some());
+        assert_ne!(brow.id, Some(plugin.id));
+        // Missing row reads None.
+        assert!(
+            store
+                .get_plugin_config_row("nope", cid)
+                .await
+                .expect("missing")
+                .is_none()
+        );
+    });
+}

@@ -217,9 +217,11 @@ impl Shared {
             .map(|(_, tx)| tx)
             .collect();
         for tx in pending {
+            // W3-37 Q9: TS rejects every pending call with
+            // WORKER_UNAVAILABLE when the process exits.
             let _ = tx.send(Err(RpcFailure {
-                code: super::plugin_host::UNKNOWN_ERROR,
-                message: message.to_owned(),
+                code: super::plugin_host::WORKER_UNAVAILABLE_ERROR,
+                message: format!("Worker process exited ({message})"),
             }));
         }
     }
@@ -947,6 +949,39 @@ impl Supervisor {
         }
     }
 
+    /// Generic host→worker call (W3-37 bridge substrate).
+    /// Company-scoped calls route to that incarnation; `None`
+    /// selects the instance incarnation only. Default timeout
+    /// 30s (TS); explicit timeouts honoured uncapped (Q8).
+    async fn call(
+        &self,
+        plugin_id: &str,
+        company_id: Option<uuid::Uuid>,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, PluginError> {
+        let key = WorkerKey {
+            plugin_id: plugin_id.to_owned(),
+            company_id,
+        };
+        let (session, state) = {
+            let workers = self.workers.lock().await;
+            let record = workers.get(&key).ok_or_else(|| {
+                PluginError::WorkerUnavailable(format!("plugin worker {plugin_id} is not running"))
+            })?;
+            (record.session.clone(), record.state)
+        };
+        let Some(session) = session else {
+            return Err(PluginError::NotRunning(plugin_id.to_owned()));
+        };
+        if state != WorkerState::Running {
+            return Err(PluginError::NotRunning(plugin_id.to_owned()));
+        }
+        let timeout = timeout.unwrap_or(Duration::from_secs(30));
+        session.call(method, params, timeout).await
+    }
+
     async fn call_api(
         &self,
         plugin_id: &str,
@@ -1268,6 +1303,21 @@ impl PluginManager {
     ) -> Result<PluginApiResponse, PluginError> {
         self.supervisor().call_api(plugin_id, req).await
     }
+
+    /// Generic host→worker RPC call (W3-37). See
+    /// `Supervisor::call` for routing/timeout semantics.
+    pub async fn call(
+        &self,
+        plugin_id: &str,
+        company_id: Option<uuid::Uuid>,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, PluginError> {
+        self.supervisor()
+            .call(plugin_id, company_id, method, params, timeout)
+            .await
+    }
 }
 
 fn parse_package(root: &Path) -> Option<Discovered> {
@@ -1520,6 +1570,17 @@ async fn read_worker_stdout(
                 if tx.send(reply).await.is_err() {
                     break;
                 }
+            }
+            (Some(method), None) if method.starts_with("streams.") => {
+                // W3-37 parity-501: the SSE bus is unwired (as in
+                // TS prod), so stream notifications drop here
+                // with no delivery and no open-channel tracking.
+                tracing::trace!(
+                    plugin = %plugin_id,
+                    method = %method,
+                    company = ?bound_company_id,
+                    "plugin stream notification dropped (stream bus unwired)"
+                );
             }
             (Some(method), None) => {
                 tracing::debug!(plugin = %plugin_id, method = %method, "plugin notification");

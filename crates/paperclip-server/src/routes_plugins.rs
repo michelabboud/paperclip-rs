@@ -20,7 +20,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -48,7 +48,6 @@ pub fn routes() -> Router<AppState> {
             "/api/plugins/{id}/companies/{cid}/restart",
             post(restart_plugin_for_company),
         )
-        .route("/api/plugins/{id}/config", put(set_plugin_config))
         .route(
             "/api/plugins/{id}/api/{*path}",
             get(proxy_api_get).post(proxy_api_post),
@@ -169,120 +168,9 @@ async fn restart_plugin_for_company(
     lifecycle_for_company(&state, &actor, &id, &cid, "restart").await
 }
 
-/// `PUT /api/plugins/{id}/config` (Phase 7 S4, contract section
-/// 7.2): board-gated per-company plugin config write. Body is
-/// `{companyId, config}`; the manifest must be
-/// discovered/registered (unknown plugin 404), the actor must
-/// reach the company (`require_company`, cross-company 404),
-/// and agents answer 403 via `require_board` first. The row is
-/// read back by `config.get` only under a matching call
-/// context — never by params.
-async fn set_plugin_config(
-    State(state): State<AppState>,
-    actor: Actor,
-    Path(id): Path<String>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    actor.require_board()?;
-    if !body.is_object() {
-        return Err(ApiError::validation("request body must be a JSON object"));
-    }
-    let company_id = body
-        .get("companyId")
-        .and_then(Value::as_str)
-        .and_then(|text| text.parse::<uuid::Uuid>().ok())
-        .ok_or_else(|| ApiError::validation("companyId must be a UUID"))?;
-    let config = body
-        .get("config")
-        .cloned()
-        .ok_or_else(|| ApiError::validation("config is required"))?;
-    actor.require_company(company_id)?;
-    state.store.get_company(company_id).await?;
-    let manifests = state.plugins.discover().await.map_err(plugin_error)?;
-    let Some(manifest) = manifests.iter().find(|manifest| manifest.id == id) else {
-        return Err(ApiError::not_found(format!("plugin {id} not found")));
-    };
-    let manifest = manifest.clone();
-    // Phase 10 S5.2: extract secret bindings BEFORE persist and
-    // validate every distinct secret against this company;
-    // missing/cross-company refuses the whole PUT (config not
-    // persisted, bindings unchanged). One atomic sync replaces
-    // the plain upsert; the spawn/notify branch below is
-    // unchanged.
-    let bindings = crate::plugin_host::plugin_secrets::extract_secret_ref_bindings(
-        &config,
-        manifest.instance_config_schema.as_ref(),
-    )
-    .map_err(ApiError::validation)?;
-    {
-        let mut seen: Vec<uuid::Uuid> = Vec::new();
-        for binding in &bindings {
-            if seen.contains(&binding.secret_id) {
-                continue;
-            }
-            seen.push(binding.secret_id);
-            let owned = state
-                .store
-                .get_secret(binding.secret_id)
-                .await
-                .map_err(ApiError::from)?;
-            if !owned.is_some_and(|row| row.company_id == company_id) {
-                return Err(ApiError::validation(
-                    "Plugin config references a secret outside the selected company",
-                ));
-            }
-        }
-    }
-    let ref_values: Vec<Value> = bindings.iter().map(|binding| binding.to_value()).collect();
-    state
-        .plugins
-        .host
-        .sync_and_set_plugin_config(&id, company_id, &config, &ref_values)
-        .await
-        .map_err(ApiError::internal)?;
-    // Phase 9 section 3.1: with the row persisted, a company
-    // with NO incarnation record is newly configured — spawn
-    // its bound incarnation now (it reads this row at
-    // `initialize`). A present record (Running, Stopped, or
-    // Crashed) takes the Phase 8 notify path only
-    // (`configChanged`, with a restart of that incarnation
-    // when the worker answers `METHOD_NOT_IMPLEMENTED`):
-    // PUT never revives a crashed incarnation — the explicit
-    // per-company restart route does. Spawn/delivery failure
-    // never undoes the persisted write or fails this response;
-    // it is logged.
-    if state
-        .plugins
-        .state_for_company(&id, company_id)
-        .await
-        .is_none()
-    {
-        if let Err(err) = state.plugins.start_for_company(&id, company_id).await {
-            tracing::warn!(
-                plugin = %id,
-                company = %company_id,
-                error = %err,
-                "config PUT spawn for newly configured company failed after config persist"
-            );
-        }
-    } else if let Err(err) = state
-        .plugins
-        .notify_config_changed(&id, company_id, &config)
-        .await
-    {
-        tracing::warn!(
-            plugin = %id,
-            company = %company_id,
-            error = %err,
-            "configChanged delivery failed after config persist"
-        );
-    }
-    Ok(Json(json!({
-        "pluginId": id,
-        "companyId": company_id.to_string(),
-        "config": config,
-    })))
-}
+// `PUT /api/plugins/{id}/config` was removed in W3-37: config
+// writes are the POST trio in `routes_plugin_registry.rs`
+// (DB-registry identity, TS gate order).
 
 async fn proxy_api_root_get(
     State(state): State<AppState>,
@@ -1209,40 +1097,68 @@ for line in sys.stdin:
     /// (record present, Running) notifies only; after an HTTP
     /// stop (record present, Stopped) PUT no longer spawns.
     #[tokio::test]
-    async fn config_put_spawns_absent_record_only() {
-        let dir = temp_plugins_dir("config-put");
+    async fn config_post_persists_without_spawning_and_notifies_running() {
+        let dir = temp_plugins_dir("config-post");
         write_plugin(&dir, "good", "acme.good", "normal");
         let (state, store) = test_state(&dir).await;
         let company_a = store
             .create_company("A Co", "ACA")
             .await
             .expect("company A");
-        let router = routes().with_state(state.clone());
-        let put = |config: Value| {
+        let seeded = store
+            .install_plugin(&paperclip_db::NewPlugin {
+                plugin_key: "acme.good".to_owned(),
+                package_name: "acme.good".to_owned(),
+                version: "1.0.0".to_owned(),
+                api_version: 1,
+                categories_json: "[]".to_owned(),
+                manifest_json: "{}".to_owned(),
+                package_path: None,
+            })
+            .await
+            .expect("seed registry row");
+        let router = routes()
+            .merge(crate::routes_plugin_registry::routes())
+            .with_state(state.clone());
+        let post = |config: Value| {
             peered(
                 Request::builder()
-                    .method("PUT")
+                    .method("POST")
                     .uri("/api/plugins/acme.good/config")
                     .header("host", "localhost")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({ "companyId": company_a.id.to_string(), "config": config })
+                        json!({ "companyId": company_a.id.to_string(), "configJson": config })
                             .to_string(),
                     ))
                     .expect("request"),
             )
         };
 
-        let (status, _) = send(router.clone(), put(json!({ "theme": "a" }))).await;
-        assert_eq!(status, StatusCode::OK);
+        // W3-37: POST persists the row but never spawns (TS parity).
+        let (status, body) = send(router.clone(), post(json!({ "theme": "a" }))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["pluginId"], json!(seeded.id));
+        assert_eq!(body["companyId"], json!(company_a.id.to_string()));
+        assert_eq!(body["configJson"], json!({ "theme": "a" }));
         assert_eq!(
             state
                 .plugins
                 .state_for_company("acme.good", company_a.id)
                 .await,
-            Some(WorkerState::Running),
-            "PUT on absent record must spawn"
+            None,
+            "POST must not spawn an incarnation"
         );
+        // Explicit start spawns bound to the company, reading the row.
+        let (status, _) = send(
+            router.clone(),
+            post_req(
+                true,
+                format!("/api/plugins/acme.good/companies/{}/start", company_a.id),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
         let resp = state
             .plugins
             .call_api("acme.good", echo_request(Some(company_a.id)))
@@ -1250,39 +1166,21 @@ for line in sys.stdin:
             .expect("call A");
         assert_eq!(resp.body["initConfig"], json!({ "theme": "a" }));
         assert_eq!(resp.body["initCompanyId"], json!(company_a.id.to_string()));
-        let (status, proxied) = send(
-            router.clone(),
-            peered(
-                Request::builder()
-                    .uri(format!(
-                        "/api/plugins/acme.good/api/echo?companyId={}",
-                        company_a.id
-                    ))
-                    .header("host", "localhost")
-                    .body(Body::empty())
-                    .unwrap(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{proxied}");
-        assert_eq!(proxied["initCompanyId"], json!(company_a.id));
 
-        // Record present + Running: notify path delivers
-        // configChanged to the same incarnation.
-        let (status, _) = send(router.clone(), put(json!({ "theme": "b" }))).await;
+        // Running incarnation receives configChanged on the next POST.
+        let (status, _) = send(router.clone(), post(json!({ "theme": "b" }))).await;
         assert_eq!(status, StatusCode::OK);
         let resp = state
             .plugins
             .call_api("acme.good", echo_request(Some(company_a.id)))
             .await
-            .expect("call A after second PUT");
+            .expect("call A after second POST");
         assert_eq!(
             resp.body["configChanged"]["config"],
             json!({ "theme": "b" })
         );
 
-        // Record present + Stopped (via the public stop route):
-        // PUT must not respawn.
+        // Stopped record: POST persists, never respawns.
         let (status, _) = send(
             router.clone(),
             post_req(
@@ -1292,7 +1190,7 @@ for line in sys.stdin:
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, _) = send(router, put(json!({ "theme": "c" }))).await;
+        let (status, _) = send(router, post(json!({ "theme": "c" }))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             state
@@ -1300,7 +1198,7 @@ for line in sys.stdin:
                 .state_for_company("acme.good", company_a.id)
                 .await,
             Some(WorkerState::Stopped),
-            "PUT on present record must not spawn"
+            "POST on stopped record must not spawn"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1309,7 +1207,7 @@ for line in sys.stdin:
     /// PUT against a present-but-Crashed record notifies only —
     /// revival stays with the explicit restart route.
     #[tokio::test]
-    async fn config_put_does_not_revive_crashed_incarnation() {
+    async fn config_post_does_not_revive_crashed_incarnation() {
         let dir = temp_plugins_dir("config-put-crashed");
         write_plugin(&dir, "bad", "acme.bad", "crash-always");
         let (state, store) = test_state(&dir).await;
@@ -1325,19 +1223,33 @@ for line in sys.stdin:
             .await;
         wait_for_company_state(&state, "acme.bad", company_a.id, WorkerState::Crashed).await;
 
-        let router = routes().with_state(state.clone());
+        store
+            .install_plugin(&paperclip_db::NewPlugin {
+                plugin_key: "acme.bad".to_owned(),
+                package_name: "acme.bad".to_owned(),
+                version: "1.0.0".to_owned(),
+                api_version: 1,
+                categories_json: "[]".to_owned(),
+                manifest_json: "{}".to_owned(),
+                package_path: None,
+            })
+            .await
+            .expect("seed registry row");
+        let router = routes()
+            .merge(crate::routes_plugin_registry::routes())
+            .with_state(state.clone());
         let (status, _) = send(
             router,
             peered(
                 Request::builder()
-                    .method("PUT")
+                    .method("POST")
                     .uri("/api/plugins/acme.bad/config")
                     .header("host", "localhost")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
                             "companyId": company_a.id.to_string(),
-                            "config": { "theme": "revive-me-not" }
+                            "configJson": { "theme": "revive-me-not" }
                         })
                         .to_string(),
                     ))
@@ -1355,7 +1267,7 @@ for line in sys.stdin:
                 .state_for_company("acme.bad", company_a.id)
                 .await,
             Some(WorkerState::Crashed),
-            "PUT must not auto-start a crashed incarnation"
+            "POST must not auto-start a crashed incarnation"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1404,7 +1316,7 @@ for line in sys.stdin:
     /// failure for a newly configured company is logged, not
     /// fatal (Phase 9 branch), and assertions read the store.
     #[tokio::test]
-    async fn config_put_syncs_secret_bindings_atomically() {
+    async fn config_post_syncs_secret_bindings_atomically() {
         let dir = temp_plugins_dir("secrets-put");
         // Plugin dir with schema-declared secret path + declared
         // tools/jobs (manifest widening S5.2/S5.3). Reuse the fake
@@ -1446,16 +1358,30 @@ for line in sys.stdin:
             .create_secret(other.id, "api-key", "company", "cipher", Some("user-1"))
             .await
             .expect("foreign secret");
-        let router = routes().with_state(state.clone());
+        store
+            .install_plugin(&paperclip_db::NewPlugin {
+                plugin_key: "acme.good".to_owned(),
+                package_name: "acme.good".to_owned(),
+                version: "1.0.0".to_owned(),
+                api_version: 1,
+                categories_json: "[]".to_owned(),
+                manifest_json: manifest.to_string(),
+                package_path: None,
+            })
+            .await
+            .expect("seed registry row");
+        let router = routes()
+            .merge(crate::routes_plugin_registry::routes())
+            .with_state(state.clone());
         let put_config = |config: Value| {
             peered(
                 Request::builder()
-                    .method("PUT")
+                    .method("POST")
                     .uri("/api/plugins/acme.good/config")
                     .header("host", "localhost")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({ "companyId": company.id.to_string(), "config": config })
+                        json!({ "companyId": company.id.to_string(), "configJson": config })
                             .to_string(),
                     ))
                     .expect("request"),
@@ -1478,19 +1404,41 @@ for line in sys.stdin:
         assert_eq!(bindings.len(), 1, "{bindings:?}");
         assert_eq!(bindings[0]["configPath"], json!("apiKey"), "{bindings:?}");
 
-        // Cross-company ref: 422 pinned message, config and
-        // bindings unchanged.
+        // Cross-company ref: TS catch-all surfaces the pinned
+        // 422 message as 400; config and bindings unchanged.
         let (status, body) = send(
             router.clone(),
             put_config(json!({ "apiKey": ref_of(foreign_secret) })),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(
             body["error"]
                 .as_str()
                 .is_some_and(|m| m
                     .contains("Plugin config references a secret outside the selected company")),
+            "{body}"
+        );
+        // Deleted secret ref: pinned message, still 400 catch-all.
+        let dead_secret = store
+            .create_secret(company.id, "dead-key", "company", "cipher", Some("user-1"))
+            .await
+            .expect("dead secret");
+        sqlx::query("UPDATE company_secrets SET status = 'deleted' WHERE id = ?")
+            .bind(dead_secret.to_string())
+            .execute(store.pool())
+            .await
+            .expect("mark deleted");
+        let (status, body) = send(
+            router.clone(),
+            put_config(json!({ "apiKey": ref_of(dead_secret) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("Plugin config references a deleted secret")),
             "{body}"
         );
         let persisted = store
@@ -1508,15 +1456,15 @@ for line in sys.stdin:
             .expect("bindings unchanged");
         assert_eq!(bindings.len(), 1, "{bindings:?}");
 
-        // Legacy bare UUID at the schema path → 422, no persist.
+        // Legacy bare UUID at the schema path → 400, no persist.
         let (status, body) = send(
             router.clone(),
             put_config(json!({ "apiKey": secret_id.to_string() })),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-        // Nested malformed secret_ref → 422.
+        // Nested malformed secret_ref → 400 catch-all.
         let (status, body) = send(
             router.clone(),
             put_config(json!({
@@ -1524,9 +1472,9 @@ for line in sys.stdin:
             })),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-        // Re-PUT without refs: replaceAll drops the stale binding.
+        // Re-POST without refs: replaceAll drops the stale binding.
         let (status, body) = send(router.clone(), put_config(json!({ "theme": "dark" }))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let bindings = store
@@ -1537,18 +1485,6 @@ for line in sys.stdin:
 
         // List route is registry-backed (W3-36): the declared
         // tools/jobs travel inside manifestJson now.
-        store
-            .install_plugin(&paperclip_db::NewPlugin {
-                plugin_key: "acme.good".to_owned(),
-                package_name: "acme.good".to_owned(),
-                version: "1.0.0".to_owned(),
-                api_version: 1,
-                categories_json: "[]".to_owned(),
-                manifest_json: manifest.to_string(),
-                package_path: None,
-            })
-            .await
-            .expect("seed registry row");
         let list_router = routes()
             .merge(crate::routes_plugin_registry::routes())
             .with_state(state.clone());

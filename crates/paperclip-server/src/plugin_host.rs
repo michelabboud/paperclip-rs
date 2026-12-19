@@ -52,9 +52,15 @@ use crate::services::secrets::{SecretProvider, record_secret_access_event};
 #[path = "plugin_secrets.rs"]
 pub mod plugin_secrets;
 
+/// JSON-RPC server-error code: worker unavailable (upstream
+/// `PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE`).
+pub const WORKER_UNAVAILABLE_ERROR: i64 = -32000;
 /// JSON-RPC server-error code: capability denied (upstream
 /// `PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED`).
 pub const CAPABILITY_DENIED: i64 = -32001;
+/// JSON-RPC server-error code: invocation scope denied (upstream
+/// `PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED`).
+pub const INVOCATION_SCOPE_DENIED: i64 = -32005;
 /// JSON-RPC server-error code: method not implemented (upstream
 /// `PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED`).
 pub const METHOD_NOT_IMPLEMENTED: i64 = -32004;
@@ -525,10 +531,8 @@ impl PluginHost {
             return ok_envelope(self.config.clone());
         };
         if params_company_mismatch(params, company_id) {
-            return err_envelope(
-                UNKNOWN_ERROR,
-                "params companyId does not match the call context company",
-            );
+            // W3-37 Q10: TS factory scope gate answers -32005.
+            return err_envelope(INVOCATION_SCOPE_DENIED, "company context is required");
         }
         let Some(store) = self.store.as_ref() else {
             return ok_envelope(json!({}));

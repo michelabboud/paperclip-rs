@@ -16,7 +16,9 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use paperclip_server::config::Config;
-use paperclip_server::plugin_host::{UNKNOWN_ERROR, WorkerHostCallContext};
+use paperclip_server::plugin_host::{
+    INVOCATION_SCOPE_DENIED, UNKNOWN_ERROR, WorkerHostCallContext,
+};
 use paperclip_server::plugin_worker::{PluginApiRequest, PluginManager};
 use paperclip_server::{AppState, app};
 use serde_json::{Value, json};
@@ -1292,6 +1294,18 @@ async fn plugin_config_board_put_ctx_read_and_agent_forbidden() {
         .await
         .expect("company");
     let cid = company.id.to_string();
+    store
+        .install_plugin(&paperclip_db::NewPlugin {
+            plugin_key: "acme.fake".to_owned(),
+            package_name: "acme.fake".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: 1,
+            categories_json: "[]".to_owned(),
+            manifest_json: "{}".to_owned(),
+            package_path: None,
+        })
+        .await
+        .expect("seed registry row");
     let manager = PluginManager::new_with_store(Some(dir.clone()), Some(store.clone()));
     let state = AppState::new(store, config_with_plugin_dir(Some(&dir)));
     let router = app(state);
@@ -1300,23 +1314,25 @@ async fn plugin_config_board_put_ctx_read_and_agent_forbidden() {
     let (status, body, _) = send(
         &router,
         request(
-            "PUT",
+            "POST",
             put_uri,
-            Some(json!({ "companyId": cid, "config": { "theme": "company" } })),
+            Some(json!({ "companyId": cid, "configJson": { "theme": "company" } })),
             true,
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "put body: {body}");
+    assert_eq!(status, StatusCode::OK, "post body: {body}");
     assert_eq!(body["companyId"], cid);
-    assert_eq!(body["config"], json!({ "theme": "company" }));
+    assert_eq!(body["configJson"], json!({ "theme": "company" }));
+    assert!(body["pluginId"].is_string(), "{body}");
+    assert!(body["id"].is_string(), "{body}");
 
     let (status, _, _) = send(
         &router,
         request(
-            "PUT",
+            "POST",
             "/api/plugins/acme.missing/config",
-            Some(json!({ "companyId": cid, "config": {} })),
+            Some(json!({ "companyId": cid, "configJson": {} })),
             true,
         ),
     )
@@ -1348,7 +1364,8 @@ async fn plugin_config_board_put_ctx_read_and_agent_forbidden() {
             json!({ "companyId": cid }),
         )
         .await;
-    assert_eq!(spoof["error"]["code"], UNKNOWN_ERROR, "{spoof}");
+    assert_eq!(spoof["error"]["code"], INVOCATION_SCOPE_DENIED, "{spoof}");
+    let _ = UNKNOWN_ERROR;
     let none_ctx = host
         .handle_request_with_ctx(
             WorkerHostCallContext::new("acme.fake", None),
@@ -1384,9 +1401,9 @@ async fn plugin_config_board_put_ctx_read_and_agent_forbidden() {
     assert_eq!(status, StatusCode::CREATED, "{key_body}");
     let key = key_body["key"].as_str().expect("plaintext key");
     let mut agent_put = request(
-        "PUT",
+        "POST",
         put_uri,
-        Some(json!({ "companyId": cid, "config": { "theme": "hacked" } })),
+        Some(json!({ "companyId": cid, "configJson": { "theme": "hacked" } })),
         false,
     );
     agent_put.headers_mut().insert(
