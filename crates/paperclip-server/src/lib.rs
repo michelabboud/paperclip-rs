@@ -1922,6 +1922,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get aggregated plugin dashboard data",
     ),
     (
+        "/api/plugins/{pluginId}/companies/{companyId}/local-folders",
+        &["get"],
+        "List plugin trusted local folders",
+    ),
+    (
+        "/api/plugins/{pluginId}/companies/{companyId}/local-folders/{folderKey}/status",
+        &["get"],
+        "Get plugin local folder status",
+    ),
+    (
+        "/api/plugins/{pluginId}/companies/{companyId}/local-folders/{folderKey}/validate",
+        &["post"],
+        "Validate a plugin local folder path",
+    ),
+    (
+        "/api/plugins/{pluginId}/companies/{companyId}/local-folders/{folderKey}",
+        &["put"],
+        "Configure a plugin trusted local folder",
+    ),
+    (
         "/api/plugins/{id}/start",
         &["post"],
         "Start a plugin worker",

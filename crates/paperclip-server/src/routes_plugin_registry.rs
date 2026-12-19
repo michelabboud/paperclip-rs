@@ -23,7 +23,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use paperclip_db::PluginRow;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -106,6 +106,22 @@ pub fn routes() -> axum::Router<AppState> {
             post(webhook_route),
         )
         .route("/api/plugins/{plugin_id}/dashboard", get(dashboard_route))
+        .route(
+            "/api/plugins/{plugin_id}/companies/{company_id}/local-folders",
+            get(list_local_folders_route),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/companies/{company_id}/local-folders/{folder_key}/status",
+            get(local_folder_status_route),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/companies/{company_id}/local-folders/{folder_key}/validate",
+            post(validate_local_folder_route),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/companies/{company_id}/local-folders/{folder_key}",
+            put(configure_local_folder_route),
+        )
 }
 
 // -- gates (TS authz.ts shapes) ------------------------------------------------
@@ -2141,6 +2157,872 @@ async fn dashboard_route(
     .into_response())
 }
 
+// -- W3-40 trusted local folders ---------------------------------------------
+//
+// Port of TS `plugin-local-folders.ts` inspect slice + settings
+// merge. Deferred loudly (plan Q11): SDK ctx.localFolders
+// substrate (read/write/list/delete ops, prepare mkdirs,
+// template vars, capability enforcement).
+
+const LOCAL_FOLDER_FORBIDDEN_RELATIVE: &str =
+    "Local folder relative paths must stay inside the configured root";
+
+/// TS `LOCAL_FOLDER_KEY_PATTERN` (`/^[a-z0-9][a-z0-9._:-]*$/`).
+fn local_folder_key_valid(folder_key: &str) -> bool {
+    let mut chars = folder_key.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
+        _ => return false,
+    }
+    chars
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | ':' | '-'))
+}
+
+fn assert_local_folder_key(folder_key: &str) -> Result<(), String> {
+    if local_folder_key_valid(folder_key) {
+        Ok(())
+    } else {
+        Err("folderKey must start with a lowercase alphanumeric and contain only lowercase letters, digits, dots, colons, underscores, or hyphens".to_owned())
+    }
+}
+
+/// Raw manifest `localFolders` declarations (non-array -> empty).
+fn local_folder_declarations(manifest: &Value) -> Vec<Value> {
+    manifest
+        .get("localFolders")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn find_local_folder_declaration<'a>(
+    declarations: &'a [Value],
+    folder_key: &str,
+) -> Option<&'a Value> {
+    declarations
+        .iter()
+        .find(|decl| decl.get("folderKey").and_then(Value::as_str) == Some(folder_key))
+}
+
+/// `require` semantics (Q5): pattern assert, then declared.
+fn require_local_folder_declaration<'a>(
+    declarations: &'a [Value],
+    folder_key: &str,
+) -> Result<&'a Value, String> {
+    assert_local_folder_key(folder_key)?;
+    find_local_folder_declaration(declarations, folder_key)
+        .ok_or_else(|| "Local folder key is not declared by this plugin manifest".to_owned())
+}
+
+/// Valid `access` only (`read`/`readWrite`); anything else is
+/// absent (Q5 recorded divergence from TS cast-through).
+fn declared_access(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|access| *access == "read" || *access == "readWrite")
+        .map(str::to_owned)
+}
+
+fn declared_string_list(value: Option<&Value>) -> Option<Vec<String>> {
+    let items = value?.as_array()?;
+    Some(
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
+/// TS `normalizeRelativePath`: rejects empty, absolute, any
+/// backslash, and any "", ".", ".." segment.
+fn normalize_relative_path(relative: &str) -> Result<String, String> {
+    let invalid = relative.is_empty()
+        || std::path::Path::new(relative).is_absolute()
+        || relative.contains('\\')
+        || relative
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..");
+    if invalid {
+        return Err(LOCAL_FOLDER_FORBIDDEN_RELATIVE.to_owned());
+    }
+    Ok(relative.to_owned())
+}
+
+/// TS `validateRequiredPath` -> 400 message.
+fn validate_required_path(value: &str, label: &str) -> Result<String, String> {
+    normalize_relative_path(value).map_err(|_| {
+        format!("{label} must contain only relative paths without traversal, empty segments, or backslashes")
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct MergedFolderConfig {
+    path: String,
+    access: String,
+    required_directories: Vec<String>,
+    required_files: Vec<String>,
+}
+
+/// TS `mergeFolderConfig` (declaration > override > stored >
+/// defaults, whole-list required). Empty path -> unconfigured
+/// (`None`), matching TS falsy `pathValue`.
+fn merge_folder_config(
+    declaration: Option<&Value>,
+    stored: Option<&Value>,
+    override_path: Option<&str>,
+    override_access: Option<&str>,
+    override_required_directories: Option<Vec<String>>,
+    override_required_files: Option<Vec<String>>,
+) -> Option<MergedFolderConfig> {
+    let path = override_path.map(str::to_owned).or_else(|| {
+        stored
+            .and_then(|entry| entry.get("path"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })?;
+    if path.is_empty() {
+        return None;
+    }
+    let access = declaration
+        .and_then(|decl| declared_access(decl.get("access")))
+        .or_else(|| override_access.map(str::to_owned))
+        .or_else(|| stored.and_then(|entry| declared_access(entry.get("access"))))
+        .unwrap_or_else(|| "readWrite".to_owned());
+    let required_directories = declaration
+        .and_then(|decl| declared_string_list(decl.get("requiredDirectories")))
+        .or(override_required_directories)
+        .or_else(|| stored.and_then(|entry| declared_string_list(entry.get("requiredDirectories"))))
+        .unwrap_or_default();
+    let required_files = declaration
+        .and_then(|decl| declared_string_list(decl.get("requiredFiles")))
+        .or(override_required_files)
+        .or_else(|| stored.and_then(|entry| declared_string_list(entry.get("requiredFiles"))))
+        .unwrap_or_default();
+    Some(MergedFolderConfig {
+        path,
+        access,
+        required_directories,
+        required_files,
+    })
+}
+
+/// TS `getStoredLocalFolders`: the `localFolders` object of the
+/// settings blob, else empty (U3: non-object top level -> {}).
+fn stored_local_folders(settings: &Value) -> serde_json::Map<String, Value> {
+    settings
+        .get("localFolders")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn stored_folder_entry<'a>(settings: &'a Value, folder_key: &str) -> Option<&'a Value> {
+    settings
+        .get("localFolders")
+        .and_then(Value::as_object)
+        .and_then(|folders| folders.get(folder_key))
+}
+
+/// TS `setStoredLocalFolder` (U3 pick): top-level keys preserved
+/// verbatim (non-object blob treated as `{}`), sibling folders
+/// preserved, the one entry replaced wholesale from the merged
+/// status fields + raw path + fresh `updatedAt` (U5: house
+/// RFC3339 via `plugin_jobs::fmt_iso`).
+fn set_stored_local_folder(
+    settings: &Value,
+    folder_key: &str,
+    config: &MergedFolderConfig,
+    raw_path: &str,
+    updated_at: &str,
+) -> Value {
+    let mut out = settings.as_object().cloned().unwrap_or_default();
+    let mut folders = stored_local_folders(settings);
+    folders.insert(
+        folder_key.to_owned(),
+        json!({
+            "path": raw_path,
+            "access": config.access,
+            "requiredDirectories": config.required_directories,
+            "requiredFiles": config.required_files,
+            "updatedAt": updated_at,
+        }),
+    );
+    out.insert("localFolders".to_owned(), Value::Object(folders));
+    Value::Object(out)
+}
+
+/// Lexical `path.resolve` (absolutize vs CWD, collapse `.`/`..`
+/// without touching the filesystem), TS inspect `configuredPath`.
+fn lexical_resolve(raw: &str) -> std::path::PathBuf {
+    let base = if std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(raw)
+    };
+    let mut out = std::path::PathBuf::new();
+    for component in base.components() {
+        use std::path::Component;
+        match component {
+            Component::RootDir => out.push("/"),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn local_folder_problem(code: &str, message: &str, path: Option<String>) -> Value {
+    let mut problem = json!({ "code": code, "message": message });
+    if let Some(path) = path {
+        problem["path"] = json!(path);
+    }
+    problem
+}
+
+/// TS `isInsideRoot` string-prefix semantics incl. the `..foo`
+/// false-positive: relative-from-root must not start with `..`.
+fn is_inside_root(root_real: &std::path::Path, candidate_real: &std::path::Path) -> bool {
+    match path_relative(root_real, candidate_real) {
+        None => false,
+        Some(relative) => {
+            relative.as_os_str().is_empty()
+                || !(relative.to_string_lossy().starts_with("..") || relative.is_absolute())
+        }
+    }
+}
+
+/// `path.relative(from, to)` (lexical, both absolute): `None`
+/// when no relative path exists (different roots/drives).
+fn path_relative(from: &std::path::Path, to: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let from_parts: Vec<Component<'_>> = from.components().collect();
+    let to_parts: Vec<Component<'_>> = to.components().collect();
+    let mut i = 0;
+    while i < from_parts.len() && i < to_parts.len() && from_parts[i] == to_parts[i] {
+        i += 1;
+    }
+    // RootDir mismatch (cannot relativize across roots).
+    if i == 0 && !from_parts.is_empty() && !to_parts.is_empty() {
+        match (from_parts[0], to_parts[0]) {
+            (Component::RootDir, Component::RootDir) => {}
+            _ => return None,
+        }
+    }
+    let mut out = std::path::PathBuf::new();
+    for _ in i..from_parts.len() {
+        out.push("..");
+    }
+    for part in &to_parts[i..] {
+        out.push(part.as_os_str());
+    }
+    Some(out)
+}
+
+/// Inspect-only slice of TS `resolvePluginLocalFolderPath`
+/// (`mustExist: true, allowMissingLeaf: true`):
+/// Ok((real_path, exists)) or Err (any throw -> escape).
+fn resolve_child_inside_root(
+    root_real: &std::path::Path,
+    normalized: &str,
+) -> Result<(std::path::PathBuf, bool), ()> {
+    let absolute = root_real.join(normalized);
+    match std::fs::canonicalize(&absolute) {
+        Ok(real) => {
+            if is_inside_root(root_real, &real) {
+                Ok((real, true))
+            } else {
+                Err(())
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = absolute.parent().ok_or(())?;
+            let parent_real = std::fs::canonicalize(parent).map_err(|_| ())?;
+            if is_inside_root(root_real, &parent_real) {
+                Ok((absolute, false))
+            } else {
+                Err(())
+            }
+        }
+        Err(_) => Err(()),
+    }
+}
+
+/// TS `inspectPluginLocalFolder` port (Q8). `Err(message)` is a
+/// 400-class throw (folderKey assert / malformed required
+/// path); `Ok` is the wire status object (bare, HTTP 200 even
+/// when unhealthy). Readable probe = `read_dir` on the
+/// canonical dir (U4; TS `fs.access(R_OK)`); writable probe =
+/// create+remove the TS-named probe file (readWrite only).
+fn inspect_local_folder(
+    folder_key: &str,
+    declaration: Option<&Value>,
+    stored: Option<&Value>,
+    override_path: Option<&str>,
+) -> Result<Value, String> {
+    assert_local_folder_key(folder_key)?;
+    let config = merge_folder_config(declaration, stored, override_path, None, None, None);
+    let access = config
+        .as_ref()
+        .map(|merged| merged.access.clone())
+        .or_else(|| declaration.and_then(|decl| declared_access(decl.get("access"))))
+        .unwrap_or_else(|| "readWrite".to_owned());
+    let checked_at = crate::plugin_jobs::fmt_iso(time::OffsetDateTime::now_utc());
+    let base_required_directories: Vec<String> = config
+        .as_ref()
+        .map(|merged| merged.required_directories.clone())
+        .unwrap_or_default();
+    let base_required_files: Vec<String> = config
+        .as_ref()
+        .map(|merged| merged.required_files.clone())
+        .unwrap_or_default();
+    let mut required_directories = Vec::with_capacity(base_required_directories.len());
+    for item in &base_required_directories {
+        required_directories.push(validate_required_path(item, "requiredDirectories")?);
+    }
+    let mut required_files = Vec::with_capacity(base_required_files.len());
+    for item in &base_required_files {
+        required_files.push(validate_required_path(item, "requiredFiles")?);
+    }
+
+    let Some(config) = config else {
+        return Ok(json!({
+            "folderKey": folder_key,
+            "configured": false,
+            "path": null,
+            "realPath": null,
+            "access": access,
+            "readable": false,
+            "writable": false,
+            "requiredDirectories": required_directories,
+            "requiredFiles": required_files,
+            "missingDirectories": required_directories,
+            "missingFiles": required_files,
+            "healthy": false,
+            "problems": [local_folder_problem("not_configured", "No local folder path is configured.", None)],
+            "checkedAt": checked_at,
+        }));
+    };
+
+    let configured_path = lexical_resolve(&config.path);
+    let configured_display = configured_path.to_string_lossy().into_owned();
+    let mut problems: Vec<Value> = Vec::new();
+    let mut missing_directories: Vec<String> = Vec::new();
+    let mut missing_files: Vec<String> = Vec::new();
+    let mut real_path: Option<String> = None;
+    let mut readable = false;
+    let mut writable = false;
+
+    if !std::path::Path::new(&config.path).is_absolute() {
+        problems.push(local_folder_problem(
+            "not_absolute",
+            "Local folder path must be absolute.",
+            Some(config.path.clone()),
+        ));
+    }
+
+    match std::fs::metadata(&configured_path) {
+        Ok(metadata) if !metadata.is_dir() => {
+            problems.push(local_folder_problem(
+                "not_directory",
+                "Configured local folder path is not a directory.",
+                Some(configured_display.clone()),
+            ));
+            missing_directories.extend(required_directories.iter().cloned());
+            missing_files.extend(required_files.iter().cloned());
+        }
+        Ok(_) => match std::fs::canonicalize(&configured_path) {
+            Ok(real) => {
+                real_path = Some(real.to_string_lossy().into_owned());
+                if std::fs::read_dir(&real).is_ok() {
+                    readable = true;
+                } else {
+                    problems.push(local_folder_problem(
+                        "not_readable",
+                        "Configured local folder is not readable.",
+                        Some(configured_display.clone()),
+                    ));
+                }
+                if access == "readWrite" {
+                    let probe_name = format!(
+                        ".paperclip-local-folder-probe-{}-{}",
+                        std::process::id(),
+                        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+                    );
+                    let probe_path = real.join(&probe_name);
+                    let probe = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&probe_path);
+                    match probe {
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&probe_path);
+                            writable = true;
+                        }
+                        Err(_) => {
+                            problems.push(local_folder_problem(
+                                "not_writable",
+                                "Configured local folder is not writable.",
+                                Some(configured_display.clone()),
+                            ));
+                        }
+                    }
+                }
+                for required in &required_directories {
+                    inspect_required_child(
+                        &real,
+                        required,
+                        true,
+                        &mut missing_directories,
+                        &mut problems,
+                    );
+                }
+                for required in &required_files {
+                    inspect_required_child(
+                        &real,
+                        required,
+                        false,
+                        &mut missing_files,
+                        &mut problems,
+                    );
+                }
+            }
+            Err(_) => {
+                problems.push(local_folder_problem(
+                    "not_readable",
+                    "Configured local folder cannot be inspected.",
+                    Some(configured_display.clone()),
+                ));
+            }
+        },
+        Err(err) => {
+            let missing = err.kind() == std::io::ErrorKind::NotFound;
+            problems.push(local_folder_problem(
+                if missing { "missing" } else { "not_readable" },
+                "Configured local folder cannot be inspected.",
+                Some(configured_display.clone()),
+            ));
+            if missing {
+                missing_directories.extend(required_directories.iter().cloned());
+                missing_files.extend(required_files.iter().cloned());
+            }
+        }
+    }
+
+    let healthy = problems.is_empty() && readable && (access == "read" || writable);
+    Ok(json!({
+        "folderKey": folder_key,
+        "configured": true,
+        "path": configured_display,
+        "realPath": real_path,
+        "access": access,
+        "readable": readable,
+        "writable": if access == "read" { false } else { writable },
+        "requiredDirectories": required_directories,
+        "requiredFiles": required_files,
+        "missingDirectories": missing_directories,
+        "missingFiles": missing_files,
+        "healthy": healthy,
+        "problems": problems,
+        "checkedAt": checked_at,
+    }))
+}
+
+/// One required-child verdict (TS `inspectChildPath` branches,
+/// in order: missing -> escape -> wrong kind).
+fn inspect_required_child(
+    root_real: &std::path::Path,
+    relative: &str,
+    want_directory: bool,
+    missing: &mut Vec<String>,
+    problems: &mut Vec<Value>,
+) {
+    let (code_missing, msg_absent, msg_escape, msg_wrong_kind) = if want_directory {
+        (
+            "missing_directory",
+            "Required directory is missing.",
+            "Required directory escapes the configured root.",
+            "Required path is not a directory.",
+        )
+    } else {
+        (
+            "missing_file",
+            "Required file is missing.",
+            "Required file escapes the configured root.",
+            "Required path is not a file.",
+        )
+    };
+    match resolve_child_inside_root(root_real, relative) {
+        Err(()) => problems.push(local_folder_problem(
+            "symlink_escape",
+            msg_escape,
+            Some(relative.to_owned()),
+        )),
+        Ok((_, false)) => {
+            missing.push(relative.to_owned());
+            problems.push(local_folder_problem(
+                code_missing,
+                msg_absent,
+                Some(relative.to_owned()),
+            ));
+        }
+        Ok((real, true)) => {
+            let matches_kind = std::fs::metadata(&real)
+                .map(|metadata| {
+                    if want_directory {
+                        metadata.is_dir()
+                    } else {
+                        metadata.is_file()
+                    }
+                })
+                .unwrap_or(false);
+            if !matches_kind {
+                missing.push(relative.to_owned());
+                problems.push(local_folder_problem(
+                    code_missing,
+                    msg_wrong_kind,
+                    Some(relative.to_owned()),
+                ));
+            }
+        }
+    }
+}
+
+/// Q4 gate chain for local-folder routes (Finding-6 fix over
+/// TS): board-org -> PUT-only hidden -> company parse /
+/// require_company 404-hide / existence -> viewer tier (all
+/// routes; GETs included, diverging from TS) -> admin tier
+/// (validate/PUT: instance-admin, local-implicit, or
+/// company `admin`/`owner` role — U1 pick, TS precedent
+/// issues.ts membership owner||admin).
+async fn local_folder_company_gate(
+    state: &AppState,
+    actor: &Actor,
+    uri: &Uri,
+    company_raw: &str,
+    hidden_gate: bool,
+    admin_tier: bool,
+) -> Result<Uuid, Response> {
+    board_org_gate(state, actor, uri)?;
+    if hidden_gate && plugins_hidden(state) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Plugin management is managed by the hosting operator on this instance",
+                "code": "settings_operator_managed",
+            })),
+        )
+            .into_response());
+    }
+    let company_id = Uuid::parse_str(company_raw)
+        .map_err(|_| json_error(StatusCode::NOT_FOUND, "resource not found"))?;
+    actor
+        .require_company(company_id)
+        .map_err(|err| err.into_response())?;
+    state
+        .store
+        .get_company(company_id)
+        .await
+        .map_err(|err| ApiError::from(err).into_response())?;
+    let (user_id, bypass) = match actor {
+        Actor::Board {
+            user_id,
+            source,
+            instance_admin,
+            ..
+        } => (
+            *user_id,
+            *instance_admin || *source == BoardSource::LocalImplicit,
+        ),
+        _ => {
+            return Err(json_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication required",
+            ));
+        }
+    };
+    if !bypass {
+        let roles = state
+            .store
+            .list_user_company_roles(user_id)
+            .await
+            .map_err(|err| ApiError::from(err).into_response())?;
+        let role = roles
+            .iter()
+            .find(|(cid, _)| *cid == company_id)
+            .and_then(|(_, role)| role.as_deref());
+        if role == Some("viewer") {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Viewer access is read-only",
+            ));
+        }
+        if admin_tier && !matches!(role, Some("admin") | Some("owner")) {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Instance admin or company admin access required",
+            ));
+        }
+    }
+    Ok(company_id)
+}
+
+fn local_folder_body_path(body: &Value) -> Result<String, String> {
+    match body.get("path").and_then(Value::as_str) {
+        Some(text) if !text.trim().is_empty() => Ok(text.to_owned()),
+        _ => Err("\"path\" is required and must be a non-empty string".to_owned()),
+    }
+}
+
+async fn company_settings_blob(
+    state: &AppState,
+    plugin_id: Uuid,
+    company_id: Uuid,
+) -> Result<(Value, Option<paperclip_db::PluginCompanySettingsRow>), ApiError> {
+    let existing = state
+        .store
+        .get_plugin_company_settings(company_id, plugin_id)
+        .await?;
+    let blob = existing
+        .as_ref()
+        .map(|row| json_text(&row.settings_json))
+        .unwrap_or(Value::Null);
+    Ok((blob, existing))
+}
+
+/// GET .../local-folders (plugins.ts:2926-2955).
+async fn list_local_folders_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path((plugin_id, company_raw)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let company_id =
+        match local_folder_company_gate(&state, &actor, &uri, &company_raw, false, false).await {
+            Ok(cid) => cid,
+            Err(resp) => return Ok(resp),
+        };
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let (blob, _) = company_settings_blob(&state, row.id, company_id).await?;
+    let manifest = json_text(&row.manifest_json);
+    let declarations = local_folder_declarations(&manifest);
+    let mut folders = Vec::with_capacity(declarations.len());
+    for declaration in &declarations {
+        let Some(folder_key) = declaration.get("folderKey").and_then(Value::as_str) else {
+            continue;
+        };
+        let status = match inspect_local_folder(
+            folder_key,
+            Some(declaration),
+            stored_folder_entry(&blob, folder_key),
+            None,
+        ) {
+            Ok(status) => status,
+            Err(message) => return Ok(bad_request(message)),
+        };
+        folders.push(status);
+    }
+    Ok(Json(json!({
+        "pluginId": row.id,
+        "companyId": company_raw,
+        "declarations": declarations,
+        "folders": folders,
+    }))
+    .into_response())
+}
+
+/// GET .../local-folders/:folderKey/status (plugins.ts:2957-2978).
+async fn local_folder_status_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path((plugin_id, company_raw, folder_key)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let company_id =
+        match local_folder_company_gate(&state, &actor, &uri, &company_raw, false, false).await {
+            Ok(cid) => cid,
+            Err(resp) => return Ok(resp),
+        };
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let manifest = json_text(&row.manifest_json);
+    let declarations = local_folder_declarations(&manifest);
+    let declaration = match require_local_folder_declaration(&declarations, &folder_key) {
+        Ok(decl) => decl.clone(),
+        Err(message) => return Ok(bad_request(message)),
+    };
+    let (blob, _) = company_settings_blob(&state, row.id, company_id).await?;
+    match inspect_local_folder(
+        &folder_key,
+        Some(&declaration),
+        stored_folder_entry(&blob, &folder_key),
+        None,
+    ) {
+        Ok(status) => Ok(Json(status).into_response()),
+        Err(message) => Ok(bad_request(message)),
+    }
+}
+
+/// POST .../local-folders/:folderKey/validate (plugins.ts:2980-3011).
+/// Persists nothing, reads no stored config.
+async fn validate_local_folder_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path((plugin_id, company_raw, folder_key)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    match local_folder_company_gate(&state, &actor, &uri, &company_raw, false, true).await {
+        Ok(_) => {}
+        Err(resp) => return Ok(resp),
+    }
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let raw_path = match local_folder_body_path(&body) {
+        Ok(path) => path,
+        Err(message) => return Ok(bad_request(message)),
+    };
+    let manifest = json_text(&row.manifest_json);
+    let declarations = local_folder_declarations(&manifest);
+    let declaration = match require_local_folder_declaration(&declarations, &folder_key) {
+        Ok(decl) => decl.clone(),
+        Err(message) => return Ok(bad_request(message)),
+    };
+    match inspect_local_folder(&folder_key, Some(&declaration), None, Some(&raw_path)) {
+        Ok(status) => Ok(Json(status).into_response()),
+        Err(message) => Ok(bad_request(message)),
+    }
+}
+
+/// PUT .../local-folders/:folderKey (plugins.ts:3013-3067):
+/// persists even when unhealthy; lastError = joined problems.
+async fn configure_local_folder_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    uri: Uri,
+    Path((plugin_id, company_raw, folder_key)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let company_id =
+        match local_folder_company_gate(&state, &actor, &uri, &company_raw, true, true).await {
+            Ok(cid) => cid,
+            Err(resp) => return Ok(resp),
+        };
+    let Some(row) = resolve(&state, &plugin_id).await? else {
+        return Ok(plugin_not_found());
+    };
+    let raw_path = match local_folder_body_path(&body) {
+        Ok(path) => path,
+        Err(message) => return Ok(bad_request(message)),
+    };
+    let (blob, existing) = company_settings_blob(&state, row.id, company_id).await?;
+    let manifest = json_text(&row.manifest_json);
+    let declarations = local_folder_declarations(&manifest);
+    let declaration = match require_local_folder_declaration(&declarations, &folder_key) {
+        Ok(decl) => decl.clone(),
+        Err(message) => return Ok(bad_request(message)),
+    };
+    let status = match inspect_local_folder(
+        &folder_key,
+        Some(&declaration),
+        stored_folder_entry(&blob, &folder_key),
+        Some(&raw_path),
+    ) {
+        Ok(status) => status,
+        Err(message) => return Ok(bad_request(message)),
+    };
+    let healthy = status
+        .get("healthy")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let persist_config = MergedFolderConfig {
+        path: raw_path.clone(),
+        access: status
+            .get("access")
+            .and_then(Value::as_str)
+            .unwrap_or("readWrite")
+            .to_owned(),
+        required_directories: status
+            .get("requiredDirectories")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        required_files: status
+            .get("requiredFiles")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    let updated_at = crate::plugin_jobs::fmt_iso(time::OffsetDateTime::now_utc());
+    let next_settings =
+        set_stored_local_folder(&blob, &folder_key, &persist_config, &raw_path, &updated_at);
+    let last_error = if healthy {
+        None
+    } else {
+        let messages: Vec<String> = status
+            .get("problems")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(messages.join("; "))
+    };
+    let enabled = existing.as_ref().map(|row| row.enabled).unwrap_or(true);
+    state
+        .store
+        .upsert_plugin_company_settings(
+            company_id,
+            row.id,
+            enabled,
+            &next_settings.to_string(),
+            last_error.as_deref(),
+        )
+        .await?;
+    log_plugin_activity(
+        &state,
+        &actor,
+        "plugin.local_folder.configured",
+        row.id,
+        json!({
+            "pluginId": row.id,
+            "pluginKey": row.plugin_key,
+            "companyId": company_raw,
+            "folderKey": folder_key,
+            "healthy": healthy,
+        }),
+    )
+    .await?;
+    Ok(Json(status).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3654,5 +4536,724 @@ for line in sys.stdin:
             .collect();
         assert_eq!(check_names, vec!["registry", "manifest", "status"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "paperclip-local-folder-{tag}-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp root");
+        dir
+    }
+
+    fn problem_codes(status: &Value) -> Vec<&str> {
+        status["problems"]
+            .as_array()
+            .expect("problems")
+            .iter()
+            .map(|p| p["code"].as_str().expect("code"))
+            .collect()
+    }
+
+    #[test]
+    fn local_folder_inspect_pins() {
+        let root = temp_root("healthy");
+        std::fs::create_dir(root.join("data")).expect("data dir");
+        std::fs::write(root.join("data/x.txt"), "hi").expect("x.txt");
+        let root_text = root.to_string_lossy().into_owned();
+        let decl = json!({
+            "folderKey": "data",
+            "requiredDirectories": ["data"],
+            "requiredFiles": ["data/x.txt"]
+        });
+        let stored = json!({ "path": root_text });
+
+        // Healthy readWrite: probe runs and cleans up.
+        let status =
+            inspect_local_folder("data", Some(&decl), Some(&stored), None).expect("inspect");
+        assert_eq!(status["healthy"], json!(true), "{status}");
+        assert_eq!(status["readable"], json!(true));
+        assert_eq!(status["writable"], json!(true));
+        assert_eq!(status["access"], json!("readWrite"));
+        assert!(problem_codes(&status).is_empty(), "{status}");
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .expect("readdir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".paperclip-local-folder-probe-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "probe cleaned up: {leftovers:?}");
+
+        // Declaration wins over stored access + required lists.
+        let root2 = temp_root("declwins");
+        std::fs::create_dir(root2.join("decl-dir")).expect("decl dir");
+        let root2_text = root2.to_string_lossy().into_owned();
+        let decl2 = json!({
+            "folderKey": "data",
+            "access": "readWrite",
+            "requiredDirectories": ["decl-dir"]
+        });
+        let stored2 = json!({
+            "path": root2_text,
+            "access": "read",
+            "requiredDirectories": ["stored-dir"]
+        });
+        let status =
+            inspect_local_folder("data", Some(&decl2), Some(&stored2), None).expect("inspect");
+        assert_eq!(status["access"], json!("readWrite"), "{status}");
+        assert_eq!(status["requiredDirectories"], json!(["decl-dir"]));
+        assert!(
+            !problem_codes(&status).contains(&"missing_directory"),
+            "{status}"
+        );
+
+        // read access: writable forced false, healthy still possible.
+        let stored_read = json!({ "path": root_text, "access": "read" });
+        let decl_plain = json!({ "folderKey": "data" });
+        let status = inspect_local_folder("data", Some(&decl_plain), Some(&stored_read), None)
+            .expect("inspect");
+        assert_eq!(status["access"], json!("read"));
+        assert_eq!(status["writable"], json!(false));
+        assert_eq!(status["healthy"], json!(true), "{status}");
+
+        // Missing root: missing problem + all required missing.
+        let stored_missing = json!({ "path": "/nonexistent-paperclip-root-xyz" });
+        let status = inspect_local_folder("data", Some(&decl), Some(&stored_missing), None)
+            .expect("inspect");
+        assert_eq!(problem_codes(&status), vec!["missing"], "{status}");
+        assert_eq!(status["missingDirectories"], json!(["data"]));
+        assert_eq!(status["missingFiles"], json!(["data/x.txt"]));
+        assert_eq!(status["healthy"], json!(false));
+
+        // Relative root: not_absolute first, then missing.
+        let stored_rel = json!({ "path": "relative/nope-xyz" });
+        let status = inspect_local_folder("data", Some(&decl_plain), Some(&stored_rel), None)
+            .expect("inspect");
+        assert_eq!(
+            problem_codes(&status),
+            vec!["not_absolute", "missing"],
+            "{status}"
+        );
+        assert_eq!(status["problems"][0]["path"], json!("relative/nope-xyz"));
+
+        // File as root: not_directory + required missing.
+        let file_root = root.join("data/x.txt");
+        let stored_file = json!({ "path": file_root.to_string_lossy() });
+        let status =
+            inspect_local_folder("data", Some(&decl), Some(&stored_file), None).expect("inspect");
+        assert_eq!(problem_codes(&status), vec!["not_directory"], "{status}");
+        assert_eq!(status["missingDirectories"], json!(["data"]));
+
+        // Unconfigured: shape + declaration lists NOT surfaced
+        // (merge null -> required []).
+        let status = inspect_local_folder("data", Some(&decl), None, None).expect("inspect");
+        assert_eq!(status["configured"], json!(false));
+        assert_eq!(status["path"], Value::Null);
+        assert_eq!(status["realPath"], Value::Null);
+        assert_eq!(problem_codes(&status), vec!["not_configured"]);
+        assert!(status["problems"][0].get("path").is_none(), "{status}");
+        assert_eq!(status["requiredDirectories"], json!([]));
+
+        // Symlink escape on a required directory.
+        let outside = temp_root("outside");
+        std::os::unix::fs::symlink(&outside, root.join("escape")).expect("symlink");
+        let decl_escape = json!({ "folderKey": "data", "requiredDirectories": ["escape"] });
+        let status =
+            inspect_local_folder("data", Some(&decl_escape), Some(&stored), None).expect("inspect");
+        assert_eq!(problem_codes(&status), vec!["symlink_escape"], "{status}");
+        assert_eq!(
+            status["problems"][0]["message"],
+            json!("Required directory escapes the configured root.")
+        );
+
+        // Wrong kind: required directory is a file.
+        let decl_wrong = json!({ "folderKey": "data", "requiredDirectories": ["data/x.txt"] });
+        let status =
+            inspect_local_folder("data", Some(&decl_wrong), Some(&stored), None).expect("inspect");
+        assert_eq!(
+            problem_codes(&status),
+            vec!["missing_directory"],
+            "{status}"
+        );
+        assert_eq!(
+            status["problems"][0]["message"],
+            json!("Required path is not a directory.")
+        );
+
+        // Malformed declaration required path -> 400-class Err.
+        let decl_bad = json!({ "folderKey": "data", "requiredDirectories": ["../x"] });
+        let err = inspect_local_folder("data", Some(&decl_bad), Some(&stored), None)
+            .expect_err("malformed required path");
+        assert_eq!(
+            err,
+            "requiredDirectories must contain only relative paths without traversal, empty segments, or backslashes"
+        );
+
+        // Bad folderKey -> pattern 400.
+        let err = inspect_local_folder("Bad Key", None, Some(&stored), None).expect_err("bad key");
+        assert!(
+            err.starts_with("folderKey must start with a lowercase alphanumeric"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn local_folder_unreadable_probe_pin() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root can read chmod-000 dirs; the pin only applies
+        // to non-root test processes (U4 skip-guard).
+        let is_root = std::fs::read_to_string("/proc/self/status")
+            .map(|text| {
+                text.lines()
+                    .find(|line| line.starts_with("Uid:"))
+                    .and_then(|line| line.split_whitespace().nth(2))
+                    .map(|uid| uid == "0")
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if is_root {
+            return;
+        }
+        let root = temp_root("unreadable");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let stored = json!({ "path": root.to_string_lossy() });
+        let status = inspect_local_folder("data", None, Some(&stored), None).expect("inspect");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("restore");
+        assert_eq!(status["readable"], json!(false), "{status}");
+        assert!(problem_codes(&status).contains(&"not_readable"), "{status}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_folder_merge_and_stored_blob_pins() {
+        // Whole-entry replacement preserves top-level + siblings.
+        let settings = json!({
+            "other": 1,
+            "localFolders": {
+                "keep": { "path": "/keep" },
+                "data": { "path": "/old", "stale": true }
+            }
+        });
+        let config = MergedFolderConfig {
+            path: "/new".to_owned(),
+            access: "read".to_owned(),
+            required_directories: vec!["d".to_owned()],
+            required_files: Vec::new(),
+        };
+        let out = set_stored_local_folder(
+            &settings,
+            "data",
+            &config,
+            "  /raw  ",
+            "2030-01-01T00:00:00Z",
+        );
+        assert_eq!(out["other"], json!(1));
+        assert_eq!(out["localFolders"]["keep"], json!({ "path": "/keep" }));
+        let entry = &out["localFolders"]["data"];
+        assert_eq!(entry["path"], json!("  /raw  "), "raw untrimmed stored");
+        assert_eq!(entry["access"], json!("read"));
+        assert_eq!(entry["requiredDirectories"], json!(["d"]));
+        assert_eq!(entry["updatedAt"], json!("2030-01-01T00:00:00Z"));
+        assert!(entry.get("stale").is_none(), "entry replaced wholesale");
+
+        // Corrupt blob: non-object top level -> {} (U3 pick).
+        let out = set_stored_local_folder(&json!([1, 2]), "data", &config, "/raw", "t");
+        assert_eq!(out["localFolders"]["data"]["path"], json!("/raw"));
+        assert_eq!(stored_local_folders(&json!("scalar")).len(), 0);
+
+        // Empty stored path merges to unconfigured (None).
+        let stored_empty = json!({ "path": "" });
+        assert!(merge_folder_config(None, Some(&stored_empty), None, None, None, None).is_none());
+        // Declaration access invalid string -> falls through.
+        let decl_bad_access = json!({ "folderKey": "d", "access": "everything" });
+        let stored = json!({ "path": "/x", "access": "read" });
+        let merged = merge_folder_config(
+            Some(&decl_bad_access),
+            Some(&stored),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("merged");
+        assert_eq!(merged.access, "read");
+    }
+
+    #[tokio::test]
+    async fn local_folder_routes_lane() {
+        let (_router, state) = local_router().await;
+        let company = state
+            .store
+            .create_company("FoldCo", "FLD")
+            .await
+            .expect("company");
+        let cid = company.id;
+        let other = state
+            .store
+            .create_company("OtherCo", "OTH")
+            .await
+            .expect("other");
+        let root = temp_root("routes");
+        std::fs::create_dir(root.join("data")).expect("data dir");
+        std::fs::write(root.join("data/x.txt"), "hi").expect("x.txt");
+        let root_text = root.to_string_lossy().into_owned();
+        let manifest = json!({
+            "id": "acme.folders",
+            "apiVersion": 1,
+            "capabilities": ["local.folders"],
+            "localFolders": [
+                { "folderKey": "data", "displayName": "Data",
+                  "requiredDirectories": ["data"], "requiredFiles": ["data/x.txt"] },
+                { "folderKey": "cache", "displayName": "Cache" }
+            ]
+        });
+        let row = seed_plugin(&state, "acme.folders", "ready", &manifest.to_string()).await;
+
+        async fn user_with_role(state: &AppState, cid: Uuid, name: &str, role: &str) -> Uuid {
+            let user = state
+                .store
+                .create_user(name, &format!("{name}@example.test"), None)
+                .await
+                .expect("user");
+            state
+                .store
+                .ensure_membership(cid, "user", &user.id.to_string(), Some(role))
+                .await
+                .expect("membership");
+            user.id
+        }
+        let viewer_id = user_with_role(&state, cid, "viewer1", "viewer").await;
+        let operator_id = user_with_role(&state, cid, "operator1", "operator").await;
+        let coadmin_id = user_with_role(&state, cid, "coadmin1", "admin").await;
+        let viewer = session_board(viewer_id, vec![cid], false);
+        let operator = session_board(operator_id, vec![cid], false);
+        let coadmin = session_board(coadmin_id, vec![cid], false);
+        let inst_admin = session_board(Uuid::now_v7(), vec![], true);
+        let list_uri = Uri::from_static("/api/plugins/acme.folders/companies/x/local-folders");
+        let list_path = ("acme.folders".to_string(), cid.to_string());
+
+        // Anon 401, agent board_access_required.
+        let resp = list_local_folders_route(
+            State(state.clone()),
+            Actor::None,
+            list_uri.clone(),
+            Path(list_path.clone()),
+        )
+        .await
+        .expect("call");
+        let (status, _) = response_json(resp).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let resp = list_local_folders_route(
+            State(state.clone()),
+            agent_actor(),
+            list_uri.clone(),
+            Path(list_path.clone()),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("board_access_required"));
+
+        // Viewer tier blocks even GETs (Finding-6 divergence).
+        let resp = list_local_folders_route(
+            State(state.clone()),
+            viewer.clone(),
+            list_uri.clone(),
+            Path(list_path.clone()),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], json!("Viewer access is read-only"));
+
+        // Operator GET list: wrapper shape, manifest order.
+        let resp = list_local_folders_route(
+            State(state.clone()),
+            operator.clone(),
+            list_uri.clone(),
+            Path(list_path.clone()),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["pluginId"], json!(row.id.to_string()));
+        assert_eq!(body["companyId"], json!(cid.to_string()));
+        assert_eq!(body["declarations"].as_array().expect("decls").len(), 2);
+        let folders = body["folders"].as_array().expect("folders");
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0]["folderKey"], json!("data"));
+        assert_eq!(
+            folders[0]["configured"],
+            json!(false),
+            "unconfigured: {body}"
+        );
+        assert_eq!(folders[1]["folderKey"], json!("cache"));
+
+        // Operator POST validate / PUT: admin tier 403.
+        let resp = validate_local_folder_route(
+            State(state.clone()),
+            operator.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.folders".to_string(),
+                cid.to_string(),
+                "data".to_string(),
+            )),
+            Json(json!({ "path": root_text })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Instance admin or company admin access required")
+        );
+
+        // Cross-company: 404-hide.
+        let resp = list_local_folders_route(
+            State(state.clone()),
+            operator.clone(),
+            list_uri.clone(),
+            Path(("acme.folders".to_string(), other.id.to_string())),
+        )
+        .await
+        .expect("call");
+        let (status, _) = response_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "cross-company hides");
+
+        // Ordering: plugin 404 beats path 400.
+        let resp = validate_local_folder_route(
+            State(state.clone()),
+            inst_admin.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.missing".to_string(),
+                cid.to_string(),
+                "data".to_string(),
+            )),
+            Json(json!({})),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Plugin not found"));
+        // Path 400 beats undeclared-key 400.
+        let resp = validate_local_folder_route(
+            State(state.clone()),
+            inst_admin.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.folders".to_string(),
+                cid.to_string(),
+                "nope".to_string(),
+            )),
+            Json(json!({ "path": "   " })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("\"path\" is required and must be a non-empty string")
+        );
+        // Valid path + undeclared key -> declaration 400, nothing persisted.
+        let resp = configure_local_folder_route(
+            State(state.clone()),
+            inst_admin.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.folders".to_string(),
+                cid.to_string(),
+                "nope".to_string(),
+            )),
+            Json(json!({ "path": root_text })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Local folder key is not declared by this plugin manifest")
+        );
+        assert!(
+            state
+                .store
+                .get_plugin_company_settings(cid, row.id)
+                .await
+                .expect("settings")
+                .is_none(),
+            "undeclared PUT persists nothing"
+        );
+
+        // Validate persists nothing (fresh company).
+        let resp = validate_local_folder_route(
+            State(state.clone()),
+            inst_admin.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.folders".to_string(),
+                other.id.to_string(),
+                "data".to_string(),
+            )),
+            Json(json!({ "path": root_text })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["healthy"], json!(true), "{body}");
+        assert!(
+            state
+                .store
+                .get_plugin_company_settings(other.id, row.id)
+                .await
+                .expect("settings")
+                .is_none(),
+            "validate persists nothing"
+        );
+
+        // Seed blob with top-level key + ghost folder + enabled=false.
+        state
+            .store
+            .upsert_plugin_company_settings(
+                cid,
+                row.id,
+                false,
+                &json!({
+                    "top": true,
+                    "localFolders": { "ghost": { "path": "/ghost" } }
+                })
+                .to_string(),
+                None,
+            )
+            .await
+            .expect("seed settings");
+
+        // PUT clean path as company admin (role tier): healthy,
+        // raw path stored, top-level preserved, enabled kept.
+        let resp = configure_local_folder_route(
+            State(state.clone()),
+            coadmin.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.folders".to_string(),
+                cid.to_string(),
+                "data".to_string(),
+            )),
+            Json(json!({ "path": root_text })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["healthy"], json!(true), "{body}");
+        assert!(body["checkedAt"].is_string());
+        let saved = state
+            .store
+            .get_plugin_company_settings(cid, row.id)
+            .await
+            .expect("settings")
+            .expect("row");
+        assert!(!saved.enabled, "enabled preserved false");
+        assert_eq!(saved.last_error, None, "healthy clears lastError");
+        let blob = json_text(&saved.settings_json);
+        assert_eq!(blob["top"], json!(true), "top-level preserved");
+        assert_eq!(
+            blob["localFolders"]["ghost"]["path"],
+            json!("/ghost"),
+            "sibling preserved"
+        );
+        assert_eq!(blob["localFolders"]["data"]["path"], json!(root_text));
+        assert!(blob["localFolders"]["data"]["updatedAt"].is_string());
+
+        // List hides stored-undeclared ghost.
+        let resp = list_local_folders_route(
+            State(state.clone()),
+            operator.clone(),
+            list_uri.clone(),
+            Path(list_path.clone()),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let keys: Vec<&str> = body["folders"]
+            .as_array()
+            .expect("folders")
+            .iter()
+            .map(|f| f["folderKey"].as_str().expect("key"))
+            .collect();
+        assert_eq!(keys, vec!["data", "cache"]);
+
+        // PUT untrimmed relative-ish path: still 200 + persisted
+        // raw, unhealthy lastError joined.
+        let raw_path = format!("  {root_text}  ");
+        let resp = configure_local_folder_route(
+            State(state.clone()),
+            inst_admin.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.folders".to_string(),
+                cid.to_string(),
+                "data".to_string(),
+            )),
+            Json(json!({ "path": raw_path })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "unhealthy PUT still 200: {body}");
+        assert_eq!(body["healthy"], json!(false));
+        let saved = state
+            .store
+            .get_plugin_company_settings(cid, row.id)
+            .await
+            .expect("settings")
+            .expect("row");
+        let blob = json_text(&saved.settings_json);
+        assert_eq!(
+            blob["localFolders"]["data"]["path"],
+            json!(raw_path),
+            "raw stored"
+        );
+        let last_error = saved.last_error.expect("lastError");
+        assert!(last_error.contains("must be absolute"), "{last_error}");
+
+        // Status route bare shape after configure.
+        let resp = local_folder_status_route(
+            State(state.clone()),
+            operator.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.folders".to_string(),
+                cid.to_string(),
+                "data".to_string(),
+            )),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["folderKey"], json!("data"));
+        assert_eq!(body["configured"], json!(true));
+
+        // Hidden settings: PUT 403 settings_operator_managed,
+        // GET + validate stay open.
+        let (_r2, hidden_state) =
+            local_router_with(local_config_with(Some("instance.plugins"))).await;
+        let h_company = hidden_state
+            .store
+            .create_company("HiddenCo", "HID")
+            .await
+            .expect("company");
+        let h_row = seed_plugin(
+            &hidden_state,
+            "acme.folders",
+            "ready",
+            &manifest.to_string(),
+        )
+        .await;
+        let resp = configure_local_folder_route(
+            State(hidden_state.clone()),
+            inst_admin.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.folders".to_string(),
+                h_company.id.to_string(),
+                "data".to_string(),
+            )),
+            Json(json!({ "path": root_text })),
+        )
+        .await
+        .expect("call");
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("settings_operator_managed"));
+        let resp = list_local_folders_route(
+            State(hidden_state.clone()),
+            inst_admin.clone(),
+            list_uri.clone(),
+            Path(("acme.folders".to_string(), h_company.id.to_string())),
+        )
+        .await
+        .expect("call");
+        let (status, _) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "GET open under hidden");
+        let resp = validate_local_folder_route(
+            State(hidden_state.clone()),
+            inst_admin.clone(),
+            list_uri.clone(),
+            Path((
+                "acme.folders".to_string(),
+                h_company.id.to_string(),
+                "data".to_string(),
+            )),
+            Json(json!({ "path": root_text })),
+        )
+        .await
+        .expect("call");
+        let (status, _) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "validate open under hidden");
+        let _ = h_row;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// U6: axum captures folderKey segments containing '.' and
+    /// ':' (percent-encoded by the UI); %2F decodes into the
+    /// segment and hits the pattern 400 (not a routing 404).
+    #[tokio::test]
+    async fn local_folder_key_capture_via_router() {
+        let (router, state) = local_router().await;
+        let company = state
+            .store
+            .create_company("CapCo", "CAP")
+            .await
+            .expect("company");
+        let manifest = json!({
+            "id": "acme.cap",
+            "apiVersion": 1,
+            "localFolders": [{ "folderKey": "data.v2:x", "displayName": "Cap" }]
+        });
+        seed_plugin(&state, "acme.cap", "ready", &manifest.to_string()).await;
+        let base = format!(
+            "/api/plugins/acme.cap/companies/{}/local-folders",
+            company.id
+        );
+        let (status, body) = send(
+            router.clone(),
+            request(Method::GET, &format!("{base}/data.v2%3Ax/status"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["folderKey"], json!("data.v2:x"));
+        let (status, body) = send(
+            router,
+            request(Method::GET, &format!("{base}/a%2Fb/status"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("folderKey must start with")),
+            "{body}"
+        );
     }
 }
