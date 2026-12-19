@@ -21673,6 +21673,190 @@ impl Store {
         Ok(saved)
     }
 
+    // -- recovery observability reads (P33) -----------------------------------
+
+    /// Run creation times for one company at or after `since`
+    /// (weekly rate denominators; parsed in Rust so SQLite and
+    /// Postgres bucket timestamps identically).
+    pub async fn list_heartbeat_run_times_since(
+        &self,
+        company_id: Uuid,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<OffsetDateTime>> {
+        let rows = sqlx::query(
+            "SELECT created_at FROM heartbeat_runs \
+             WHERE company_id = ? AND created_at >= ?",
+        )
+        .bind(company_id.to_string())
+        .bind(fmt_time(since))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(parse_time("created_at", &text(row, "created_at")?)?);
+        }
+        Ok(out)
+    }
+
+    /// Recovery-action facts for one company at or after `since`,
+    /// each joined with its source issue's final assignee and
+    /// status (LEFT JOIN: a deleted source issue reads as no
+    /// final assignee/status).
+    pub async fn list_recovery_action_facts_since(
+        &self,
+        company_id: Uuid,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<RecoveryActionFactRow>> {
+        let rows = sqlx::query(
+            "SELECT a.cause, a.status, a.outcome, a.owner_type, a.owner_agent_id, \
+             a.return_owner_agent_id, a.evidence, a.created_at, \
+             i.assignee_agent_id AS final_assignee_agent_id, \
+             i.status AS final_issue_status \
+             FROM issue_recovery_actions a \
+             LEFT JOIN issues i ON i.id = a.source_issue_id \
+             WHERE a.company_id = ? AND a.created_at >= ?",
+        )
+        .bind(company_id.to_string())
+        .bind(fmt_time(since))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(RecoveryActionFactRow {
+                cause: text(row, "cause")?,
+                status: text(row, "status")?,
+                outcome: opt_text(row, "outcome")?,
+                owner_type: text(row, "owner_type")?,
+                owner_agent_id: opt_text(row, "owner_agent_id")?,
+                return_owner_agent_id: opt_text(row, "return_owner_agent_id")?,
+                evidence: json_text(row, "evidence")?,
+                created_at: parse_time("created_at", &text(row, "created_at")?)?,
+                final_assignee_agent_id: opt_text(row, "final_assignee_agent_id")?,
+                final_issue_status: opt_text(row, "final_issue_status")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Historical system-recovery backfill counts for one
+    /// company over `policyVersion` 1 evidence rows (P33).
+    pub async fn historical_recovery_counts(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<HistoricalRecoveryCounts> {
+        let company = company_id.to_string();
+        let rows = sqlx::query(
+            "SELECT source_issue_id, evidence FROM issue_recovery_actions \
+             WHERE company_id = ?",
+        )
+        .bind(&company)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut kept: Vec<(String, Value)> = Vec::new();
+        for row in &rows {
+            let evidence = json_text(row, "evidence")?;
+            let policy = evidence
+                .get("systemRecovery")
+                .and_then(|state| state.get("policyVersion"));
+            let is_v1 = matches!(policy, Some(Value::String(s)) if s == "1")
+                || policy.and_then(Value::as_i64) == Some(1);
+            if is_v1 {
+                kept.push((text(row, "source_issue_id")?, evidence));
+            }
+        }
+        if kept.is_empty() {
+            return Ok(HistoricalRecoveryCounts::default());
+        }
+
+        let mut counts = HistoricalRecoveryCounts {
+            classified: kept.len() as i64,
+            ..HistoricalRecoveryCounts::default()
+        };
+
+        let issue_rows =
+            sqlx::query("SELECT id, status, execution_run_id FROM issues WHERE company_id = ?")
+                .bind(&company)
+                .fetch_all(&self.pool)
+                .await?;
+        let mut issues: std::collections::HashMap<String, (String, Option<String>)> =
+            std::collections::HashMap::new();
+        for row in &issue_rows {
+            issues.insert(
+                text(row, "id")?,
+                (text(row, "status")?, opt_text(row, "execution_run_id")?),
+            );
+        }
+
+        let wake_rows = sqlx::query(
+            "SELECT run_id, status, requested_by_actor_type, payload \
+             FROM agent_wakeup_requests \
+             WHERE company_id = ? AND status IN \
+             ('coalesced', 'completed', 'deferred_issue_execution')",
+        )
+        .bind(&company)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut delivered_run_ids = std::collections::HashSet::new();
+        let mut deferred_issue_ids = std::collections::HashSet::new();
+        for row in &wake_rows {
+            let status = text(row, "status")?;
+            if matches!(status.as_str(), "coalesced" | "completed")
+                && opt_text(row, "requested_by_actor_type")?.as_deref() == Some("user")
+                && let Some(run_id) = opt_text(row, "run_id")?
+            {
+                delivered_run_ids.insert(run_id);
+            }
+            if status == "deferred_issue_execution"
+                && let Some(payload) = opt_text(row, "payload")?
+                && let Ok(payload) = serde_json::from_str::<Value>(&payload)
+                && let Some(issue_id) = payload.get("issueId").and_then(Value::as_str)
+            {
+                deferred_issue_ids.insert(issue_id.to_owned());
+            }
+        }
+
+        for (source_issue_id, evidence) in &kept {
+            let state_val = evidence
+                .get("systemRecovery")
+                .and_then(|state| state.get("state"));
+            let is_complete = state_val.and_then(Value::as_str) == Some("complete");
+            if is_complete {
+                counts.repaired += 1;
+            }
+            if let Some(state) = state_val
+                && !state.is_null()
+                && !is_complete
+            {
+                counts.unresolved_sources += 1;
+            }
+            let cont_run_id = evidence
+                .get("explicitUserContinuation")
+                .and_then(|cont| cont.get("runId"))
+                .and_then(|value| match value {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Null | Value::Object(_) | Value::Array(_) => None,
+                    scalar => Some(scalar.to_string()),
+                });
+            if let Some(run_id) = &cont_run_id
+                && delivered_run_ids.contains(run_id)
+            {
+                counts.waiting_input_delivered += 1;
+            }
+            let awaiting = is_complete
+                && cont_run_id.is_none()
+                && !deferred_issue_ids.contains(source_issue_id)
+                && matches!(
+                    issues.get(source_issue_id),
+                    Some((status, run))
+                        if !matches!(status.as_str(), "done" | "cancelled") && run.is_none()
+                );
+            if awaiting {
+                counts.awaiting_retry += 1;
+            }
+        }
+        Ok(counts)
+    }
+
     // -- primary agent preference (W4-01, migration 0073) ---------------------
 
     pub async fn get_primary_agent(
@@ -39041,6 +39225,32 @@ pub struct WorkspacePreferenceRow {
     pub time_zone: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// One recovery-action row joined with its source issue's final
+/// assignee/status, for the P33 observability report.
+#[derive(Debug, Clone)]
+pub struct RecoveryActionFactRow {
+    pub cause: String,
+    pub status: String,
+    pub outcome: Option<String>,
+    pub owner_type: String,
+    pub owner_agent_id: Option<String>,
+    pub return_owner_agent_id: Option<String>,
+    pub evidence: Value,
+    pub created_at: OffsetDateTime,
+    pub final_assignee_agent_id: Option<String>,
+    pub final_issue_status: Option<String>,
+}
+
+/// Historical system-recovery backfill counters (P33).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoricalRecoveryCounts {
+    pub classified: i64,
+    pub repaired: i64,
+    pub waiting_input_delivered: i64,
+    pub awaiting_retry: i64,
+    pub unresolved_sources: i64,
 }
 
 fn workspace_preference_from(row: &sqlx::any::AnyRow) -> StoreResult<WorkspacePreferenceRow> {

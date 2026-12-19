@@ -31,4 +31,4 @@ jobs:
       - name: DB ledger + recovery store tests
         run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store
       - name: Recovery route tests
-        run: cargo test -j 8 -p paperclip-server --lib routes_recovery_actions
+        run: cargo test -j 8 -p paperclip-server --lib routes_recovery

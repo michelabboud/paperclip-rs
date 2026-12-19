@@ -53,6 +53,7 @@ pub mod routes_project_side_panels;
 pub mod routes_queued_comments;
 pub mod routes_recent_tasks;
 pub mod routes_recovery_actions;
+pub mod routes_recovery_observability;
 pub mod routes_remote_agent_profiles;
 pub mod routes_resource_memberships;
 pub mod routes_responsibility;
@@ -258,6 +259,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_work_products::routes())
         .merge(routes_mcp5::routes())
         .merge(routes_workspace_preferences::routes())
+        .merge(routes_recovery_observability::routes())
         .merge(routes_remote_agent_profiles::routes())
         .merge(routes_recovery_actions::routes())
         .merge(routes_primary_agent::routes())
@@ -1096,6 +1098,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/dashboard",
         &["get"],
         "Company dashboard summary",
+    ),
+    (
+        "/api/companies/{cid}/recovery-observability",
+        &["get"],
+        "Company recovery observability report",
     ),
     (
         "/api/companies/{cid}/routines",
