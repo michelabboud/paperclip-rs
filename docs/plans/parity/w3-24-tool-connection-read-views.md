@@ -18,6 +18,8 @@ Dev mode: production. Size: 4 routes, no migration, 1 new Rust file.
 
 The builder begins after the schema owners below hand back accepted migrations. The coordinator admits the next ready task after this builder returns its check output.
 
+**Lane split (builder, this session):** W3-09/W3-17 substrate exists (0077 catalog, 0079 profiles); W3-22 (`tool_invocations`, `tool_action_requests`) and W3-10 (`connection_token_issuances`) tables do not exist yet. This lane therefore builds **W3-24a**: examples + icons routes (Step 1 reads except review-counts/usage) with their tests. **W3-24b** (review-counts + usage) is deferred loudly until the W3-22/W3-10 tables land; its Step 1 rows and Step 2/3 sections remain the spec for that follow-up. One signature deviation: `get_tool_example_install_ids` takes the fixture connection name as a parameter instead of hardcoding it in the store.
+
 ## Step 1 · Schema contracts and store reads
 
 Existing substrate is `crates/paperclip-db/migrations/0054_tool_connections_widening.sql` (`tool_applications`, `tool_connections`) and `0057_connection_grants.sql` (`connection_grants`). This plan consumes the following columns from the named upstream build tasks. Send the list to the coordinator before implementation. Apply the prerequisite migrations in the in-memory fixtures.

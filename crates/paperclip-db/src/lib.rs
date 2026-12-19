@@ -11381,6 +11381,42 @@ fn tool_application_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolApplication
 /// lenient fallbacks, E36-11) and the timestamps stay
 /// TEXT verbatim (house style). `enabled` decodes the
 /// stored INTEGER 0/1 to bool.
+/// Slim connection projection for read views (W3-24a): excludes
+/// configuration and credential columns by construction.
+#[derive(Debug, Clone)]
+pub struct ToolConnectionReadTarget {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub uid: String,
+    pub status: String,
+    pub credential_policy: String,
+    pub created_by_user_id: Option<String>,
+}
+
+/// Install-row resolution for the tool example fixture (W3-24a).
+#[derive(Debug, Clone)]
+pub struct ToolExampleInstallRows {
+    pub application_id: Option<Uuid>,
+    pub connection: Option<ToolConnectionReadTarget>,
+    pub profile_id: Option<Uuid>,
+    pub profile_archived: bool,
+    pub profile_binding_id: Option<Uuid>,
+}
+
+/// One icon join row (W3-24a). `config` is carried only for the
+/// server naming helper; never serialized.
+#[derive(Debug, Clone)]
+pub struct ToolIconRow {
+    pub tool_name: String,
+    pub icons: String,
+    pub connection_id: Uuid,
+    pub connection_name: String,
+    pub transport: String,
+    pub config: String,
+    pub application_key: Option<String>,
+    pub application_name: String,
+}
+
 #[derive(Debug)]
 pub struct ToolConnectionRow {
     pub id: Uuid,
@@ -11422,6 +11458,22 @@ const TOOL_CONNECTION_COLUMNS: &str = "id, company_id, application_id, name, uid
     created_by_agent_id, created_by_user_id, created_at, updated_at, \
     health_status, health_message, health_checked_at, last_health_at, \
     last_catalog_refresh_at, last_error";
+
+const TOOL_CONNECTION_READ_TARGET_COLUMNS: &str =
+    "id, company_id, uid, status, credential_policy, created_by_user_id";
+
+fn tool_connection_read_target_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<ToolConnectionReadTarget> {
+    Ok(ToolConnectionReadTarget {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        uid: text(row, "uid")?,
+        status: text(row, "status")?,
+        credential_policy: text(row, "credential_policy")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+    })
+}
 
 fn tool_connection_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConnectionRow> {
     Ok(ToolConnectionRow {
@@ -16457,6 +16509,204 @@ impl Store {
     /// stored verbatim (the store never parses them;
     /// malformed JSON is the route layer's fallback,
     /// E36-11).
+    /// One slim connection read target by id (W3-24a).
+    pub async fn get_tool_connection_read_target(
+        &self,
+        id: Uuid,
+    ) -> StoreResult<Option<ToolConnectionReadTarget>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_READ_TARGET_COLUMNS} FROM tool_connections WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_connection_read_target_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// All slim connection read targets in a company, by id (W3-24a).
+    pub async fn list_tool_connection_read_targets(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ToolConnectionReadTarget>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_READ_TARGET_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? ORDER BY id ASC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_connection_read_target_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Whether an active personal (`kind='user'`) grant exists for
+    /// this user on this connection in this company (W3-24a).
+    pub async fn has_active_personal_tool_grant(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<bool> {
+        let row = sqlx::query(
+            "SELECT 1 AS one FROM connection_grants \
+             WHERE company_id = ? AND connection_id = ? AND kind = 'user' \
+             AND status = 'active' AND subject_user_id = ? LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// Resolve the example-fixture install rows (W3-24a): application
+    /// by key, newest connection by exact fixture name, profile by
+    /// key (archived flag), and its company binding.
+    pub async fn get_tool_example_install_ids(
+        &self,
+        company_id: Uuid,
+        application_key: &str,
+        connection_name: &str,
+        profile_key: &str,
+    ) -> StoreResult<ToolExampleInstallRows> {
+        let app_row = sqlx::query(
+            "SELECT id FROM tool_applications WHERE company_id = ? AND application_key = ? \
+             ORDER BY id ASC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(application_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let application_id = match app_row {
+            Some(row) => Some(parse_uuid("id", &text(&row, "id")?)?),
+            None => None,
+        };
+        let conn_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_READ_TARGET_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND name = ? \
+             ORDER BY updated_at DESC, id DESC LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        let connection = match conn_row {
+            Some(row) => Some(tool_connection_read_target_from(&row)?),
+            None => None,
+        };
+        let profile_row = sqlx::query(
+            "SELECT id, status FROM tool_profiles WHERE company_id = ? AND profile_key = ? \
+             ORDER BY id ASC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(profile_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let (profile_id, profile_archived) = match profile_row {
+            Some(row) => (
+                Some(parse_uuid("id", &text(&row, "id")?)?),
+                text(&row, "status")? == "archived",
+            ),
+            None => (None, false),
+        };
+        let binding_id = match profile_id {
+            Some(pid) => {
+                let row = sqlx::query(
+                    "SELECT id FROM tool_profile_bindings \
+                     WHERE company_id = ? AND profile_id = ? AND target_type = 'company' \
+                     AND target_id = ? ORDER BY id ASC LIMIT 1",
+                )
+                .bind(company_id.to_string())
+                .bind(pid.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+                match row {
+                    Some(row) => Some(parse_uuid("id", &text(&row, "id")?)?),
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        Ok(ToolExampleInstallRows {
+            application_id,
+            connection,
+            profile_id,
+            profile_archived,
+            profile_binding_id: binding_id,
+        })
+    }
+
+    /// Icon join rows for the visible connections (W3-24a):
+    /// active catalog entries with icons on non-archived
+    /// connections, application-consistent, deduped + chunked at
+    /// 500 ids, globally capped at 500 rows.
+    pub async fn list_tool_icon_rows(
+        &self,
+        company_id: Uuid,
+        visible_ids: &[Uuid],
+    ) -> StoreResult<Vec<ToolIconRow>> {
+        use std::collections::HashSet;
+        let mut deduped: Vec<Uuid> = Vec::new();
+        let mut seen: HashSet<Uuid> = HashSet::new();
+        for id in visible_ids {
+            if seen.insert(*id) {
+                deduped.push(*id);
+            }
+        }
+        deduped.sort();
+        let mut out: Vec<ToolIconRow> = Vec::new();
+        for chunk in deduped.chunks(500) {
+            if out.len() >= 500 {
+                break;
+            }
+            let remaining = 500 - out.len();
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT c.tool_name AS tool_name, c.icons AS icons, \
+                 t.id AS connection_id, t.name AS connection_name, \
+                 t.transport AS transport, t.config AS config, \
+                 a.application_key AS application_key, a.name AS application_name \
+                 FROM tool_catalog_entries c \
+                 JOIN tool_connections t ON t.id = c.connection_id AND t.company_id = ? \
+                 JOIN tool_applications a ON a.id = c.application_id \
+                   AND a.company_id = ? AND a.id = t.application_id \
+                 WHERE c.company_id = ? AND t.id IN ({placeholders}) \
+                 AND c.status = 'active' AND c.icons IS NOT NULL \
+                 AND t.status <> 'archived' \
+                 ORDER BY t.id ASC, c.tool_name ASC, c.id ASC LIMIT ?"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(company_id.to_string())
+                .bind(company_id.to_string())
+                .bind(company_id.to_string());
+            for id in chunk {
+                query = query.bind(id.to_string());
+            }
+            query = query.bind(remaining as i64);
+            for row in query.fetch_all(&self.pool).await? {
+                out.push(ToolIconRow {
+                    tool_name: text(&row, "tool_name")?,
+                    icons: text(&row, "icons")?,
+                    connection_id: parse_uuid("connection_id", &text(&row, "connection_id")?)?,
+                    connection_name: text(&row, "connection_name")?,
+                    transport: text(&row, "transport")?,
+                    config: text(&row, "config")?,
+                    application_key: opt_text(&row, "application_key")?,
+                    application_name: text(&row, "application_name")?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn list_tool_connections(
         &self,
         company_id: Uuid,

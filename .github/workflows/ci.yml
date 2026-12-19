@@ -40,3 +40,4 @@ jobs:
           cargo test -j 8 -p paperclip-server --lib routes_agent_interactions
           cargo test -j 8 -p paperclip-server --lib routes_agent_project_access
           cargo test -j 8 -p paperclip-server --lib routes_tool_profiles
+          cargo test -j 8 -p paperclip-server --lib routes_tool_connection_read_views

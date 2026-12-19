@@ -71,6 +71,7 @@ pub mod routes_skills;
 pub mod routes_tool_applications;
 pub mod routes_tool_applications_list;
 pub mod routes_tool_catalog;
+pub mod routes_tool_connection_read_views;
 pub mod routes_tool_connections;
 pub mod routes_tool_content_deletion;
 pub mod routes_tool_profiles;
@@ -299,6 +300,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_interactions::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_profiles::routes())
+        .merge(routes_tool_connection_read_views::routes())
         .merge(routes_tool_applications::routes())
         .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
@@ -2201,6 +2203,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-profile-entries/{id}",
         &["patch", "delete"],
         "Update or delete a tool profile entry",
+    ),
+    (
+        "/api/companies/{cid}/tools/examples",
+        &["get"],
+        "Built-in tool examples for a company",
+    ),
+    (
+        "/api/companies/{cid}/tool-icons",
+        &["get"],
+        "Stored provider tool icons for a company",
     ),
     (
         "/api/companies/{cid}/tools/applications",
