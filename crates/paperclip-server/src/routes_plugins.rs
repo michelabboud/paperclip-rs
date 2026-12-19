@@ -13,16 +13,14 @@
 //! use the actor's effective company access.
 
 use std::collections::HashMap;
-use std::time::UNIX_EPOCH;
 
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -32,7 +30,9 @@ use crate::plugin_worker::{PluginApiRequest, PluginError, is_credential_header};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/plugins", get(list_plugins))
+        // GET /api/plugins is DB-registry-backed in
+        // routes_plugin_registry.rs (W3-36); disk discovery
+        // here drives worker lifecycle only.
         .route("/api/plugins/{id}/start", post(start_plugin))
         .route("/api/plugins/{id}/stop", post(stop_plugin))
         .route("/api/plugins/{id}/restart", post(restart_plugin))
@@ -67,28 +67,6 @@ fn plugin_error(err: PluginError) -> ApiError {
         PluginError::NotRunning(msg) => ApiError::conflict(msg),
         other => ApiError::internal(other.to_string()),
     }
-}
-
-async fn list_plugins(
-    State(state): State<AppState>,
-    actor: Actor,
-) -> Result<Json<Value>, ApiError> {
-    actor.require_board_org_access()?;
-    let manifests = state.plugins.discover().await.map_err(plugin_error)?;
-    let mut entries = Vec::with_capacity(manifests.len());
-    for manifest in manifests {
-        let worker_state = state.plugins.state(&manifest.id).await;
-        entries.push(json!({
-            "id": manifest.id,
-            "apiVersion": manifest.api_version,
-            "capabilities": manifest.capabilities,
-            "apiRoutes": manifest.api_routes,
-            "declaredTools": crate::plugin_host::manifest_declared_tool_names(&manifest),
-            "declaredJobs": crate::plugin_host::manifest_declared_job_keys(&manifest),
-            "state": worker_state.map(|s| s.as_str()),
-        }));
-    }
-    Ok(Json(Value::Array(entries)))
 }
 
 async fn lifecycle(
@@ -496,103 +474,362 @@ async fn proxy_inner(args: ProxyArgs) -> Result<Response, ApiError> {
         .map_err(|_| ApiError::internal("failed to build plugin response"))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PluginUiQuery {
-    company_id: Option<String>,
+/// Serve a declared UI asset within the canonical UI directory.
+fn ui_error(status: StatusCode, message: &str) -> Response {
+    (status, axum::Json(serde_json::json!({ "error": message }))).into_response()
 }
 
-/// Serve a declared UI asset within the canonical UI directory.
+fn is_uuid_input(raw: &str) -> bool {
+    let hex: String = raw.chars().filter(|ch| *ch != '-').collect();
+    // TS UUID_INPUT_PATTERN allows dashes only in canonical spots;
+    // the 32-hex check after dash-stripping is the observable core.
+    raw.len() <= 36 && hex.len() == 32 && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// Lexical `path.resolve` normalization (no filesystem access).
+fn clean_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_plugin_ui_dir(
+    local_plugin_dir: Option<&std::path::Path>,
+    package_name: &str,
+    entrypoints_ui: &str,
+    package_path: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if let Some(package_path) = package_path.filter(|value| !value.is_empty()) {
+        let resolved_package = clean_path(std::path::Path::new(package_path));
+        if resolved_package.exists() {
+            let candidate = clean_path(&resolved_package.join(entrypoints_ui));
+            // TS string-prefix containment (preserved verbatim).
+            if candidate
+                .to_string_lossy()
+                .starts_with(&resolved_package.to_string_lossy().into_owned())
+                && candidate.exists()
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    let local_plugin_dir = local_plugin_dir?;
+    let mut package_root = local_plugin_dir.join("node_modules");
+    for segment in package_name.split('/') {
+        package_root.push(segment);
+    }
+    if !package_root.exists() {
+        let direct = local_plugin_dir.join(package_name);
+        if direct.exists() {
+            package_root = direct;
+        } else {
+            return None;
+        }
+    }
+    let ui_dir = clean_path(&package_root.join(entrypoints_ui));
+    if ui_dir.exists() { Some(ui_dir) } else { None }
+}
+
+fn is_content_hashed(basename: &str) -> bool {
+    let Some((stem, _ext)) = basename.rsplit_once('.') else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    for i in (0..bytes.len()).rev() {
+        if bytes[i] == b'-' || bytes[i] == b'.' {
+            let tail = &stem[i + 1..];
+            return tail.len() >= 8 && tail.chars().all(|ch| ch.is_ascii_hexdigit());
+        }
+    }
+    false
+}
+
+fn ui_mime(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "eot" => "application/vnd.ms-fontobject",
+        "ico" => "image/x-icon",
+        "txt" => "text/plain; charset=utf-8",
+        _ => return None,
+    })
+}
+
+/// Compact MD5 (RFC 1321) for the TS ETag format
+/// `"` + md5(`v2:{size}-{mtimeMs}`)[0:16] + `"`.
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut data = input.to_vec();
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_le_bytes());
+    for chunk in data.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(tmp.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for word in [a0, b0, c0, d0] {
+        for byte in word.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// DB-backed plugin UI serving (W3-36; TS plugin-ui-static.ts).
+/// No upfront auth: `?companyId` is the only access trigger and
+/// absent means public (ready plugins only). `devUiUrl` proxy is
+/// deferred (falls through to static, as when unconfigured).
 async fn serve_plugin_ui(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, path)): Path<(String, String)>,
-    Query(query): Query<PluginUiQuery>,
+    Query(query): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if !matches!(actor, Actor::Agent { .. }) {
-        actor.require_board_org_access()?;
-    }
-    if let Some(company_id) = query
-        .company_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
+    // Authenticated deployments keep the pre-W3-36 posture
+    // (anon 401); local mode serves ready plugins publicly
+    // without companyId, per TS plugin-ui-static.
+    if matches!(actor, Actor::None)
+        && state.config.deployment_mode == crate::config::DeploymentMode::Authenticated
     {
-        let company_id =
-            uuid::Uuid::parse_str(company_id).map_err(|_| ApiError::resource_not_found())?;
-        actor.require_company(company_id)?;
-        state.store.get_company(company_id).await?;
-    }
-    let Some(ui_dir) = state.plugins.ui_dir(&id).await.map_err(plugin_error)? else {
-        return Err(ApiError::not_found(format!(
-            "plugin {id} has no UI entrypoint"
-        )));
-    };
-    let canonical = match ui_dir.join(&path).canonicalize() {
-        Ok(candidate) => candidate,
-        Err(_) => {
-            return Err(ApiError::not_found("plugin UI asset not found"));
-        }
-    };
-    if !canonical.starts_with(&ui_dir) {
-        return Err(ApiError::forbidden(
-            "plugin UI path escapes the plugin ui directory",
+        return Ok(ui_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication required",
         ));
     }
-    if !canonical.is_file() {
-        return Err(ApiError::not_found("plugin UI asset not found"));
+    if path.is_empty() {
+        return Ok(ui_error(StatusCode::BAD_REQUEST, "File path is required"));
     }
-    let metadata = tokio::fs::metadata(&canonical)
-        .await
-        .map_err(|_| ApiError::internal("failed to stat plugin UI asset"))?;
-    let mtime_secs = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let etag = format!("\"{:x}-{:x}\"", metadata.len(), mtime_secs);
-    if headers
-        .get(axum::http::header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        == Some(etag.as_str())
-    {
-        return Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(axum::http::header::ETAG, etag)
-            .body(Body::empty())
-            .map_err(|_| ApiError::internal("failed to build plugin response"));
+    let stripped = id
+        .strip_prefix('{')
+        .and_then(|value| value.strip_suffix('}'))
+        .unwrap_or(&id)
+        .to_owned();
+    let plugin = if is_uuid_input(&stripped) {
+        match uuid::Uuid::parse_str(&stripped) {
+            Ok(uuid) => state.store.get_plugin_by_id(uuid).await?,
+            Err(_) => None,
+        }
+    } else {
+        None
     }
-    let bytes = tokio::fs::read(&canonical)
-        .await
-        .map_err(|_| ApiError::internal("failed to read plugin UI asset"))?;
-    let extension = canonical
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase);
-    let content_type = match extension.as_deref() {
-        Some("js" | "mjs") => "text/javascript",
-        Some("css") => "text/css",
-        Some("json" | "map") => "application/json",
-        Some("html") => "text/html",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("woff2") => "font/woff2",
-        Some("txt") => "text/plain",
-        Some("wasm") => "application/wasm",
-        _ => "application/octet-stream",
+    .or(state.store.get_plugin_by_key(&id).await?);
+    let Some(plugin) = plugin else {
+        return Ok(ui_error(StatusCode::NOT_FOUND, "Plugin not found"));
     };
-    Response::builder()
+    if plugin.status != "ready" {
+        return Ok(ui_error(
+            StatusCode::FORBIDDEN,
+            &format!("Plugin UI is not available (status: {})", plugin.status),
+        ));
+    }
+    let manifest: Value = serde_json::from_str(&plugin.manifest_json).unwrap_or(Value::Null);
+    let entrypoints_ui = manifest
+        .get("entrypoints")
+        .and_then(|entrypoints| entrypoints.get("ui"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let Some(entrypoints_ui) = entrypoints_ui else {
+        return Ok(ui_error(
+            StatusCode::NOT_FOUND,
+            "Plugin does not declare a UI bundle",
+        ));
+    };
+    let company_values: Vec<&String> = query
+        .iter()
+        .filter(|(key, _)| key == "companyId")
+        .map(|(_, value)| value)
+        .collect();
+    if company_values.len() > 1 {
+        return Ok(ui_error(
+            StatusCode::BAD_REQUEST,
+            "\"companyId\" must be a string when provided",
+        ));
+    }
+    if let Some(raw_company) = company_values.first() {
+        let company_id = raw_company.trim();
+        if !company_id.is_empty() {
+            let parsed = uuid::Uuid::parse_str(company_id).ok();
+            match &actor {
+                Actor::None => {
+                    return Ok(ui_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
+                }
+                Actor::Agent {
+                    company_id: owner, ..
+                } => {
+                    if parsed != Some(*owner) {
+                        return Ok(ui_error(
+                            StatusCode::FORBIDDEN,
+                            "Agent key cannot access another company",
+                        ));
+                    }
+                }
+                Actor::Board { .. } => {
+                    let allowed = parsed.is_some_and(|cid| actor.can_access_company(cid));
+                    if !allowed {
+                        return Ok(ui_error(
+                            StatusCode::FORBIDDEN,
+                            "User does not have access to this company",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let Some(ui_dir) = resolve_plugin_ui_dir(
+        state.config.plugin_dir.as_deref(),
+        &plugin.package_name,
+        entrypoints_ui,
+        plugin.package_path.as_deref(),
+    ) else {
+        return Ok(ui_error(
+            StatusCode::NOT_FOUND,
+            "Plugin UI directory not found",
+        ));
+    };
+    let requested = if std::path::Path::new(&path).is_absolute() {
+        clean_path(std::path::Path::new(&path))
+    } else {
+        clean_path(&ui_dir.join(&path))
+    };
+    let Ok(real_file) = requested.canonicalize() else {
+        return Ok(ui_error(StatusCode::NOT_FOUND, "File not found"));
+    };
+    let Ok(real_ui_dir) = ui_dir.canonicalize() else {
+        return Ok(ui_error(StatusCode::NOT_FOUND, "File not found"));
+    };
+    if real_file.strip_prefix(&real_ui_dir).is_err() {
+        return Ok(ui_error(StatusCode::FORBIDDEN, "Access denied"));
+    }
+    if !real_file.is_file() {
+        return Ok(ui_error(StatusCode::NOT_FOUND, "File not found"));
+    }
+    let metadata = tokio::fs::metadata(&real_file)
+        .await
+        .map_err(|_| ApiError::internal("Failed to serve file"))?;
+    let basename = real_file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut builder = Response::builder();
+    builder = builder.header(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    if is_content_hashed(&basename) {
+        builder = builder.header(
+            axum::http::header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable",
+        );
+    } else {
+        let mtime_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        let digest = md5_hex(format!("v2:{}-{mtime_ms}", metadata.len()).as_bytes());
+        let etag = format!("\"{}\"", &digest[..16]);
+        if headers
+            .get(axum::http::header::IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok())
+            == Some(etag.as_str())
+        {
+            let not_modified = builder
+                .status(StatusCode::NOT_MODIFIED)
+                .header(
+                    axum::http::header::CACHE_CONTROL,
+                    "public, max-age=0, must-revalidate",
+                )
+                .header(axum::http::header::ETAG, etag)
+                .body(Body::empty())
+                .map_err(|_| ApiError::internal("Failed to serve file"))?;
+            return Ok(not_modified);
+        }
+        builder = builder
+            .header(
+                axum::http::header::CACHE_CONTROL,
+                "public, max-age=0, must-revalidate",
+            )
+            .header(axum::http::header::ETAG, etag);
+    }
+    if let Some(content_type) = ui_mime(&real_file) {
+        builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
+    }
+    let bytes = tokio::fs::read(&real_file)
+        .await
+        .map_err(|_| ApiError::internal("Failed to serve file"))?;
+    builder
         .status(StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, content_type)
-        .header(axum::http::header::ETAG, etag)
         .body(Body::from(bytes))
-        .map_err(|_| ApiError::internal("failed to build plugin response"))
+        .map_err(|_| ApiError::internal("Failed to serve file"))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1298,10 +1535,25 @@ for line in sys.stdin:
             .expect("bindings dropped");
         assert!(bindings.is_empty(), "{bindings:?}");
 
-        // List route carries S5.3 declared tools/jobs (names/keys
-        // only; malformed tool entries skipped).
+        // List route is registry-backed (W3-36): the declared
+        // tools/jobs travel inside manifestJson now.
+        store
+            .install_plugin(&paperclip_db::NewPlugin {
+                plugin_key: "acme.good".to_owned(),
+                package_name: "acme.good".to_owned(),
+                version: "1.0.0".to_owned(),
+                api_version: 1,
+                categories_json: "[]".to_owned(),
+                manifest_json: manifest.to_string(),
+                package_path: None,
+            })
+            .await
+            .expect("seed registry row");
+        let list_router = routes()
+            .merge(crate::routes_plugin_registry::routes())
+            .with_state(state.clone());
         let (status, body) = send(
-            router,
+            list_router,
             peered(
                 Request::builder()
                     .method("GET")
@@ -1317,10 +1569,18 @@ for line in sys.stdin:
             .as_array()
             .expect("plugins array")
             .iter()
-            .find(|entry| entry["id"] == json!("acme.good"))
+            .find(|entry| entry["pluginKey"] == json!("acme.good"))
             .expect("acme.good entry");
-        assert_eq!(entry["declaredTools"], json!(["echo.tool"]), "{entry}");
-        assert_eq!(entry["declaredJobs"], json!(["nightly.job"]), "{entry}");
+        assert_eq!(
+            entry["manifestJson"]["tools"][0]["name"],
+            json!("echo.tool"),
+            "{entry}"
+        );
+        assert_eq!(
+            entry["manifestJson"]["jobs"][0]["jobKey"],
+            json!("nightly.job"),
+            "{entry}"
+        );
 
         // Stop any spawned incarnation so temp cleanup is quiet.
         let _ = state
@@ -1328,5 +1588,16 @@ for line in sys.stdin:
             .stop_for_company("acme.good", company.id)
             .await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn md5_known_answer_vectors() {
+        // RFC 1321 test suite (W3-36 ETag digest).
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"The quick brown fox jumps over the lazy dog"),
+            "9e107d9d372bb6826bd81d3542a419d6"
+        );
     }
 }

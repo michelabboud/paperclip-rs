@@ -400,6 +400,9 @@ impl Config {
                             "instance.general.feedbackDataSharingPreference" => {
                                 Some("feedbackDataSharingPreference".to_owned())
                             }
+                            // W3-36: plugin management visibility (TS
+                            // `instance.plugins` hidden section).
+                            "instance.plugins" => Some("instance.plugins".to_owned()),
                             _ => None,
                         })
                         .collect()

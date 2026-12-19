@@ -385,6 +385,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0081_skill_test_runs",
         include_str!("../migrations/0081_skill_test_runs.sql"),
     ),
+    (
+        "0082_plugin_registry",
+        include_str!("../migrations/0082_plugin_registry.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -7789,6 +7793,288 @@ impl Store {
         Ok(out)
     }
 
+    /// Register a plugin (W3-36). Existing live key → conflict
+    /// (TS verbatim); soft-deleted key reactivates the same row
+    /// as `installed`; fresh rows get `max(install_order)+1`.
+    /// The idempotent bundled-registration variant is deferred
+    /// with loader execution (W3-37).
+    pub async fn install_plugin(&self, new: &NewPlugin) -> StoreResult<PluginRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        let mut tx = self.begin_write().await?;
+        let existing = sqlx::query("SELECT id, status FROM plugins WHERE plugin_key = ?")
+            .bind(&new.plugin_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(row) = &existing {
+            let status = text(row, "status")?;
+            if status != "uninstalled" {
+                return Err(StoreError::Conflict(format!(
+                    "Plugin already installed: {}",
+                    new.plugin_key
+                )));
+            }
+            let existing_id = parse_uuid("id", &text(row, "id")?)?;
+            sqlx::query(
+                "UPDATE plugins SET package_name = ?, package_path = ?, version = ?, \
+                 api_version = ?, categories = ?, manifest_json = ?, \
+                 status = 'installed', last_error = NULL, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(&new.package_name)
+            .bind(new.package_path.as_deref())
+            .bind(&new.version)
+            .bind(new.api_version)
+            .bind(&new.categories_json)
+            .bind(&new.manifest_json)
+            .bind(&stamp)
+            .bind(existing_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return match self.get_plugin_by_id(existing_id).await? {
+                Some(row) => Ok(row),
+                None => Err(StoreError::NotFound(format!("plugin {existing_id}"))),
+            };
+        }
+        let order_row = sqlx::query("SELECT COALESCE(MAX(install_order), 0) AS n FROM plugins")
+            .fetch_one(&mut *tx)
+            .await?;
+        let install_order = int(&order_row, "n")? + 1;
+        let inserted = sqlx::query(
+            "INSERT INTO plugins \
+             (id, plugin_key, package_name, version, api_version, categories, \
+              manifest_json, status, install_order, package_path, last_error, \
+              installed_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'installed', ?, ?, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(&new.plugin_key)
+        .bind(&new.package_name)
+        .bind(&new.version)
+        .bind(new.api_version)
+        .bind(&new.categories_json)
+        .bind(&new.manifest_json)
+        .bind(install_order)
+        .bind(new.package_path.as_deref())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await;
+        if let Err(sqlx::Error::Database(ref db_err)) = inserted
+            && db_err.is_unique_violation()
+        {
+            return Err(StoreError::Conflict(format!(
+                "Plugin already installed: {}",
+                new.plugin_key
+            )));
+        }
+        inserted?;
+        tx.commit().await?;
+        match self.get_plugin_by_id(id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound(format!("plugin {id}"))),
+        }
+    }
+
+    pub async fn get_plugin_by_id(&self, id: Uuid) -> StoreResult<Option<PluginRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {PLUGIN_COLUMNS} FROM plugins WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(plugin_row_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_plugin_by_key(&self, plugin_key: &str) -> StoreResult<Option<PluginRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {PLUGIN_COLUMNS} FROM plugins WHERE plugin_key = ?"
+        )))
+        .bind(plugin_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(plugin_row_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// TS `resolvePlugin`: UUID → by-id then by-key; non-UUID →
+    /// by-key only.
+    pub async fn resolve_plugin(&self, reference: &str) -> StoreResult<Option<PluginRow>> {
+        if let Ok(id) = Uuid::parse_str(reference)
+            && let Some(row) = self.get_plugin_by_id(id).await?
+        {
+            return Ok(Some(row));
+        }
+        self.get_plugin_by_key(reference).await
+    }
+
+    /// Registry list ordered by `install_order` (W3-36);
+    /// optional status fence.
+    pub async fn list_plugins(&self, status: Option<&str>) -> StoreResult<Vec<PluginRow>> {
+        let rows = match status {
+            Some(status) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT {PLUGIN_COLUMNS} FROM plugins WHERE status = ? \
+                     ORDER BY install_order, id"
+                )))
+                .bind(status)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT {PLUGIN_COLUMNS} FROM plugins ORDER BY install_order, id"
+                )))
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(plugin_row_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Set status + last_error (W3-36). `None` = missing row.
+    pub async fn update_plugin_status(
+        &self,
+        id: Uuid,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> StoreResult<Option<PluginRow>> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE plugins SET status = ?, last_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(last_error)
+        .bind(&stamp)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_plugin_by_id(id).await
+    }
+
+    /// CAS status update (W3-36): only lands while the row still
+    /// carries `expected_status`. `None` = missing or lost race.
+    pub async fn update_plugin_status_if(
+        &self,
+        id: Uuid,
+        expected_status: &str,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> StoreResult<Option<PluginRow>> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE plugins SET status = ?, last_error = ?, updated_at = ? \
+             WHERE id = ? AND status = ?",
+        )
+        .bind(status)
+        .bind(last_error)
+        .bind(&stamp)
+        .bind(id.to_string())
+        .bind(expected_status)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_plugin_by_id(id).await
+    }
+
+    /// Soft uninstall (status only) or purge hard delete
+    /// (W3-36). Returns the pre-delete row on purge.
+    pub async fn uninstall_plugin(&self, id: Uuid, purge: bool) -> StoreResult<Option<PluginRow>> {
+        let current = match self.get_plugin_by_id(id).await? {
+            Some(row) => row,
+            None => return Ok(None),
+        };
+        if purge {
+            sqlx::query("DELETE FROM plugins WHERE id = ?")
+                .bind(id.to_string())
+                .execute(&self.pool)
+                .await?;
+            return Ok(Some(current));
+        }
+        let stamp = fmt_time(now());
+        sqlx::query("UPDATE plugins SET status = 'uninstalled', updated_at = ? WHERE id = ?")
+            .bind(&stamp)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        self.get_plugin_by_id(id).await
+    }
+
+    /// Company settings read (W3-36). No row = plugin enabled
+    /// with default settings (TS semantics).
+    pub async fn get_plugin_company_settings(
+        &self,
+        company_id: Uuid,
+        plugin_id: Uuid,
+    ) -> StoreResult<Option<PluginCompanySettingsRow>> {
+        let row = sqlx::query(
+            "SELECT id, company_id, plugin_id, enabled, settings_json, last_error, \
+             created_at, updated_at FROM plugin_company_settings \
+             WHERE company_id = ? AND plugin_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(plugin_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(plugin_settings_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Company settings upsert (W3-36).
+    pub async fn upsert_plugin_company_settings(
+        &self,
+        company_id: Uuid,
+        plugin_id: Uuid,
+        enabled: bool,
+        settings_json: &str,
+        last_error: Option<&str>,
+    ) -> StoreResult<PluginCompanySettingsRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO plugin_company_settings \
+             (id, company_id, plugin_id, enabled, settings_json, last_error, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, plugin_id) DO UPDATE SET \
+               enabled = excluded.enabled, settings_json = excluded.settings_json, \
+               last_error = excluded.last_error, updated_at = excluded.updated_at",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(plugin_id.to_string())
+        .bind(if enabled { 1 } else { 0 })
+        .bind(settings_json)
+        .bind(last_error)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        match self
+            .get_plugin_company_settings(company_id, plugin_id)
+            .await?
+        {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound("plugin company settings".to_owned())),
+        }
+    }
+
     pub async fn link_issue_approval(
         &self,
         issue_id: Uuid,
@@ -12555,6 +12841,52 @@ pub struct NewSkillTestRun {
     pub retention_days: i64,
 }
 
+/// One `plugins` registry row (W3-36, migration 0082).
+/// JSON columns stay verbatim TEXT; the route layer owns the
+/// parsed projection.
+#[derive(Debug, Clone)]
+pub struct PluginRow {
+    pub id: Uuid,
+    pub plugin_key: String,
+    pub package_name: String,
+    pub version: String,
+    pub api_version: i64,
+    pub categories: String,
+    pub manifest_json: String,
+    pub status: String,
+    pub install_order: Option<i64>,
+    pub package_path: Option<String>,
+    pub last_error: Option<String>,
+    pub installed_at: String,
+    pub updated_at: String,
+}
+
+/// Plugin install input (W3-36): manifest resolution/validation
+/// is the loader's job (deferred); the store persists verbatim.
+#[derive(Debug, Clone)]
+pub struct NewPlugin {
+    pub plugin_key: String,
+    pub package_name: String,
+    pub version: String,
+    pub api_version: i64,
+    pub categories_json: String,
+    pub manifest_json: String,
+    pub package_path: Option<String>,
+}
+
+/// One `plugin_company_settings` row (W3-36, 0082).
+#[derive(Debug, Clone)]
+pub struct PluginCompanySettingsRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub plugin_id: Uuid,
+    pub enabled: bool,
+    pub settings_json: String,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// Template create input (W3-33): trims/placeholder checks are
 /// the server's job; the store persists verbatim.
 #[derive(Debug, Clone)]
@@ -12885,6 +13217,41 @@ fn skill_test_run_from(row: &sqlx::any::AnyRow) -> StoreResult<SkillTestRunRow> 
         superseded_at: opt_text(row, "superseded_at")?,
         harness_issue_expires_at: opt_text(row, "harness_issue_expires_at")?,
         harness_issue_deleted_at: opt_text(row, "harness_issue_deleted_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+const PLUGIN_COLUMNS: &str = "id, plugin_key, package_name, version, api_version, \
+    categories, manifest_json, status, install_order, package_path, last_error, \
+    installed_at, updated_at";
+
+fn plugin_row_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginRow> {
+    Ok(PluginRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        plugin_key: text(row, "plugin_key")?,
+        package_name: text(row, "package_name")?,
+        version: text(row, "version")?,
+        api_version: int(row, "api_version")?,
+        categories: text(row, "categories")?,
+        manifest_json: text(row, "manifest_json")?,
+        status: text(row, "status")?,
+        install_order: opt_int(row, "install_order")?,
+        package_path: opt_text(row, "package_path")?,
+        last_error: opt_text(row, "last_error")?,
+        installed_at: text(row, "installed_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+fn plugin_settings_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginCompanySettingsRow> {
+    Ok(PluginCompanySettingsRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        plugin_id: parse_uuid("plugin_id", &text(row, "plugin_id")?)?,
+        enabled: int(row, "enabled")? != 0,
+        settings_json: text(row, "settings_json")?,
+        last_error: opt_text(row, "last_error")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })

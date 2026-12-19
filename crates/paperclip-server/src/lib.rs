@@ -49,6 +49,7 @@ pub mod routes_mcp4;
 pub mod routes_mcp5;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
+pub mod routes_plugin_registry;
 pub mod routes_plugins;
 pub mod routes_portability;
 pub mod routes_primary_agent;
@@ -287,6 +288,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_resource_memberships::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
+        .merge(routes_plugin_registry::routes())
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
         .merge(routes_decisions::routes())
@@ -1810,7 +1812,47 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["get"],
         "Company live events WebSocket",
     ),
-    ("/api/plugins", &["get"], "List discovered plugins"),
+    ("/api/plugins", &["get"], "List registered plugins"),
+    (
+        "/api/plugins/examples",
+        &["get"],
+        "List bundled plugin examples",
+    ),
+    (
+        "/api/plugins/ui-contributions",
+        &["get"],
+        "List ready plugin UI contributions",
+    ),
+    (
+        "/api/plugins/install",
+        &["post"],
+        "Install a plugin (execution deferred)",
+    ),
+    (
+        "/api/plugins/{pluginId}",
+        &["get", "delete"],
+        "Get or remove a registered plugin",
+    ),
+    (
+        "/api/plugins/{pluginId}/health",
+        &["get"],
+        "Plugin registry health checks",
+    ),
+    (
+        "/api/plugins/{pluginId}/enable",
+        &["post"],
+        "Enable a plugin",
+    ),
+    (
+        "/api/plugins/{pluginId}/disable",
+        &["post"],
+        "Disable a plugin",
+    ),
+    (
+        "/api/plugins/{pluginId}/upgrade",
+        &["post"],
+        "Upgrade a plugin",
+    ),
     (
         "/api/plugins/{id}/start",
         &["post"],

@@ -121,10 +121,32 @@ fn config_authenticated() -> Config {
 }
 
 async fn app_with(config: Config) -> axum::Router {
+    app_with_store(config).await.0
+}
+
+/// W3-36: the GET /api/plugins list is registry-backed; tests
+/// that assert on it seed DB rows through the returned store.
+async fn app_with_store(config: Config) -> (axum::Router, paperclip_db::Store) {
     let store = paperclip_db::Store::connect_memory()
         .await
         .expect("memory store");
-    app(AppState::new(store, config))
+    let state = AppState::new(store.clone(), config);
+    (app(state), store)
+}
+
+async fn seed_registry_plugin(store: &paperclip_db::Store, key: &str) {
+    store
+        .install_plugin(&paperclip_db::NewPlugin {
+            plugin_key: key.to_owned(),
+            package_name: key.to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: 1,
+            categories_json: "[]".to_owned(),
+            manifest_json: "{}".to_owned(),
+            package_path: None,
+        })
+        .await
+        .expect("seed registry plugin");
 }
 
 fn loopback_peer() -> SocketAddr {
@@ -197,12 +219,13 @@ async fn anonymous_list_is_401_no_auth_exemption() {
 async fn lifecycle_and_scoped_proxy_round_trip() {
     let dir = temp_plugins_dir("lifecycle");
     write_plugin(&dir, "acme.fake", true);
-    let router = app_with(config_with_plugin_dir(Some(&dir))).await;
+    let (router, store) = app_with_store(config_with_plugin_dir(Some(&dir))).await;
+    seed_registry_plugin(&store, "acme.fake").await;
 
     let (status, body, _) = send(&router, request("GET", "/api/plugins", None, true)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body[0]["id"], "acme.fake");
-    assert_eq!(body[0]["state"], Value::Null);
+    assert_eq!(status, StatusCode::OK, "list body: {body}");
+    assert_eq!(body[0]["pluginKey"], "acme.fake");
+    assert_eq!(body[0]["status"], "installed");
 
     let (status, body, _) = send(
         &router,
@@ -596,10 +619,29 @@ fn plugin_request(method: &str, uri: &str, credential: (&str, &str)) -> Request<
     req
 }
 
+async fn seed_ready_ui_plugin(store: &paperclip_db::Store, root: &Path) {
+    let row = store
+        .install_plugin(&paperclip_db::NewPlugin {
+            plugin_key: "acme.ui".to_owned(),
+            package_name: "acme.ui".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: 1,
+            categories_json: "[]".to_owned(),
+            manifest_json: json!({ "id": "acme.ui", "entrypoints": { "ui": "ui" } }).to_string(),
+            package_path: Some(root.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("seed ui plugin");
+    store
+        .update_plugin_status(row.id, "ready", None)
+        .await
+        .expect("mark ready");
+}
+
 #[tokio::test]
 async fn plugin_ui_respects_organization_and_company_access() {
     let dir = temp_plugins_dir("ui-access");
-    write_plugin_with_ui(&dir, "acme.ui");
+    let root = write_plugin_with_ui(&dir, "acme.ui");
     let store = paperclip_db::Store::connect_memory().await.unwrap();
     let company = store.create_company("Acme", "ACME").await.unwrap().id;
     let foreign = store.create_company("Other", "OTH").await.unwrap().id;
@@ -631,6 +673,7 @@ async fn plugin_ui_respects_organization_and_company_access() {
         )
         .await
         .unwrap();
+    seed_ready_ui_plugin(&store, &root).await;
     let router = app(AppState::new(store, config_with_plugin_dir(Some(&dir))));
     let path = "/_plugins/acme.ui/ui/index.js";
     let scoped = format!("{path}?companyId={company}");
@@ -654,14 +697,17 @@ async fn plugin_ui_respects_organization_and_company_access() {
         let foreign = send_raw(&router, plugin_request("GET", &foreign, credential)).await;
         let missing = send_raw(&router, plugin_request("GET", &missing, credential)).await;
         assert_eq!(foreign, missing);
-        assert_eq!(foreign.0, StatusCode::NOT_FOUND);
+        assert_eq!(foreign.0, StatusCode::FORBIDDEN);
     }
-    let (status, _, _) = send_raw(
+    // W3-36 TS semantics: no companyId means public serving for
+    // ready plugins (no upfront auth on the UI-static route).
+    let (status, _, bytes) = send_raw(
         &router,
         plugin_request("GET", path, ("cookie", &outsider_cookie)),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"console.log('hi');\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -773,7 +819,8 @@ async fn plugin_ui_serving_contains_traversal_and_symlinks() {
     let secret = dir.join("secret.txt");
     std::fs::write(&secret, "SECRET-OUTSIDE").expect("secret");
     std::os::unix::fs::symlink(&secret, root.join("ui").join("link.txt")).expect("symlink");
-    let router = app_with(config_with_plugin_dir(Some(&dir))).await;
+    let (router, store) = app_with_store(config_with_plugin_dir(Some(&dir))).await;
+    seed_ready_ui_plugin(&store, &root).await;
 
     let (status, headers, bytes) = send_raw(
         &router,
@@ -785,7 +832,7 @@ async fn plugin_ui_serving_contains_traversal_and_symlinks() {
         headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()),
-        Some("text/javascript")
+        Some("application/javascript; charset=utf-8")
     );
     assert!(String::from_utf8_lossy(&bytes).contains("console.log"));
     let etag = headers
@@ -907,14 +954,20 @@ async fn node_modules_discovery_finds_conventional_names_only() {
     )
     .expect("empty package.json");
 
-    let router = app_with(config_with_plugin_dir(Some(&dir))).await;
+    // W3-36: GET /api/plugins is registry-backed; disk discovery
+    // now surfaces only through start/stop below. Seed the rows
+    // the list asserts on.
+    let (router, store) = app_with_store(config_with_plugin_dir(Some(&dir))).await;
+    for key in ["acme.local", "acme.nmx", "acme.nmy"] {
+        seed_registry_plugin(&store, key).await;
+    }
     let (status, body, _) = send(&router, request("GET", "/api/plugins", None, true)).await;
     assert_eq!(status, StatusCode::OK, "list body: {body}");
     let ids: Vec<&str> = body
         .as_array()
         .expect("list array")
         .iter()
-        .map(|entry| entry["id"].as_str().expect("id"))
+        .map(|entry| entry["pluginKey"].as_str().expect("pluginKey"))
         .collect();
     assert_eq!(ids.len(), 3, "ids: {ids:?}");
     assert!(ids.contains(&"acme.local"), "ids: {ids:?}");
@@ -987,15 +1040,11 @@ async fn worker_entrypoint_escaping_package_root_is_never_executed() {
     write_plugin(&dir, "acme.good", false);
 
     let router = app_with(config_with_plugin_dir(Some(&dir))).await;
+    // W3-36: the list is registry-backed (empty here); entrypoint
+    // escape filtering is exercised by the start attempts below.
     let (status, body, _) = send(&router, request("GET", "/api/plugins", None, true)).await;
     assert_eq!(status, StatusCode::OK, "list body: {body}");
-    let ids: Vec<&str> = body
-        .as_array()
-        .expect("list array")
-        .iter()
-        .map(|entry| entry["id"].as_str().expect("id"))
-        .collect();
-    assert_eq!(ids, vec!["acme.good"], "ids: {ids:?}");
+    assert_eq!(body, json!([]));
 
     for id in ["acme.evilrel", "acme.evilabs", "acme.evillink"] {
         let (status, _, _) = send(
