@@ -15,6 +15,7 @@ pub mod responsibility_bars;
 pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_adapters;
+pub mod routes_attention_run_history;
 pub mod routes_auth;
 pub mod routes_billing_invoices;
 pub mod routes_case_annotations;
@@ -234,6 +235,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_instance_lifecycle::routes())
         .merge(routes_instance_server_metrics::routes())
         .merge(routes_issues::routes())
+        .merge(routes_attention_run_history::routes())
         .merge(routes_accounting_health::routes())
         .merge(routes_billing_invoices::routes())
         .merge(routes_feedback_reads::routes())
@@ -934,6 +936,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/issues",
         &["get", "post"],
         "List and create issues in a company",
+    ),
+    (
+        "/api/companies/{cid}/attention/run-history",
+        &["get"],
+        "List attention run history for a company",
     ),
     (
         "/api/companies/{cid}/issues/summaries",

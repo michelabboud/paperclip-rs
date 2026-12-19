@@ -30,5 +30,7 @@ jobs:
         run: cargo clippy -j 8 -p paperclip-db -p paperclip-server --all-targets -- -D warnings
       - name: DB ledger + recovery store tests
         run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store
-      - name: Recovery route tests
-        run: cargo test -j 8 -p paperclip-server --lib routes_recovery
+      - name: Recovery + attention route tests
+        run: |
+          cargo test -j 8 -p paperclip-server --lib routes_recovery
+          cargo test -j 8 -p paperclip-server --lib routes_attention_run_history

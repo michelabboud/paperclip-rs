@@ -16435,6 +16435,294 @@ impl Store {
         Ok(out)
     }
 
+    /// Attention run history (W4-05): recent failed or timed-out
+    /// runs and provider-limit waits for one company, newest
+    /// first, restricted to tasks `actor` may read under tree
+    /// control visibility. Scans candidates in batches of 200
+    /// (an inaccessible batch never stops the scan) and returns
+    /// at most 100 rows projected for the HTTP route:
+    /// `{runId, agentId, agentName, taskId, taskTitle,
+    /// identifier, recordedAt, reason, outcome}` with fixed
+    /// reason/outcome labels. `before` is the exclusive
+    /// `(created_at, id)` cursor of the last row already shown.
+    pub async fn list_attention_run_history(
+        &self,
+        company_id: Uuid,
+        actor: &tree_control::TreeControlActor,
+        before: Option<(OffsetDateTime, Uuid)>,
+    ) -> StoreResult<Vec<Value>> {
+        const PAGE_LIMIT: usize = 100;
+        const BATCH_SIZE: usize = 200;
+
+        struct Candidate {
+            run_id: Uuid,
+            agent_id: String,
+            agent_name: String,
+            task_id: Uuid,
+            task_title: String,
+            identifier: Option<String>,
+            task_status: String,
+            created_at: String,
+            error_code: Option<String>,
+        }
+
+        fn legacy_snapshot_task_id(raw: &str) -> Option<Uuid> {
+            let payload: Value = serde_json::from_str(raw).ok()?;
+            for key in ["issueId", "taskId"] {
+                if let Some(text) = payload.get(key).and_then(Value::as_str)
+                    && let Ok(id) = Uuid::parse_str(text.trim())
+                {
+                    return Some(id);
+                }
+            }
+            None
+        }
+
+        let mut visible: Vec<Candidate> = Vec::new();
+        let mut after: Option<(String, String)> = None;
+        let mut first_batch = true;
+
+        loop {
+            let mut sql = "SELECT r.id, r.agent_id, a.name AS agent_name, r.issue_id, \
+                 r.scope_kind, r.context_snapshot, r.created_at, r.error_code \
+                 FROM heartbeat_runs r \
+                 JOIN agents a ON a.id = r.agent_id AND a.company_id = r.company_id \
+                 WHERE r.company_id = ? \
+                   AND (r.status IN ('failed', 'timed_out') \
+                        OR r.error_code = 'provider_limit_wait')"
+                .to_owned();
+            // Cursor binds are collected in placeholder order and
+            // applied to the single query built after the SQL text
+            // is complete.
+            let mut cursor_binds: Vec<String> = Vec::new();
+            if first_batch {
+                match before {
+                    Some((at, _)) if at.nanosecond() % 1_000_000 != 0 => {
+                        sql.push_str(" AND r.created_at <= ?");
+                        cursor_binds.push(fmt_time(at));
+                    }
+                    Some((at, id)) => {
+                        sql.push_str(" AND (r.created_at < ? OR (r.created_at = ? AND r.id < ?))");
+                        cursor_binds.push(fmt_time(at));
+                        cursor_binds.push(fmt_time(at));
+                        cursor_binds.push(id.to_string());
+                    }
+                    None => {}
+                }
+            } else if let Some((created_at, id)) = &after {
+                sql.push_str(" AND (r.created_at < ? OR (r.created_at = ? AND r.id < ?))");
+                cursor_binds.push(created_at.clone());
+                cursor_binds.push(created_at.clone());
+                cursor_binds.push(id.clone());
+            }
+            sql.push_str(" ORDER BY r.created_at DESC, r.id DESC LIMIT 200");
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+            for bind in cursor_binds {
+                query = query.bind(bind);
+            }
+            let rows = query.fetch_all(&self.pool).await?;
+            if rows.is_empty() {
+                break;
+            }
+            let batch_len = rows.len();
+            let last_created = text(rows.last().expect("non-empty batch"), "created_at")?;
+            let last_id = text(rows.last().expect("non-empty batch"), "id")?;
+
+            struct RawCandidate {
+                run_id: Uuid,
+                agent_id: String,
+                agent_name: String,
+                task_id: Option<Uuid>,
+                created_at: String,
+                error_code: Option<String>,
+            }
+            let mut raws: Vec<RawCandidate> = Vec::with_capacity(rows.len());
+            let mut task_ids: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+            for row in &rows {
+                let typed =
+                    opt_text(row, "issue_id")?.and_then(|raw| Uuid::parse_str(raw.trim()).ok());
+                let task_id = match typed {
+                    Some(id) => Some(id),
+                    None if opt_text(row, "scope_kind")?.as_deref() == Some("issue") => {
+                        opt_text(row, "context_snapshot")?
+                            .and_then(|raw| legacy_snapshot_task_id(&raw))
+                    }
+                    None => None,
+                };
+                if let Some(id) = task_id {
+                    task_ids.insert(id);
+                }
+                raws.push(RawCandidate {
+                    run_id: parse_uuid("id", &text(row, "id")?)?,
+                    agent_id: text(row, "agent_id")?,
+                    agent_name: text(row, "agent_name")?,
+                    task_id,
+                    created_at: text(row, "created_at")?,
+                    error_code: opt_text(row, "error_code")?,
+                });
+            }
+
+            let mut eligible: std::collections::HashMap<Uuid, (Option<String>, String, String)> =
+                std::collections::HashMap::new();
+            if !task_ids.is_empty() {
+                let placeholders = vec!["?"; task_ids.len()].join(", ");
+                let issue_sql = format!(
+                    "SELECT id, identifier, title, status, hidden_at, scope, \
+                     conversation_agent_id FROM issues \
+                     WHERE company_id = ? AND id IN ({placeholders})"
+                );
+                let mut issue_query =
+                    sqlx::query(sqlx::AssertSqlSafe(issue_sql)).bind(company_id.to_string());
+                for id in &task_ids {
+                    issue_query = issue_query.bind(id.to_string());
+                }
+                for row in issue_query.fetch_all(&self.pool).await? {
+                    let hidden = opt_text(&row, "hidden_at")?.is_some();
+                    let scope = opt_text(&row, "scope")?;
+                    let conversation = opt_text(&row, "conversation_agent_id")?.is_some();
+                    if !hidden && scope.as_deref() != Some("chat") && !conversation {
+                        let id = parse_uuid("id", &text(&row, "id")?)?;
+                        eligible.insert(
+                            id,
+                            (
+                                opt_text(&row, "identifier")?,
+                                text(&row, "title")?,
+                                text(&row, "status")?,
+                            ),
+                        );
+                    }
+                }
+            }
+            let eligible_ids: std::collections::BTreeSet<Uuid> = eligible.keys().copied().collect();
+            let allowed = if eligible_ids.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                self.readable_tree_issues(company_id, actor, &eligible_ids)
+                    .await?
+            };
+
+            for raw in raws {
+                if visible.len() >= PAGE_LIMIT {
+                    break;
+                }
+                let Some(task_id) = raw.task_id else {
+                    continue;
+                };
+                if allowed.contains(&task_id)
+                    && let Some((identifier, title, status)) = eligible.get(&task_id)
+                {
+                    visible.push(Candidate {
+                        run_id: raw.run_id,
+                        agent_id: raw.agent_id,
+                        agent_name: raw.agent_name,
+                        task_id,
+                        task_title: title.clone(),
+                        identifier: identifier.clone(),
+                        task_status: status.clone(),
+                        created_at: raw.created_at,
+                        error_code: raw.error_code,
+                    });
+                }
+            }
+
+            after = Some((last_created, last_id));
+            first_batch = false;
+            if visible.len() >= PAGE_LIMIT || batch_len < BATCH_SIZE {
+                break;
+            }
+        }
+
+        if visible.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let task_ids: std::collections::BTreeSet<Uuid> =
+            visible.iter().map(|candidate| candidate.task_id).collect();
+        let placeholders = vec!["?"; task_ids.len()].join(", ");
+
+        let later_sql = format!(
+            "SELECT issue_id, created_at FROM heartbeat_runs \
+             WHERE company_id = ? AND status IN ('running', 'succeeded') \
+               AND issue_id IN ({placeholders})"
+        );
+        let mut later_query =
+            sqlx::query(sqlx::AssertSqlSafe(later_sql)).bind(company_id.to_string());
+        for id in &task_ids {
+            later_query = later_query.bind(id.to_string());
+        }
+        let mut later_rows: Vec<(Uuid, String)> = Vec::new();
+        for row in later_query.fetch_all(&self.pool).await? {
+            if let Some(raw) = opt_text(&row, "issue_id")?
+                && let Ok(id) = Uuid::parse_str(raw.trim())
+            {
+                later_rows.push((id, text(&row, "created_at")?));
+            }
+        }
+
+        let recovery_sql = format!(
+            "SELECT source_issue_id, evidence FROM issue_recovery_actions \
+             WHERE company_id = ? AND cause = 'native_provider_usage_limit' \
+               AND status = 'resolved' AND source_issue_id IN ({placeholders})"
+        );
+        let mut recovery_query =
+            sqlx::query(sqlx::AssertSqlSafe(recovery_sql)).bind(company_id.to_string());
+        for id in &task_ids {
+            recovery_query = recovery_query.bind(id.to_string());
+        }
+        let mut resolved_pairs: std::collections::HashSet<(Uuid, Uuid)> =
+            std::collections::HashSet::new();
+        for row in recovery_query.fetch_all(&self.pool).await? {
+            let Ok(source) = Uuid::parse_str(text(&row, "source_issue_id")?.trim()) else {
+                continue;
+            };
+            let Ok(evidence) = serde_json::from_str::<Value>(&text(&row, "evidence")?) else {
+                continue;
+            };
+            if let Some(run_raw) = evidence.get("runId").and_then(Value::as_str)
+                && let Ok(run_id) = Uuid::parse_str(run_raw.trim())
+            {
+                resolved_pairs.insert((source, run_id));
+            }
+        }
+
+        let mut out = Vec::with_capacity(visible.len());
+        for candidate in visible {
+            let reason = if matches!(
+                candidate.error_code.as_deref(),
+                Some("provider_limit_wait") | Some("native_provider_usage_limit")
+            ) {
+                "Provider usage limit"
+            } else {
+                "Failed run"
+            };
+            let outcome = if candidate.task_status == "done" {
+                "Task completed"
+            } else if candidate.task_status == "cancelled" {
+                "Task cancelled"
+            } else if later_rows.iter().any(|(task_id, created_at)| {
+                *task_id == candidate.task_id && created_at.as_str() > candidate.created_at.as_str()
+            }) {
+                "Work resumed"
+            } else if resolved_pairs.contains(&(candidate.task_id, candidate.run_id)) {
+                "Recovery resolved"
+            } else {
+                "Run recorded"
+            };
+            out.push(serde_json::json!({
+                "runId": candidate.run_id.to_string(),
+                "agentId": candidate.agent_id,
+                "agentName": candidate.agent_name,
+                "taskId": candidate.task_id.to_string(),
+                "taskTitle": candidate.task_title,
+                "identifier": candidate.identifier,
+                "recordedAt": candidate.created_at,
+                "reason": reason,
+                "outcome": outcome,
+            }));
+        }
+        Ok(out)
+    }
+
     /// Live runs for one issue (W2-08): queued/running rows
     /// joined to their same-company agent, newest first, no
     /// limit. DTO through `createdAt` is real; every field
