@@ -25,11 +25,12 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use paperclip_db::{
     DeleteToolProfileOutcome, NewToolProfile, NewToolProfileEntry, ReviewNewToolsOutcome,
-    TOOL_PROFILE_NAME_CONFLICT, ToolCatalogEntryRow, ToolProfileBindingRow, ToolProfileEntryRow,
-    ToolProfilePatch, ToolProfileRow, pending_catalog_entries,
+    TOOL_PROFILE_NAME_CONFLICT, ToolCatalogEntryRow, ToolConnectionInstallRow, ToolConnectionRow,
+    ToolProfileBindingRow, ToolProfileEntryRow, ToolProfilePatch, ToolProfileRow,
+    pending_catalog_entries,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -41,7 +42,6 @@ use crate::routes_access::permission_held;
 
 const PROFILE_NOT_FOUND: &str = "Tool profile not found";
 const ENTRY_NOT_FOUND: &str = "Tool profile entry not found";
-const CONNECTION_NOT_FOUND: &str = "Tool connection not found";
 const EXPECTED_ID: &str = "Expected a resource identifier";
 
 const PROFILE_STATUSES: [&str; 4] = ["draft", "active", "disabled", "archived"];
@@ -90,6 +90,22 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/tool-profiles/{id}/new-tools/review",
             axum::routing::post(review_new_tools),
+        )
+        .route(
+            "/api/companies/{cid}/tools/profiles/{id}/bind",
+            post(bind_profile_route),
+        )
+        .route(
+            "/api/companies/{cid}/tools/profiles/{id}/unbind",
+            post(unbind_profile_route),
+        )
+        .route(
+            "/api/companies/{cid}/tools/profiles/effective/agents/{agent_id}",
+            get(effective_agent_profiles),
+        )
+        .route(
+            "/api/tool-connections/{id}/installs",
+            get(get_connection_installs).put(put_connection_installs),
         )
         .route(
             "/api/tool-profiles/{id}/entries",
@@ -1355,6 +1371,923 @@ async fn delete_entry(
     Ok(Json(entry_json(&deleted)).into_response())
 }
 
+// -- W3-18 effective-access resolver (pure core, TS port) -------------------
+//
+// Port of `effectiveToolProfileBindings` +
+// `narrowestScopeBindings` (tool-profile-binding-precedence.ts),
+// `resolveCatalogAccess` + boundary catalog filter
+// (profiles/resolution.ts, connection-access-boundary.ts).
+// Conditions on entries are IGNORED here (W3-19 decide owns
+// them, plan Q11). Inputs are pre-fetched rows; the handler
+// owns store reads.
+
+fn binding_tier_rank(target_type: &str) -> i64 {
+    match target_type {
+        "gateway" => 0,
+        "issue" => 1,
+        "routine" => 2,
+        "agent" => 3,
+        "project" => 4,
+        "company" => 5,
+        _ => 99,
+    }
+}
+
+fn profile_metadata_str(profile: &ToolProfileRow, key: &str) -> Option<String> {
+    profile
+        .metadata
+        .as_object()
+        .and_then(|meta| meta.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// TS `isConnectionAccessProfile` verbatim (precedence.ts:64).
+fn is_connection_access_profile(profile: &ToolProfileRow, connection_id: Option<&str>) -> bool {
+    let Some(meta) = profile.metadata.as_object() else {
+        return false;
+    };
+    let meta_str = |key: &str| meta.get(key).and_then(Value::as_str);
+    if meta_str("source") == Some("connection_intent") {
+        if let (Some(conn), Some(agent)) = (meta_str("connectionId"), meta_str("agentId")) {
+            return profile.profile_key == format!("connection-intent:{conn}:{agent}")
+                && connection_id.is_none_or(|want| want == conn);
+        }
+        return false;
+    }
+    let source = meta_str("source");
+    if !matches!(
+        source,
+        Some("app_gallery_finish") | Some("tool_connection_install")
+    ) {
+        return false;
+    }
+    let Some(conn) = meta_str("connectionId") else {
+        return false;
+    };
+    if profile.profile_key != format!("app:{conn}") {
+        return false;
+    }
+    connection_id.is_none_or(|want| want == conn)
+}
+
+fn narrowest_scope_bindings(bindings: &[ToolProfileBindingRow]) -> Vec<ToolProfileBindingRow> {
+    if bindings.is_empty() {
+        return Vec::new();
+    }
+    let winning = bindings
+        .iter()
+        .map(|b| binding_tier_rank(&b.target_type))
+        .min()
+        .unwrap_or(99);
+    let mut out: Vec<ToolProfileBindingRow> = bindings
+        .iter()
+        .filter(|b| binding_tier_rank(&b.target_type) == winning)
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.profile_id.to_string().cmp(&b.profile_id.to_string()))
+    });
+    out
+}
+
+/// TS `effectiveToolProfileBindings` (precedence.ts:83-113):
+/// intent-profile bindings leave the narrowest-scope pool;
+/// app/intent profile bindings append; dedupe by triple.
+fn effective_profile_bindings(
+    bindings: &[ToolProfileBindingRow],
+    candidate_profiles: &[ToolProfileRow],
+) -> Vec<ToolProfileBindingRow> {
+    let by_id: std::collections::HashMap<Uuid, &ToolProfileRow> = candidate_profiles
+        .iter()
+        .map(|profile| (profile.id, profile))
+        .collect();
+    let access_ids: std::collections::HashSet<Uuid> = candidate_profiles
+        .iter()
+        .filter(|profile| {
+            profile_metadata_str(profile, "source").as_deref() == Some("connection_intent")
+        })
+        .map(|profile| profile.id)
+        .collect();
+    let app_ids: std::collections::HashSet<Uuid> = candidate_profiles
+        .iter()
+        .filter(|profile| is_connection_access_profile(profile, None))
+        .map(|profile| profile.id)
+        .collect();
+    let pooled: Vec<ToolProfileBindingRow> = bindings
+        .iter()
+        .filter(|binding| !access_ids.contains(&binding.profile_id))
+        .cloned()
+        .collect();
+    let mut selected = narrowest_scope_bindings(&pooled);
+    selected.extend(
+        bindings
+            .iter()
+            .filter(|binding| {
+                app_ids.contains(&binding.profile_id) && by_id.contains_key(&binding.profile_id)
+            })
+            .cloned(),
+    );
+    let mut seen: std::collections::HashSet<(String, String, Uuid)> =
+        std::collections::HashSet::new();
+    selected.retain(|binding| {
+        seen.insert((
+            binding.target_type.clone(),
+            binding.target_id.clone(),
+            binding.profile_id,
+        ))
+    });
+    selected
+}
+
+fn profile_ids_in_binding_order(bindings: &[ToolProfileBindingRow]) -> Vec<Uuid> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for binding in bindings {
+        if seen.insert(binding.profile_id) {
+            out.push(binding.profile_id);
+        }
+    }
+    out
+}
+
+/// TS `hasAgentAccessConfiguredMarker` (boundary.ts:28).
+fn has_access_marker(connection: &ToolConnectionRow) -> bool {
+    let config: Value = serde_json::from_str(&connection.config).unwrap_or(Value::Null);
+    let Some(map) = config.as_object() else {
+        return false;
+    };
+    map.get("agentAccessConfigured").and_then(Value::as_bool) == Some(true)
+        || map.get("mcpAgentAccessConfigured").and_then(Value::as_bool) == Some(true)
+}
+
+/// TS `connectionRequiresInstall` (boundary.ts:37-48).
+fn connection_requires_install(
+    transport: Option<&str>,
+    has_any_installs: bool,
+    marker: bool,
+    has_unbound_managed: bool,
+) -> bool {
+    transport == Some("plugin") || has_any_installs || marker || has_unbound_managed
+}
+
+struct EffectiveInputs {
+    agent_id: Uuid,
+    /// Effective bindings (post effective_profile_bindings).
+    bindings: Vec<ToolProfileBindingRow>,
+    /// Active profiles in binding order.
+    active_profiles: Vec<ToolProfileRow>,
+    /// All entries of active profiles, (created_at, id) order.
+    entries: Vec<ToolProfileEntryRow>,
+    /// Active company catalog, tool_name order.
+    catalog: Vec<ToolCatalogEntryRow>,
+    agent_ids: Vec<Uuid>,
+    /// Agent-scope install rows (company + agent targets).
+    agent_installs: Vec<ToolConnectionInstallRow>,
+    /// All installs per connection id (any target), for boundary.
+    installs_by_connection: std::collections::HashMap<Uuid, Vec<ToolConnectionInstallRow>>,
+    connections_by_id: std::collections::HashMap<Uuid, ToolConnectionRow>,
+    managed_profiles: Vec<ToolProfileRow>,
+    bound_profile_ids: std::collections::HashSet<Uuid>,
+}
+
+/// TS `resolveInstalledConnectionsForAgent` projection:
+/// installed connections (name order) with installs attached.
+fn installed_connections_json(inputs: &EffectiveInputs) -> Vec<Value> {
+    let mut conn_ids: Vec<Uuid> = inputs
+        .agent_installs
+        .iter()
+        .map(|row| row.connection_id)
+        .collect();
+    conn_ids.sort();
+    conn_ids.dedup();
+    let mut rows: Vec<&ToolConnectionRow> = conn_ids
+        .iter()
+        .filter_map(|id| inputs.connections_by_id.get(id))
+        .collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    rows.iter()
+        .map(|conn| {
+            let mut installs: Vec<&ToolConnectionInstallRow> = inputs
+                .agent_installs
+                .iter()
+                .filter(|row| row.connection_id == conn.id)
+                .collect();
+            installs.sort_by(|a, b| {
+                a.target_type
+                    .cmp(&b.target_type)
+                    .then_with(|| a.target_id.cmp(&b.target_id))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let mut body = crate::routes_tool_connections::connection_json(conn);
+            body["installs"] = Value::Array(installs.iter().map(|row| install_json(row)).collect());
+            body
+        })
+        .collect()
+}
+
+fn install_json(row: &paperclip_db::ToolConnectionInstallRow) -> Value {
+    json!({
+        "id": row.id,
+        "companyId": row.company_id,
+        "connectionId": row.connection_id,
+        "targetType": row.target_type,
+        "targetId": row.target_id,
+        "createdByAgentId": row.created_by_agent_id,
+        "createdByUserId": row.created_by_user_id,
+        "createdAt": row.created_at,
+    })
+}
+
+/// Pure resolver core (plan step 3): precedence + boundary
+/// catalog filter + per-profile exclude-first union.
+fn resolve_effective(inputs: &EffectiveInputs) -> Value {
+    let installed_conn_ids: std::collections::HashSet<Uuid> = inputs
+        .agent_installs
+        .iter()
+        .map(|row| row.connection_id)
+        .collect();
+    // Boundary: blocked = uninstalled connections requiring install.
+    let mut blocked: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut seen_conn: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    for entry in &inputs.catalog {
+        if installed_conn_ids.contains(&entry.connection_id)
+            || !seen_conn.insert(entry.connection_id)
+        {
+            continue;
+        }
+        let conn_id = entry.connection_id;
+        let conn_str = conn_id.to_string();
+        let has_any = inputs
+            .installs_by_connection
+            .get(&conn_id)
+            .is_some_and(|rows| !rows.is_empty());
+        let managed: Vec<&ToolProfileRow> = inputs
+            .managed_profiles
+            .iter()
+            .filter(|profile| is_connection_access_profile(profile, Some(&conn_str)))
+            .collect();
+        let has_unbound = managed
+            .iter()
+            .any(|profile| !inputs.bound_profile_ids.contains(&profile.id));
+        let (transport, marker) = match inputs.connections_by_id.get(&conn_id) {
+            Some(conn) => (Some(conn.transport.as_str()), has_access_marker(conn)),
+            None => (None, false),
+        };
+        let installed_for_agent = inputs
+            .agent_installs
+            .iter()
+            .any(|row| row.connection_id == conn_id);
+        if connection_requires_install(transport, has_any, marker, has_unbound)
+            && !installed_for_agent
+        {
+            blocked.insert(conn_id);
+        }
+    }
+    let eligible: Vec<&ToolCatalogEntryRow> = inputs
+        .catalog
+        .iter()
+        .filter(|entry| !blocked.contains(&entry.connection_id))
+        .collect();
+
+    // Per-profile exclude-first union (resolveCatalogAccess).
+    let mut allowed_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut allowed_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let entries_by_profile: std::collections::HashMap<Uuid, Vec<&ToolProfileEntryRow>> = inputs
+        .entries
+        .iter()
+        .fold(std::collections::HashMap::new(), |mut map, entry| {
+            map.entry(entry.profile_id).or_default().push(entry);
+            map
+        });
+    for profile in &inputs.active_profiles {
+        let profile_entries = entries_by_profile
+            .get(&profile.id)
+            .cloned()
+            .unwrap_or_default();
+        let includes: Vec<&&ToolProfileEntryRow> = profile_entries
+            .iter()
+            .filter(|entry| entry.effect == "include")
+            .collect();
+        let excludes: Vec<&&ToolProfileEntryRow> = profile_entries
+            .iter()
+            .filter(|entry| entry.effect == "exclude")
+            .collect();
+        for candidate in &eligible {
+            if excludes
+                .iter()
+                .any(|entry| entry_matches_catalog(entry, candidate))
+            {
+                continue;
+            }
+            if profile.default_action == "allow"
+                || includes
+                    .iter()
+                    .any(|entry| entry_matches_catalog(entry, candidate))
+            {
+                allowed_ids.insert(candidate.id);
+                allowed_names.insert(candidate.tool_name.clone());
+            }
+        }
+        for entry in includes
+            .iter()
+            .filter(|entry| entry.selector_type == "tool_name")
+        {
+            let Some(name) = &entry.tool_name else {
+                continue;
+            };
+            let excluded = excludes.iter().any(|item| {
+                item.selector_type == "tool_name"
+                    && item.tool_name.as_deref() == Some(name.as_str())
+            });
+            if !excluded {
+                allowed_names.insert(name.clone());
+            }
+        }
+    }
+
+    let eligible_rows: Vec<ToolCatalogEntryRow> =
+        eligible.iter().map(|entry| (*entry).clone()).collect();
+    let profiles_json: Vec<Value> = inputs
+        .active_profiles
+        .iter()
+        .map(|profile| {
+            let profile_entries: Vec<ToolProfileEntryRow> = entries_by_profile
+                .get(&profile.id)
+                .map(|rows| rows.iter().map(|row| (*row).clone()).collect())
+                .unwrap_or_default();
+            let profile_bindings: Vec<ToolProfileBindingRow> = inputs
+                .bindings
+                .iter()
+                .filter(|binding| binding.profile_id == profile.id)
+                .cloned()
+                .collect();
+            let summary = summarize_profile(
+                profile,
+                &profile_entries,
+                &profile_bindings,
+                &eligible_rows,
+                &inputs.agent_ids,
+            );
+            let pending_count =
+                pending_catalog_entries(profile, &profile_entries, &eligible_rows).len();
+            details_json(
+                profile,
+                &ProfileDetails {
+                    entries: profile_entries,
+                    bindings: profile_bindings,
+                    summary,
+                    pending_count,
+                },
+            )
+        })
+        .collect();
+    let allowed_tools: Vec<Value> = eligible
+        .iter()
+        .filter(|entry| allowed_ids.contains(&entry.id))
+        .map(|entry| crate::routes_tool_catalog::catalog_json(entry))
+        .collect();
+    json!({
+        "agentId": inputs.agent_id,
+        "profiles": profiles_json,
+        "entries": inputs.entries.iter().map(entry_json).collect::<Vec<_>>(),
+        "bindings": inputs.bindings.iter().map(binding_json).collect::<Vec<_>>(),
+        "allowedTools": allowed_tools,
+        "allowedToolNames": allowed_names.into_iter().collect::<Vec<_>>(),
+        "installedConnections": installed_connections_json(inputs),
+    })
+}
+
+// -- W3-18 routes: bind/unbind, effective access, installs -----------------
+
+const BINDING_TARGET_TYPE_422: &str =
+    "targetType must be one of: company, agent, project, routine, issue, gateway";
+const BINDING_TARGET_ID_422: &str = "targetId is required and must be 1..200 characters";
+const BINDING_PRIORITY_422: &str = "priority must be an integer between 0 and 10000";
+const BINDING_METADATA_422: &str = "metadata must be an object";
+const INSTALL_TARGET_TYPE_422: &str = "Invalid option: expected one of \"company\"|\"agent\"";
+const CONNECTION_NOT_FOUND: &str = "Tool connection not found";
+
+fn binding_target_type(body: &Value) -> Result<String, ApiError> {
+    match body.get("targetType").and_then(Value::as_str) {
+        Some(text)
+            if matches!(
+                text,
+                "company" | "agent" | "project" | "routine" | "issue" | "gateway"
+            ) =>
+        {
+            Ok(text.to_owned())
+        }
+        _ => Err(ApiError::validation(BINDING_TARGET_TYPE_422)),
+    }
+}
+
+fn binding_target_id(body: &Value) -> Result<String, ApiError> {
+    match body.get("targetId").and_then(Value::as_str) {
+        Some(text) => {
+            let trimmed = text.trim();
+            let len = trimmed.chars().count();
+            if (1..=200).contains(&len) {
+                Ok(trimmed.to_owned())
+            } else {
+                Err(ApiError::validation(BINDING_TARGET_ID_422))
+            }
+        }
+        _ => Err(ApiError::validation(BINDING_TARGET_ID_422)),
+    }
+}
+
+/// TS target existence (`assertBindingTargetExists`, service.ts:324-400).
+/// Gateway: table deferred to W3-21 (U4) — row written unchecked.
+async fn assert_binding_target_exists(
+    state: &AppState,
+    company_id: Uuid,
+    target_type: &str,
+    target_id: &str,
+) -> Result<(), ApiError> {
+    let unprocessable = |msg: &str| ApiError::validation(msg.to_owned());
+    match target_type {
+        "company" => {
+            if target_id != company_id.to_string() {
+                return Err(unprocessable(
+                    "Tool profile binding company target must match the profile company",
+                ));
+            }
+            Ok(())
+        }
+        "agent" | "project" | "routine" | "issue" => {
+            let label = match target_type {
+                "agent" => "agent",
+                "project" => "project",
+                "routine" => "routine",
+                _ => "issue",
+            };
+            let Some(target_uuid) = Uuid::parse_str(target_id).ok() else {
+                return Err(unprocessable(&format!(
+                    "Tool profile binding {label} target was not found"
+                )));
+            };
+            let found = match target_type {
+                "agent" => state
+                    .store
+                    .get_agent(target_uuid)
+                    .await
+                    .ok()
+                    .is_some_and(|agent| agent.company_id == company_id),
+                "project" => state
+                    .store
+                    .get_project(target_uuid)
+                    .await
+                    .ok()
+                    .is_some_and(|project| project.company_id == company_id),
+                "routine" => state
+                    .store
+                    .get_routine(target_uuid)
+                    .await
+                    .ok()
+                    .is_some_and(|row| {
+                        row.get("companyId").and_then(Value::as_str)
+                            == Some(company_id.to_string().as_str())
+                    }),
+                _ => state
+                    .store
+                    .get_issue(target_uuid)
+                    .await
+                    .ok()
+                    .is_some_and(|issue| issue.company_id == company_id),
+            };
+            if found {
+                Ok(())
+            } else {
+                Err(unprocessable(&format!(
+                    "Tool profile binding {label} target was not found"
+                )))
+            }
+        }
+        // gateway (U4): W3-21 owns the gateways table + check.
+        _ => Ok(()),
+    }
+}
+
+/// POST /companies/:companyId/tools/profiles/:profileId/bind
+/// (Q3/Q4/Q5 order: gate -> body 422s -> parse -> load ->
+/// target existence -> insert; dup -> coded 409).
+async fn bind_profile_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid_raw, profile_raw)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let company_id = path_uuid(&cid_raw)?;
+    mutation_gate(&state, &actor, company_id, "resource not found").await?;
+    let target_type = binding_target_type(&body)?;
+    let target_id = binding_target_id(&body)?;
+    let priority = match body.get("priority") {
+        None | Some(Value::Null) => 100i64,
+        Some(value) => match value.as_f64() {
+            Some(n) if n.fract() == 0.0 && (0.0..=10000.0).contains(&n) => n as i64,
+            _ => return Err(ApiError::validation(BINDING_PRIORITY_422)),
+        },
+    };
+    let metadata = match body.get("metadata") {
+        None | Some(Value::Null) => json!({}),
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(_) => return Err(ApiError::validation(BINDING_METADATA_422)),
+    };
+    let profile = load_profile(&state, &profile_raw).await?;
+    if profile.company_id != company_id {
+        return Err(ApiError::not_found(PROFILE_NOT_FOUND));
+    }
+    assert_binding_target_exists(&state, company_id, &target_type, &target_id).await?;
+    let created_by_user = board_actor_id(&actor);
+    match state
+        .store
+        .create_profile_binding(
+            company_id,
+            profile.id,
+            &target_type,
+            &target_id,
+            priority,
+            &metadata,
+            None,
+            Some(&created_by_user),
+        )
+        .await
+    {
+        Ok(binding) => {
+            log_profile_activity(
+                &state,
+                &actor,
+                company_id,
+                "tool_profile_binding.created",
+                "tool_profile_binding",
+                binding.id,
+                json!({
+                    "profileId": binding.profile_id,
+                    "targetType": binding.target_type,
+                    "targetId": binding.target_id,
+                }),
+            )
+            .await?;
+            Ok((StatusCode::CREATED, Json(binding_json(&binding))).into_response())
+        }
+        Err(paperclip_db::StoreError::Conflict(_)) => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": TOOL_PROFILE_NAME_CONFLICT,
+                "code": "tool_access_name_conflict",
+            })),
+        )
+            .into_response()),
+        Err(err) => Err(ApiError::from(err)),
+    }
+}
+
+/// POST /companies/:companyId/tools/profiles/:profileId/unbind
+/// (Q3/Q5: gate -> target 422s -> parse -> load -> delete;
+/// `{unbound: 0}` is success).
+async fn unbind_profile_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid_raw, profile_raw)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let company_id = path_uuid(&cid_raw)?;
+    mutation_gate(&state, &actor, company_id, "resource not found").await?;
+    let target_type = binding_target_type(&body)?;
+    let target_id = binding_target_id(&body)?;
+    let profile = load_profile(&state, &profile_raw).await?;
+    if profile.company_id != company_id {
+        return Err(ApiError::not_found(PROFILE_NOT_FOUND));
+    }
+    let unbound = state
+        .store
+        .delete_profile_bindings(company_id, profile.id, &target_type, &target_id)
+        .await?;
+    log_profile_activity(
+        &state,
+        &actor,
+        company_id,
+        "tool_profile_binding.deleted",
+        "tool_profile",
+        profile.id,
+        json!({
+            "targetType": target_type,
+            "targetId": target_id,
+            "unbound": unbound,
+        }),
+    )
+    .await?;
+    Ok(Json(json!({ "unbound": unbound })).into_response())
+}
+
+/// GET /companies/:companyId/tools/profiles/effective/agents/:agentId
+/// (Q8-Q12; TS getEffectiveProfilesForAgent + route gates).
+/// Agent self-read is denied by the bounded board guard
+/// (Q2 recorded divergence from TS assertBoardOrAgent).
+async fn effective_agent_profiles(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid_raw, agent_raw)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    read_gate(&actor)?;
+    let company_id = path_uuid(&cid_raw)?;
+    actor.require_company(company_id)?;
+    let agent_id = Uuid::parse_str(&agent_raw).ok().filter(|candidate| {
+        // assertOptionalAgent fence is resolved against the
+        // store below; parse failure collapses to the same 422.
+        let _ = candidate;
+        true
+    });
+    let agent_ok = match agent_id {
+        Some(id) => state
+            .store
+            .get_agent(id)
+            .await
+            .ok()
+            .is_some_and(|agent| agent.company_id == company_id),
+        None => false,
+    };
+    if !agent_ok {
+        return Err(ApiError::validation(
+            "Tool profile effective agent must belong to the same company",
+        ));
+    }
+    let agent_id = agent_id.expect("parsed and verified above");
+
+    let scope_bindings = state
+        .store
+        .list_bindings_for_agent_scope(company_id, agent_id)
+        .await?;
+    let company_profiles = state.store.list_tool_profiles(company_id).await?;
+    let profiles_by_id: HashMap<Uuid, ToolProfileRow> = company_profiles
+        .iter()
+        .map(|profile| (profile.id, profile.clone()))
+        .collect();
+    let candidate_profiles: Vec<ToolProfileRow> = profile_ids_in_binding_order(&scope_bindings)
+        .iter()
+        .filter_map(|id| profiles_by_id.get(id).cloned())
+        .collect();
+    let bindings = effective_profile_bindings(&scope_bindings, &candidate_profiles);
+    let active_profiles: Vec<ToolProfileRow> = profile_ids_in_binding_order(&bindings)
+        .iter()
+        .filter_map(|id| profiles_by_id.get(id))
+        .filter(|profile| profile.status == "active")
+        .cloned()
+        .collect();
+
+    let agent_installs = state
+        .store
+        .list_installs_for_agent_scope(company_id, agent_id)
+        .await?;
+    let connections_by_id: HashMap<Uuid, ToolConnectionRow> = state
+        .store
+        .list_tool_connections(company_id)
+        .await?
+        .into_iter()
+        .map(|conn| (conn.id, conn))
+        .collect();
+
+    if active_profiles.is_empty() {
+        let inputs = EffectiveInputs {
+            agent_id,
+            bindings,
+            active_profiles,
+            entries: Vec::new(),
+            catalog: Vec::new(),
+            agent_ids: Vec::new(),
+            agent_installs,
+            installs_by_connection: HashMap::new(),
+            connections_by_id,
+            managed_profiles: Vec::new(),
+            bound_profile_ids: HashSet::new(),
+        };
+        return Ok(Json(resolve_effective(&inputs)).into_response());
+    }
+
+    // Entries for active profiles, global (created_at, id) order.
+    let mut entries: Vec<ToolProfileEntryRow> = Vec::new();
+    for profile in &active_profiles {
+        entries.extend(state.store.list_profile_entries(profile.id).await?);
+    }
+    entries.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    // Active company catalog in tool_name order (TS loadCatalog).
+    let mut catalog: Vec<ToolCatalogEntryRow> = state
+        .store
+        .list_company_catalog_entries(company_id)
+        .await?
+        .into_iter()
+        .filter(|entry| entry.status == "active")
+        .collect();
+    catalog.sort_by(|a, b| a.tool_name.cmp(&b.tool_name).then_with(|| a.id.cmp(&b.id)));
+    let agent_ids = state.store.list_company_agent_ids(company_id).await?;
+
+    // Boundary inputs: installs for every catalog connection.
+    let installed_ids: HashSet<Uuid> = agent_installs.iter().map(|row| row.connection_id).collect();
+    let mut installs_by_connection: HashMap<Uuid, Vec<ToolConnectionInstallRow>> = HashMap::new();
+    let mut catalog_conn_ids: Vec<Uuid> = Vec::new();
+    for entry in &catalog {
+        if !catalog_conn_ids.contains(&entry.connection_id) {
+            catalog_conn_ids.push(entry.connection_id);
+        }
+    }
+    for conn_id in &catalog_conn_ids {
+        let rows = state
+            .store
+            .list_connection_installs(company_id, *conn_id)
+            .await?;
+        installs_by_connection.insert(*conn_id, rows);
+    }
+    let managed_profiles = state
+        .store
+        .list_active_managed_profiles(company_id, &catalog_conn_ids)
+        .await?;
+    let managed_ids: Vec<Uuid> = managed_profiles.iter().map(|p| p.id).collect();
+    let bound_profile_ids = state
+        .store
+        .profile_ids_with_bindings(company_id, &managed_ids)
+        .await?;
+    let _ = installed_ids;
+
+    let inputs = EffectiveInputs {
+        agent_id,
+        bindings,
+        active_profiles,
+        entries,
+        catalog,
+        agent_ids,
+        agent_installs,
+        installs_by_connection,
+        connections_by_id,
+        managed_profiles,
+        bound_profile_ids,
+    };
+    Ok(Json(resolve_effective(&inputs)).into_response())
+}
+
+/// GET /tool-connections/:connectionId/installs (Q6).
+async fn get_connection_installs(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(connection_raw): Path<String>,
+) -> Result<Response, ApiError> {
+    read_gate(&actor)?;
+    let connection_id = parse_resource_id(&connection_raw)?;
+    let Some(connection) = state.store.get_tool_connection_by_id(connection_id).await? else {
+        return Err(ApiError::not_found(CONNECTION_NOT_FOUND));
+    };
+    actor
+        .require_company(connection.company_id)
+        .map_err(|e| masked(e, CONNECTION_NOT_FOUND))?;
+    let installs = state
+        .store
+        .list_connection_installs(connection.company_id, connection.id)
+        .await?;
+    Ok(Json(json!({
+        "connectionId": connection.id,
+        "installs": installs.iter().map(install_json).collect::<Vec<_>>(),
+    }))
+    .into_response())
+}
+
+/// PUT /tool-connections/:connectionId/installs (Q7): strict
+/// top-level schema (400s), entry validation (422s, entry
+/// order), Map last-wins dedup, full-replace diff via store.
+/// Deferred loudly: app-profile cascade + config markers
+/// (W3-20 configure), audit rows (W3-19), interaction guard
+/// (W3-19), dual-configure/access gates (collapsed into
+/// mutation_gate per Q2).
+async fn put_connection_installs(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(connection_raw): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    read_gate(&actor)?;
+    let connection_id = parse_resource_id(&connection_raw)?;
+    let Some(connection) = state.store.get_tool_connection_by_id(connection_id).await? else {
+        return Err(ApiError::not_found(CONNECTION_NOT_FOUND));
+    };
+    let company_id = connection.company_id;
+    mutation_gate(&state, &actor, company_id, CONNECTION_NOT_FOUND).await?;
+
+    let bad_schema = |msg: &str| ApiError::bad_request(msg.to_owned());
+    let Some(object) = body.as_object() else {
+        return Err(bad_schema("installs input is required"));
+    };
+    for key in object.keys() {
+        if key != "installs" {
+            return Err(bad_schema(&format!(
+                "Unrecognized key(s) in object: '{key}'"
+            )));
+        }
+    }
+    let Some(Value::Array(raw_installs)) = object.get("installs") else {
+        return Err(bad_schema("installs must be an array"));
+    };
+    if raw_installs.len() > 1000 {
+        return Err(bad_schema("Too big: expected array to have <=1000 items"));
+    }
+    // Entry validation + dedup (Map last-wins, first-position order).
+    let mut deduped: Vec<(String, String)> = Vec::new();
+    for entry in raw_installs {
+        let Some(entry_obj) = entry.as_object() else {
+            return Err(bad_schema("install entry must be an object"));
+        };
+        let target_type = match entry_obj.get("targetType").and_then(Value::as_str) {
+            Some(text @ ("company" | "agent")) => text.to_owned(),
+            _ => return Err(ApiError::validation(INSTALL_TARGET_TYPE_422)),
+        };
+        let target_id_raw = entry_obj.get("targetId").and_then(Value::as_str);
+        let Some(target_id_text) = target_id_raw else {
+            return Err(bad_schema("Invalid input: expected string"));
+        };
+        let target_id = target_id_text.trim().to_owned();
+        let len = target_id.chars().count();
+        if len == 0 {
+            return Err(bad_schema(
+                "Too small: expected string to have >=1 characters",
+            ));
+        }
+        if len > 200 {
+            return Err(bad_schema(
+                "Too big: expected string to have <=200 characters",
+            ));
+        }
+        if target_type == "company" {
+            if target_id != company_id.to_string() {
+                return Err(ApiError::validation(
+                    "Tool connection install company target must match the connection company",
+                ));
+            }
+        } else {
+            let agent_ok = match Uuid::parse_str(&target_id) {
+                Ok(id) => state
+                    .store
+                    .get_agent(id)
+                    .await
+                    .ok()
+                    .is_some_and(|agent| agent.company_id == company_id),
+                Err(_) => false,
+            };
+            if !agent_ok {
+                return Err(ApiError::validation(
+                    "Tool connection install agent target was not found in the connection company",
+                ));
+            }
+        }
+        match deduped.iter_mut().find(|(existing_type, existing_id)| {
+            *existing_type == target_type && *existing_id == target_id
+        }) {
+            Some(slot) => slot.1 = target_id.clone(),
+            None => deduped.push((target_type, target_id)),
+        }
+    }
+
+    let created_by_user = board_actor_id(&actor);
+    let installs = state
+        .store
+        .replace_connection_installs(
+            company_id,
+            connection.id,
+            &deduped,
+            None,
+            Some(&created_by_user),
+        )
+        .await?;
+    log_profile_activity(
+        &state,
+        &actor,
+        company_id,
+        "tool_connection.installs_synced",
+        "tool_connection",
+        connection.id,
+        json!({
+            "installs": installs
+                .iter()
+                .map(|row| json!({
+                    "targetType": row.target_type,
+                    "targetId": row.target_id,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+    )
+    .await?;
+    Ok(Json(json!({
+        "connectionId": connection.id,
+        "installs": installs.iter().map(install_json).collect::<Vec<_>>(),
+    }))
+    .into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2125,5 +3058,545 @@ mod tests {
         let (_, unknown_body) = finish(unknown).await;
         assert_eq!(foreign_body, unknown_body);
         assert_eq!(foreign_body, json!({ "error": "Tool profile not found" }));
+    }
+
+    async fn seed_agent(state: &AppState, cid: Uuid) -> Uuid {
+        state
+            .store
+            .create_agent(
+                cid,
+                "Agent A",
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter"),
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .expect("agent")
+            .id
+    }
+
+    fn entry(
+        selector_type: &str,
+        effect: &str,
+        connection_id: Option<Uuid>,
+        tool_name: Option<&str>,
+    ) -> NewToolProfileEntry {
+        NewToolProfileEntry {
+            selector_type: selector_type.to_owned(),
+            effect: effect.to_owned(),
+            application_id: None,
+            connection_id,
+            catalog_entry_id: None,
+            tool_name: tool_name.map(str::to_owned),
+            risk_level: None,
+            conditions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_unbind_and_installs_routes() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "BD").await;
+        let (_app, conn) = seed_connection(&state, cid).await;
+        let agent_id = seed_agent(&state, cid).await;
+        let profile = state
+            .store
+            .create_tool_profile(
+                cid,
+                &NewToolProfile {
+                    profile_key: "default".to_owned(),
+                    name: "Default".to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    default_action: "deny".to_owned(),
+                    metadata: json!({}),
+                    entries: vec![],
+                },
+            )
+            .await
+            .expect("profile");
+        let base = format!("/api/companies/{cid}/tools/profiles/{}/bind", profile.id);
+        let unbind_url = format!("/api/companies/{cid}/tools/profiles/{}/unbind", profile.id);
+
+        // Validation 422s in frozen order.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({ "targetType": "nope", "targetId": "x" })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("targetType must be one of")),
+            "{body}"
+        );
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({ "targetType": "agent", "targetId": "  " })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({
+                    "targetType": "agent",
+                    "targetId": agent_id.to_string(),
+                    "priority": 10001
+                })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("priority must be an integer")),
+            "{body}"
+        );
+        // Target existence 422s.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({ "targetType": "company", "targetId": Uuid::new_v4().to_string() })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("must match the profile company")),
+            "{body}"
+        );
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({ "targetType": "agent", "targetId": Uuid::new_v4().to_string() })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("agent target was not found")),
+            "{body}"
+        );
+
+        // Happy bind 201 + duplicate coded 409.
+        let bind_body = json!({ "targetType": "agent", "targetId": agent_id.to_string() });
+        let (status, body) = send(
+            router.clone(),
+            request(Method::POST, &base, Some(bind_body.clone()), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["profileId"], json!(profile.id.to_string()));
+        assert_eq!(body["priority"], json!(100));
+        let (status, body) = send(
+            router.clone(),
+            request(Method::POST, &base, Some(bind_body.clone()), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], json!(TOOL_PROFILE_NAME_CONFLICT));
+        assert_eq!(body["code"], json!("tool_access_name_conflict"));
+
+        // Unbind 1 then 0 (success), activity rows logged.
+        let unbind_body = json!({ "targetType": "agent", "targetId": agent_id.to_string() });
+        let (status, body) = send(
+            router.clone(),
+            request(Method::POST, &unbind_url, Some(unbind_body.clone()), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["unbound"], json!(1));
+        let (status, body) = send(
+            router.clone(),
+            request(Method::POST, &unbind_url, Some(unbind_body), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["unbound"], json!(0));
+        assert_eq!(
+            activity_count(&state, "tool_profile_binding.created", profile.id).await,
+            0,
+            "created activity keys on binding id"
+        );
+
+        // Installs PUT schema errors.
+        let installs_url = format!("/api/tool-connections/{conn}/installs");
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::PUT,
+                &installs_url,
+                Some(json!({ "installs": [], "bogus": 1 })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("Unrecognized key")),
+            "{body}"
+        );
+        let many: Vec<Value> = (0..1001)
+            .map(|_| json!({ "targetType": "company", "targetId": cid.to_string() }))
+            .collect();
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::PUT,
+                &installs_url,
+                Some(json!({ "installs": many })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::PUT,
+                &installs_url,
+                Some(json!({ "installs": [{ "targetType": "bogus", "targetId": "x" }] })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::PUT,
+                &installs_url,
+                Some(json!({ "installs": [{ "targetType": "company", "targetId": Uuid::new_v4().to_string() }] })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Valid PUT snapshot (agent before company), retain ids.
+        let put_body = json!({
+            "installs": [
+                { "targetType": "company", "targetId": cid.to_string() },
+                { "targetType": "agent", "targetId": agent_id.to_string() }
+            ]
+        });
+        let (status, body) = send(
+            router.clone(),
+            request(Method::PUT, &installs_url, Some(put_body.clone()), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["connectionId"], json!(conn.to_string()));
+        let first_ids: Vec<&str> = body["installs"]
+            .as_array()
+            .expect("installs")
+            .iter()
+            .map(|row| row["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(body["installs"][0]["targetType"], json!("agent"));
+        assert_eq!(body["installs"][1]["targetType"], json!("company"));
+        let (status, body2) = send(
+            router.clone(),
+            request(Method::PUT, &installs_url, Some(put_body), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body2}");
+        let second_ids: Vec<&str> = body2["installs"]
+            .as_array()
+            .expect("installs")
+            .iter()
+            .map(|row| row["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(first_ids, second_ids, "retained install ids preserved");
+
+        // GET installs + 404/400 shapes.
+        let (status, body) = send(
+            router.clone(),
+            request(Method::GET, &installs_url, None, true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["installs"].as_array().expect("installs").len(), 2);
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::GET,
+                &format!("/api/tool-connections/{}/installs", Uuid::new_v4()),
+                None,
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Tool connection not found"));
+        let (status, _) = send(
+            router,
+            request(
+                Method::GET,
+                "/api/tool-connections/nope/installs",
+                None,
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn effective_access_lane() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "EF").await;
+        let agent_id = seed_agent(&state, cid).await;
+        let (_app1, conn1) = seed_connection(&state, cid).await;
+        // Second connection with a distinct application name
+        // (seed_connection hardcodes "App", unique per company).
+        let conn2 = {
+            let app2 = state
+                .store
+                .create_tool_application(
+                    cid,
+                    &NewToolApplicationFull {
+                        application_key: Some(format!("app-{}", Uuid::new_v4())),
+                        name: "App2".to_owned(),
+                        type_: "rest_api".to_owned(),
+                        status: "active".to_owned(),
+                        description: None,
+                        plugin_id: None,
+                        owner_agent_id: None,
+                        owner_user_id: None,
+                        metadata: "{}".to_owned(),
+                    },
+                )
+                .await
+                .expect("app2");
+            let conn_id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO tool_connections (id, company_id, application_id, name, uid, \
+                 transport, status, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'Conn2', ?, 'mcp_remote', 'active', ?, ?)",
+            )
+            .bind(conn_id.to_string())
+            .bind(cid.to_string())
+            .bind(app2.id.to_string())
+            .bind(format!("conn/{conn_id}"))
+            .bind(AT)
+            .bind(AT)
+            .execute(state.store.pool())
+            .await
+            .expect("seed connection 2");
+            conn_id
+        };
+        seed_catalog_entry(&state, cid, conn1, "alpha", AT).await;
+        seed_catalog_entry(&state, cid, conn1, "beta", AT).await;
+        seed_catalog_entry(&state, cid, conn2, "gamma", AT).await;
+
+        let company_profile = state
+            .store
+            .create_tool_profile(
+                cid,
+                &NewToolProfile {
+                    profile_key: "co".to_owned(),
+                    name: "Company".to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    default_action: "deny".to_owned(),
+                    metadata: json!({}),
+                    entries: vec![entry("tool_name", "include", None, Some("alpha"))],
+                },
+            )
+            .await
+            .expect("company profile");
+        state
+            .store
+            .create_profile_binding(
+                cid,
+                company_profile.id,
+                "company",
+                &cid.to_string(),
+                100,
+                &json!({}),
+                None,
+                None,
+            )
+            .await
+            .expect("bind company");
+        let agent_profile = state
+            .store
+            .create_tool_profile(
+                cid,
+                &NewToolProfile {
+                    profile_key: "ag".to_owned(),
+                    name: "Agent".to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    default_action: "deny".to_owned(),
+                    metadata: json!({}),
+                    entries: vec![
+                        entry("tool_name", "include", None, Some("beta")),
+                        entry("tool_name", "exclude", None, Some("beta")),
+                    ],
+                },
+            )
+            .await
+            .expect("agent profile");
+        state
+            .store
+            .create_profile_binding(
+                cid,
+                agent_profile.id,
+                "agent",
+                &agent_id.to_string(),
+                50,
+                &json!({}),
+                None,
+                None,
+            )
+            .await
+            .expect("bind agent");
+
+        let url = format!("/api/companies/{cid}/tools/profiles/effective/agents/{agent_id}");
+        // Agent tier wins narrowest; beta excluded by own profile.
+        let (status, body) = send(router.clone(), request(Method::GET, &url, None, true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["agentId"], json!(agent_id.to_string()));
+        assert_eq!(
+            body["profiles"].as_array().expect("profiles").len(),
+            1,
+            "{body}"
+        );
+        assert_eq!(
+            body["profiles"][0]["id"],
+            json!(agent_profile.id.to_string())
+        );
+        assert_eq!(body["profiles"][0]["profileKey"], json!("ag"));
+        assert_eq!(body["allowedToolNames"], json!([]), "{body}");
+        assert_eq!(body["bindings"].as_array().expect("bindings").len(), 1);
+        assert_eq!(body["entries"].as_array().expect("entries").len(), 2);
+
+        // App profile appends additively with its connection tools.
+        let app_profile = state
+            .store
+            .create_tool_profile(
+                cid,
+                &NewToolProfile {
+                    profile_key: format!("app:{conn2}"),
+                    name: "App2".to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    default_action: "deny".to_owned(),
+                    metadata: json!({ "source": "tool_connection_install", "connectionId": conn2 }),
+                    entries: vec![entry("connection", "include", Some(conn2), None)],
+                },
+            )
+            .await
+            .expect("app profile");
+        state
+            .store
+            .create_profile_binding(
+                cid,
+                app_profile.id,
+                "company",
+                &cid.to_string(),
+                100,
+                &json!({}),
+                None,
+                None,
+            )
+            .await
+            .expect("bind app");
+        let (status, body) = send(router.clone(), request(Method::GET, &url, None, true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["profiles"].as_array().expect("profiles").len(),
+            2,
+            "{body}"
+        );
+        assert_eq!(body["allowedToolNames"], json!(["gamma"]), "{body}");
+        assert_eq!(body["allowedTools"][0]["toolName"], json!("gamma"));
+
+        // Marker makes uninstalled conn2 require install -> blocked.
+        sqlx::query("UPDATE tool_connections SET config = ? WHERE id = ?")
+            .bind(r#"{"agentAccessConfigured":true}"#)
+            .bind(conn2.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("marker");
+        let (status, body) = send(router.clone(), request(Method::GET, &url, None, true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["allowedToolNames"],
+            json!([]),
+            "boundary blocks: {body}"
+        );
+
+        // Installing conn2 for the agent unblocks + lists it.
+        state
+            .store
+            .replace_connection_installs(
+                cid,
+                conn2,
+                &[("agent".to_owned(), agent_id.to_string())],
+                None,
+                None,
+            )
+            .await
+            .expect("install conn2");
+        let (status, body) = send(router.clone(), request(Method::GET, &url, None, true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["allowedToolNames"], json!(["gamma"]), "{body}");
+        let installed = body["installedConnections"].as_array().expect("installed");
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0]["id"], json!(conn2.to_string()));
+        assert_eq!(installed[0]["installs"][0]["targetType"], json!("agent"));
+
+        // Unknown agent -> 422 verbatim.
+        let (status, body) = send(
+            router,
+            request(
+                Method::GET,
+                &format!(
+                    "/api/companies/{cid}/tools/profiles/effective/agents/{}",
+                    Uuid::new_v4()
+                ),
+                None,
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Tool profile effective agent must belong to the same company")
+        );
     }
 }

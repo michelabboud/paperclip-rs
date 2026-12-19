@@ -2306,9 +2306,29 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Tool profile summaries for a company",
     ),
     (
+        "/api/companies/{cid}/tools/profiles/{id}/bind",
+        &["post"],
+        "Bind a tool profile to a target",
+    ),
+    (
+        "/api/companies/{cid}/tools/profiles/{id}/unbind",
+        &["post"],
+        "Unbind a tool profile from a target",
+    ),
+    (
+        "/api/companies/{cid}/tools/profiles/effective/agents/{agentId}",
+        &["get"],
+        "Effective tool profile access for an agent",
+    ),
+    (
         "/api/tool-connections/{id}/profile-configuration",
         &["get"],
         "Saved profile configuration for a tool connection",
+    ),
+    (
+        "/api/tool-connections/{id}/installs",
+        &["get", "put"],
+        "List or replace tool connection installs",
     ),
     (
         "/api/tool-profiles/{id}/new-tools",

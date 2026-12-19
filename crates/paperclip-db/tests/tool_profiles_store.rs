@@ -613,3 +613,276 @@ db_test!(cross_company_reads_are_none, {
             .all(|row| row.id != profile.id)
     );
 });
+
+db_test!(binding_create_dup_scope_and_unbind, {
+    let store = Store::connect_memory().await.expect("memory store");
+    let cid = setup(&store, "TB").await;
+    let agent_id = make_agent(&store, cid).await;
+    let other_company = setup(&store, "TC").await;
+    let profile = store
+        .create_tool_profile(cid, &base_profile("default", "Default", vec![]))
+        .await
+        .expect("profile");
+    let binding = store
+        .create_profile_binding(
+            cid,
+            profile.id,
+            "company",
+            &cid.to_string(),
+            100,
+            &json!({}),
+            None,
+            Some("user-1"),
+        )
+        .await
+        .expect("bind company");
+    assert_eq!(binding.profile_id, profile.id);
+    assert_eq!(binding.priority, 100);
+
+    // Duplicate tuple -> coded Conflict (U1).
+    let dup = store
+        .create_profile_binding(
+            cid,
+            profile.id,
+            "company",
+            &cid.to_string(),
+            50,
+            &json!({}),
+            None,
+            Some("user-1"),
+        )
+        .await;
+    match dup {
+        Err(StoreError::Conflict(msg)) => {
+            assert_eq!(msg, paperclip_db::TOOL_PROFILE_NAME_CONFLICT);
+        }
+        other => panic!("expected coded conflict, got {other:?}"),
+    }
+
+    // Unknown profile -> NotFound.
+    let missing = store
+        .create_profile_binding(
+            cid,
+            Uuid::new_v4(),
+            "company",
+            &cid.to_string(),
+            100,
+            &json!({}),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(missing, Err(StoreError::NotFound(_))),
+        "{missing:?}"
+    );
+
+    // Agent-scope listing: company + agent bindings, priority order.
+    let agent_binding = store
+        .create_profile_binding(
+            cid,
+            profile.id,
+            "agent",
+            &agent_id.to_string(),
+            10,
+            &json!({ "note": "x" }),
+            Some(agent_id),
+            None,
+        )
+        .await
+        .expect("bind agent");
+    assert_eq!(agent_binding.target_type, "agent");
+    let scope = store
+        .list_bindings_for_agent_scope(cid, agent_id)
+        .await
+        .expect("scope");
+    assert_eq!(scope.len(), 2);
+    assert_eq!(scope[0].id, agent_binding.id, "priority 10 first");
+    assert_eq!(scope[1].id, binding.id);
+
+    // Unbind: exact hit deletes 1 (and bumps), repeat deletes 0.
+    let deleted = store
+        .delete_profile_bindings(cid, profile.id, "agent", &agent_id.to_string())
+        .await
+        .expect("unbind");
+    assert_eq!(deleted, 1);
+    let deleted = store
+        .delete_profile_bindings(cid, profile.id, "agent", &agent_id.to_string())
+        .await
+        .expect("unbind again");
+    assert_eq!(deleted, 0);
+    let _ = other_company;
+});
+
+db_test!(installs_replace_diff_preserves_retained, {
+    let store = Store::connect_memory().await.expect("memory store");
+    let cid = setup(&store, "TD").await;
+    let conn = make_connection(&store, cid).await;
+    let agent_a = make_agent(&store, cid).await;
+    let agent_b = make_agent(&store, cid).await;
+
+    let first = store
+        .replace_connection_installs(
+            cid,
+            conn,
+            &[
+                ("company".to_owned(), cid.to_string()),
+                ("agent".to_owned(), agent_a.to_string()),
+            ],
+            None,
+            Some("user-9"),
+        )
+        .await
+        .expect("replace 1");
+    assert_eq!(first.len(), 2);
+    // Q6 order: target_type asc (agent before company).
+    assert_eq!(first[0].target_type, "agent");
+    assert_eq!(first[1].target_type, "company");
+    let agent_a_row = first[0].clone();
+    assert_eq!(agent_a_row.created_by_user_id.as_deref(), Some("user-9"));
+
+    // Retain agent A, drop company, add agent B.
+    let second = store
+        .replace_connection_installs(
+            cid,
+            conn,
+            &[
+                ("agent".to_owned(), agent_a.to_string()),
+                ("agent".to_owned(), agent_b.to_string()),
+            ],
+            None,
+            Some("user-9"),
+        )
+        .await
+        .expect("replace 2");
+    assert_eq!(second.len(), 2);
+    let retained = second
+        .iter()
+        .find(|row| row.target_id == agent_a.to_string())
+        .expect("retained");
+    assert_eq!(retained.id, agent_a_row.id, "retained row id preserved");
+    assert_eq!(retained.created_at, agent_a_row.created_at);
+    assert!(
+        second.iter().all(|row| row.target_type == "agent"),
+        "company install removed: {second:?}"
+    );
+
+    // Agent-scope reads see only own + company rows.
+    let scope = store
+        .list_installs_for_agent_scope(cid, agent_a)
+        .await
+        .expect("agent scope");
+    assert_eq!(scope.len(), 1);
+    assert_eq!(scope[0].connection_id, conn);
+
+    // Empty requested = uninstall all.
+    let cleared = store
+        .replace_connection_installs(cid, conn, &[], None, None)
+        .await
+        .expect("clear");
+    assert!(cleared.is_empty());
+
+    // Connection delete cascades installs (company-level
+    // cascades are blocked by legacy NO ACTION FKs elsewhere
+    // in the graph; the installs FK itself is CASCADE).
+    store
+        .replace_connection_installs(
+            cid,
+            conn,
+            &[("agent".to_owned(), agent_a.to_string())],
+            None,
+            None,
+        )
+        .await
+        .expect("re-add");
+    sqlx::query("DELETE FROM tool_connections WHERE id = ?")
+        .bind(conn.to_string())
+        .execute(store.pool())
+        .await
+        .expect("delete connection");
+    let after = store
+        .list_connection_installs(cid, conn)
+        .await
+        .expect("list after cascade");
+    assert!(after.is_empty(), "installs cascaded with connection");
+});
+
+db_test!(managed_profiles_and_bound_ids, {
+    let store = Store::connect_memory().await.expect("memory store");
+    let cid = setup(&store, "TE").await;
+    let conn = make_connection(&store, cid).await;
+    let app_key = format!("app:{conn}");
+    let app_profile = store
+        .create_tool_profile(cid, &base_profile(&app_key, "App", vec![]))
+        .await
+        .expect("app profile");
+    let mut intent = base_profile("intent-1", "Intent", vec![]);
+    intent.metadata = json!({ "source": "connection_intent", "connectionId": conn });
+    let intent_profile = store
+        .create_tool_profile(cid, &intent)
+        .await
+        .expect("intent profile");
+    // Paused intent profile: excluded by the status fence
+    // (a second paused `app:<conn>` key cannot coexist).
+    let mut paused = base_profile("intent-paused", "Paused", vec![]);
+    paused.status = "paused".to_owned();
+    paused.metadata = json!({ "source": "connection_intent", "connectionId": conn });
+    let paused_profile = store
+        .create_tool_profile(cid, &paused)
+        .await
+        .expect("paused profile");
+    // Active app profile for a DIFFERENT connection: key miss.
+    let other_conn = Uuid::new_v4();
+    let other_app = store
+        .create_tool_profile(
+            cid,
+            &base_profile(&format!("app:{other_conn}"), "OtherApp", vec![]),
+        )
+        .await
+        .expect("other app profile");
+    let plain = store
+        .create_tool_profile(cid, &base_profile("plain", "Plain", vec![]))
+        .await
+        .expect("plain profile");
+
+    let managed = store
+        .list_active_managed_profiles(cid, &[conn])
+        .await
+        .expect("managed");
+    let managed_ids: Vec<Uuid> = managed.iter().map(|row| row.id).collect();
+    assert!(managed_ids.contains(&app_profile.id), "{managed_ids:?}");
+    assert!(managed_ids.contains(&intent_profile.id), "{managed_ids:?}");
+    assert!(!managed_ids.contains(&paused_profile.id), "paused excluded");
+    assert!(
+        !managed_ids.contains(&other_app.id),
+        "other-connection key excluded"
+    );
+    assert!(!managed_ids.contains(&plain.id), "plain excluded");
+    assert!(
+        store
+            .list_active_managed_profiles(cid, &[])
+            .await
+            .expect("empty")
+            .is_empty()
+    );
+
+    store
+        .create_profile_binding(
+            cid,
+            plain.id,
+            "company",
+            &cid.to_string(),
+            100,
+            &json!({}),
+            None,
+            None,
+        )
+        .await
+        .expect("bind plain");
+    let bound = store
+        .profile_ids_with_bindings(cid, &[app_profile.id, plain.id])
+        .await
+        .expect("bound ids");
+    assert_eq!(bound.len(), 1);
+    assert!(bound.contains(&plain.id));
+});

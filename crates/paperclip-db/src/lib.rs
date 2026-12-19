@@ -397,6 +397,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0084_plugin_jobs_webhooks_logs",
         include_str!("../migrations/0084_plugin_jobs_webhooks_logs.sql"),
     ),
+    (
+        "0085_tool_connection_installs",
+        include_str!("../migrations/0085_tool_connection_installs.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -6171,6 +6175,326 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             out.push(tool_profile_binding_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Create one profile binding (W3-18; TS `bindProfile`
+    /// tx): profile must exist (scoped by company), duplicate
+    /// (company,target,profile) -> `Conflict` with the
+    /// profile-name code (U1: TS maps any unique violation to
+    /// the coded 409). Bumps the profile stamp. Caller runs
+    /// target existence checks first (TS `bindProfile` order:
+    /// target checks -> dup check -> insert).
+    pub async fn create_profile_binding(
+        &self,
+        company_id: Uuid,
+        profile_id: Uuid,
+        target_type: &str,
+        target_id: &str,
+        priority: i64,
+        metadata: &Value,
+        created_by_agent_id: Option<Uuid>,
+        created_by_user_id: Option<&str>,
+    ) -> StoreResult<ToolProfileBindingRow> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_profiles WHERE id = ? AND company_id = ?",
+        )
+        .bind(profile_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists == 0 {
+            return Err(StoreError::NotFound(format!("tool profile {profile_id}")));
+        }
+        let dup: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_profile_bindings \
+             WHERE company_id = ? AND target_type = ? AND target_id = ? AND profile_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(target_type)
+        .bind(target_id)
+        .bind(profile_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if dup > 0 {
+            return Err(StoreError::Conflict(TOOL_PROFILE_NAME_CONFLICT.to_owned()));
+        }
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_profile_bindings \
+             (id, company_id, profile_id, target_type, target_id, priority, \
+              metadata, created_by_agent_id, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(profile_id.to_string())
+        .bind(target_type)
+        .bind(target_id)
+        .bind(priority)
+        .bind(metadata.to_string())
+        .bind(created_by_agent_id.map(|u| u.to_string()))
+        .bind(created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE tool_profiles SET updated_at = ? WHERE id = ?")
+            .bind(&stamp)
+            .bind(profile_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_BINDING_COLUMNS} FROM tool_profile_bindings WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let binding = tool_profile_binding_from(&row)?;
+        tx.commit().await?;
+        Ok(binding)
+    }
+
+    /// Delete bindings for one profile+target (W3-18; TS
+    /// `unbindProfile`): exact tuple match; bumps the profile
+    /// stamp only when a row was deleted. Returns rows deleted.
+    pub async fn delete_profile_bindings(
+        &self,
+        company_id: Uuid,
+        profile_id: Uuid,
+        target_type: &str,
+        target_id: &str,
+    ) -> StoreResult<i64> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let result = sqlx::query(
+            "DELETE FROM tool_profile_bindings \
+             WHERE company_id = ? AND profile_id = ? AND target_type = ? AND target_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(profile_id.to_string())
+        .bind(target_type)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+        let deleted = result.rows_affected() as i64;
+        if deleted > 0 {
+            sqlx::query("UPDATE tool_profiles SET updated_at = ? WHERE id = ?")
+                .bind(&stamp)
+                .bind(profile_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    /// Bindings in an agent's effective scope (W3-18 Q8):
+    /// company-wide (target_id = company) + agent-targeted,
+    /// ordered priority/created_at (TS `listBindingsForScope`).
+    pub async fn list_bindings_for_agent_scope(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<Vec<ToolProfileBindingRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_BINDING_COLUMNS} FROM tool_profile_bindings \
+             WHERE company_id = ? AND ((target_type = 'company' AND target_id = ?) \
+             OR (target_type = 'agent' AND target_id = ?)) \
+             ORDER BY priority ASC, created_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_profile_binding_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Install rows granting one agent (W3-18 boundary +
+    /// installedConnections inputs): company-wide + agent rows.
+    pub async fn list_installs_for_agent_scope(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<Vec<ToolConnectionInstallRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_INSTALL_COLUMNS} FROM tool_connection_installs \
+             WHERE company_id = ? AND ((target_type = 'company' AND target_id = ?) \
+             OR (target_type = 'agent' AND target_id = ?)) \
+             ORDER BY connection_id ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_connection_install_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Installs of one connection (W3-18 Q6; TS embedded
+    /// `connection.installs`): `(target_type, target_id)` order.
+    pub async fn list_connection_installs(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<Vec<ToolConnectionInstallRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_INSTALL_COLUMNS} FROM tool_connection_installs \
+             WHERE company_id = ? AND connection_id = ? \
+             ORDER BY target_type ASC, target_id ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_connection_install_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Full-replace installs sync (W3-18 Q7; TS
+    /// `replaceConnectionInstalls` diff): removals deleted,
+    /// additions inserted, retained rows untouched (ids and
+    /// created_at preserved). `requested` must be pre-deduped
+    /// (Map last-wins) and pre-validated by the caller.
+    /// Returns the post-replace list (Q6 order).
+    pub async fn replace_connection_installs(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        requested: &[(String, String)],
+        created_by_agent_id: Option<Uuid>,
+        created_by_user_id: Option<&str>,
+    ) -> StoreResult<Vec<ToolConnectionInstallRow>> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let existing_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_INSTALL_COLUMNS} FROM tool_connection_installs \
+             WHERE company_id = ? AND connection_id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut existing: Vec<ToolConnectionInstallRow> = Vec::with_capacity(existing_rows.len());
+        for row in &existing_rows {
+            existing.push(tool_connection_install_from(row)?);
+        }
+        let requested_set: std::collections::HashSet<&(String, String)> =
+            requested.iter().collect();
+        for row in &existing {
+            if !requested_set.contains(&(row.target_type.clone(), row.target_id.clone())) {
+                sqlx::query("DELETE FROM tool_connection_installs WHERE company_id = ? AND id = ?")
+                    .bind(company_id.to_string())
+                    .bind(row.id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        let existing_set: std::collections::HashSet<(&str, &str)> = existing
+            .iter()
+            .map(|row| (row.target_type.as_str(), row.target_id.as_str()))
+            .collect();
+        for (target_type, target_id) in requested {
+            if !existing_set.contains(&(target_type.as_str(), target_id.as_str())) {
+                sqlx::query(
+                    "INSERT INTO tool_connection_installs \
+                     (id, company_id, connection_id, target_type, target_id, \
+                      created_by_agent_id, created_by_user_id, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(company_id.to_string())
+                .bind(connection_id.to_string())
+                .bind(target_type)
+                .bind(target_id)
+                .bind(created_by_agent_id.map(|u| u.to_string()))
+                .bind(created_by_user_id)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        self.list_connection_installs(company_id, connection_id)
+            .await
+    }
+
+    /// Managed connection-access profiles for a set of
+    /// connections (W3-18 Q10 boundary input): active profiles
+    /// with `profile_key = 'app:<connectionId>'` or
+    /// `metadata.source = 'connection_intent'` +
+    /// `metadata.connectionId` in the set, in one company.
+    pub async fn list_active_managed_profiles(
+        &self,
+        company_id: Uuid,
+        connection_ids: &[Uuid],
+    ) -> StoreResult<Vec<ToolProfileRow>> {
+        if connection_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key_marks = vec!["?"; connection_ids.len()].join(", ");
+        let json_marks = vec!["?"; connection_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT {TOOL_PROFILE_COLUMNS} FROM tool_profiles \
+             WHERE company_id = ? AND status = 'active' \
+             AND (profile_key IN ({key_marks}) \
+             OR (json_extract(metadata, '$.source') = 'connection_intent' \
+             AND json_extract(metadata, '$.connectionId') IN ({json_marks}))) \
+             ORDER BY id ASC"
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(company_id.to_string());
+        for cid in connection_ids {
+            query = query.bind(format!("app:{cid}"));
+        }
+        for cid in connection_ids {
+            query = query.bind(cid.to_string());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_profile_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Subset of `profile_ids` having at least one binding in
+    /// the company (W3-18 Q10 `bound` input).
+    pub async fn profile_ids_with_bindings(
+        &self,
+        company_id: Uuid,
+        profile_ids: &[Uuid],
+    ) -> StoreResult<std::collections::HashSet<Uuid>> {
+        if profile_ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let marks = vec!["?"; profile_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT DISTINCT profile_id FROM tool_profile_bindings \
+             WHERE company_id = ? AND profile_id IN ({marks})"
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(company_id.to_string());
+        for pid in profile_ids {
+            query = query.bind(pid.to_string());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut out = std::collections::HashSet::new();
+        for row in &rows {
+            out.insert(parse_uuid("profile_id", &text(row, "profile_id")?)?);
         }
         Ok(out)
     }
@@ -13624,6 +13948,19 @@ pub struct ToolProfileEntryRow {
     pub updated_at: String,
 }
 
+/// One `tool_connection_installs` row (W3-18, migration 0085).
+#[derive(Debug, Clone)]
+pub struct ToolConnectionInstallRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub target_type: String,
+    pub target_id: String,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub created_at: String,
+}
+
 /// One `tool_profile_bindings` row (W3-17).
 #[derive(Debug, Clone)]
 pub struct ToolProfileBindingRow {
@@ -14038,6 +14375,22 @@ fn tool_profile_entry_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolProfileEn
         conditions: opt_text(row, "conditions")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
+    })
+}
+
+const TOOL_CONNECTION_INSTALL_COLUMNS: &str = "id, company_id, connection_id, \
+    target_type, target_id, created_by_agent_id, created_by_user_id, created_at";
+
+fn tool_connection_install_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConnectionInstallRow> {
+    Ok(ToolConnectionInstallRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        connection_id: parse_uuid("connection_id", &text(row, "connection_id")?)?,
+        target_type: text(row, "target_type")?,
+        target_id: text(row, "target_id")?,
+        created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        created_at: text(row, "created_at")?,
     })
 }
 

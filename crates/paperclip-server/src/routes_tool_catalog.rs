@@ -524,7 +524,7 @@ fn lenient_json(text: &str, fallback_object: bool) -> Value {
     }
 }
 
-fn catalog_json(row: &ToolCatalogEntryRow) -> Value {
+pub(crate) fn catalog_json(row: &ToolCatalogEntryRow) -> Value {
     json!({
         "id": row.id.to_string(),
         "companyId": row.company_id.to_string(),
