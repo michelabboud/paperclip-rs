@@ -67,6 +67,7 @@ pub mod routes_skill_policy;
 pub mod routes_skill_sources;
 pub mod routes_skills;
 pub mod routes_tool_applications;
+pub mod routes_tool_applications_list;
 pub mod routes_tool_connections;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
@@ -289,6 +290,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_skill_sources::routes())
         .merge(routes_tool_connections::routes())
         .merge(routes_tool_applications::routes())
+        .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
         .merge(routes_chat::routes())
         .merge(routes_access::routes());
@@ -2112,8 +2114,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{cid}/tools/applications",
-        &["post"],
-        "Create a tool application in a company",
+        &["get", "post"],
+        "List or create tool applications in a company",
     ),
     (
         "/api/tool-applications/{id}",

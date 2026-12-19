@@ -15038,6 +15038,27 @@ impl Store {
         }
     }
 
+    /// Company-scoped application list (W3-07), newest first
+    /// (`updated_at DESC, id DESC`); archived rows included.
+    /// Read-only.
+    pub async fn list_tool_applications(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ToolApplicationRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_APPLICATION_COLUMNS} FROM tool_applications \
+             WHERE company_id = ? ORDER BY updated_at DESC, id DESC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_application_from(row)?);
+        }
+        Ok(out)
+    }
+
     /// Standalone application create (W3-06). Duplicate
     /// `(company, name)` or `(company, application_key)`
     /// (pre-checked, plus unique-violation backstop) ⇒
