@@ -377,6 +377,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0079_tool_profiles",
         include_str!("../migrations/0079_tool_profiles.sql"),
     ),
+    (
+        "0080_skill_test_fixtures",
+        include_str!("../migrations/0080_skill_test_fixtures.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -6831,6 +6835,308 @@ impl Store {
         })
     }
 
+    /// Live test inputs for one skill (W3-33), TS list order
+    /// `name ASC, created_at ASC` (+ id tiebreak for W3-35).
+    pub async fn list_skill_test_inputs(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+    ) -> StoreResult<Vec<SkillTestInputRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_INPUT_COLUMNS} FROM company_skill_test_inputs \
+             WHERE company_id = ? AND skill_id = ? AND deleted_at IS NULL \
+             ORDER BY name ASC, created_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(skill_test_input_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Create one test input (W3-33). Caller trims name; content
+    /// verbatim; `created_by` is the overloaded actor stamp.
+    pub async fn create_skill_test_input(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        name: &str,
+        content: &str,
+        created_by: Option<&str>,
+    ) -> StoreResult<SkillTestInputRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO company_skill_test_inputs \
+             (id, company_id, skill_id, name, content, created_by, deleted_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(name)
+        .bind(content)
+        .bind(created_by)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_INPUT_COLUMNS} FROM company_skill_test_inputs WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => skill_test_input_from(&row),
+            None => Err(StoreError::NotFound(format!("skill test input {id}"))),
+        }
+    }
+
+    /// Patch one live test input (W3-33), scoped
+    /// (company, skill, id, live). `None` fields keep stored.
+    pub async fn update_skill_test_input(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        id: Uuid,
+        name: Option<&str>,
+        content: Option<&str>,
+    ) -> StoreResult<Option<SkillTestInputRow>> {
+        let current = match sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_INPUT_COLUMNS} FROM company_skill_test_inputs \
+             WHERE company_id = ? AND skill_id = ? AND id = ? AND deleted_at IS NULL"
+        )))
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            Some(row) => skill_test_input_from(&row)?,
+            None => return Ok(None),
+        };
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE company_skill_test_inputs SET name = ?, content = ?, updated_at = ? \
+             WHERE company_id = ? AND skill_id = ? AND id = ? AND deleted_at IS NULL",
+        )
+        .bind(name.unwrap_or(&current.name))
+        .bind(content.unwrap_or(&current.content))
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_INPUT_COLUMNS} FROM company_skill_test_inputs WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_input_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Soft-delete one live test input (W3-33); returns the row
+    /// with `deleted_at` stamped. Never hard-deletes.
+    pub async fn soft_delete_skill_test_input(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<SkillTestInputRow>> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE company_skill_test_inputs SET deleted_at = ?, updated_at = ? \
+             WHERE company_id = ? AND skill_id = ? AND id = ? AND deleted_at IS NULL",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_INPUT_COLUMNS} FROM company_skill_test_inputs WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_input_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Live templates in a company (W3-33), TS order
+    /// `name ASC, created_at ASC` (+ id tiebreak).
+    pub async fn list_skill_test_run_templates(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<SkillTestRunTemplateRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_TEMPLATE_COLUMNS} FROM company_skill_test_run_templates \
+             WHERE company_id = ? AND deleted_at IS NULL \
+             ORDER BY name ASC, created_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(skill_test_template_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// One live template by id in a company (W3-33/34).
+    pub async fn find_skill_test_run_template(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<SkillTestRunTemplateRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_TEMPLATE_COLUMNS} FROM company_skill_test_run_templates \
+             WHERE company_id = ? AND id = ? AND deleted_at IS NULL"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_template_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Create one template (W3-33), stamps as given by caller.
+    pub async fn create_skill_test_run_template(
+        &self,
+        company_id: Uuid,
+        input: &NewSkillTestRunTemplate,
+    ) -> StoreResult<SkillTestRunTemplateRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO company_skill_test_run_templates \
+             (id, company_id, name, description, body, created_by_agent_id, \
+              created_by_user_id, updated_by_agent_id, updated_by_user_id, \
+              deleted_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(&input.name)
+        .bind(&input.description)
+        .bind(&input.body)
+        .bind(input.created_by_agent_id.map(|u| u.to_string()))
+        .bind(&input.created_by_user_id)
+        .bind(input.updated_by_agent_id.map(|u| u.to_string()))
+        .bind(&input.updated_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_TEMPLATE_COLUMNS} FROM company_skill_test_run_templates WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => skill_test_template_from(&row),
+            None => Err(StoreError::NotFound(format!(
+                "skill test run template {id}"
+            ))),
+        }
+    }
+
+    /// Patch one live template (W3-33): outer None keeps, inner
+    /// Some(None) clears; `updated_by_*` always overwritten by
+    /// the patch values (caller resolves actor-or-null).
+    pub async fn update_skill_test_run_template(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        patch: &SkillTestRunTemplatePatch,
+    ) -> StoreResult<Option<SkillTestRunTemplateRow>> {
+        let current = match self.find_skill_test_run_template(company_id, id).await? {
+            Some(row) => row,
+            None => return Ok(None),
+        };
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE company_skill_test_run_templates SET name = ?, description = ?, \
+             body = ?, updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ? AND deleted_at IS NULL",
+        )
+        .bind(patch.name.clone().unwrap_or(current.name.clone()))
+        .bind(match &patch.description {
+            Some(value) => value.clone(),
+            None => current.description.clone(),
+        })
+        .bind(patch.body.clone().unwrap_or(current.body.clone()))
+        .bind(match &patch.updated_by_agent_id {
+            Some(value) => value.map(|u| u.to_string()),
+            None => current.updated_by_agent_id.map(|u| u.to_string()),
+        })
+        .bind(match &patch.updated_by_user_id {
+            Some(value) => value.clone(),
+            None => current.updated_by_user_id.clone(),
+        })
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.find_skill_test_run_template(company_id, id).await
+    }
+
+    /// Soft-delete one live template (W3-33); `updated_by_*`
+    /// untouched (TS parity).
+    pub async fn soft_delete_skill_test_run_template(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<SkillTestRunTemplateRow>> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE company_skill_test_run_templates SET deleted_at = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ? AND deleted_at IS NULL",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_TEMPLATE_COLUMNS} FROM company_skill_test_run_templates WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_template_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     pub async fn link_issue_approval(
         &self,
         issue_id: Uuid,
@@ -11511,6 +11817,61 @@ fn tool_connection_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConnectionRo
 /// One `tool_catalog_entries` row (W3-09, migration 0077).
 /// JSON columns stay verbatim TEXT (the route layer owns the
 /// lenient projection fallbacks); booleans decode INTEGER 0/1.
+/// One `company_skill_test_inputs` row (W3-33, migration 0080).
+#[derive(Debug, Clone)]
+pub struct SkillTestInputRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub skill_id: Uuid,
+    pub name: String,
+    pub content: String,
+    pub created_by: Option<String>,
+    pub deleted_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One `company_skill_test_run_templates` row (W3-33, 0080).
+#[derive(Debug, Clone)]
+pub struct SkillTestRunTemplateRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+    pub body: String,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub updated_by_agent_id: Option<Uuid>,
+    pub updated_by_user_id: Option<String>,
+    pub deleted_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Template create input (W3-33): trims/placeholder checks are
+/// the server's job; the store persists verbatim.
+#[derive(Debug, Clone)]
+pub struct NewSkillTestRunTemplate {
+    pub name: String,
+    pub description: Option<String>,
+    pub body: String,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub updated_by_agent_id: Option<Uuid>,
+    pub updated_by_user_id: Option<String>,
+}
+
+/// Template patch input (W3-33): outer `None` keeps, inner
+/// `Some(None)` clears to NULL (description/updated_by_*).
+#[derive(Debug, Clone, Default)]
+pub struct SkillTestRunTemplatePatch {
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    pub body: Option<String>,
+    pub updated_by_agent_id: Option<Option<Uuid>>,
+    pub updated_by_user_id: Option<Option<String>>,
+}
+
 /// One `tool_profiles` row (W3-17, migration 0079).
 #[derive(Debug, Clone)]
 pub struct ToolProfileRow {
@@ -11748,6 +12109,44 @@ const TOOL_PROFILE_ENTRY_COLUMNS: &str = "id, company_id, profile_id, \
 const TOOL_PROFILE_BINDING_COLUMNS: &str = "id, company_id, profile_id, \
     target_type, target_id, priority, metadata, created_by_agent_id, \
     created_by_user_id, created_at, updated_at";
+
+const SKILL_TEST_INPUT_COLUMNS: &str =
+    "id, company_id, skill_id, name, content, created_by, deleted_at, created_at, updated_at";
+
+const SKILL_TEST_TEMPLATE_COLUMNS: &str = "id, company_id, name, description, body, \
+    created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
+    deleted_at, created_at, updated_at";
+
+fn skill_test_input_from(row: &sqlx::any::AnyRow) -> StoreResult<SkillTestInputRow> {
+    Ok(SkillTestInputRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        skill_id: parse_uuid("skill_id", &text(row, "skill_id")?)?,
+        name: text(row, "name")?,
+        content: text(row, "content")?,
+        created_by: opt_text(row, "created_by")?,
+        deleted_at: opt_text(row, "deleted_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+fn skill_test_template_from(row: &sqlx::any::AnyRow) -> StoreResult<SkillTestRunTemplateRow> {
+    Ok(SkillTestRunTemplateRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        name: text(row, "name")?,
+        description: opt_text(row, "description")?,
+        body: text(row, "body")?,
+        created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        updated_by_agent_id: opt_uuid(row, "updated_by_agent_id")?,
+        updated_by_user_id: opt_text(row, "updated_by_user_id")?,
+        deleted_at: opt_text(row, "deleted_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
 
 fn tool_profile_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolProfileRow> {
     Ok(ToolProfileRow {

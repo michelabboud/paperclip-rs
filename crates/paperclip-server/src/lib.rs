@@ -67,6 +67,7 @@ pub mod routes_scheduler_heartbeats;
 pub mod routes_secrets;
 pub mod routes_skill_policy;
 pub mod routes_skill_sources;
+pub mod routes_skill_test_fixtures;
 pub mod routes_skills;
 pub mod routes_tool_applications;
 pub mod routes_tool_applications_list;
@@ -301,6 +302,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
+        .merge(routes_skill_test_fixtures::routes())
         .merge(routes_tool_applications::routes())
         .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
@@ -2203,6 +2205,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-profile-entries/{id}",
         &["patch", "delete"],
         "Update or delete a tool profile entry",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/test-inputs",
+        &["post"],
+        "Create a skill test input",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/test-inputs/{inputId}",
+        &["patch", "delete"],
+        "Update or delete a skill test input",
+    ),
+    (
+        "/api/companies/{cid}/skill-test-run-templates",
+        &["post"],
+        "Create a skill test run template",
+    ),
+    (
+        "/api/companies/{cid}/skill-test-run-templates/{templateId}",
+        &["patch", "delete"],
+        "Update or delete a skill test run template",
     ),
     (
         "/api/companies/{cid}/tools/examples",
