@@ -381,6 +381,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0080_skill_test_fixtures",
         include_str!("../migrations/0080_skill_test_fixtures.sql"),
     ),
+    (
+        "0081_skill_test_runs",
+        include_str!("../migrations/0081_skill_test_runs.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -7137,6 +7141,424 @@ impl Store {
         }
     }
 
+    /// Create a skill test run (W3-34, migration 0081) in one
+    /// tx: harness issue first (via `create_issue_in_tx` + stamp
+    /// UPDATE), then supersession of the prior bucket, then the
+    /// run row. TS creates the issue outside its tx and cleans up
+    /// on failure; the single-tx rollback is the observable
+    /// equivalent (no issue, no run). Wake enqueue happens in the
+    /// route layer after commit (TS order).
+    pub async fn create_skill_test_run(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        new: &NewSkillTestRun,
+    ) -> StoreResult<SkillTestRunRow> {
+        let now = now();
+        let stamp = fmt_time(now);
+        let expires = fmt_time(now + time::Duration::days(new.retention_days.max(0)));
+        let mut tx = self.begin_tree_write(company_id).await?;
+        Self::create_issue_in_tx(
+            &mut tx,
+            company_id,
+            new.issue_id,
+            &NewIssue {
+                project_id: new.project_id,
+                goal_id: None,
+                parent_id: None,
+                title: new.issue_title.clone(),
+                description: Some(new.harness_issue_description.clone()),
+                priority: IssuePriority::Medium,
+                assignee_agent_id: Some(new.agent_id),
+                assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
+            },
+            new.created_by_user_id.as_deref(),
+            None,
+        )
+        .await?;
+        let fingerprint = format!("skill_test:{}", new.id);
+        sqlx::query(
+            "UPDATE issues SET status = 'todo', work_mode = 'skill_test', \
+             origin_kind = 'skill_test', origin_id = ?, origin_fingerprint = ?, \
+             harness_kind = 'skill_test', \
+             visibility = COALESCE(?, visibility), updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(new.id.to_string())
+        .bind(&fingerprint)
+        .bind(new.visibility.as_deref())
+        .bind(&stamp)
+        .bind(new.issue_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        // Supersede the prior bucket (TS parity: NO deleted_at
+        // filter). Ad-hoc runs (input_id NULL) supersede each
+        // other cross-agent; input runs supersede same-input runs.
+        // `IS ?` with a NULL bind matches IS NULL in SQLite.
+        sqlx::query(
+            "UPDATE company_skill_test_runs SET superseded_at = ?, \
+             status = CASE WHEN status IN ('queued', 'running') \
+               THEN 'cancelled' ELSE status END, \
+             error = CASE WHEN status IN ('queued', 'running') \
+               THEN COALESCE(error, 'Superseded by newer run') ELSE error END, \
+             harness_issue_expires_at = ?, updated_at = ? \
+             WHERE company_id = ? AND skill_id = ? AND superseded_at IS NULL \
+             AND input_id IS ?",
+        )
+        .bind(&stamp)
+        .bind(&expires)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(new.input_id.map(|u| u.to_string()))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO company_skill_test_runs \
+             (id, company_id, skill_id, input_id, input_snapshot, skill_version_id, \
+              agent_id, agent_config_snapshot, issue_id, template_id, template_name, \
+              template_body, rendered_template_body, harness_issue_description, \
+              status, output_document_key, output_snapshot, error, deleted_at, \
+              superseded_at, harness_issue_expires_at, harness_issue_deleted_at, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'output', '', \
+              NULL, NULL, NULL, NULL, NULL, ?, ?)",
+        )
+        .bind(new.id.to_string())
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(new.input_id.map(|u| u.to_string()))
+        .bind(&new.input_snapshot)
+        .bind(new.skill_version_id.to_string())
+        .bind(new.agent_id.to_string())
+        .bind(&new.agent_config_snapshot)
+        .bind(new.issue_id.to_string())
+        .bind(new.template_id.as_deref())
+        .bind(new.template_name.as_deref())
+        .bind(new.template_body.as_deref())
+        .bind(new.rendered_template_body.as_deref())
+        .bind(&new.harness_issue_description)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        match self.get_skill_test_run(company_id, new.id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound(format!("skill test run {}", new.id))),
+        }
+    }
+
+    /// Fetch one run by id (any lifecycle state), company-scoped.
+    pub async fn get_skill_test_run(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<SkillTestRunRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_RUN_COLUMNS} FROM company_skill_test_runs \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_run_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Cancel projection (W3-34): live + not superseded, scoped
+    /// (company, skill, id). Superseded runs cancel-404 in TS.
+    pub async fn find_skill_test_run_for_cancel(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<SkillTestRunRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_RUN_COLUMNS} FROM company_skill_test_runs \
+             WHERE company_id = ? AND skill_id = ? AND id = ? \
+             AND deleted_at IS NULL AND superseded_at IS NULL"
+        )))
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_run_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Delete projection (W3-34): live only — superseded runs ARE
+    /// deletable when terminal (TS asymmetry vs cancel).
+    pub async fn find_skill_test_run_for_delete(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<SkillTestRunRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_RUN_COLUMNS} FROM company_skill_test_runs \
+             WHERE company_id = ? AND skill_id = ? AND id = ? \
+             AND deleted_at IS NULL"
+        )))
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_run_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// `queued -> running` at harness-issue checkout (W3-34).
+    /// CAS-guarded; only fires from `queued`. The checkout hook
+    /// wiring is the deferred completion bridge — this op is
+    /// built and tested, no caller yet. `None` = no transition
+    /// (missing, deleted, superseded, or not queued).
+    pub async fn mark_skill_test_run_running(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Option<SkillTestRunRow>> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE company_skill_test_runs SET status = 'running', updated_at = ? \
+             WHERE company_id = ? AND issue_id = ? AND status = 'queued' \
+             AND deleted_at IS NULL AND superseded_at IS NULL",
+        )
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_RUN_COLUMNS} FROM company_skill_test_runs \
+             WHERE company_id = ? AND issue_id = ? \
+             AND deleted_at IS NULL AND superseded_at IS NULL"
+        )))
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_run_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Terminal completion for a harness issue (W3-34): CAS from
+    /// queued/running; already-terminal rows return unchanged;
+    /// deleted/superseded/missing return `None`. `output` replaces
+    /// `output_snapshot` when `Some` (TS reads the output document;
+    /// the route/completion bridge owns that read). No caller wires
+    /// this yet — part of the deferred completion bridge, except
+    /// the cancel route which completes through here.
+    pub async fn complete_skill_test_run_for_issue(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        outcome: &str,
+        error: Option<&str>,
+        output: Option<&str>,
+    ) -> StoreResult<Option<SkillTestRunRow>> {
+        let current = match self
+            .find_skill_test_run_by_issue(company_id, issue_id)
+            .await?
+        {
+            Some(row) => row,
+            None => return Ok(None),
+        };
+        if matches!(
+            current.status.as_str(),
+            "succeeded" | "failed" | "cancelled"
+        ) {
+            return Ok(Some(current));
+        }
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE company_skill_test_runs SET status = ?, \
+             output_snapshot = COALESCE(?, output_snapshot), error = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ? \
+             AND status IN ('queued', 'running') \
+             AND deleted_at IS NULL AND superseded_at IS NULL",
+        )
+        .bind(outcome)
+        .bind(output)
+        .bind(error)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(current.id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return self
+                .find_skill_test_run_by_issue(company_id, issue_id)
+                .await;
+        }
+        self.find_skill_test_run_by_issue(company_id, issue_id)
+            .await
+    }
+
+    /// Live + not-superseded run lookup by harness issue (W3-34).
+    pub async fn find_skill_test_run_by_issue(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Option<SkillTestRunRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_RUN_COLUMNS} FROM company_skill_test_runs \
+             WHERE company_id = ? AND issue_id = ? \
+             AND deleted_at IS NULL AND superseded_at IS NULL"
+        )))
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_run_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Project bindings for a skill access source (W3-34):
+    /// `project_skill_sources` rows for (company, source) with a
+    /// non-null source id, in insertion order.
+    pub async fn list_skill_project_binding_project_ids(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+    ) -> StoreResult<Vec<Uuid>> {
+        let rows = sqlx::query(
+            "SELECT project_id FROM project_skill_sources \
+             WHERE company_id = ? AND source_id = ? AND source_id IS NOT NULL \
+             ORDER BY created_at, id",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(parse_uuid("project_id", &text(row, "project_id")?)?);
+        }
+        Ok(out)
+    }
+
+    /// Soft-delete a terminal run (W3-34): stamps `deleted_at`
+    /// and `harness_issue_deleted_at` (coalesced), never hard
+    /// deletes. Terminal gating is the caller's job (TS service
+    /// 422s non-terminal before this tx).
+    pub async fn soft_delete_skill_test_run(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<SkillTestRunRow>> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE company_skill_test_runs SET deleted_at = ?, \
+             harness_issue_deleted_at = COALESCE(harness_issue_deleted_at, ?), \
+             updated_at = ? \
+             WHERE company_id = ? AND skill_id = ? AND id = ? AND deleted_at IS NULL",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_skill_test_run(company_id, id).await
+    }
+
+    /// Hide a harness issue row (`hidden_at` stamp, W3-34 delete
+    /// + prune path). Status untouched (TS delete semantics).
+    pub async fn hide_skill_test_harness_issue(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE issues SET hidden_at = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ? AND hidden_at IS NULL",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Retention prune (W3-34): hide expired harness issues and
+    /// stamp `harness_issue_deleted_at`. TS has NO production
+    /// caller; ported with no caller (parity). Run rows and
+    /// snapshots survive forever. Returns pruned count.
+    pub async fn prune_expired_skill_test_harness_issues(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<u64> {
+        let stamp_dt = now();
+        let stamp = fmt_time(stamp_dt);
+        let rows = sqlx::query(
+            "SELECT id, issue_id FROM company_skill_test_runs \
+             WHERE company_id = ? AND harness_issue_expires_at IS NOT NULL \
+             AND harness_issue_expires_at < ? AND harness_issue_deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(&stamp)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut pruned = 0u64;
+        for row in &rows {
+            let run_id = parse_uuid("id", &text(row, "id")?)?;
+            let issue_id = parse_uuid("issue_id", &text(row, "issue_id")?)?;
+            let mut tx = self.begin_tree_write(company_id).await?;
+            sqlx::query(
+                "UPDATE issues SET hidden_at = ?, updated_at = ? \
+                 WHERE company_id = ? AND id = ? AND harness_kind = 'skill_test'",
+            )
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(issue_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            let result = sqlx::query(
+                "UPDATE company_skill_test_runs SET harness_issue_deleted_at = ?, \
+                 updated_at = ? WHERE company_id = ? AND id = ? \
+                 AND harness_issue_deleted_at IS NULL",
+            )
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(run_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            pruned += result.rows_affected();
+        }
+        Ok(pruned)
+    }
+
     pub async fn link_issue_approval(
         &self,
         issue_id: Uuid,
@@ -11848,6 +12270,61 @@ pub struct SkillTestRunTemplateRow {
     pub updated_at: String,
 }
 
+/// One `company_skill_test_runs` row (W3-34, migration 0081).
+/// Status stays raw TEXT (no DB CHECK, TS parity); reads
+/// normalize unknown values to `queued` at the route layer.
+#[derive(Debug, Clone)]
+pub struct SkillTestRunRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub skill_id: Uuid,
+    pub input_id: Option<Uuid>,
+    pub input_snapshot: String,
+    pub skill_version_id: Uuid,
+    pub agent_id: Uuid,
+    pub agent_config_snapshot: String,
+    pub issue_id: Uuid,
+    pub template_id: Option<String>,
+    pub template_name: Option<String>,
+    pub template_body: Option<String>,
+    pub rendered_template_body: Option<String>,
+    pub harness_issue_description: String,
+    pub status: String,
+    pub output_document_key: String,
+    pub output_snapshot: String,
+    pub error: Option<String>,
+    pub deleted_at: Option<String>,
+    pub superseded_at: Option<String>,
+    pub harness_issue_expires_at: Option<String>,
+    pub harness_issue_deleted_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Run create input (W3-34): all resolution/snapshots are the
+/// server's job; the store persists verbatim inside one tx
+/// (harness issue + supersede + run insert).
+#[derive(Debug, Clone)]
+pub struct NewSkillTestRun {
+    pub id: Uuid,
+    pub issue_id: Uuid,
+    pub input_id: Option<Uuid>,
+    pub input_snapshot: String,
+    pub skill_version_id: Uuid,
+    pub agent_id: Uuid,
+    pub agent_config_snapshot: String,
+    pub template_id: Option<String>,
+    pub template_name: Option<String>,
+    pub template_body: Option<String>,
+    pub rendered_template_body: Option<String>,
+    pub harness_issue_description: String,
+    pub issue_title: String,
+    pub project_id: Option<Uuid>,
+    pub visibility: Option<String>,
+    pub created_by_user_id: Option<String>,
+    pub retention_days: i64,
+}
+
 /// Template create input (W3-33): trims/placeholder checks are
 /// the server's job; the store persists verbatim.
 #[derive(Debug, Clone)]
@@ -12143,6 +12620,41 @@ fn skill_test_template_from(row: &sqlx::any::AnyRow) -> StoreResult<SkillTestRun
         updated_by_agent_id: opt_uuid(row, "updated_by_agent_id")?,
         updated_by_user_id: opt_text(row, "updated_by_user_id")?,
         deleted_at: opt_text(row, "deleted_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+const SKILL_TEST_RUN_COLUMNS: &str = "id, company_id, skill_id, input_id, input_snapshot, \
+    skill_version_id, agent_id, agent_config_snapshot, issue_id, template_id, \
+    template_name, template_body, rendered_template_body, harness_issue_description, \
+    status, output_document_key, output_snapshot, error, deleted_at, superseded_at, \
+    harness_issue_expires_at, harness_issue_deleted_at, created_at, updated_at";
+
+fn skill_test_run_from(row: &sqlx::any::AnyRow) -> StoreResult<SkillTestRunRow> {
+    Ok(SkillTestRunRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        skill_id: parse_uuid("skill_id", &text(row, "skill_id")?)?,
+        input_id: opt_uuid(row, "input_id")?,
+        input_snapshot: text(row, "input_snapshot")?,
+        skill_version_id: parse_uuid("skill_version_id", &text(row, "skill_version_id")?)?,
+        agent_id: parse_uuid("agent_id", &text(row, "agent_id")?)?,
+        agent_config_snapshot: text(row, "agent_config_snapshot")?,
+        issue_id: parse_uuid("issue_id", &text(row, "issue_id")?)?,
+        template_id: opt_text(row, "template_id")?,
+        template_name: opt_text(row, "template_name")?,
+        template_body: opt_text(row, "template_body")?,
+        rendered_template_body: opt_text(row, "rendered_template_body")?,
+        harness_issue_description: text(row, "harness_issue_description")?,
+        status: text(row, "status")?,
+        output_document_key: text(row, "output_document_key")?,
+        output_snapshot: text(row, "output_snapshot")?,
+        error: opt_text(row, "error")?,
+        deleted_at: opt_text(row, "deleted_at")?,
+        superseded_at: opt_text(row, "superseded_at")?,
+        harness_issue_expires_at: opt_text(row, "harness_issue_expires_at")?,
+        harness_issue_deleted_at: opt_text(row, "harness_issue_deleted_at")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })

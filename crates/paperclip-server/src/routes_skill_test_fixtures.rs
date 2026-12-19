@@ -84,7 +84,7 @@ fn company_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
 }
 
-fn board_actor_id(actor: &Actor) -> String {
+pub(crate) fn board_actor_id(actor: &Actor) -> String {
     match actor {
         Actor::Board { user_id, .. } if !user_id.is_nil() => user_id.to_string(),
         _ => "local-board".to_owned(),
@@ -199,7 +199,7 @@ fn validate_placeholders(body: &str) -> Result<(), ApiError> {
 
 /// `:skillId` param gate (inputs only): 401 → company fence →
 /// UUID/slug/key resolve + visibility → canonical skill.
-async fn skill_param_gate(
+pub(crate) async fn skill_param_gate(
     state: &AppState,
     actor: &Actor,
     cid: Uuid,
@@ -232,7 +232,7 @@ async fn skill_param_gate(
     Ok((row, id))
 }
 
-fn skill_policy_resource(row: &Value, skill_id: Uuid) -> Value {
+pub(crate) fn skill_policy_resource(row: &Value, skill_id: Uuid) -> Value {
     let pick = |keys: &[&str]| {
         keys.iter()
             .find_map(|key| row.get(*key))

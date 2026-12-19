@@ -29,7 +29,7 @@ jobs:
       - name: Clippy (db + server)
         run: cargo clippy -j 8 -p paperclip-db -p paperclip-server --all-targets -- -D warnings
       - name: DB ledger + recovery/tool store tests
-        run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store --test tool_applications_store --test tool_catalog_store --test tool_content_deletion_store --test agent_interactions_store --test agent_project_access_store --test tool_profiles_store --test skill_test_fixtures_store
+        run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store --test tool_applications_store --test tool_catalog_store --test tool_content_deletion_store --test agent_interactions_store --test agent_project_access_store --test tool_profiles_store --test skill_test_fixtures_store --test skill_test_runs_store
       - name: Recovery + attention + tool route tests
         run: |
           cargo test -j 8 -p paperclip-server --lib routes_recovery
@@ -42,3 +42,4 @@ jobs:
           cargo test -j 8 -p paperclip-server --lib routes_tool_profiles
           cargo test -j 8 -p paperclip-server --lib routes_tool_connection_read_views
           cargo test -j 8 -p paperclip-server --lib routes_skill_test_fixtures
+          cargo test -j 8 -p paperclip-server --lib routes_skill_test_runs
