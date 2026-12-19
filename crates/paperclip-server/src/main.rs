@@ -187,6 +187,13 @@ async fn main() -> Result<()> {
         std::time::Duration::from_secs(5),
     );
 
+    // Stored-content deletion ticker (W3-14): 5 s poll claiming
+    // due deletion jobs; aborted on shutdown below.
+    let content_deletion_ticker = paperclip_server::services::content_deletion_worker::spawn_ticker(
+        state.store.clone(),
+        std::time::Duration::from_secs(5),
+    );
+
     // Plugin boot seed (Phase 9 contract 3.1): spawn a detached task
     // that starts every configured per-company plugin incarnation.
     // Never-reject: per-plugin failures are logged, boot never fails.
@@ -209,6 +216,7 @@ async fn main() -> Result<()> {
     shutdown.cancel();
     ticker.abort();
     skill_source_ticker.abort();
+    content_deletion_ticker.abort();
     let drained = dispatcher.await;
     watchdog.abort();
     signals.abort();

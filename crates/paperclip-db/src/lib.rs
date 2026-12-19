@@ -369,6 +369,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0077_tool_catalog_health",
         include_str!("../migrations/0077_tool_catalog_health.sql"),
     ),
+    (
+        "0078_tool_connection_content_deletions",
+        include_str!("../migrations/0078_tool_connection_content_deletions.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -10274,6 +10278,68 @@ const TOOL_CATALOG_ENTRY_COLUMNS: &str = "id, company_id, application_id, \
     reviewed_by_agent_id, reviewed_by_user_id, quarantined_at, \
     quarantine_reason, created_at, updated_at";
 
+/// One `tool_connection_content_deletions` job row
+/// (W3-14, migration 0078). `progress` stays verbatim JSON
+/// TEXT; the server worker owns its phase/cursor semantics.
+#[derive(Debug, Clone)]
+pub struct ToolConnectionContentDeletionRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub status: String,
+    pub reason: String,
+    pub requested_by_actor_type: String,
+    pub requested_by_actor_id: Option<String>,
+    pub requested_at: String,
+    pub progress: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub not_before: Option<String>,
+    pub completed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const TOOL_CONTENT_DELETION_COLUMNS: &str = "id, company_id, connection_id, status, \
+    reason, requested_by_actor_type, requested_by_actor_id, requested_at, \
+    progress, attempts, last_error, not_before, completed_at, created_at, \
+    updated_at";
+
+fn tool_content_deletion_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<ToolConnectionContentDeletionRow> {
+    Ok(ToolConnectionContentDeletionRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        connection_id: parse_uuid("connection_id", &text(row, "connection_id")?)?,
+        status: text(row, "status")?,
+        reason: text(row, "reason")?,
+        requested_by_actor_type: text(row, "requested_by_actor_type")?,
+        requested_by_actor_id: opt_text(row, "requested_by_actor_id")?,
+        requested_at: text(row, "requested_at")?,
+        progress: text(row, "progress")?,
+        attempts: int(row, "attempts")?,
+        last_error: opt_text(row, "last_error")?,
+        not_before: opt_text(row, "not_before")?,
+        completed_at: opt_text(row, "completed_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// Stored-content inventory counts (W3-14). Phase A returns
+/// zeros: the invocation-family tables this inventory reads
+/// upstream do not exist in this port yet (documented
+/// substrate absence, never fabricated linkage).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredContentCounts {
+    pub tool_calls: i64,
+    pub approvals: i64,
+    pub app_views: i64,
+    pub runs: i64,
+    pub runs_in_progress: i64,
+}
+
 fn tool_catalog_entry_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolCatalogEntryRow> {
     Ok(ToolCatalogEntryRow {
         id: parse_uuid("id", &text(row, "id")?)?,
@@ -15833,6 +15899,301 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Zeroed deletion-progress counts merged over any counts
+    /// already present in a stored progress document (invalid
+    /// documents read as zeros — lenient, TS `readProgress`
+    /// parity).
+    fn deletion_counts_from(progress: &str) -> serde_json::Map<String, Value> {
+        const KEYS: [&str; 7] = [
+            "toolCalls",
+            "approvals",
+            "auditEvents",
+            "appViews",
+            "runs",
+            "runsInProgress",
+            "itemsInProgress",
+        ];
+        let parsed = serde_json::from_str::<Value>(progress).unwrap_or(Value::Null);
+        let mut counts = serde_json::Map::new();
+        for key in KEYS {
+            let value = parsed
+                .get("counts")
+                .and_then(|counts| counts.get(key))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            counts.insert(key.to_owned(), Value::from(value));
+        }
+        counts
+    }
+
+    fn initial_deletion_progress(counts: serde_json::Map<String, Value>) -> String {
+        serde_json::json!({
+            "phase": "invocations",
+            "waiting": false,
+            "cursor": Value::Null,
+            "runCursor": Value::Null,
+            "currentRun": Value::Null,
+            "pendingRuns": [],
+            "counts": counts,
+        })
+        .to_string()
+    }
+
+    async fn pending_content_deletion_on(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<Option<ToolConnectionContentDeletionRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONTENT_DELETION_COLUMNS} FROM \
+             tool_connection_content_deletions \
+             WHERE company_id = ? AND connection_id = ? AND status = 'pending' \
+             LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_content_deletion_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Request (or restart) a stored-content deletion job
+    /// (W3-14). TS-exact dedupe: a pending `requested` job
+    /// absorbs a `requested` re-request unchanged; any other
+    /// combination restarts the pending row in place (reason
+    /// upgrades to a non-`requested` incoming reason, counts
+    /// preserved except in-progress counters zeroed).
+    /// Returns `(row, created)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_connection_content_deletion(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        actor_type: &str,
+        actor_id: Option<&str>,
+        reason: &str,
+        at: &str,
+    ) -> StoreResult<(ToolConnectionContentDeletionRow, bool)> {
+        let mut tx = self.begin_write().await?;
+        let mut existing =
+            Self::pending_content_deletion_on(&mut tx, company_id, connection_id).await?;
+        if let Some(row) = &existing
+            && reason == "requested"
+            && row.reason == "requested"
+        {
+            return Ok((existing.expect("pending row"), false));
+        }
+        if existing.is_none() {
+            let id = new_id();
+            let progress = Self::initial_deletion_progress(Self::deletion_counts_from("{}"));
+            let inserted = sqlx::query(
+                "INSERT INTO tool_connection_content_deletions \
+                 (id, company_id, connection_id, status, reason, \
+                  requested_by_actor_type, requested_by_actor_id, requested_at, \
+                  progress, attempts, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, 0, ?, ?) \
+                 ON CONFLICT(company_id, connection_id) \
+                   WHERE status = 'pending' DO NOTHING",
+            )
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .bind(connection_id.to_string())
+            .bind(reason)
+            .bind(actor_type)
+            .bind(actor_id)
+            .bind(at)
+            .bind(progress)
+            .bind(at)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+            if inserted.rows_affected() == 1 {
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT {TOOL_CONTENT_DELETION_COLUMNS} FROM \
+                     tool_connection_content_deletions WHERE id = ?"
+                )))
+                .bind(id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+                let saved = tool_content_deletion_from(&row)?;
+                tx.commit().await?;
+                return Ok((saved, true));
+            }
+            existing =
+                Self::pending_content_deletion_on(&mut tx, company_id, connection_id).await?;
+            if let Some(row) = &existing
+                && reason == "requested"
+                && row.reason == "requested"
+            {
+                return Ok((existing.expect("raced pending row"), false));
+            }
+        }
+        let existing = existing.expect("pending row present for restart");
+        let mut counts = Self::deletion_counts_from(&existing.progress);
+        counts.insert("itemsInProgress".to_owned(), Value::from(0));
+        counts.insert("runsInProgress".to_owned(), Value::from(0));
+        let progress = Self::initial_deletion_progress(counts);
+        let new_reason = if reason == "requested" {
+            existing.reason.clone()
+        } else {
+            reason.to_owned()
+        };
+        sqlx::query(
+            "UPDATE tool_connection_content_deletions SET reason = ?, \
+             requested_at = ?, not_before = NULL, last_error = NULL, \
+             progress = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&new_reason)
+        .bind(at)
+        .bind(progress)
+        .bind(at)
+        .bind(existing.id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONTENT_DELETION_COLUMNS} FROM \
+             tool_connection_content_deletions WHERE id = ?"
+        )))
+        .bind(existing.id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved = tool_content_deletion_from(&row)?;
+        tx.commit().await?;
+        Ok((saved, false))
+    }
+
+    /// Latest deletion job for one connection, newest first
+    /// (W3-14).
+    pub async fn latest_connection_content_deletion(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<Option<ToolConnectionContentDeletionRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONTENT_DELETION_COLUMNS} FROM \
+             tool_connection_content_deletions \
+             WHERE company_id = ? AND connection_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_content_deletion_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Due pending jobs for the worker ticker (W3-14),
+    /// oldest-updated first.
+    pub async fn claim_due_content_deletions(
+        &self,
+        limit: i64,
+        now: &str,
+    ) -> StoreResult<Vec<ToolConnectionContentDeletionRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONTENT_DELETION_COLUMNS} FROM \
+             tool_connection_content_deletions \
+             WHERE status = 'pending' \
+               AND (not_before IS NULL OR not_before <= ?) \
+             ORDER BY updated_at ASC, id ASC LIMIT ?"
+        )))
+        .bind(now)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_content_deletion_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Optimistic-CAS progress save (W3-14): succeeds only
+    /// while the job is still pending at `expected_updated_at`.
+    pub async fn save_content_deletion_progress(
+        &self,
+        id: Uuid,
+        expected_updated_at: &str,
+        progress_json: &str,
+        at: &str,
+    ) -> StoreResult<bool> {
+        let res = sqlx::query(
+            "UPDATE tool_connection_content_deletions SET progress = ?, updated_at = ? \
+             WHERE id = ? AND status = 'pending' AND updated_at = ?",
+        )
+        .bind(progress_json)
+        .bind(at)
+        .bind(id.to_string())
+        .bind(expected_updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Completion CAS (W3-14).
+    pub async fn complete_content_deletion(
+        &self,
+        id: Uuid,
+        expected_updated_at: &str,
+        at: &str,
+    ) -> StoreResult<bool> {
+        let res = sqlx::query(
+            "UPDATE tool_connection_content_deletions \
+             SET status = 'completed', completed_at = ?, last_error = NULL, \
+                 updated_at = ? \
+             WHERE id = ? AND status = 'pending' AND updated_at = ?",
+        )
+        .bind(at)
+        .bind(at)
+        .bind(id.to_string())
+        .bind(expected_updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Failure write (W3-14): attempts++, truncated error,
+    /// 30s retry gate (TS queue retryMs parity), CAS-guarded.
+    pub async fn fail_content_deletion(
+        &self,
+        id: Uuid,
+        expected_updated_at: &str,
+        error: &str,
+        at: &str,
+    ) -> StoreResult<bool> {
+        let truncated: String = error.chars().take(500).collect();
+        let not_before = fmt_time(parse_time("at", at)? + time::Duration::seconds(30));
+        let res = sqlx::query(
+            "UPDATE tool_connection_content_deletions \
+             SET attempts = attempts + 1, last_error = ?, not_before = ?, \
+                 updated_at = ? \
+             WHERE id = ? AND status = 'pending' AND updated_at = ?",
+        )
+        .bind(truncated)
+        .bind(not_before)
+        .bind(at)
+        .bind(id.to_string())
+        .bind(expected_updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Stored-content inventory (W3-14): honest zeros until
+    /// the invocation-family substrate lands (Phase B).
+    pub async fn connection_stored_content_counts(
+        &self,
+        _company_id: Uuid,
+        _connection_id: Uuid,
+    ) -> StoreResult<StoredContentCounts> {
+        Ok(StoredContentCounts::default())
     }
 
     /// Row count of one company's `tool_connections`

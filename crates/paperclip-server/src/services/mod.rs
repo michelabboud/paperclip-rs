@@ -1,6 +1,7 @@
 //! Background services: heartbeat execution, routine scheduling, cron translation.
 
 pub mod authorization;
+pub mod content_deletion_worker;
 pub mod cron;
 pub mod decision_signing;
 pub mod external_object_refresh;

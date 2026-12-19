@@ -70,6 +70,7 @@ pub mod routes_tool_applications;
 pub mod routes_tool_applications_list;
 pub mod routes_tool_catalog;
 pub mod routes_tool_connections;
+pub mod routes_tool_content_deletion;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
 pub mod routes_work_products;
@@ -291,6 +292,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_skill_sources::routes())
         .merge(routes_tool_connections::routes())
         .merge(routes_tool_catalog::routes())
+        .merge(routes_tool_content_deletion::routes())
         .merge(routes_tool_applications::routes())
         .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
@@ -2128,6 +2130,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-connections/{id}/health-check",
         &["post"],
         "Health-check a tool connection",
+    ),
+    (
+        "/api/tool-connections/{id}/stored-content",
+        &["get"],
+        "Stored content inventory for a tool connection",
+    ),
+    (
+        "/api/tool-connections/{id}/stored-content/deletion",
+        &["get", "post"],
+        "Request or read a stored-content deletion",
     ),
     (
         "/api/companies/{cid}/tools/applications",
