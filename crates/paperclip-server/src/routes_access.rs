@@ -2354,7 +2354,7 @@ async fn claim_join_request_api_key(
 // -- members -----------------------------------------------------------------
 
 /// Boolean form of the permission gate (for access summaries).
-async fn permission_held(
+pub(crate) async fn permission_held(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,

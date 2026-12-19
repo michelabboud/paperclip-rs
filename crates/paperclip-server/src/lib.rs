@@ -16,6 +16,7 @@ pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_adapters;
 pub mod routes_agent_interactions;
+pub mod routes_agent_project_access;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
 pub mod routes_billing_invoices;
@@ -295,6 +296,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_catalog::routes())
         .merge(routes_tool_content_deletion::routes())
         .merge(routes_agent_interactions::routes())
+        .merge(routes_agent_project_access::routes())
         .merge(routes_tool_applications::routes())
         .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
@@ -827,6 +829,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agents/{id}/interaction-permissions",
         &["get", "patch"],
         "Get or update agent interaction permissions",
+    ),
+    (
+        "/api/agents/{id}/project-access",
+        &["get", "post"],
+        "Get or add agent project access",
     ),
     ("/api/agents/{id}/pause", &["post"], "Pause an agent"),
     ("/api/agents/{id}/resume", &["post"], "Resume an agent"),

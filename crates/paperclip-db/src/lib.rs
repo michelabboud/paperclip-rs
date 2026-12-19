@@ -5900,6 +5900,174 @@ impl Store {
         })
     }
 
+    /// ids from `requested` that exist as `projects` rows in the
+    /// company (W3-05 existence fence; archived rows count —
+    /// frozen decision 8).
+    pub async fn projects_existing_in_company(
+        &self,
+        company_id: Uuid,
+        requested: &[String],
+    ) -> StoreResult<std::collections::HashSet<String>> {
+        use std::collections::HashSet;
+        let mut found = HashSet::new();
+        if requested.is_empty() {
+            return Ok(found);
+        }
+        let placeholders = requested.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql =
+            format!("SELECT id FROM projects WHERE company_id = ? AND id IN ({placeholders})");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(company_id.to_string());
+        for id in requested {
+            query = query.bind(id);
+        }
+        for row in query.fetch_all(&self.pool).await? {
+            found.insert(text(&row, "id")?);
+        }
+        Ok(found)
+    }
+
+    /// Additive project-access grant (W3-05): union `requested`
+    /// (deduped, order-preserving) into
+    /// `permissions.authorizationPolicy.trustBoundary.projectIds`
+    /// under one write tx, preserving every sibling key verbatim.
+    /// `readable` is the route-computed `project:read`-allowed set;
+    /// existence is re-verified inside the tx. TS retention-notify
+    /// (`notifyAttentionRetentionWork`) is deferred to W3-05e
+    /// (frozen decision 7); the audit row still commits with the
+    /// UPDATE. A no-op re-add writes and audits nothing.
+    pub async fn add_agent_project_access(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        requested: &[String],
+        readable: &std::collections::HashSet<String>,
+        actor_user_id: &str,
+    ) -> StoreResult<AddProjectAccessOutcome> {
+        let mut tx = self.begin_write().await?;
+        let row =
+            sqlx::query("SELECT status, permissions FROM agents WHERE id = ? AND company_id = ?")
+                .bind(agent_id.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(row) = row else {
+            return Ok(AddProjectAccessOutcome::NotFound);
+        };
+        if row
+            .try_get::<String, _>("status")
+            .unwrap_or_default()
+            .as_str()
+            == AgentStatus::PendingApproval.as_str()
+        {
+            return Ok(AddProjectAccessOutcome::PendingApproval);
+        }
+        let raw = row
+            .try_get::<String, _>("permissions")
+            .unwrap_or_else(|_| "{}".to_owned());
+        let Ok(mut perms) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(AddProjectAccessOutcome::PolicyReview);
+        };
+        let Some(parsed) = parse_trust_policy(&perms) else {
+            return Ok(AddProjectAccessOutcome::PolicyReview);
+        };
+        let top_preset = perms
+            .as_object()
+            .and_then(|obj| obj.get("trustPreset"))
+            .and_then(Value::as_str);
+        if top_preset != Some("low_trust_review")
+            || parsed
+                .boundary_company_id
+                .as_deref()
+                .is_some_and(|boundary_company| boundary_company != company_id.to_string())
+        {
+            return Ok(AddProjectAccessOutcome::PolicyChanged);
+        }
+        let mut deduped: Vec<String> = Vec::new();
+        for id in requested {
+            if !deduped.contains(id) {
+                deduped.push(id.clone());
+            }
+        }
+        // Existence inside the tx (company-scoped), then readability.
+        let placeholders = deduped.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql =
+            format!("SELECT id FROM projects WHERE company_id = ? AND id IN ({placeholders})");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(company_id.to_string());
+        for id in &deduped {
+            query = query.bind(id);
+        }
+        let existing_rows = query.fetch_all(&mut *tx).await?;
+        if existing_rows.len() != deduped.len() {
+            return Ok(AddProjectAccessOutcome::ProjectUnavailable);
+        }
+        if deduped.iter().any(|id| !readable.contains(id)) {
+            return Ok(AddProjectAccessOutcome::ProjectUnreadable);
+        }
+        let previous = parsed.project_ids;
+        let added: Vec<String> = deduped
+            .iter()
+            .filter(|id| !previous.contains(id))
+            .cloned()
+            .collect();
+        let mut next = previous.clone();
+        next.extend(added.iter().cloned());
+        if added.is_empty() {
+            return Ok(AddProjectAccessOutcome::NoChange { next });
+        }
+        // Raw-spread rewrite: preserve every sibling key; force
+        // mode/companyId/projectIds on the boundary (created when
+        // absent; no reviewPreset synthesized).
+        let perms_obj = perms.as_object_mut().expect("object checked by parse");
+        let policy = perms_obj
+            .entry("authorizationPolicy")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let policy_obj = policy.as_object_mut().expect("object checked by parse");
+        let boundary = policy_obj
+            .entry("trustBoundary")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let boundary_obj = boundary.as_object_mut().expect("object checked by parse");
+        boundary_obj.insert(
+            "mode".to_owned(),
+            Value::String("low_trust_review".to_owned()),
+        );
+        boundary_obj.insert(
+            "companyId".to_owned(),
+            Value::String(company_id.to_string()),
+        );
+        boundary_obj.insert(
+            "projectIds".to_owned(),
+            Value::Array(next.iter().map(|id| Value::String(id.clone())).collect()),
+        );
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE agents SET permissions = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(perms.to_string())
+        .bind(&stamp)
+        .bind(agent_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_user_id,
+            "agent.project_access_added",
+            "agent",
+            &agent_id.to_string(),
+            Some(agent_id),
+            None,
+            &serde_json::json!({
+                "addedProjectIds": added,
+                "trustPreset": "low_trust_review",
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(AddProjectAccessOutcome::Added { next, added })
+    }
+
     pub async fn link_issue_approval(
         &self,
         issue_id: Uuid,
@@ -10264,6 +10432,108 @@ pub fn parse_stored_interactions(perms: &Value) -> Option<serde_json::Map<String
         None => Some(serde_json::Map::new()),
         Some(value) => parse_interactions_object(value),
     }
+}
+
+/// Parsed view of `authorizationPolicy.trustBoundary` (W3-05).
+/// `None` from `parse_trust_policy` means the stored policy is
+/// unparseable under the strict boundary schema.
+#[derive(Debug, Clone, Default)]
+pub struct TrustPolicyParse {
+    pub boundary_company_id: Option<String>,
+    pub project_ids: Vec<String>,
+}
+
+/// Boundary keys allowed by the strict TS schema
+/// (`validators/trust-policy.ts:16-26`).
+const TRUST_BOUNDARY_KEYS: [&str; 9] = [
+    "mode",
+    "companyId",
+    "projectIds",
+    "rootIssueId",
+    "issueIds",
+    "allowedAgentIds",
+    "allowedSecretBindingIds",
+    "allowedToolClasses",
+    "outputPromotionTarget",
+];
+
+/// Parse the low-trust boundary out of a parsed `agents.permissions`
+/// value (W3-05): absent policy/boundary ⇒ empty parse; any strict
+/// violation (unknown boundary key, mode ≠ `"low_trust_review"`,
+/// wrong-typed field) ⇒ `None`. Container/type shape only; guid
+/// format is not re-verified (frozen decision 6).
+pub fn parse_trust_policy(perms: &Value) -> Option<TrustPolicyParse> {
+    let object = perms.as_object()?;
+    let Some(policy) = object.get("authorizationPolicy") else {
+        return Some(TrustPolicyParse::default());
+    };
+    let policy = policy.as_object()?;
+    let Some(boundary) = policy.get("trustBoundary") else {
+        return Some(TrustPolicyParse::default());
+    };
+    let boundary = boundary.as_object()?;
+    if boundary
+        .keys()
+        .any(|key| !TRUST_BOUNDARY_KEYS.contains(&key.as_str()))
+    {
+        return None;
+    }
+    if boundary.get("mode").and_then(Value::as_str) != Some("low_trust_review") {
+        return None;
+    }
+    let string_field = |key: &str| -> Option<Option<String>> {
+        match boundary.get(key) {
+            None => Some(None),
+            Some(value) => value.as_str().map(|s| Some(s.to_owned())),
+        }
+    };
+    let string_list = |key: &str| -> Option<Vec<String>> {
+        match boundary.get(key) {
+            None => Some(Vec::new()),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| item.as_str().map(ToOwned::to_owned))
+                .collect(),
+            Some(_) => None,
+        }
+    };
+    let boundary_company_id = string_field("companyId")?;
+    let _ = string_field("rootIssueId")?;
+    for key in [
+        "issueIds",
+        "allowedAgentIds",
+        "allowedSecretBindingIds",
+        "allowedToolClasses",
+    ] {
+        string_list(key)?;
+    }
+    if let Some(target) = boundary.get("outputPromotionTarget")
+        && !target.is_object()
+    {
+        return None;
+    }
+    Some(TrustPolicyParse {
+        boundary_company_id,
+        project_ids: string_list("projectIds")?,
+    })
+}
+
+/// Outcome of `add_agent_project_access` (W3-05).
+#[derive(Debug, Clone)]
+pub enum AddProjectAccessOutcome {
+    Added {
+        next: Vec<String>,
+        added: Vec<String>,
+    },
+    NoChange {
+        next: Vec<String>,
+    },
+    PendingApproval,
+    PolicyReview,
+    PolicyChanged,
+    ProjectUnavailable,
+    ProjectUnreadable,
+    NotFound,
 }
 
 /// One `tool_applications` row over the 0054 parent
