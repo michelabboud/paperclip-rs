@@ -68,6 +68,7 @@ pub mod routes_skill_sources;
 pub mod routes_skills;
 pub mod routes_tool_applications;
 pub mod routes_tool_applications_list;
+pub mod routes_tool_catalog;
 pub mod routes_tool_connections;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
@@ -289,6 +290,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_skill_policy::routes())
         .merge(routes_skill_sources::routes())
         .merge(routes_tool_connections::routes())
+        .merge(routes_tool_catalog::routes())
         .merge(routes_tool_applications::routes())
         .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
@@ -2111,6 +2113,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-connections/{connectionId}",
         &["get", "patch", "delete"],
         "Get, update, or archive one tool connection",
+    ),
+    (
+        "/api/tool-connections/{id}/catalog",
+        &["get"],
+        "List a tool connection catalog",
+    ),
+    (
+        "/api/tool-connections/{id}/catalog/refresh",
+        &["post"],
+        "Refresh a tool connection catalog",
+    ),
+    (
+        "/api/tool-connections/{id}/health-check",
+        &["post"],
+        "Health-check a tool connection",
     ),
     (
         "/api/companies/{cid}/tools/applications",

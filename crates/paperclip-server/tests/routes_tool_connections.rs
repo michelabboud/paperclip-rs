@@ -57,16 +57,16 @@ const PROJECTION_KEYS: &[&str] = &[
     "createdByUserId",
     "createdAt",
     "updatedAt",
-];
-const ABSENT_KEYS: &[&str] = &[
-    "credentialSource",
-    "externalCredential",
     "healthStatus",
     "healthMessage",
     "healthCheckedAt",
     "lastHealthAt",
     "lastCatalogRefreshAt",
     "lastError",
+];
+const ABSENT_KEYS: &[&str] = &[
+    "credentialSource",
+    "externalCredential",
     "installs",
     "hasSavedOAuthClientSecret",
     "removal",
@@ -286,8 +286,9 @@ async fn seed_agent(store: &paperclip_db::Store, company_id: Uuid, raw_key: &str
     agent.id
 }
 
-/// Exact projection key set (E36-11): the 22 widened
-/// keys present, every named upstream-only key absent.
+/// Exact projection key set (E36-11, widened by W3-09):
+/// the 22 widened keys plus the six health keys present,
+/// every named upstream-only key absent.
 fn assert_projection_keys(body: &Value) {
     let obj = body.as_object().expect("projection object");
     let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();

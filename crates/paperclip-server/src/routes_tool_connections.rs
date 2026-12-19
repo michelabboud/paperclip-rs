@@ -219,7 +219,7 @@ fn agent_instructions_json(text: Option<&str>) -> Value {
 /// Single route-layer projection (E36-11): exactly the
 /// 22 widened keys on every verb. Timestamps echo the
 /// stored TEXT verbatim (E36-2).
-fn connection_json(row: &ToolConnectionRow) -> Value {
+pub(crate) fn connection_json(row: &ToolConnectionRow) -> Value {
     json!({
         "id": row.id.to_string(),
         "companyId": row.company_id.to_string(),
@@ -243,6 +243,12 @@ fn connection_json(row: &ToolConnectionRow) -> Value {
         "createdByUserId": row.created_by_user_id,
         "createdAt": row.created_at,
         "updatedAt": row.updated_at,
+        "healthStatus": row.health_status,
+        "healthMessage": row.health_message,
+        "healthCheckedAt": row.health_checked_at,
+        "lastHealthAt": row.last_health_at,
+        "lastCatalogRefreshAt": row.last_catalog_refresh_at,
+        "lastError": row.last_error,
     })
 }
 

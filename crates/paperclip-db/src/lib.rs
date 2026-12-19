@@ -365,6 +365,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0076_tool_applications_columns",
         include_str!("../migrations/0076_tool_applications_columns.sql"),
     ),
+    (
+        "0077_tool_catalog_health",
+        include_str!("../migrations/0077_tool_catalog_health.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -10173,6 +10177,12 @@ pub struct ToolConnectionRow {
     pub created_by_user_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub health_status: String,
+    pub health_message: Option<String>,
+    pub health_checked_at: Option<String>,
+    pub last_health_at: Option<String>,
+    pub last_catalog_refresh_at: Option<String>,
+    pub last_error: Option<String>,
 }
 
 /// Explicit-column list for `tool_connections` reads
@@ -10181,7 +10191,9 @@ const TOOL_CONNECTION_COLUMNS: &str = "id, company_id, application_id, name, uid
     connection_kind, connection_purpose, ownership, transport, auth_kind, \
     credential_policy, status, enabled, agent_instructions, config, \
     transport_config, credential_refs, credential_secret_refs, \
-    created_by_agent_id, created_by_user_id, created_at, updated_at";
+    created_by_agent_id, created_by_user_id, created_at, updated_at, \
+    health_status, health_message, health_checked_at, last_health_at, \
+    last_catalog_refresh_at, last_error";
 
 fn tool_connection_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConnectionRow> {
     Ok(ToolConnectionRow {
@@ -10205,6 +10217,94 @@ fn tool_connection_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConnectionRo
         credential_secret_refs: text(row, "credential_secret_refs")?,
         created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
         created_by_user_id: opt_text(row, "created_by_user_id")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+        health_status: text(row, "health_status")?,
+        health_message: opt_text(row, "health_message")?,
+        health_checked_at: opt_text(row, "health_checked_at")?,
+        last_health_at: opt_text(row, "last_health_at")?,
+        last_catalog_refresh_at: opt_text(row, "last_catalog_refresh_at")?,
+        last_error: opt_text(row, "last_error")?,
+    })
+}
+
+/// One `tool_catalog_entries` row (W3-09, migration 0077).
+/// JSON columns stay verbatim TEXT (the route layer owns the
+/// lenient projection fallbacks); booleans decode INTEGER 0/1.
+#[derive(Debug, Clone)]
+pub struct ToolCatalogEntryRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub application_id: Option<Uuid>,
+    pub connection_id: Uuid,
+    pub entry_kind: String,
+    pub name: String,
+    pub tool_name: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub input_schema: String,
+    pub output_schema: Option<String>,
+    pub annotations: String,
+    pub ui_meta: Option<String>,
+    pub icons: Option<String>,
+    pub risk_level: String,
+    pub is_read_only: bool,
+    pub is_write: bool,
+    pub is_destructive: bool,
+    pub status: String,
+    pub version: Option<String>,
+    pub version_hash: String,
+    pub schema_hash: Option<String>,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub reviewed_at: Option<String>,
+    pub reviewed_by_agent_id: Option<Uuid>,
+    pub reviewed_by_user_id: Option<String>,
+    pub quarantined_at: Option<String>,
+    pub quarantine_reason: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const TOOL_CATALOG_ENTRY_COLUMNS: &str = "id, company_id, application_id, \
+    connection_id, entry_kind, name, tool_name, title, description, \
+    input_schema, output_schema, annotations, ui_meta, icons, risk_level, \
+    is_read_only, is_write, is_destructive, status, version, version_hash, \
+    schema_hash, first_seen_at, last_seen_at, reviewed_at, \
+    reviewed_by_agent_id, reviewed_by_user_id, quarantined_at, \
+    quarantine_reason, created_at, updated_at";
+
+fn tool_catalog_entry_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolCatalogEntryRow> {
+    Ok(ToolCatalogEntryRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        application_id: opt_uuid(row, "application_id")?,
+        connection_id: parse_uuid("connection_id", &text(row, "connection_id")?)?,
+        entry_kind: text(row, "entry_kind")?,
+        name: text(row, "name")?,
+        tool_name: text(row, "tool_name")?,
+        title: opt_text(row, "title")?,
+        description: opt_text(row, "description")?,
+        input_schema: text(row, "input_schema")?,
+        output_schema: opt_text(row, "output_schema")?,
+        annotations: text(row, "annotations")?,
+        ui_meta: opt_text(row, "ui_meta")?,
+        icons: opt_text(row, "icons")?,
+        risk_level: text(row, "risk_level")?,
+        is_read_only: int(row, "is_read_only")? != 0,
+        is_write: int(row, "is_write")? != 0,
+        is_destructive: int(row, "is_destructive")? != 0,
+        status: text(row, "status")?,
+        version: opt_text(row, "version")?,
+        version_hash: text(row, "version_hash")?,
+        schema_hash: opt_text(row, "schema_hash")?,
+        first_seen_at: text(row, "first_seen_at")?,
+        last_seen_at: text(row, "last_seen_at")?,
+        reviewed_at: opt_text(row, "reviewed_at")?,
+        reviewed_by_agent_id: opt_uuid(row, "reviewed_by_agent_id")?,
+        reviewed_by_user_id: opt_text(row, "reviewed_by_user_id")?,
+        quarantined_at: opt_text(row, "quarantined_at")?,
+        quarantine_reason: opt_text(row, "quarantine_reason")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })
@@ -15506,6 +15606,233 @@ impl Store {
         let archived = row.map(|row| tool_connection_from(&row)).transpose()?;
         tx.commit().await?;
         Ok(archived)
+    }
+
+    /// Health persistence (W3-09): stamps status/message and
+    /// both checked timestamps at `at`; `last_error` mirrors
+    /// the message unless status is `ok`. Missing or
+    /// cross-company ⇒ `Ok(None)`.
+    pub async fn record_connection_health(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        status: &str,
+        message: &str,
+        at: &str,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        let mut tx = self.begin_write().await?;
+        let updated = sqlx::query(
+            "UPDATE tool_connections SET health_status = ?, health_message = ?, \
+             health_checked_at = ?, last_health_at = ?, \
+             last_error = CASE WHEN ? = 'ok' THEN NULL ELSE ? END, \
+             updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(status)
+        .bind(message)
+        .bind(at)
+        .bind(at)
+        .bind(status)
+        .bind(message)
+        .bind(at)
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved = tool_connection_from(&row)?;
+        tx.commit().await?;
+        Ok(Some(saved))
+    }
+
+    /// Catalog-refresh success write (W3-09): health `ok` with
+    /// the verbatim message, all three stamps at `at`.
+    pub async fn record_catalog_refresh_success(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        at: &str,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        let mut tx = self.begin_write().await?;
+        let updated = sqlx::query(
+            "UPDATE tool_connections SET health_status = 'ok', \
+             health_message = 'Tool catalog refreshed.', \
+             health_checked_at = ?, last_health_at = ?, \
+             last_catalog_refresh_at = ?, last_error = NULL, \
+             updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(at)
+        .bind(at)
+        .bind(at)
+        .bind(at)
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved = tool_connection_from(&row)?;
+        tx.commit().await?;
+        Ok(Some(saved))
+    }
+
+    /// Stored catalog rows for one connection (W3-09),
+    /// `updated_at DESC, id DESC` (id tiebreak is a
+    /// deterministic Difference from TS).
+    pub async fn list_tool_catalog_entries(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<Vec<ToolCatalogEntryRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CATALOG_ENTRY_COLUMNS} FROM tool_catalog_entries \
+             WHERE company_id = ? AND connection_id = ? \
+             ORDER BY updated_at DESC, id DESC"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_catalog_entry_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// One publication chunk (W3-09): upserts each row by
+    /// `(connection_id, name)` in ONE transaction — callers
+    /// chunk at 500 so a later chunk's failure leaves earlier
+    /// chunks committed (TS partial-commit parity). On
+    /// conflict the stored row keeps its id, first_seen_at,
+    /// created_at, and reviewed_* fields; mutable fields come
+    /// from the params. The params carry the preservation
+    /// values (publication copied them from the read snapshot).
+    pub async fn apply_catalog_chunk(&self, entries: &[ToolCatalogEntryRow]) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        for entry in entries {
+            sqlx::query(
+                "INSERT INTO tool_catalog_entries \
+                 (id, company_id, application_id, connection_id, entry_kind, name, \
+                  tool_name, title, description, input_schema, output_schema, \
+                  annotations, ui_meta, icons, risk_level, is_read_only, is_write, \
+                  is_destructive, status, version, version_hash, schema_hash, \
+                  first_seen_at, last_seen_at, reviewed_at, reviewed_by_agent_id, \
+                  reviewed_by_user_id, quarantined_at, quarantine_reason, \
+                  created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(connection_id, name) DO UPDATE SET \
+                  application_id = excluded.application_id, \
+                  entry_kind = excluded.entry_kind, \
+                  tool_name = excluded.tool_name, \
+                  title = excluded.title, \
+                  description = excluded.description, \
+                  input_schema = excluded.input_schema, \
+                  output_schema = excluded.output_schema, \
+                  annotations = excluded.annotations, \
+                  ui_meta = excluded.ui_meta, \
+                  icons = excluded.icons, \
+                  risk_level = excluded.risk_level, \
+                  is_read_only = excluded.is_read_only, \
+                  is_write = excluded.is_write, \
+                  is_destructive = excluded.is_destructive, \
+                  status = excluded.status, \
+                  version = excluded.version, \
+                  version_hash = excluded.version_hash, \
+                  schema_hash = excluded.schema_hash, \
+                  last_seen_at = excluded.last_seen_at, \
+                  quarantined_at = excluded.quarantined_at, \
+                  quarantine_reason = excluded.quarantine_reason, \
+                  updated_at = excluded.updated_at",
+            )
+            .bind(entry.id.to_string())
+            .bind(entry.company_id.to_string())
+            .bind(entry.application_id.map(|v| v.to_string()))
+            .bind(entry.connection_id.to_string())
+            .bind(&entry.entry_kind)
+            .bind(&entry.name)
+            .bind(&entry.tool_name)
+            .bind(entry.title.as_deref())
+            .bind(entry.description.as_deref())
+            .bind(&entry.input_schema)
+            .bind(entry.output_schema.as_deref())
+            .bind(&entry.annotations)
+            .bind(entry.ui_meta.as_deref())
+            .bind(entry.icons.as_deref())
+            .bind(&entry.risk_level)
+            .bind(i64::from(entry.is_read_only))
+            .bind(i64::from(entry.is_write))
+            .bind(i64::from(entry.is_destructive))
+            .bind(&entry.status)
+            .bind(entry.version.as_deref())
+            .bind(&entry.version_hash)
+            .bind(entry.schema_hash.as_deref())
+            .bind(&entry.first_seen_at)
+            .bind(&entry.last_seen_at)
+            .bind(entry.reviewed_at.as_deref())
+            .bind(entry.reviewed_by_agent_id.map(|v| v.to_string()))
+            .bind(entry.reviewed_by_user_id.as_deref())
+            .bind(entry.quarantined_at.as_deref())
+            .bind(entry.quarantine_reason.as_deref())
+            .bind(&entry.created_at)
+            .bind(&entry.updated_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Removal sweep (W3-09): marks the given entries with a
+    /// terminal status/reason at `at`, in one transaction.
+    pub async fn mark_catalog_entries_removed(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        ids: &[Uuid],
+        status: &str,
+        reason: &str,
+        at: &str,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        for id in ids {
+            sqlx::query(
+                "UPDATE tool_catalog_entries SET status = ?, quarantine_reason = ?, \
+                 updated_at = ? \
+                 WHERE company_id = ? AND connection_id = ? AND id = ?",
+            )
+            .bind(status)
+            .bind(reason)
+            .bind(at)
+            .bind(company_id.to_string())
+            .bind(connection_id.to_string())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Row count of one company's `tool_connections`

@@ -29,9 +29,10 @@ jobs:
       - name: Clippy (db + server)
         run: cargo clippy -j 8 -p paperclip-db -p paperclip-server --all-targets -- -D warnings
       - name: DB ledger + recovery/tool store tests
-        run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store --test tool_applications_store
+        run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store --test tool_applications_store --test tool_catalog_store
       - name: Recovery + attention + tool route tests
         run: |
           cargo test -j 8 -p paperclip-server --lib routes_recovery
           cargo test -j 8 -p paperclip-server --lib routes_attention_run_history
           cargo test -j 8 -p paperclip-server --lib routes_tool_applications
+          cargo test -j 8 -p paperclip-server --lib routes_tool_catalog
