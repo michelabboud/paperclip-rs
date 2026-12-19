@@ -8,9 +8,8 @@
 //!
 //! Recorded divergences: `tasks:assign` is a permission-level
 //! gate (no per-issue resource decide); agent actors remain
-//! behind the board fence (W3-33 precedent); `costCents` maps
-//! Rust `amountSubCents` verbatim (scale differs from TS
-//! `cost_cents`); cancel snapshots no output document (bridge);
+//! behind the board fence (W3-33 precedent); cancel snapshots
+//! no output document (bridge);
 //! wake payload merges TS payload+contextSnapshot+reason into
 //! the single Rust wakeup payload; `instructionsRef` reads only
 //! `adapterConfig.instructionsFilePath` (no agent-level fields).
@@ -95,9 +94,20 @@ async fn run_json(state: &AppState, row: &SkillTestRunRow) -> Value {
         .store
         .issue_cost_summary(row.company_id, row.issue_id)
         .await;
+    let to_cents = |amount: i64| {
+        if amount % paperclip_domain::SUB_CENTS_PER_CENT == 0 {
+            json!(amount / paperclip_domain::SUB_CENTS_PER_CENT)
+        } else {
+            json!(amount as f64 / paperclip_domain::SUB_CENTS_PER_CENT as f64)
+        }
+    };
     let (cost_cents, input_tokens, cached, output_tokens) = match &cost {
         Ok(value) => (
-            value.get("amountSubCents").cloned().unwrap_or(json!(0)),
+            value
+                .get("amountSubCents")
+                .and_then(Value::as_i64)
+                .map(to_cents)
+                .unwrap_or_else(|| value.get("amountSubCents").cloned().unwrap_or(json!(0))),
             value.get("inputTokens").cloned().unwrap_or(json!(0)),
             value.get("cachedInputTokens").cloned().unwrap_or(json!(0)),
             value.get("outputTokens").cloned().unwrap_or(json!(0)),

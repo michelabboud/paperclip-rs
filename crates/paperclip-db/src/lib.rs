@@ -7559,6 +7559,236 @@ impl Store {
         Ok(pruned)
     }
 
+    /// List live runs for one skill (W3-35), newest first.
+    /// Superseded rows included; deleted rows excluded.
+    /// Optional `input_id` predicate (ad-hoc runs have NULL
+    /// input and appear only unfiltered).
+    pub async fn list_skill_test_runs(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        input_id: Option<Uuid>,
+    ) -> StoreResult<Vec<SkillTestRunRow>> {
+        let rows = match input_id {
+            Some(iid) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT {SKILL_TEST_RUN_COLUMNS} FROM company_skill_test_runs \
+                     WHERE company_id = ? AND skill_id = ? AND deleted_at IS NULL \
+                     AND input_id = ? ORDER BY created_at DESC, id DESC"
+                )))
+                .bind(company_id.to_string())
+                .bind(skill_id.to_string())
+                .bind(iid.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT {SKILL_TEST_RUN_COLUMNS} FROM company_skill_test_runs \
+                     WHERE company_id = ? AND skill_id = ? AND deleted_at IS NULL \
+                     ORDER BY created_at DESC, id DESC"
+                )))
+                .bind(company_id.to_string())
+                .bind(skill_id.to_string())
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(skill_test_run_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// One live run scoped (company, skill, id) for reads
+    /// (W3-35). Deleted rows read as missing.
+    pub async fn get_skill_test_run_for_skill(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<SkillTestRunRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_TEST_RUN_COLUMNS} FROM company_skill_test_runs \
+             WHERE company_id = ? AND skill_id = ? AND id = ? AND deleted_at IS NULL"
+        )))
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_test_run_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Batch cost summaries by harness issue (W3-35). Chunks of
+    /// 500 issue ids; `costCents` divides the sub-cent sum by
+    /// `SUB_CENTS_PER_CENT`. Empty input returns an empty map.
+    pub async fn skill_test_run_costs(
+        &self,
+        company_id: Uuid,
+        issue_ids: &[Uuid],
+    ) -> StoreResult<std::collections::HashMap<Uuid, Value>> {
+        let mut out = std::collections::HashMap::new();
+        for chunk in issue_ids.chunks(500) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT issue_id, \
+                 COALESCE(SUM(amount_sub_cents), 0) AS amount, \
+                 COALESCE(SUM(input_tokens), 0) AS input_tokens, \
+                 COALESCE(SUM(cached_input_tokens), 0) AS cached_tokens, \
+                 COALESCE(SUM(output_tokens), 0) AS output_tokens \
+                 FROM cost_events WHERE company_id = ? AND issue_id IN ({placeholders}) \
+                 GROUP BY issue_id"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+            for issue_id in chunk {
+                query = query.bind(issue_id.to_string());
+            }
+            let rows = query.fetch_all(&self.pool).await?;
+            for row in &rows {
+                let issue_id = parse_uuid("issue_id", &text(row, "issue_id")?)?;
+                let amount = int(row, "amount")?;
+                let cost_cents = if amount % paperclip_domain::SUB_CENTS_PER_CENT == 0 {
+                    serde_json::json!(amount / paperclip_domain::SUB_CENTS_PER_CENT)
+                } else {
+                    serde_json::json!(amount as f64 / paperclip_domain::SUB_CENTS_PER_CENT as f64)
+                };
+                out.insert(
+                    issue_id,
+                    serde_json::json!({
+                        "costCents": cost_cents,
+                        "inputTokens": int(row, "input_tokens")?,
+                        "cachedInputTokens": int(row, "cached_tokens")?,
+                        "outputTokens": int(row, "output_tokens")?,
+                    }),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Harness issue projection for run-detail reads (W3-35):
+    /// the `skill_test` work-mode issue in this company, with
+    /// its project binding for the read gate (`projectId` and
+    /// `visibility` are internal and stripped by the handler).
+    pub async fn get_skill_test_harness_issue(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT id, identifier, title, status, hidden_at, project_id, visibility \
+             FROM issues \
+             WHERE company_id = ? AND id = ? AND work_mode = 'skill_test'",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(serde_json::json!({
+                "id": text(&row, "id")?,
+                "identifier": opt_text(&row, "identifier")?,
+                "title": text(&row, "title")?,
+                "status": text(&row, "status")?,
+                "hiddenAt": opt_text(&row, "hidden_at")?,
+                "projectId": opt_text(&row, "project_id")?,
+                "visibility": opt_text(&row, "visibility")?,
+            }))),
+            None => Ok(None),
+        }
+    }
+
+    /// Harness issue documents with latest bodies (W3-35),
+    /// ordered by key. Both tables fenced by company.
+    pub async fn list_skill_test_harness_documents(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT d.id, idoc.key, d.title, d.format, d.latest_body, \
+             d.latest_revision_id, d.latest_revision_number, d.source_trust, \
+             d.created_by_agent_id, d.created_by_user_id, \
+             d.updated_by_agent_id, d.updated_by_user_id, \
+             d.locked_at, d.locked_by_agent_id, d.locked_by_user_id, \
+             d.created_at, d.updated_at \
+             FROM issue_documents idoc \
+             JOIN documents d ON d.id = idoc.document_id \
+             WHERE idoc.company_id = ? AND idoc.issue_id = ? AND d.company_id = ? \
+             ORDER BY idoc.key",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "companyId": company_id,
+                "issueId": issue_id,
+                "key": text(row, "key")?,
+                "title": opt_text(row, "title")?,
+                "format": text(row, "format")?,
+                "body": text(row, "latest_body")?,
+                "latestRevisionId": opt_text(row, "latest_revision_id")?,
+                "latestRevisionNumber": int(row, "latest_revision_number")?,
+                "sourceTrust": opt_text(row, "source_trust")?,
+                "createdByAgentId": opt_text(row, "created_by_agent_id")?,
+                "createdByUserId": opt_text(row, "created_by_user_id")?,
+                "updatedByAgentId": opt_text(row, "updated_by_agent_id")?,
+                "updatedByUserId": opt_text(row, "updated_by_user_id")?,
+                "lockedAt": opt_text(row, "locked_at")?,
+                "lockedByAgentId": opt_text(row, "locked_by_agent_id")?,
+                "lockedByUserId": opt_text(row, "locked_by_user_id")?,
+                "createdAt": text(row, "created_at")?,
+                "updatedAt": text(row, "updated_at")?,
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Harness issue thread interactions (W3-35), newest first;
+    /// `title` falls back to `kind` when null (upstream).
+    pub async fn list_skill_test_harness_interactions(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, status, COALESCE(title, kind) AS title, \
+             created_at, updated_at \
+             FROM issue_thread_interactions \
+             WHERE company_id = ? AND issue_id = ? \
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(serde_json::json!({
+                "id": text(row, "id")?,
+                "kind": text(row, "kind")?,
+                "status": text(row, "status")?,
+                "title": text(row, "title")?,
+                "createdAt": text(row, "created_at")?,
+                "updatedAt": text(row, "updated_at")?,
+            }));
+        }
+        Ok(out)
+    }
+
     pub async fn link_issue_approval(
         &self,
         issue_id: Uuid,

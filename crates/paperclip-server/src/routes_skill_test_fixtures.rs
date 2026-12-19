@@ -91,7 +91,7 @@ pub(crate) fn board_actor_id(actor: &Actor) -> String {
     }
 }
 
-fn input_json(row: &SkillTestInputRow) -> Value {
+pub(crate) fn input_json(row: &SkillTestInputRow) -> Value {
     json!({
         "id": row.id,
         "companyId": row.company_id,
@@ -105,7 +105,7 @@ fn input_json(row: &SkillTestInputRow) -> Value {
     })
 }
 
-fn template_json(row: &SkillTestRunTemplateRow) -> Value {
+pub(crate) fn template_json(row: &SkillTestRunTemplateRow) -> Value {
     json!({
         "id": row.id,
         "companyId": row.company_id,

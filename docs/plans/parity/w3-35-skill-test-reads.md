@@ -157,3 +157,19 @@ Check `cargo test -j 8 -p paperclip-server --lib routes_skill_test_reads`, then 
 - The Rust API masks foreign companies as 404 and emits the fixed bad-query error. List ties include the row ID for stable ordering.
 
 Coordinator reference `server/src/routes/company-skills.ts:582,670,754,764,800`, `server/src/services/company-skills.ts:2014,2053,2119,6676,6756,6923,7104,7125`, `packages/db/src/schema/company_skills.ts:243`, `packages/shared/src/validators/company-skill.ts:531`, and `server/src/__tests__/company-skill-test-runs-service.test.ts:162,580`.
+
+## Builder addendum (W3-34 decisions govern conflicts)
+
+- **No `harness_project_id` column** (W3-34 Q9: no such column in
+  TS). The read gate derives the project from the live harness
+  issue row (`issues.project_id`), which survives every soft path
+  (hide/prune/delete only stamp `hidden_at`). Missing issue ⇒
+  treated as projectless.
+- **Reuse W3-33 typed store reads** (`list_skill_test_inputs`,
+  `list_skill_test_run_templates` already return typed rows);
+  only the runs/cost/harness reads in Step 1 are new.
+- **Cost scale fixed**: `skill_test_run_costs` divides
+  `amount_sub_cents` by `paperclip_domain::SUB_CENTS_PER_CENT`;
+  W3-34's single-run `costCents` mapping corrected to match.
+- Stored-inventory `kind` fallback: entry `kind` when a string,
+  else `skill` for `SKILL.md`, else `file`.

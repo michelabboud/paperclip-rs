@@ -68,6 +68,7 @@ pub mod routes_secrets;
 pub mod routes_skill_policy;
 pub mod routes_skill_sources;
 pub mod routes_skill_test_fixtures;
+pub mod routes_skill_test_reads;
 pub mod routes_skill_test_runs;
 pub mod routes_skills;
 pub mod routes_tool_applications;
@@ -305,6 +306,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_connection_read_views::routes())
         .merge(routes_skill_test_fixtures::routes())
         .merge(routes_skill_test_runs::routes())
+        .merge(routes_skill_test_reads::routes())
         .merge(routes_tool_applications::routes())
         .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
@@ -2210,8 +2212,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{cid}/skills/{skillId}/test-inputs",
-        &["post"],
-        "Create a skill test input",
+        &["get", "post"],
+        "List or create skill test inputs",
     ),
     (
         "/api/companies/{cid}/skills/{skillId}/test-inputs/{inputId}",
@@ -2220,8 +2222,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{cid}/skill-test-run-templates",
-        &["post"],
-        "Create a skill test run template",
+        &["get", "post"],
+        "List or create skill test run templates",
     ),
     (
         "/api/companies/{cid}/skill-test-run-templates/{templateId}",
@@ -2230,13 +2232,13 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{cid}/skills/{skillId}/test-runs",
-        &["post"],
-        "Create a skill test run",
+        &["get", "post"],
+        "List or create skill test runs",
     ),
     (
         "/api/companies/{cid}/skills/{skillId}/test-runs/{runId}",
-        &["delete"],
-        "Delete a skill test run",
+        &["get", "delete"],
+        "Get or delete a skill test run",
     ),
     (
         "/api/companies/{cid}/skills/{skillId}/test-runs/{runId}/cancel",
