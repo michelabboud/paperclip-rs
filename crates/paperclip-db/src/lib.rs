@@ -413,6 +413,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0088_tool_gateway_execution",
         include_str!("../migrations/0088_tool_gateway_execution.sql"),
     ),
+    (
+        "0089_connection_token_issuances",
+        include_str!("../migrations/0089_connection_token_issuances.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -14851,6 +14855,13 @@ pub struct ToolIconRow {
     pub application_name: String,
 }
 
+/// Grouped daily usage rows for one connection (W3-24b).
+#[derive(Debug, Clone, Default)]
+pub struct ToolUsageGroups {
+    pub issuances: Vec<(String, String, String, i64)>,
+    pub invocations: Vec<(String, Option<String>, i64)>,
+}
+
 #[derive(Debug)]
 pub struct ToolConnectionRow {
     pub id: Uuid,
@@ -20884,6 +20895,109 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.is_some())
+    }
+
+    /// Pending signed action requests + quarantined catalog
+    /// entries for one connection (W3-24b). Archived connections
+    /// report (0, 0); a vanished connection is NotFound.
+    pub async fn tool_connection_review_counts(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<(i64, i64)> {
+        let row =
+            sqlx::query("SELECT status FROM tool_connections WHERE id = ? AND company_id = ?")
+                .bind(connection_id.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound("tool connection".to_owned()));
+        };
+        if text(&row, "status")? == "archived" {
+            return Ok((0, 0));
+        }
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_action_requests ar \
+             JOIN tool_invocations inv ON inv.id = ar.invocation_id \
+             WHERE ar.company_id = ? AND inv.company_id = ? \
+             AND inv.connection_id = ? AND ar.status = 'pending' \
+             AND ar.signed_arguments IS NOT NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        let quarantined: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_catalog_entries \
+             WHERE company_id = ? AND connection_id = ? AND status = 'quarantined'",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((pending, quarantined))
+    }
+
+    /// Daily grouped issuance + invocation counts in the
+    /// half-open created_at range `[first_day, next_day)` using
+    /// UTC date-string boundaries (W3-24b). Never selects tokens,
+    /// arguments, or request data.
+    pub async fn tool_connection_usage_groups(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        first_day: &str,
+        next_day: &str,
+    ) -> StoreResult<ToolUsageGroups> {
+        let issuance_rows = sqlx::query(
+            "SELECT substr(created_at, 1, 10) AS day, outcome, path, COUNT(*) AS c \
+             FROM connection_token_issuances \
+             WHERE company_id = ? AND connection_id = ? \
+             AND created_at >= ? AND created_at < ? \
+             GROUP BY day, outcome, path ORDER BY day, outcome, path",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(first_day)
+        .bind(next_day)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut issuances = Vec::with_capacity(issuance_rows.len());
+        for row in &issuance_rows {
+            issuances.push((
+                text(row, "day")?,
+                text(row, "outcome")?,
+                text(row, "path")?,
+                row.try_get::<i64, _>("c")?,
+            ));
+        }
+        let invocation_rows = sqlx::query(
+            "SELECT substr(created_at, 1, 10) AS day, risk_level, COUNT(*) AS c \
+             FROM tool_invocations \
+             WHERE company_id = ? AND connection_id = ? \
+             AND created_at >= ? AND created_at < ? \
+             GROUP BY day, risk_level ORDER BY day, risk_level",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(first_day)
+        .bind(next_day)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut invocations = Vec::with_capacity(invocation_rows.len());
+        for row in &invocation_rows {
+            invocations.push((
+                text(row, "day")?,
+                opt_text(row, "risk_level")?,
+                row.try_get::<i64, _>("c")?,
+            ));
+        }
+        Ok(ToolUsageGroups {
+            issuances,
+            invocations,
+        })
     }
 
     /// Resolve the example-fixture install rows (W3-24a): application

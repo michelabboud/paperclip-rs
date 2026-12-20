@@ -1,9 +1,9 @@
 //! Tool connection read views (W3-24a): company examples +
 //! tool icons over the 0054/0057/0077/0079 substrate.
 //!
-//! Deferred loudly: review-counts + usage are **W3-24b**, blocked
-//! on the W3-22 (`tool_invocations`, `tool_action_requests`) and
-//! W3-10 (`connection_token_issuances`) tables. Icon references
+//! Review-counts + usage landed in W3-24b over the W3-22 tables
+//! plus the minimal 0089 `connection_token_issuances` substrate
+//! (full token-broker columns land with W3-10). Icon references
 //! are returned as stored metadata only — this module never
 //! fetches a URL or reads a file path.
 //!
@@ -19,7 +19,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -41,6 +42,14 @@ pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/api/companies/{cid}/tools/examples", get(list_examples))
         .route("/api/companies/{cid}/tool-icons", get(list_tool_icons))
+        .route(
+            "/api/tool-connections/{connection_id}/review-counts",
+            get(review_counts),
+        )
+        .route(
+            "/api/tool-connections/{connection_id}/usage",
+            get(connection_usage),
+        )
 }
 
 /// Draft + per-user visibility for read views (plan rules).
@@ -458,6 +467,175 @@ async fn list_tool_icons(
         axum::http::header::HeaderValue::from_static("private, max-age=300"),
     );
     Ok((headers, Json(json!({ "icons": icons }))).into_response())
+}
+
+/// Single-connection admission (W3-24b): parse, load, masked
+/// company fence, board gate, then draft/personal visibility.
+/// Every miss answers the same 404 body.
+async fn connection_gate(
+    state: &AppState,
+    actor: &Actor,
+    raw_id: &str,
+) -> Result<ToolConnectionReadTarget, ApiError> {
+    let not_found = || ApiError::not_found("Tool connection not found");
+    let id = Uuid::parse_str(raw_id).map_err(|_| not_found())?;
+    let target = state
+        .store
+        .get_tool_connection_read_target(id)
+        .await?
+        .ok_or_else(&not_found)?;
+    if actor.require_company(target.company_id).is_err() {
+        return Err(not_found());
+    }
+    actor.require_board()?;
+    if !can_read_connection(state, actor, &target).await? {
+        return Err(not_found());
+    }
+    Ok(target)
+}
+
+async fn review_counts(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(connection_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let target = connection_gate(&state, &actor, &connection_id).await?;
+    match state
+        .store
+        .tool_connection_review_counts(target.company_id, target.id)
+        .await
+    {
+        Ok((pending, quarantined)) => Ok(Json(json!({
+            "pendingActionRequestCount": pending,
+            "quarantinedCatalogEntryCount": quarantined,
+        }))
+        .into_response()),
+        Err(paperclip_db::StoreError::NotFound(_)) => {
+            Err(ApiError::not_found("Tool connection not found"))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+const USAGE_RANGES: [(i64, &str); 2] = [(7, "7d"), (30, "30d")];
+const ISSUANCE_OUTCOMES: [&str; 6] = [
+    "success",
+    "denied",
+    "rate_limited",
+    "use_env_lease",
+    "upstream_error",
+    "failure",
+];
+const ISSUANCE_PATHS: [&str; 3] = ["exchange", "oauth_access", "static"];
+const RISK_LEVELS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "critical",
+    "read",
+    "write",
+    "destructive",
+];
+
+fn usage_label<'a>(value: Option<&'a str>, allowed: &[&str]) -> &'a str {
+    match value {
+        Some(text) if allowed.contains(&text) => text,
+        _ => "unknown",
+    }
+}
+
+fn parse_usage_range(
+    query: &Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<(i64, &'static str), ApiError> {
+    let bad = || ApiError::bad_request("Usage range must be 7d or 30d");
+    let Ok(Query(pairs)) = query else {
+        return Err(bad());
+    };
+    let values: Vec<&String> = pairs
+        .iter()
+        .filter_map(|(key, value)| (key == "range").then_some(value))
+        .collect();
+    match values.as_slice() {
+        [] => Ok((7, "7d")),
+        [value] => USAGE_RANGES
+            .iter()
+            .find(|(_, label)| *label == value.as_str())
+            .map(|(days, label)| (*days, *label))
+            .ok_or_else(bad),
+        _ => Err(bad()),
+    }
+}
+
+async fn connection_usage(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(connection_id): Path<String>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let target = connection_gate(&state, &actor, &connection_id).await?;
+    let (days, range_label) = parse_usage_range(&query)?;
+    let today = time::OffsetDateTime::now_utc().date();
+    let first_day = today - time::Duration::days(days - 1);
+    let next_day = today + time::Duration::days(1);
+    let date_text = |date: time::Date| {
+        date.format(&time::macros::format_description!("[year]-[month]-[day]"))
+            .unwrap_or_default()
+    };
+    let first_text = date_text(first_day);
+    let next_text = date_text(next_day);
+    let groups = state
+        .store
+        .tool_connection_usage_groups(target.company_id, target.id, &first_text, &next_text)
+        .await?;
+
+    let mut buckets = Vec::with_capacity(days as usize);
+    for offset in 0..days {
+        let date = first_day + time::Duration::days(offset);
+        let date_key = date_text(date);
+        let mut issuance_total: i64 = 0;
+        let mut by_outcome: std::collections::BTreeMap<String, i64> = Default::default();
+        let mut by_path: std::collections::BTreeMap<String, i64> = Default::default();
+        for (day, outcome, path, count) in &groups.issuances {
+            if *day == date_key {
+                issuance_total += count;
+                *by_outcome
+                    .entry(usage_label(Some(outcome), &ISSUANCE_OUTCOMES).to_owned())
+                    .or_default() += count;
+                *by_path
+                    .entry(usage_label(Some(path), &ISSUANCE_PATHS).to_owned())
+                    .or_default() += count;
+            }
+        }
+        let mut invocation_total: i64 = 0;
+        let mut by_risk: std::collections::BTreeMap<String, i64> = Default::default();
+        for (day, risk, count) in &groups.invocations {
+            if *day == date_key {
+                invocation_total += count;
+                *by_risk
+                    .entry(usage_label(risk.as_deref(), &RISK_LEVELS).to_owned())
+                    .or_default() += count;
+            }
+        }
+        buckets.push(json!({
+            "date": date_key,
+            "issuances": {
+                "total": issuance_total,
+                "byOutcome": by_outcome,
+                "byPath": by_path,
+            },
+            "invocations": {
+                "total": invocation_total,
+                "byRiskLevel": by_risk,
+            },
+            "deliveries": { "received": 0, "forwarded": 0 },
+        }));
+    }
+    Ok(Json(json!({
+        "connection": { "id": target.id.to_string(), "uid": target.uid },
+        "range": range_label,
+        "buckets": buckets,
+    }))
+    .into_response())
 }
 
 #[cfg(test)]
@@ -989,5 +1167,314 @@ mod tests {
             0,
             "grant revoked: {body}"
         );
+    }
+
+    async fn seed_invocation(
+        state: &AppState,
+        cid: Uuid,
+        conn: Uuid,
+        risk: Option<&str>,
+        created_at: &str,
+    ) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_invocations (id, company_id, connection_id, tool_name, risk_level, created_at, updated_at) VALUES (?, ?, ?, 'lookup', ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(cid.to_string())
+        .bind(conn.to_string())
+        .bind(risk)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(state.store.pool())
+        .await
+        .expect("seed invocation");
+        id
+    }
+
+    async fn seed_action_request(
+        state: &AppState,
+        cid: Uuid,
+        invocation: Uuid,
+        status: &str,
+        signed: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO tool_action_requests (id, company_id, invocation_id, status, canonical_arguments_hash, canonical_arguments_summary, signed_arguments, created_at, updated_at) VALUES (?, ?, ?, ?, 'h', '{}', ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(cid.to_string())
+        .bind(invocation.to_string())
+        .bind(status)
+        .bind(signed.then_some("{}"))
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed action request");
+    }
+
+    #[tokio::test]
+    async fn review_counts_ignore_unsigned_and_archived() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "W24B").await;
+        let (_app, conn) = seed_connection(
+            &state,
+            cid,
+            Some("app.rc"),
+            "Conn",
+            "active",
+            "shared",
+            None,
+            "mcp_remote",
+            "{}",
+        )
+        .await;
+        let signed_inv = seed_invocation(&state, cid, conn, Some("write"), AT).await;
+        let unsigned_inv = seed_invocation(&state, cid, conn, Some("write"), AT).await;
+        let done_inv = seed_invocation(&state, cid, conn, Some("read"), AT).await;
+        seed_action_request(&state, cid, signed_inv, "pending", true).await;
+        seed_action_request(&state, cid, unsigned_inv, "pending", false).await;
+        seed_action_request(&state, cid, done_inv, "executed", true).await;
+        seed_catalog(&state, cid, None, conn, "t1", "quarantined", None).await;
+        seed_catalog(&state, cid, None, conn, "t2", "quarantined", None).await;
+        seed_catalog(&state, cid, None, conn, "t3", "active", None).await;
+        let (status, _, body) = send(
+            router.clone(),
+            request(
+                Method::GET,
+                &format!("/api/tool-connections/{conn}/review-counts"),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["pendingActionRequestCount"], 1);
+        assert_eq!(body["quarantinedCatalogEntryCount"], 2);
+        // Archived connection reports zeros.
+        sqlx::query("UPDATE tool_connections SET status = 'archived' WHERE id = ?")
+            .bind(conn.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("archive");
+        let (status, _, body) = send(
+            router,
+            request(
+                Method::GET,
+                &format!("/api/tool-connections/{conn}/review-counts"),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["pendingActionRequestCount"], 0);
+        assert_eq!(body["quarantinedCatalogEntryCount"], 0);
+    }
+
+    fn day_text(date: time::Date) -> String {
+        date.format(&time::macros::format_description!("[year]-[month]-[day]"))
+            .unwrap_or_default()
+    }
+
+    async fn seed_issuance(
+        state: &AppState,
+        cid: Uuid,
+        conn: Uuid,
+        created_at: &str,
+        outcome: &str,
+        path: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO connection_token_issuances (id, company_id, connection_id, created_at, outcome, path) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(cid.to_string())
+        .bind(conn.to_string())
+        .bind(created_at)
+        .bind(outcome)
+        .bind(path)
+        .execute(state.store.pool())
+        .await
+        .expect("seed issuance");
+    }
+
+    #[tokio::test]
+    async fn usage_fills_utc_buckets() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "W24U").await;
+        let (app_id, conn) = seed_connection(
+            &state,
+            cid,
+            Some("app.usage"),
+            "Conn",
+            "active",
+            "shared",
+            None,
+            "mcp_remote",
+            "{}",
+        )
+        .await;
+        // Second connection on the same app (helper app names are
+        // unique per company).
+        let other = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_connections (id, company_id, application_id, name, uid, transport, status, credential_policy, config, created_at, updated_at) VALUES (?, ?, ?, 'Other', ?, 'mcp_remote', 'active', 'shared', '{}', ?, ?)",
+        )
+        .bind(other.to_string())
+        .bind(cid.to_string())
+        .bind(app_id.to_string())
+        .bind(format!("conn/{other}"))
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("second connection");
+        let today = time::OffsetDateTime::now_utc().date();
+        let first = today - time::Duration::days(6);
+        let before = first - time::Duration::days(1);
+        let tomorrow = today + time::Duration::days(1);
+        let at = |date: time::Date| format!("{}T10:00:00.000Z", day_text(date));
+        seed_issuance(&state, cid, conn, &at(today), "success", "exchange").await;
+        seed_issuance(&state, cid, conn, &at(today), "success", "exchange").await;
+        seed_issuance(&state, cid, conn, &at(today), "denied", "oauth_access").await;
+        seed_issuance(&state, cid, conn, &at(first), "weird", "static").await;
+        seed_issuance(&state, cid, conn, &at(before), "success", "exchange").await;
+        seed_issuance(&state, cid, conn, &at(tomorrow), "success", "exchange").await;
+        seed_issuance(&state, cid, other, &at(today), "success", "exchange").await;
+        seed_invocation(&state, cid, conn, Some("read"), &at(today)).await;
+        seed_invocation(&state, cid, conn, Some("write"), &at(today)).await;
+        seed_invocation(&state, cid, conn, None, &at(first)).await;
+
+        let (status, _, body) = send(
+            router.clone(),
+            request(
+                Method::GET,
+                &format!("/api/tool-connections/{conn}/usage"),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["range"], "7d");
+        assert_eq!(body["connection"]["id"], conn.to_string());
+        let buckets = body["buckets"].as_array().expect("buckets");
+        assert_eq!(buckets.len(), 7);
+        assert_eq!(buckets[0]["date"], day_text(first));
+        assert_eq!(buckets[6]["date"], day_text(today));
+        // First bucket: weird outcome grouped as unknown, null risk unknown.
+        assert_eq!(buckets[0]["issuances"]["total"], 1);
+        assert_eq!(buckets[0]["issuances"]["byOutcome"]["unknown"], 1);
+        assert_eq!(buckets[0]["issuances"]["byPath"]["static"], 1);
+        assert_eq!(buckets[0]["invocations"]["byRiskLevel"]["unknown"], 1);
+        // Today: 3 issuances (other connection excluded), 2 invocations.
+        assert_eq!(buckets[6]["issuances"]["total"], 3);
+        assert_eq!(buckets[6]["issuances"]["byOutcome"]["success"], 2);
+        assert_eq!(buckets[6]["issuances"]["byPath"]["exchange"], 2);
+        assert_eq!(buckets[6]["invocations"]["total"], 2);
+        assert_eq!(buckets[6]["invocations"]["byRiskLevel"]["read"], 1);
+        assert_eq!(buckets[6]["deliveries"]["received"], 0);
+        // Middle empty day explicit.
+        assert_eq!(buckets[3]["issuances"]["total"], 0);
+        // 30d range.
+        let (status, _, body) = send(
+            router.clone(),
+            request(
+                Method::GET,
+                &format!("/api/tool-connections/{conn}/usage?range=30d"),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["buckets"].as_array().expect("buckets").len(), 30);
+        // Bad ranges after connection access.
+        for suffix in ["?range=", "?range=90d", "?range=7d&range=30d"] {
+            let (status, _, body) = send(
+                router.clone(),
+                request(
+                    Method::GET,
+                    &format!("/api/tool-connections/{conn}/usage{suffix}"),
+                    true,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{suffix}: {body}");
+            assert_eq!(body["error"], "Usage range must be 7d or 30d");
+        }
+        // Bad connection id -> masked 404 before range validation.
+        let (status, _, body) = send(
+            router,
+            request(
+                Method::GET,
+                "/api/tool-connections/not-a-uuid/usage?range=90d",
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "Tool connection not found");
+    }
+
+    #[tokio::test]
+    async fn usage_and_counts_hide_another_persons_account() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "W24P").await;
+        let (_app, conn) = seed_connection(
+            &state,
+            cid,
+            Some("app.personal"),
+            "Personal",
+            "active",
+            "per_user",
+            Some("someone-else"),
+            "mcp_remote",
+            "{}",
+        )
+        .await;
+        for path in ["review-counts", "usage"] {
+            let (status, _, body) = send(
+                router.clone(),
+                request(
+                    Method::GET,
+                    &format!("/api/tool-connections/{conn}/{path}"),
+                    true,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+            assert_eq!(body["error"], "Tool connection not found");
+        }
+        // Caller's own active personal grant admits both routes.
+        sqlx::query(
+            "INSERT INTO connection_grants (id, company_id, connection_id, kind, subject_user_id, status, created_at, updated_at) VALUES (?, ?, ?, 'user', 'local-board', 'active', ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(cid.to_string())
+        .bind(conn.to_string())
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("grant");
+        let (status, _, _) = send(
+            router.clone(),
+            request(
+                Method::GET,
+                &format!("/api/tool-connections/{conn}/review-counts"),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(
+            router,
+            request(
+                Method::GET,
+                &format!("/api/tool-connections/{conn}/usage"),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 }
