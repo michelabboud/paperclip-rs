@@ -80,6 +80,7 @@ pub mod routes_tool_catalog;
 pub mod routes_tool_connection_read_views;
 pub mod routes_tool_connections;
 pub mod routes_tool_content_deletion;
+pub mod routes_tool_gateways;
 pub mod routes_tool_profiles;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
@@ -310,6 +311,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_connections::routes())
         .merge(routes_tool_catalog::routes())
         .merge(routes_tool_content_deletion::routes())
+        .merge(routes_tool_gateways::routes())
         .merge(routes_agent_interactions::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_profiles::routes())
@@ -514,6 +516,18 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
                 && let Some(id) = rest.strip_suffix("/cancel")
             {
                 return !id.is_empty() && !id.contains('/') && uuid::Uuid::parse_str(id).is_ok();
+            }
+            // Named MCP gateway protocol (W3-21): the handler
+            // self-authenticates with the `pcgw_` bearer token
+            // (hash lookup + locator), so this shape-exact
+            // GET/POST pair is exempt from the actor middleware;
+            // the host guard still applies. The public-id form
+            // lives outside `/api` and never reaches this guard.
+            if (*method == Method::GET || *method == Method::POST)
+                && let Some(rest) = path.strip_prefix("/api/tool-gateway/gateways/")
+                && let Some(id) = rest.strip_suffix("/mcp")
+            {
+                return !id.is_empty() && !id.contains('/');
             }
             let Some(rest) = path.strip_prefix("/api/board-claim/") else {
                 return false;
@@ -2354,6 +2368,41 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/tools/policy/test",
         &["post"],
         "Test a tool access decision",
+    ),
+    (
+        "/api/companies/{cid}/tools/gateways",
+        &["get", "post"],
+        "List or create named MCP gateways in a company",
+    ),
+    (
+        "/api/tool-gateway/gateways/{gatewayId}",
+        &["patch"],
+        "Update a named MCP gateway",
+    ),
+    (
+        "/api/tool-gateway/gateways/{gatewayId}/tokens",
+        &["post"],
+        "Create a named gateway token",
+    ),
+    (
+        "/api/tool-gateway/gateway-tokens/{tokenId}/reveal",
+        &["post"],
+        "Reveal a pending gateway token value",
+    ),
+    (
+        "/api/tool-gateway/gateway-tokens/{tokenId}/revoke",
+        &["post"],
+        "Revoke a gateway token",
+    ),
+    (
+        "/mcp/gateways/{gatewayPublicId}",
+        &["get", "post"],
+        "MCP protocol for a named gateway (bearer-authorized)",
+    ),
+    (
+        "/api/tool-gateway/gateways/{gatewayId}/mcp",
+        &["get", "post"],
+        "MCP protocol for a named gateway by id (bearer-authorized)",
     ),
     (
         "/api/tool-connections/{id}/profile-configuration",

@@ -405,6 +405,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0086_tool_policies_audit_counters",
         include_str!("../migrations/0086_tool_policies_audit_counters.sql"),
     ),
+    (
+        "0087_tool_mcp_gateways",
+        include_str!("../migrations/0087_tool_mcp_gateways.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -7048,10 +7052,15 @@ impl Store {
              (id, company_id, gateway_id, gateway_token_id, gateway_public_id, \
               client_name, correlation_id, connection_id, catalog_entry_id, \
               actor_type, actor_id, action, outcome, reason_code, details, created_at) \
-             VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
+        .bind(event.gateway_id.map(|u| u.to_string()))
+        .bind(event.gateway_token_id.map(|u| u.to_string()))
+        .bind(&event.gateway_public_id)
+        .bind(&event.client_name)
+        .bind(&event.correlation_id)
         .bind(event.connection_id.map(|u| u.to_string()))
         .bind(event.catalog_entry_id.map(|u| u.to_string()))
         .bind(&event.actor_type)
@@ -7186,6 +7195,534 @@ impl Store {
         .await?;
         match row {
             Some(row) => Ok(Some(int(&row, "remaining")?)),
+            None => Ok(None),
+        }
+    }
+
+    // -- W3-21 named MCP gateways -------------------------
+
+    /// Non-archived gateways for a company, newest first
+    /// (TS `listNamedGateways`).
+    pub async fn list_named_gateways(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ToolMcpGatewayRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_GATEWAY_COLUMNS} FROM tool_mcp_gateways \
+             WHERE company_id = ? AND status <> 'archived' \
+             ORDER BY created_at DESC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_mcp_gateway_from(row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_gateway_in_company(
+        &self,
+        company_id: Uuid,
+        gateway_id: Uuid,
+    ) -> StoreResult<Option<ToolMcpGatewayRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_GATEWAY_COLUMNS} FROM tool_mcp_gateways \
+             WHERE id = ? AND company_id = ?"
+        )))
+        .bind(gateway_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_mcp_gateway_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Locator lookup by public id (`gw_...`), any company
+    /// (protocol outlet; bearer hash still gates).
+    pub async fn get_gateway_by_public_id(
+        &self,
+        gateway_public_id: &str,
+    ) -> StoreResult<Option<ToolMcpGatewayRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_GATEWAY_COLUMNS} FROM tool_mcp_gateways \
+             WHERE gateway_public_id = ?"
+        )))
+        .bind(gateway_public_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_mcp_gateway_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Gateway lookup by id, any company (protocol locator;
+    /// bearer hash still gates).
+    pub async fn get_gateway_by_id(
+        &self,
+        gateway_id: Uuid,
+    ) -> StoreResult<Option<ToolMcpGatewayRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_GATEWAY_COLUMNS} FROM tool_mcp_gateways \
+             WHERE id = ?"
+        )))
+        .bind(gateway_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_mcp_gateway_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Create a named gateway + its gateway-tier profile
+    /// binding in one tx (W3-21; TS createNamedGateway).
+    /// Slug/name collision in the company -> Conflict.
+    pub async fn create_named_gateway(
+        &self,
+        company_id: Uuid,
+        new: &NewToolMcpGateway,
+    ) -> StoreResult<ToolMcpGatewayRow> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let dup: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_mcp_gateways \
+             WHERE company_id = ? AND (slug = ? OR name = ?)",
+        )
+        .bind(company_id.to_string())
+        .bind(&new.slug)
+        .bind(&new.name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if dup > 0 {
+            return Err(StoreError::Conflict(
+                "A gateway with that slug or name already exists".to_owned(),
+            ));
+        }
+        let id = new_id();
+        let public_id = format!("gw_{}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO tool_mcp_gateways \
+             (id, company_id, gateway_public_id, name, slug, display_slug, \
+              description, status, profile_id, default_profile_mode, \
+              context_scope_type, context_scope_id, agent_id, project_id, \
+              issue_id, approval_issue_id, auth_config, header_policy, \
+              metadata_policy, on_demand_tools_config, metadata, \
+              created_by_agent_id, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(&public_id)
+        .bind(&new.name)
+        .bind(&new.slug)
+        .bind(&new.display_slug)
+        .bind(&new.description)
+        .bind(&new.status)
+        .bind(new.profile_id.to_string())
+        .bind(&new.default_profile_mode)
+        .bind(&new.context_scope_type)
+        .bind(&new.context_scope_id)
+        .bind(new.agent_id.map(|u| u.to_string()))
+        .bind(new.project_id.map(|u| u.to_string()))
+        .bind(new.issue_id.map(|u| u.to_string()))
+        .bind(new.approval_issue_id.map(|u| u.to_string()))
+        .bind(new.auth_config.to_string())
+        .bind(new.header_policy.to_string())
+        .bind(new.metadata_policy.to_string())
+        .bind(new.on_demand_tools_config.to_string())
+        .bind(new.metadata.to_string())
+        .bind(new.created_by_agent_id.map(|u| u.to_string()))
+        .bind(&new.created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        insert_gateway_binding(
+            &mut tx,
+            company_id,
+            new.profile_id,
+            id,
+            new.created_by_agent_id,
+            new.created_by_user_id.as_deref(),
+            &stamp,
+        )
+        .await?;
+        tx.commit().await?;
+        match self.get_gateway_in_company(company_id, id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound(format!("gateway {id}"))),
+        }
+    }
+
+    /// Presence-aware gateway PATCH (W3-21). Profile change
+    /// inserts the new gateway-tier binding (old binding
+    /// kept, TS parity). None when (company,id) misses.
+    pub async fn update_named_gateway(
+        &self,
+        company_id: Uuid,
+        gateway_id: Uuid,
+        patch: &ToolMcpGatewayPatch,
+    ) -> StoreResult<Option<ToolMcpGatewayRow>> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let existing_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_GATEWAY_COLUMNS} FROM tool_mcp_gateways \
+             WHERE id = ? AND company_id = ?"
+        )))
+        .bind(gateway_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(existing_row) = existing_row else {
+            return Ok(None);
+        };
+        let existing = tool_mcp_gateway_from(&existing_row)?;
+        let mut sets: Vec<String> = vec!["updated_at = ?".to_owned()];
+        let mut binds: Vec<Option<String>> = vec![Some(stamp.clone())];
+        let push_text = |sets: &mut Vec<String>,
+                         binds: &mut Vec<Option<String>>,
+                         col: &str,
+                         value: Option<String>| {
+            sets.push(format!("{col} = ?"));
+            binds.push(value);
+        };
+        if let Some(v) = &patch.name {
+            push_text(&mut sets, &mut binds, "name", Some(v.clone()));
+        }
+        if let Some(v) = &patch.slug {
+            push_text(&mut sets, &mut binds, "slug", Some(v.clone()));
+        }
+        if let Some(v) = &patch.display_slug {
+            push_text(&mut sets, &mut binds, "display_slug", Some(v.clone()));
+        }
+        if let Some(v) = &patch.description {
+            push_text(&mut sets, &mut binds, "description", v.clone());
+        }
+        if let Some(v) = &patch.status {
+            push_text(&mut sets, &mut binds, "status", Some(v.clone()));
+        }
+        if let Some(v) = patch.profile_id {
+            push_text(&mut sets, &mut binds, "profile_id", Some(v.to_string()));
+        }
+        if let Some(v) = &patch.default_profile_mode {
+            push_text(
+                &mut sets,
+                &mut binds,
+                "default_profile_mode",
+                Some(v.clone()),
+            );
+        }
+        if let Some(v) = &patch.context_scope_type {
+            push_text(&mut sets, &mut binds, "context_scope_type", Some(v.clone()));
+        }
+        if let Some(v) = &patch.context_scope_id {
+            push_text(&mut sets, &mut binds, "context_scope_id", v.clone());
+        }
+        if let Some(v) = patch.agent_id {
+            push_text(&mut sets, &mut binds, "agent_id", v.map(|u| u.to_string()));
+        }
+        if let Some(v) = patch.project_id {
+            push_text(
+                &mut sets,
+                &mut binds,
+                "project_id",
+                v.map(|u| u.to_string()),
+            );
+        }
+        if let Some(v) = patch.issue_id {
+            push_text(&mut sets, &mut binds, "issue_id", v.map(|u| u.to_string()));
+        }
+        if let Some(v) = patch.approval_issue_id {
+            push_text(
+                &mut sets,
+                &mut binds,
+                "approval_issue_id",
+                v.map(|u| u.to_string()),
+            );
+        }
+        if let Some(v) = &patch.auth_config {
+            push_text(&mut sets, &mut binds, "auth_config", Some(v.to_string()));
+        }
+        if let Some(v) = &patch.header_policy {
+            push_text(&mut sets, &mut binds, "header_policy", Some(v.to_string()));
+        }
+        if let Some(v) = &patch.metadata_policy {
+            push_text(
+                &mut sets,
+                &mut binds,
+                "metadata_policy",
+                Some(v.to_string()),
+            );
+        }
+        if let Some(v) = &patch.on_demand_tools_config {
+            push_text(
+                &mut sets,
+                &mut binds,
+                "on_demand_tools_config",
+                Some(v.to_string()),
+            );
+        }
+        if let Some(v) = &patch.metadata {
+            push_text(&mut sets, &mut binds, "metadata", Some(v.to_string()));
+        }
+        let sql = format!(
+            "UPDATE tool_mcp_gateways SET {} WHERE id = ? AND company_id = ?",
+            sets.join(", ")
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for bind in &binds {
+            query = query.bind(bind.clone());
+        }
+        query
+            .bind(gateway_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        if let Some(new_profile) = patch.profile_id
+            && new_profile != existing.profile_id
+        {
+            insert_gateway_binding(
+                &mut tx,
+                company_id,
+                new_profile,
+                gateway_id,
+                existing.created_by_agent_id,
+                existing.created_by_user_id.as_deref(),
+                &stamp,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        self.get_gateway_in_company(company_id, gateway_id).await
+    }
+
+    // -- W3-21 gateway tokens + protocol counters ---------
+
+    pub async fn list_gateway_tokens(
+        &self,
+        gateway_id: Uuid,
+    ) -> StoreResult<Vec<ToolMcpGatewayTokenRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_GATEWAY_TOKEN_COLUMNS} \
+             FROM tool_mcp_gateway_tokens WHERE gateway_id = ? \
+             ORDER BY created_at DESC, id ASC"
+        )))
+        .bind(gateway_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_mcp_gateway_token_from(row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_gateway_token_in_company(
+        &self,
+        company_id: Uuid,
+        token_id: Uuid,
+    ) -> StoreResult<Option<ToolMcpGatewayTokenRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_GATEWAY_TOKEN_COLUMNS} \
+             FROM tool_mcp_gateway_tokens \
+             WHERE id = ? AND company_id = ?"
+        )))
+        .bind(token_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_mcp_gateway_token_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Bearer verification lookup by token hash (W3-21).
+    pub async fn find_gateway_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> StoreResult<Option<ToolMcpGatewayTokenRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_GATEWAY_TOKEN_COLUMNS} \
+             FROM tool_mcp_gateway_tokens WHERE token_hash = ?"
+        )))
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_mcp_gateway_token_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn insert_gateway_token(
+        &self,
+        company_id: Uuid,
+        token_id: Uuid,
+        new: &NewToolMcpGatewayToken,
+    ) -> StoreResult<ToolMcpGatewayTokenRow> {
+        let stamp = fmt_time(now());
+        let id = token_id;
+        let override_at = if new.expiry_override_reason.is_some() {
+            Some(stamp.clone())
+        } else {
+            None
+        };
+        sqlx::query(
+            "INSERT INTO tool_mcp_gateway_tokens \
+             (id, company_id, gateway_id, name, token_hash, token_prefix, \
+              subject_type, subject_id, client_label, responsible_user_id, \
+              owner_note, pending_reveal, allowed_actions, expires_at, \
+              expiry_override_reason, expiry_override_by_user_id, \
+              expiry_override_by_agent_id, expiry_override_at, \
+              created_by_agent_id, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(new.gateway_id.to_string())
+        .bind(&new.name)
+        .bind(&new.token_hash)
+        .bind(&new.token_prefix)
+        .bind(&new.subject_type)
+        .bind(&new.subject_id)
+        .bind(&new.client_label)
+        .bind(&new.responsible_user_id)
+        .bind(&new.owner_note)
+        .bind(i64::from(new.pending_reveal))
+        .bind(new.allowed_actions.to_string())
+        .bind(&new.expires_at)
+        .bind(&new.expiry_override_reason)
+        .bind(&new.expiry_override_by_user_id)
+        .bind(new.expiry_override_by_agent_id.map(|u| u.to_string()))
+        .bind(&override_at)
+        .bind(new.created_by_agent_id.map(|u| u.to_string()))
+        .bind(&new.created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        match self.get_gateway_token_in_company(company_id, id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound(format!("gateway token {id}"))),
+        }
+    }
+
+    pub async fn touch_gateway_token(&self, company_id: Uuid, token_id: Uuid) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE tool_mcp_gateway_tokens \
+             SET last_used_at = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(token_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomic pending-reveal claim (W3-21): only a
+    /// pending, unrevoked, unexpired row takes the new
+    /// hash. None when the claim loses the race.
+    pub async fn claim_gateway_token_reveal(
+        &self,
+        company_id: Uuid,
+        token_id: Uuid,
+        new_hash: &str,
+    ) -> StoreResult<Option<ToolMcpGatewayTokenRow>> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "UPDATE tool_mcp_gateway_tokens \
+             SET token_hash = ?, pending_reveal = 0, updated_at = ? \
+             WHERE id = ? AND company_id = ? AND pending_reveal = 1 \
+             AND revoked_at IS NULL \
+             AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(new_hash)
+        .bind(&stamp)
+        .bind(token_id.to_string())
+        .bind(company_id.to_string())
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_gateway_token_in_company(company_id, token_id)
+            .await
+    }
+
+    /// Unconditional revoke (re-stamps, TS parity).
+    pub async fn revoke_gateway_token(
+        &self,
+        company_id: Uuid,
+        token_id: Uuid,
+    ) -> StoreResult<Option<ToolMcpGatewayTokenRow>> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE tool_mcp_gateway_tokens \
+             SET revoked_at = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(token_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_gateway_token_in_company(company_id, token_id)
+            .await
+    }
+
+    /// Protocol rate-limit consume (W3-21): atomic
+    /// increment while count < limit; None when limited.
+    /// Returns the count after increment.
+    pub async fn consume_gateway_rate_counter(
+        &self,
+        company_id: Uuid,
+        counter_key: &str,
+        window_start_at: &str,
+        window_ms: i64,
+        limit: i64,
+        reset_at: &str,
+    ) -> StoreResult<Option<i64>> {
+        let stamp = fmt_time(now());
+        let row = sqlx::query(
+            "INSERT INTO tool_gateway_rate_limit_counters \
+             (id, company_id, counter_key, window_start_at, window_ms, \
+              \"limit\", count, reset_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?) \
+             ON CONFLICT (company_id, counter_key, window_start_at) \
+             DO UPDATE SET count = count + 1, \"limit\" = ?, \
+              window_ms = ?, reset_at = ?, updated_at = ? \
+             WHERE count < ? \
+             RETURNING count",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(counter_key)
+        .bind(window_start_at)
+        .bind(window_ms)
+        .bind(limit)
+        .bind(reset_at)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(limit)
+        .bind(window_ms)
+        .bind(reset_at)
+        .bind(&stamp)
+        .bind(limit)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(int(&row, "count")?)),
             None => Ok(None),
         }
     }
@@ -14684,6 +15221,11 @@ pub struct ToolAccessAuditEventRow {
 /// Insert input for `tool_access_audit_events` (W3-19).
 #[derive(Debug, Clone)]
 pub struct NewToolAccessAuditEvent {
+    pub gateway_id: Option<Uuid>,
+    pub gateway_token_id: Option<Uuid>,
+    pub gateway_public_id: Option<String>,
+    pub client_name: Option<String>,
+    pub correlation_id: Option<String>,
     pub connection_id: Option<Uuid>,
     pub catalog_entry_id: Option<Uuid>,
     pub actor_type: String,
@@ -15214,6 +15756,250 @@ fn tool_policy_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolPolicyRow> {
         selectors: json_or_null(&text(row, "selectors")?),
         conditions: opt_text(row, "conditions")?.map(|raw| json_or_null(&raw)),
         config: opt_text(row, "config")?.map(|raw| json_or_null(&raw)),
+        created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+// -- W3-21 named MCP gateways (migration 0087) ---------
+
+/// One `tool_mcp_gateways` row. JSON columns parsed.
+#[derive(Debug, Clone)]
+pub struct ToolMcpGatewayRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub gateway_public_id: String,
+    pub name: String,
+    pub slug: String,
+    pub display_slug: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub profile_id: Uuid,
+    pub default_profile_mode: String,
+    pub context_scope_type: String,
+    pub context_scope_id: Option<String>,
+    pub agent_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub approval_issue_id: Option<Uuid>,
+    pub auth_config: Value,
+    pub header_policy: Value,
+    pub metadata_policy: Value,
+    pub on_demand_tools_config: Value,
+    pub metadata: Value,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub archived_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Insert input for `tool_mcp_gateways` (W3-21). Nested
+/// policy JSONs arrive fully default-resolved (route
+/// validator mirrors the zod prefault defaults).
+#[derive(Debug, Clone)]
+pub struct NewToolMcpGateway {
+    pub name: String,
+    pub slug: String,
+    pub display_slug: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub profile_id: Uuid,
+    pub default_profile_mode: String,
+    pub context_scope_type: String,
+    pub context_scope_id: Option<String>,
+    pub agent_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub approval_issue_id: Option<Uuid>,
+    pub auth_config: Value,
+    pub header_policy: Value,
+    pub metadata_policy: Value,
+    pub on_demand_tools_config: Value,
+    pub metadata: Value,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+}
+
+/// Presence-aware PATCH for `tool_mcp_gateways` (W3-21).
+#[derive(Debug, Clone, Default)]
+pub struct ToolMcpGatewayPatch {
+    pub name: Option<String>,
+    pub slug: Option<String>,
+    pub display_slug: Option<String>,
+    pub description: Option<Option<String>>,
+    pub status: Option<String>,
+    pub profile_id: Option<Uuid>,
+    pub default_profile_mode: Option<String>,
+    pub context_scope_type: Option<String>,
+    pub context_scope_id: Option<Option<String>>,
+    pub agent_id: Option<Option<Uuid>>,
+    pub project_id: Option<Option<Uuid>>,
+    pub issue_id: Option<Option<Uuid>>,
+    pub approval_issue_id: Option<Option<Uuid>>,
+    pub auth_config: Option<Value>,
+    pub header_policy: Option<Value>,
+    pub metadata_policy: Option<Value>,
+    pub on_demand_tools_config: Option<Value>,
+    pub metadata: Option<Value>,
+}
+
+/// One `tool_mcp_gateway_tokens` row (W3-21). The token
+/// hash never leaves the store layer.
+#[derive(Debug, Clone)]
+pub struct ToolMcpGatewayTokenRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub gateway_id: Uuid,
+    pub name: String,
+    pub token_hash: String,
+    pub token_prefix: String,
+    pub subject_type: String,
+    pub subject_id: Option<String>,
+    pub client_label: String,
+    pub responsible_user_id: Option<String>,
+    pub owner_note: String,
+    pub pending_reveal: bool,
+    pub allowed_actions: Value,
+    pub expires_at: Option<String>,
+    pub expiry_override_reason: Option<String>,
+    pub expiry_override_by_user_id: Option<String>,
+    pub expiry_override_by_agent_id: Option<Uuid>,
+    pub expiry_override_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Insert input for `tool_mcp_gateway_tokens` (W3-21).
+/// `expiry_override_at` is stamped by the store when an
+/// override reason is present (TS :9591-9599).
+#[derive(Debug, Clone)]
+pub struct NewToolMcpGatewayToken {
+    pub gateway_id: Uuid,
+    pub name: String,
+    pub token_hash: String,
+    pub token_prefix: String,
+    pub subject_type: String,
+    pub subject_id: Option<String>,
+    pub client_label: String,
+    pub responsible_user_id: Option<String>,
+    pub owner_note: String,
+    pub pending_reveal: bool,
+    pub allowed_actions: Value,
+    pub expires_at: Option<String>,
+    pub expiry_override_reason: Option<String>,
+    pub expiry_override_by_user_id: Option<String>,
+    pub expiry_override_by_agent_id: Option<Uuid>,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+}
+
+const TOOL_MCP_GATEWAY_COLUMNS: &str = "id, company_id, gateway_public_id, name, \
+    slug, display_slug, description, status, profile_id, \
+    default_profile_mode, context_scope_type, context_scope_id, agent_id, \
+    project_id, issue_id, approval_issue_id, auth_config, header_policy, \
+    metadata_policy, on_demand_tools_config, metadata, created_by_agent_id, \
+    created_by_user_id, archived_at, created_at, updated_at";
+
+fn tool_mcp_gateway_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolMcpGatewayRow> {
+    Ok(ToolMcpGatewayRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        gateway_public_id: text(row, "gateway_public_id")?,
+        name: text(row, "name")?,
+        slug: text(row, "slug")?,
+        display_slug: text(row, "display_slug")?,
+        description: opt_text(row, "description")?,
+        status: text(row, "status")?,
+        profile_id: parse_uuid("profile_id", &text(row, "profile_id")?)?,
+        default_profile_mode: text(row, "default_profile_mode")?,
+        context_scope_type: text(row, "context_scope_type")?,
+        context_scope_id: opt_text(row, "context_scope_id")?,
+        agent_id: opt_uuid(row, "agent_id")?,
+        project_id: opt_uuid(row, "project_id")?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        approval_issue_id: opt_uuid(row, "approval_issue_id")?,
+        auth_config: json_or_null(&text(row, "auth_config")?),
+        header_policy: json_or_null(&text(row, "header_policy")?),
+        metadata_policy: json_or_null(&text(row, "metadata_policy")?),
+        on_demand_tools_config: json_or_null(&text(row, "on_demand_tools_config")?),
+        metadata: json_or_null(&text(row, "metadata")?),
+        created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        archived_at: opt_text(row, "archived_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// Gateway-tier binding insert (W3-21; priority 10,
+/// metadata source named_mcp_gateway, skip-if-exists).
+async fn insert_gateway_binding(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    company_id: Uuid,
+    profile_id: Uuid,
+    gateway_id: Uuid,
+    created_by_agent_id: Option<Uuid>,
+    created_by_user_id: Option<&str>,
+    stamp: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO tool_profile_bindings \
+         (id, company_id, profile_id, target_type, target_id, priority, \
+          metadata, created_by_agent_id, created_by_user_id, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, 'gateway', ?, 10, ?, ?, ?, ?, ?)",
+    )
+    .bind(new_id().to_string())
+    .bind(company_id.to_string())
+    .bind(profile_id.to_string())
+    .bind(gateway_id.to_string())
+    .bind(serde_json::json!({"source": "named_mcp_gateway"}).to_string())
+    .bind(created_by_agent_id.map(|u| u.to_string()))
+    .bind(created_by_user_id)
+    .bind(stamp)
+    .bind(stamp)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+const TOOL_MCP_GATEWAY_TOKEN_COLUMNS: &str = "id, company_id, gateway_id, name, \
+    token_hash, token_prefix, subject_type, subject_id, client_label, \
+    responsible_user_id, owner_note, pending_reveal, allowed_actions, \
+    expires_at, expiry_override_reason, expiry_override_by_user_id, \
+    expiry_override_by_agent_id, expiry_override_at, last_used_at, \
+    revoked_at, created_by_agent_id, created_by_user_id, created_at, \
+    updated_at";
+
+fn tool_mcp_gateway_token_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolMcpGatewayTokenRow> {
+    Ok(ToolMcpGatewayTokenRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        gateway_id: parse_uuid("gateway_id", &text(row, "gateway_id")?)?,
+        name: text(row, "name")?,
+        token_hash: text(row, "token_hash")?,
+        token_prefix: text(row, "token_prefix")?,
+        subject_type: text(row, "subject_type")?,
+        subject_id: opt_text(row, "subject_id")?,
+        client_label: text(row, "client_label")?,
+        responsible_user_id: opt_text(row, "responsible_user_id")?,
+        owner_note: text(row, "owner_note")?,
+        pending_reveal: int(row, "pending_reveal")? != 0,
+        allowed_actions: json_or_null(&text(row, "allowed_actions")?),
+        expires_at: opt_text(row, "expires_at")?,
+        expiry_override_reason: opt_text(row, "expiry_override_reason")?,
+        expiry_override_by_user_id: opt_text(row, "expiry_override_by_user_id")?,
+        expiry_override_by_agent_id: opt_uuid(row, "expiry_override_by_agent_id")?,
+        expiry_override_at: opt_text(row, "expiry_override_at")?,
+        last_used_at: opt_text(row, "last_used_at")?,
+        revoked_at: opt_text(row, "revoked_at")?,
         created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
         created_by_user_id: opt_text(row, "created_by_user_id")?,
         created_at: text(row, "created_at")?,

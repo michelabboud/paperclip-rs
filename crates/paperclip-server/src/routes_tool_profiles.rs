@@ -2342,33 +2342,36 @@ async fn put_connection_installs(
 /// policy/test decide input (TS ToolAccessDecisionInput,
 /// types/tool-access.ts:1758-1796 subset loadContext reads).
 #[derive(Debug, Clone)]
-struct DecideInput {
-    company_id: Uuid,
-    actor_type: String,
-    actor_id: String,
-    agent_id: Option<String>,
-    run: Option<DecideRunContext>,
-    application_id: Option<String>,
-    connection_id: Option<String>,
-    catalog_entry_id: Option<String>,
-    provider_type: Option<String>,
-    application_key: Option<String>,
-    upstream_tool_name: Option<String>,
-    risk_level: Option<String>,
-    tool_name: String,
-    arguments: Value,
-    side_effecting: bool,
-    consume_rate_limit: bool,
+pub(crate) struct DecideInput {
+    pub(crate) company_id: Uuid,
+    pub(crate) actor_type: String,
+    pub(crate) actor_id: String,
+    pub(crate) agent_id: Option<String>,
+    pub(crate) run: Option<DecideRunContext>,
+    pub(crate) application_id: Option<String>,
+    pub(crate) connection_id: Option<String>,
+    pub(crate) catalog_entry_id: Option<String>,
+    pub(crate) provider_type: Option<String>,
+    pub(crate) application_key: Option<String>,
+    pub(crate) upstream_tool_name: Option<String>,
+    pub(crate) risk_level: Option<String>,
+    pub(crate) tool_name: String,
+    pub(crate) arguments: Value,
+    pub(crate) side_effecting: bool,
+    pub(crate) consume_rate_limit: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-struct DecideRunContext {
-    heartbeat_run_id: Option<String>,
-    originating_agent_id: Option<String>,
-    issue_id: Option<String>,
-    project_id: Option<String>,
-    routine_id: Option<String>,
-    gateway_id: Option<String>,
+pub(crate) struct DecideRunContext {
+    pub(crate) heartbeat_run_id: Option<String>,
+    pub(crate) originating_agent_id: Option<String>,
+    pub(crate) issue_id: Option<String>,
+    pub(crate) project_id: Option<String>,
+    pub(crate) routine_id: Option<String>,
+    pub(crate) gateway_id: Option<String>,
+    pub(crate) gateway_token_id: Option<String>,
+    pub(crate) gateway_public_id: Option<String>,
+    pub(crate) client_name: Option<String>,
 }
 
 /// TS ToolAccessContext (tool-access-policy.ts:76-101).
@@ -2383,6 +2386,9 @@ struct DecideCtx {
     project_id: Option<String>,
     routine_id: Option<String>,
     gateway_id: Option<String>,
+    gateway_token_id: Option<String>,
+    gateway_public_id: Option<String>,
+    client_name: Option<String>,
     application_id: Option<String>,
     connection_id: Option<String>,
     catalog_entry_id: Option<String>,
@@ -5200,6 +5206,9 @@ async fn load_context(
         project_id,
         routine_id,
         gateway_id: run.gateway_id.clone(),
+        gateway_token_id: run.gateway_token_id.clone(),
+        gateway_public_id: run.gateway_public_id.clone(),
+        client_name: run.client_name.clone(),
         application_id,
         connection_id,
         catalog_entry_id,
@@ -5440,6 +5449,17 @@ async fn insert_trust_hit_audit(
         .insert_audit_event(
             ctx.company_id,
             &NewToolAccessAuditEvent {
+                gateway_id: ctx
+                    .gateway_id
+                    .as_deref()
+                    .and_then(|gateway| Uuid::parse_str(gateway).ok()),
+                gateway_token_id: ctx
+                    .gateway_token_id
+                    .as_deref()
+                    .and_then(|token| Uuid::parse_str(token).ok()),
+                gateway_public_id: ctx.gateway_public_id.clone(),
+                client_name: ctx.client_name.clone(),
+                correlation_id: None,
                 connection_id: ctx
                     .connection_id
                     .as_deref()
@@ -5468,8 +5488,8 @@ async fn insert_trust_hit_audit(
     Ok(())
 }
 
-struct DecideOutcome {
-    decision: Value,
+pub(crate) struct DecideOutcome {
+    pub(crate) decision: Value,
     ctx: Option<DecideCtx>,
     redaction: Redaction,
 }
@@ -5477,7 +5497,7 @@ struct DecideOutcome {
 /// Port of `decide` wrapper + `decideInternal`
 /// (:1607-1827) minus admitted/shared-rate options
 /// (W3-22). `now` is threaded for timeWindow/trust/rate.
-async fn decide_tool_access(
+pub(crate) async fn decide_tool_access(
     store: &paperclip_db::Store,
     input: &DecideInput,
 ) -> Result<DecideOutcome, paperclip_db::StoreError> {
@@ -5530,7 +5550,24 @@ async fn decide_tool_access(
         .cloned()
         .collect();
     let all_profiles = store.list_tool_profiles(ctx.company_id).await?;
-    let selection = effective_profile_bindings(&filtered, &all_profiles);
+    // W3-21: gateway_only mode (TS effectiveProfiles :1320-1325)
+    // selects narrowest bindings only; missing/other-company
+    // gateway leaves additive mode on.
+    let gateway_mode = match ctx.gateway_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(raw) => match Uuid::parse_str(raw) {
+            Ok(gateway_id) => store
+                .get_gateway_in_company(ctx.company_id, gateway_id)
+                .await?
+                .map(|gateway| gateway.default_profile_mode),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let selection = if gateway_mode.as_deref() == Some("gateway_only") {
+        narrowest_scope_bindings(&filtered)
+    } else {
+        effective_profile_bindings(&filtered, &all_profiles)
+    };
     let by_id: HashMap<Uuid, &ToolProfileRow> = all_profiles.iter().map(|p| (p.id, p)).collect();
     let mut active_profiles: Vec<ToolProfileRow> = Vec::new();
     for profile_id in profile_ids_in_binding_order(&selection) {
@@ -6356,7 +6393,7 @@ fn policy_test_body(body: &Value) -> Result<PolicyTestBody, ApiError> {
                 opt_guid_nullable(rc, "routineId", "routineId must be a resource identifier")?;
             run_context.gateway_id =
                 opt_guid_nullable(rc, "gatewayId", "gatewayId must be a resource identifier")?;
-            let _ = opt_guid_nullable(
+            run_context.gateway_token_id = opt_guid_nullable(
                 rc,
                 "gatewayTokenId",
                 "gatewayTokenId must be a resource identifier",
@@ -6367,9 +6404,11 @@ fn policy_test_body(body: &Value) -> Result<PolicyTestBody, ApiError> {
                 1,
                 120,
                 "gatewayPublicId must be 1..120 characters",
-            )? && !is_safe_key(&public)
-            {
-                return Err(ApiError::validation("gatewayPublicId must be a valid key"));
+            )? {
+                if !is_safe_key(&public) {
+                    return Err(ApiError::validation("gatewayPublicId must be a valid key"));
+                }
+                run_context.gateway_public_id = Some(public);
             }
             if let Some(subject) = opt_trim_nullable(
                 rc,
@@ -6389,7 +6428,7 @@ fn policy_test_body(body: &Value) -> Result<PolicyTestBody, ApiError> {
                 240,
                 "clientSubjectId must be 1..240 characters",
             )?;
-            let _ = opt_trim_nullable(
+            run_context.client_name = opt_trim_nullable(
                 rc,
                 "clientName",
                 1,
@@ -6507,6 +6546,10 @@ async fn write_policy_decision_audit(
     let decision = &outcome.decision;
     let outcome_str = |key: &str| decision.get(key).and_then(Value::as_str).map(str::to_owned);
     let (
+        gateway_id_raw,
+        gateway_token_id_raw,
+        gateway_public_id,
+        client_name,
         connection_id,
         catalog_entry_id,
         actor_type,
@@ -6522,6 +6565,10 @@ async fn write_policy_decision_audit(
         upstream_tool_name,
     ) = match &outcome.ctx {
         Some(ctx) => (
+            ctx.gateway_id.clone(),
+            ctx.gateway_token_id.clone(),
+            ctx.gateway_public_id.clone(),
+            ctx.client_name.clone(),
             ctx.connection_id.clone(),
             ctx.catalog_entry_id.clone(),
             ctx.actor_type.clone(),
@@ -6543,6 +6590,10 @@ async fn write_policy_decision_audit(
             // denied-path projection is UNVERIFIED).
             let run = input.run.clone().unwrap_or_default();
             (
+                run.gateway_id.clone(),
+                run.gateway_token_id.clone(),
+                run.gateway_public_id.clone(),
+                run.client_name.clone(),
                 input.connection_id.clone(),
                 input.catalog_entry_id.clone(),
                 input.actor_type.clone(),
@@ -6587,6 +6638,15 @@ async fn write_policy_decision_audit(
         .insert_audit_event(
             company_id,
             &NewToolAccessAuditEvent {
+                gateway_id: gateway_id_raw
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+                gateway_token_id: gateway_token_id_raw
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+                gateway_public_id,
+                client_name,
+                correlation_id: None,
                 connection_id: connection_id
                     .as_deref()
                     .and_then(|s| Uuid::parse_str(s).ok()),
@@ -6922,6 +6982,11 @@ async fn revoke_tool_trust_rule(
         .insert_audit_event(
             cid,
             &NewToolAccessAuditEvent {
+                gateway_id: None,
+                gateway_token_id: None,
+                gateway_public_id: None,
+                client_name: None,
+                correlation_id: None,
                 connection_id: None,
                 catalog_entry_id: None,
                 actor_type: "user".to_owned(),
@@ -8810,6 +8875,127 @@ mod tests {
         .await;
         let (status, _) = finish(result).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn decide_gateway_only_hides_additive_app_profile() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W21A").await;
+        let (app_id, conn) = seed_enabled_connection(&state, cid, "rest_api", "active", 1).await;
+        let _ = app_id;
+
+        // Gateway's own profile: default deny, no entries.
+        let gateway_profile = state
+            .store
+            .create_tool_profile(
+                cid,
+                &paperclip_db::NewToolProfile {
+                    profile_key: "gw-own".to_owned(),
+                    name: "gw-own".to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    default_action: "deny".to_owned(),
+                    metadata: json!({}),
+                    entries: vec![],
+                },
+            )
+            .await
+            .expect("gateway profile");
+        let gateway = state
+            .store
+            .create_named_gateway(
+                cid,
+                &paperclip_db::NewToolMcpGateway {
+                    name: "GW".to_owned(),
+                    slug: "gw".to_owned(),
+                    display_slug: "gw".to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    profile_id: gateway_profile.id,
+                    default_profile_mode: "gateway_only".to_owned(),
+                    context_scope_type: "none".to_owned(),
+                    context_scope_id: None,
+                    agent_id: None,
+                    project_id: None,
+                    issue_id: None,
+                    approval_issue_id: None,
+                    auth_config: json!({}),
+                    header_policy: json!({}),
+                    metadata_policy: json!({}),
+                    on_demand_tools_config: json!({}),
+                    metadata: json!({}),
+                    created_by_agent_id: None,
+                    created_by_user_id: None,
+                },
+            )
+            .await
+            .expect("gateway");
+
+        // Additive app profile (connection-access) bound at
+        // company tier, includes the tool.
+        let app_profile = state
+            .store
+            .create_tool_profile(
+                cid,
+                &paperclip_db::NewToolProfile {
+                    profile_key: format!("app:{conn}"),
+                    name: "app-prof".to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    default_action: "deny".to_owned(),
+                    metadata: json!({
+                        "source": "app_gallery_finish",
+                        "connectionId": conn.to_string(),
+                    }),
+                    entries: vec![paperclip_db::NewToolProfileEntry {
+                        selector_type: "tool_name".to_owned(),
+                        effect: "include".to_owned(),
+                        application_id: None,
+                        connection_id: None,
+                        catalog_entry_id: None,
+                        tool_name: Some("send_email".to_owned()),
+                        risk_level: None,
+                        conditions: None,
+                    }],
+                },
+            )
+            .await
+            .expect("app profile");
+        state
+            .store
+            .create_profile_binding(
+                cid,
+                app_profile.id,
+                "company",
+                &cid.to_string(),
+                100,
+                &json!({}),
+                None,
+                None,
+            )
+            .await
+            .expect("app binding");
+
+        let mut plain = decide_input(cid, "send_email");
+        plain.connection_id = Some(conn.to_string());
+        let no_gateway = decide_tool_access(&state.store, &plain)
+            .await
+            .expect("decide without gateway");
+        assert_eq!(no_gateway.decision["reasonCode"], json!("allow_profile"));
+
+        let mut with_gateway = plain.clone();
+        with_gateway.run = Some(DecideRunContext {
+            gateway_id: Some(gateway.id.to_string()),
+            ..Default::default()
+        });
+        let gated = decide_tool_access(&state.store, &with_gateway)
+            .await
+            .expect("decide with gateway_only gateway");
+        assert_eq!(gated.decision["reasonCode"], json!("deny_default"));
+        assert_eq!(
+            gated.decision["effectiveProfileIds"],
+            json!([gateway_profile.id.to_string()])
+        );
     }
 
     #[tokio::test]

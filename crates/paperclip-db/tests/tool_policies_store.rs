@@ -418,6 +418,11 @@ db_test!(audit_events_insert_and_read_back, {
     let store = store().await;
     let company_id = seed_company(&store).await;
     let event = NewToolAccessAuditEvent {
+        gateway_id: None,
+        gateway_token_id: None,
+        gateway_public_id: None,
+        client_name: None,
+        correlation_id: None,
         connection_id: None,
         catalog_entry_id: None,
         actor_type: "user".to_owned(),
