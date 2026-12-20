@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 88);
+        assert_eq!(versions.len(), 89);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -326,6 +326,15 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[77], "0078_tool_connection_content_deletions");
         assert_eq!(versions[78], "0079_tool_profiles");
         assert_eq!(versions[79], "0080_skill_test_fixtures");
+        assert_eq!(versions[80], "0081_skill_test_runs");
+        assert_eq!(versions[81], "0082_plugin_registry");
+        assert_eq!(versions[82], "0083_plugin_config_rows");
+        assert_eq!(versions[83], "0084_plugin_jobs_webhooks_logs");
+        assert_eq!(versions[84], "0085_tool_connection_installs");
+        assert_eq!(versions[85], "0086_tool_policies_audit_counters");
+        assert_eq!(versions[86], "0087_tool_mcp_gateways");
+        assert_eq!(versions[87], "0088_tool_gateway_execution");
+        assert_eq!(versions[88], "0089_connection_token_issuances");
     });
 }
 
