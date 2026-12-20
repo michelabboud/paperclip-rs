@@ -43,6 +43,7 @@ jobs:
           cargo test -j 8 -p paperclip-server --lib routes_tool_gateways
           cargo test -j 8 -p paperclip-server --lib routes_tool_gateway_execution
           cargo test -j 8 -p paperclip-server --lib routes_tool_connection_views
+          cargo test -j 8 -p paperclip-server --lib routes_plugin_tools
           cargo test -j 8 -p paperclip-server --lib routes_tool_connection_read_views
           cargo test -j 8 -p paperclip-server --lib routes_skill_test_fixtures
           cargo test -j 8 -p paperclip-server --lib routes_skill_test_runs

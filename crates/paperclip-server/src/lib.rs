@@ -52,6 +52,7 @@ pub mod routes_mcp5;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
 pub mod routes_plugin_registry;
+pub mod routes_plugin_tools;
 pub mod routes_plugins;
 pub mod routes_portability;
 pub mod routes_primary_agent;
@@ -300,6 +301,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
         .merge(routes_plugin_registry::routes())
+        .merge(routes_plugin_tools::routes())
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
         .merge(routes_decisions::routes())

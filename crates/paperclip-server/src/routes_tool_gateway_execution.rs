@@ -414,7 +414,7 @@ fn body_string(body: &Value, field: &str) -> Option<String> {
     body.get(field).and_then(Value::as_str).map(str::to_owned)
 }
 
-async fn resolve_run_context(
+pub(crate) async fn resolve_run_context(
     state: &AppState,
     company_id: Uuid,
     agent_id: Uuid,
@@ -2308,7 +2308,7 @@ async fn request_approval_outcome(
 
 /// Post (or reuse by idempotency key) the request_confirmation
 /// interaction card for a tool action request.
-async fn ensure_tool_action_interaction(
+pub(crate) async fn ensure_tool_action_interaction(
     state: &AppState,
     session: &ExecutionSession,
     issue_id: Uuid,
