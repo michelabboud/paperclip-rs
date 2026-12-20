@@ -60,7 +60,7 @@ pub fn routes() -> axum::Router<AppState> {
 
 // -- shared helpers ------------------------------------------
 
-fn masked(err: ApiError, message: &str) -> ApiError {
+pub(crate) fn masked(err: ApiError, message: &str) -> ApiError {
     match err {
         ApiError::NotFound(_) => ApiError::not_found(message.to_owned()),
         other => other,
@@ -68,7 +68,7 @@ fn masked(err: ApiError, message: &str) -> ApiError {
 }
 
 #[allow(dead_code)]
-fn board_actor_id(actor: &Actor) -> String {
+pub(crate) fn board_actor_id(actor: &Actor) -> String {
     match actor {
         Actor::Board { user_id, .. } if !user_id.is_nil() => user_id.to_string(),
         _ => "local-board".to_owned(),
@@ -115,11 +115,11 @@ fn session_id_from_token(token: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
-fn rfc3339(moment: OffsetDateTime) -> String {
+pub(crate) fn rfc3339(moment: OffsetDateTime) -> String {
     moment.format(&Rfc3339).unwrap_or_default()
 }
 
-fn parse_rfc3339(raw: &str) -> Option<OffsetDateTime> {
+pub(crate) fn parse_rfc3339(raw: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(raw, &Rfc3339).ok()
 }
 
@@ -195,7 +195,10 @@ impl From<ApiError> for GatewayHttpError {
     }
 }
 
-fn render_gateway_result<T>(result: GatewayResult<T>, ok: impl FnOnce(T) -> Response) -> Response {
+pub(crate) fn render_gateway_result<T>(
+    result: GatewayResult<T>,
+    ok: impl FnOnce(T) -> Response,
+) -> Response {
     match result {
         Ok(value) => ok(value),
         Err(error) => error.render(),
@@ -932,7 +935,7 @@ pub(crate) fn decide_input_for_session(
 pub(crate) const TOOL_EXECUTION_UNAVAILABLE: &str =
     "Live tool execution is not available on this gateway yet.";
 
-fn audit_outcome_for_decision(decision_kind: &str) -> &'static str {
+pub(crate) fn audit_outcome_for_decision(decision_kind: &str) -> &'static str {
     match decision_kind {
         "allow" => "success",
         "require_approval" => "pending",
@@ -941,7 +944,7 @@ fn audit_outcome_for_decision(decision_kind: &str) -> &'static str {
     }
 }
 
-fn decision_kind_of(decision: &Value) -> String {
+pub(crate) fn decision_kind_of(decision: &Value) -> String {
     decision
         .get("decision")
         .and_then(Value::as_str)
@@ -1101,7 +1104,7 @@ async fn write_session_call_event(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_session_call_event_for(
+pub(crate) async fn write_session_call_event_for(
     state: &AppState,
     session: &ExecutionSession,
     invocation: &ToolInvocationRow,
@@ -1167,11 +1170,11 @@ async fn write_session_call_event_for(
     Ok(())
 }
 
-struct RecordedInvocation {
-    invocation: ToolInvocationRow,
+pub(crate) struct RecordedInvocation {
+    pub(crate) invocation: ToolInvocationRow,
 }
 
-async fn record_invocation(
+pub(crate) async fn record_invocation(
     state: &AppState,
     session: &ExecutionSession,
     descriptor: &crate::routes_tool_gateways::GatewayDescriptor,
@@ -1332,7 +1335,7 @@ pub(crate) enum ExecOutcome {
     },
 }
 
-async fn stub_dispatch_fail(
+pub(crate) async fn stub_dispatch_fail(
     state: &AppState,
     session: &ExecutionSession,
     invocation: &ToolInvocationRow,
@@ -1724,7 +1727,11 @@ fn hmac_sha256_b64(secret: &str, payload: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
-fn sign_tool_arguments(invocation_id: Uuid, tool_name: &str, canonical_arguments: &str) -> String {
+pub(crate) fn sign_tool_arguments(
+    invocation_id: Uuid,
+    tool_name: &str,
+    canonical_arguments: &str,
+) -> String {
     let payload_value = json!({
         "invocationId": invocation_id.to_string(),
         "toolName": tool_name,
@@ -1745,7 +1752,11 @@ fn sign_tool_arguments(invocation_id: Uuid, tool_name: &str, canonical_arguments
 
 /// Verify a house HS256 envelope; returns the canonical
 /// arguments string on success.
-fn verify_signed_arguments(signed: &str, invocation_id: Uuid, tool_name: &str) -> Option<String> {
+pub(crate) fn verify_signed_arguments(
+    signed: &str,
+    invocation_id: Uuid,
+    tool_name: &str,
+) -> Option<String> {
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(signed)
         .ok()?;
@@ -1854,7 +1865,7 @@ fn humanize_argument_value(value: &Value) -> Option<String> {
     }
 }
 
-fn build_humanized_preview(
+pub(crate) fn build_humanized_preview(
     descriptor: &crate::routes_tool_gateways::GatewayDescriptor,
     summary_text: &str,
 ) -> String {
@@ -1894,7 +1905,9 @@ fn build_humanized_preview(
     }
 }
 
-fn tool_audit_metadata(descriptor: &crate::routes_tool_gateways::GatewayDescriptor) -> Value {
+pub(crate) fn tool_audit_metadata(
+    descriptor: &crate::routes_tool_gateways::GatewayDescriptor,
+) -> Value {
     json!({
         "applicationId": descriptor.application_id,
         "applicationKey": descriptor.application_key,
@@ -1907,7 +1920,7 @@ fn tool_audit_metadata(descriptor: &crate::routes_tool_gateways::GatewayDescript
     })
 }
 
-async fn write_gateway_audit(
+pub(crate) async fn write_gateway_audit(
     state: &AppState,
     session: &ExecutionSession,
     invocation: Option<&ToolInvocationRow>,
@@ -2339,7 +2352,7 @@ async fn ensure_tool_action_interaction(
 
 // -- review commit / approve / decline / list (step 5) ----
 
-fn to_tool_action_request(row: &paperclip_db::ToolActionRequestRow) -> Value {
+pub(crate) fn to_tool_action_request(row: &paperclip_db::ToolActionRequestRow) -> Value {
     json!({
         "id": row.id.to_string(),
         "companyId": row.company_id.to_string(),
@@ -2415,7 +2428,7 @@ fn issue_is_closed(issue: &paperclip_domain::Issue) -> bool {
     matches!(issue.status.as_str(), "done" | "cancelled")
 }
 
-async fn load_company_issue(
+pub(crate) async fn load_company_issue(
     state: &AppState,
     company_id: Uuid,
     issue_id: Uuid,
@@ -2727,7 +2740,7 @@ async fn commit_tool_action_review(
     Ok(updated)
 }
 
-fn trust_selector_matches(
+pub(crate) fn trust_selector_matches(
     selectors: &Value,
     invocation: &ToolInvocationRow,
     issue_project_id: Option<Uuid>,
@@ -3610,7 +3623,7 @@ async fn call_tool_handler(
 // UUID filter validation accepts any parseable UUID (TS
 // restricts to versions 1-5).
 
-const LIFECYCLE_ACTIONS: [&str; 8] = [
+pub(crate) const LIFECYCLE_ACTIONS: [&str; 8] = [
     "tool_app.connected",
     "tool_app.oauth_connected",
     "tool_example.installed",
@@ -3621,7 +3634,7 @@ const LIFECYCLE_ACTIONS: [&str; 8] = [
     "tool_connection.google_access_not_ended",
 ];
 
-fn lifecycle_type(action: &str, details: Option<&Value>) -> Option<&'static str> {
+pub(crate) fn lifecycle_type(action: &str, details: Option<&Value>) -> Option<&'static str> {
     match action {
         "tool_app.connected" | "tool_app.oauth_connected" | "tool_example.installed" => {
             Some("app_connected")
@@ -3989,6 +4002,7 @@ async fn audit_feed_inner(
                 .store
                 .list_audit_lifecycle_quarantine(
                     company_id,
+                    None,
                     window_started_at.as_deref(),
                     cursor.as_ref(),
                     limit + 1,
@@ -4392,7 +4406,7 @@ async fn lifecycle_actor_display_name(
     Ok(None)
 }
 
-fn user_fallback_name(user_id: &str) -> String {
+pub(crate) fn user_fallback_name(user_id: &str) -> String {
     if user_id == "local-board" {
         "Board".to_owned()
     } else {

@@ -4464,7 +4464,7 @@ fn target_matches(binding: &ToolProfileBindingRow, ctx: &DecideCtx) -> bool {
 // -- rate-limit / trust-rule / grant helpers (Q7/Q8) ----
 
 /// CamelCase ToolPolicy row JSON (types :935-950).
-fn policy_json(policy: &ToolPolicyRow) -> Value {
+pub(crate) fn policy_json(policy: &ToolPolicyRow) -> Value {
     json!({
         "id": policy.id.to_string(),
         "companyId": policy.company_id.to_string(),

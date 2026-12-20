@@ -6677,6 +6677,50 @@ impl Store {
         Ok(created)
     }
 
+    /// Insert a policy without the duplicate-name pre-check
+    /// (W3-23 trust-rule promotion; TS promotion is repeatable).
+    pub async fn create_policy_no_dedup(
+        &self,
+        company_id: Uuid,
+        new: &NewToolPolicy,
+    ) -> StoreResult<ToolPolicyRow> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_policies \
+             (id, company_id, name, description, policy_type, priority, enabled, \
+              selectors, conditions, config, created_by_agent_id, \
+              created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(&new.name)
+        .bind(&new.description)
+        .bind(&new.policy_type)
+        .bind(new.priority)
+        .bind(i64::from(new.enabled))
+        .bind(new.selectors.to_string())
+        .bind(new.conditions.as_ref().map(Value::to_string))
+        .bind(new.config.as_ref().map(Value::to_string))
+        .bind(new.created_by_agent_id.map(|u| u.to_string()))
+        .bind(&new.created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let created = tool_policy_from(&row)?;
+        tx.commit().await?;
+        Ok(created)
+    }
+
     /// Presence-aware update (W3-19; TS `updatePolicy` set
     /// spreads). Name conflicts surface as Conflict.
     pub async fn update_policy(
@@ -49782,6 +49826,7 @@ pub struct InvocationPatch {
     pub completed_at: Option<Option<String>>,
     pub upstream_request_id: Option<Option<String>>,
     pub execution_run_id: Option<Option<Uuid>>,
+    pub policy_explanation: Option<Option<Value>>,
 }
 
 const TOOL_INVOCATION_COLUMNS: &str = "id, company_id, idempotency_key, actor_type, actor_id, agent_id, issue_id, run_id, execution_run_id, gateway_id, gateway_token_id, gateway_public_id, client_subject_type, client_subject_id, client_name, mcp_session_id, correlation_id, application_id, connection_id, catalog_entry_id, catalog_version_hash, catalog_schema_hash, provider_type, application_key, upstream_tool_name, risk_level, tool_name, arguments_hash, arguments_summary, policy_decision, matched_policy_ids, policy_explanation, credential_scope_summary, header_policy_summary, approval_state, status, upstream_request_id, result_hash, result_summary, result_size_bytes, result_artifact_id, error_code, error_message, started_at, completed_at, progress, created_at, updated_at";
@@ -50104,6 +50149,15 @@ impl Store {
                     binds.push(v.to_string());
                 }
                 None => sets.push("result_size_bytes = NULL"),
+            }
+        }
+        if let Some(value) = &patch.policy_explanation {
+            match value {
+                Some(v) => {
+                    sets.push("policy_explanation = ?");
+                    binds.push(v.to_string());
+                }
+                None => sets.push("policy_explanation = NULL"),
             }
         }
         if let Some(value) = &patch.execution_run_id {
@@ -50893,6 +50947,7 @@ impl Store {
     pub async fn list_audit_lifecycle_quarantine(
         &self,
         company_id: Uuid,
+        connection_ids: Option<&[Uuid]>,
         window_started_at: Option<&str>,
         cursor: Option<&(String, String)>,
         limit: i64,
@@ -50906,8 +50961,23 @@ impl Store {
         if cursor.is_some() {
             sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
         }
+        if let Some(ids) = connection_ids {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
+            sql.push_str(&format!(
+                " AND connection_id IN ({})",
+                placeholders.join(",")
+            ));
+        }
         sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        if let Some(ids) = connection_ids {
+            for id in ids {
+                query = query.bind(id.to_string());
+            }
+        }
         if let Some(started) = window_started_at {
             query = query.bind(started.to_owned());
         }
@@ -50933,6 +51003,91 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// Invocations for one run (W3-23 R6): company + runId,
+    /// newest first, no limit (TS getRunDecisionLookup).
+    pub async fn list_invocations_by_run(
+        &self,
+        company_id: Uuid,
+        run_id: Uuid,
+    ) -> StoreResult<Vec<ToolInvocationRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_INVOCATION_COLUMNS} FROM tool_invocations WHERE company_id = ? AND run_id = ? ORDER BY created_at DESC, id DESC"
+        )))
+        .bind(company_id.to_string())
+        .bind(run_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tool_invocation_from).collect()
+    }
+
+    /// Action requests for a set of invocations (W3-23 R6):
+    /// company-scoped, unordered (caller keys by invocation).
+    pub async fn list_action_requests_by_invocations(
+        &self,
+        company_id: Uuid,
+        invocation_ids: &[Uuid],
+    ) -> StoreResult<Vec<ToolActionRequestRow>> {
+        if invocation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders: Vec<&str> = invocation_ids.iter().map(|_| "?").collect();
+        let sql = format!(
+            "SELECT {TOOL_ACTION_REQUEST_COLUMNS} FROM tool_action_requests WHERE company_id = ? AND invocation_id IN ({})",
+            placeholders.join(",")
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        for id in invocation_ids {
+            query = query.bind(id.to_string());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.iter().map(tool_action_request_from).collect()
+    }
+
+    /// Call events for one run restricted to a set of
+    /// invocations (W3-23 R6), newest first.
+    pub async fn list_call_events_by_run_invocations(
+        &self,
+        company_id: Uuid,
+        run_id: Uuid,
+        invocation_ids: &[Uuid],
+    ) -> StoreResult<Vec<ToolCallEventRow>> {
+        if invocation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders: Vec<&str> = invocation_ids.iter().map(|_| "?").collect();
+        let sql = format!(
+            "SELECT {TOOL_CALL_EVENT_COLUMNS} FROM tool_call_events WHERE company_id = ? AND run_id = ? AND invocation_id IN ({}) ORDER BY created_at DESC, id DESC",
+            placeholders.join(",")
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(run_id.to_string());
+        for id in invocation_ids {
+            query = query.bind(id.to_string());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.iter().map(tool_call_event_from).collect()
+    }
+
+    /// Call events for one connection, all event types
+    /// (W3-23 R7): strict connection equality, newest first.
+    pub async fn list_call_events_by_connection(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        limit: i64,
+    ) -> StoreResult<Vec<ToolCallEventRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CALL_EVENT_COLUMNS} FROM tool_call_events WHERE company_id = ? AND connection_id = ? ORDER BY created_at DESC, id DESC LIMIT ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tool_call_event_from).collect()
     }
 
     /// Run row fields for TS resolveRunContext: company/agent/

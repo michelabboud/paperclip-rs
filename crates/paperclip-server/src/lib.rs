@@ -78,6 +78,7 @@ pub mod routes_tool_applications;
 pub mod routes_tool_applications_list;
 pub mod routes_tool_catalog;
 pub mod routes_tool_connection_read_views;
+pub mod routes_tool_connection_views;
 pub mod routes_tool_connections;
 pub mod routes_tool_content_deletion;
 pub mod routes_tool_gateway_execution;
@@ -314,6 +315,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_content_deletion::routes())
         .merge(routes_tool_gateways::routes())
         .merge(routes_tool_gateway_execution::routes())
+        .merge(routes_tool_connection_views::routes())
         .merge(routes_agent_interactions::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_profiles::routes())

@@ -665,6 +665,224 @@ pub(crate) async fn assert_company_permission(
     Err(ApiError::forbidden("Permission denied"))
 }
 
+/// Scoped `tasks:assign` decide (W3-23 U3): can `actor` assign
+/// work to `target_agent_id` in this company? Mirrors TS
+/// `assertCanTestAsAgent` decide half (tool-access.ts:870):
+/// instance-admin bypass, human role default (`tasks:assign`
+/// in owner/admin grants), then explicit grants — broad
+/// `tasks:assign` (null/empty scope allows; structured scope
+/// must cover the target) and `tasks:assign_scope` (structured
+/// scope required). Scope dimensions honored: assignee agent
+/// id lists and subtree roots (reports_to chain, depth ≤ 50);
+/// grants constraining project/user/connection/profile/
+/// gateway/provider/purpose/operation do not cover an
+/// assignee-only request and deny. Agent actors evaluate
+/// their own principal grants (responsible-user nuance of TS
+/// decide is not ported — recorded divergence).
+pub(crate) async fn can_assign_agent(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    target_agent_id: Uuid,
+) -> Result<bool, ApiError> {
+    if is_instance_admin_actor(actor) {
+        return Ok(true);
+    }
+    if matches!(actor, Actor::Board { .. })
+        && let Some(role) = resolve_actor_role(state, actor, company_id).await?
+        && grants_for_human_role(&role).contains(&"tasks:assign")
+    {
+        return Ok(true);
+    }
+    let grants = explicit_grants(state, actor, company_id).await?;
+    let mut hierarchy: Option<std::collections::HashMap<Uuid, Option<Uuid>>> = None;
+    for row in &grants {
+        let key = row.get("permissionKey").and_then(Value::as_str);
+        let require_structured = match key {
+            Some("tasks:assign") => false,
+            Some("tasks:assign_scope") => true,
+            _ => continue,
+        };
+        let scope = row.get("scope").cloned().unwrap_or(Value::Null);
+        if scope_allows_assign_target(
+            state,
+            company_id,
+            &scope,
+            target_agent_id,
+            require_structured,
+            &mut hierarchy,
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn scope_string_values(scope: &serde_json::Map<String, Value>, keys: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in keys {
+        match scope.get(*key) {
+            Some(Value::String(text)) if !text.is_empty() => out.push(text.clone()),
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if let Some(text) = item.as_str().filter(|t| !t.is_empty()) {
+                        out.push(text.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn scope_prefixed_values(scope: &serde_json::Map<String, Value>, prefix: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (key, value) in scope {
+        if !key.starts_with(prefix) {
+            continue;
+        }
+        match value {
+            Value::String(text) if !text.is_empty() => out.push(text.clone()),
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(text) = item.as_str().filter(|t| !t.is_empty()) {
+                        out.push(text.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn agent_in_subtree(
+    hierarchy: &std::collections::HashMap<Uuid, Option<Uuid>>,
+    root_agent_id: Uuid,
+    target_agent_id: Uuid,
+) -> bool {
+    if root_agent_id == target_agent_id {
+        return true;
+    }
+    let mut cursor = Some(target_agent_id);
+    for _ in 0..50 {
+        let Some(current_id) = cursor else {
+            return false;
+        };
+        let Some(parent) = hierarchy.get(&current_id) else {
+            return false;
+        };
+        if *parent == Some(root_agent_id) {
+            return true;
+        }
+        cursor = *parent;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scope_allows_assign_target(
+    state: &AppState,
+    company_id: Uuid,
+    grant_scope: &Value,
+    target_agent_id: Uuid,
+    require_structured: bool,
+    hierarchy: &mut Option<std::collections::HashMap<Uuid, Option<Uuid>>>,
+) -> Result<bool, ApiError> {
+    let Some(scope) = grant_scope.as_object() else {
+        return Ok(!require_structured);
+    };
+    if scope.is_empty() {
+        return Ok(!require_structured);
+    }
+    // Dimensions an assignee-only request cannot satisfy.
+    const OTHER_DIM_KEYS: [&str; 16] = [
+        "projectId",
+        "projectIds",
+        "userId",
+        "userIds",
+        "connectionId",
+        "connectionIds",
+        "profileId",
+        "profileIds",
+        "gatewayId",
+        "gatewayIds",
+        "provider",
+        "providers",
+        "purpose",
+        "purposes",
+        "operation",
+        "operations",
+    ];
+    for key in OTHER_DIM_KEYS {
+        if scope.contains_key(key) {
+            return Ok(false);
+        }
+    }
+    for key in scope.keys() {
+        if key.starts_with("project:") {
+            return Ok(false);
+        }
+    }
+    let target_raw = target_agent_id.to_string();
+    let mut agent_ids = scope_string_values(
+        scope,
+        &[
+            "agentId",
+            "agentIds",
+            "assigneeAgentId",
+            "assigneeAgentIds",
+            "targetAgentId",
+            "targetAgentIds",
+        ],
+    );
+    agent_ids.extend(scope_prefixed_values(scope, "agent:"));
+    if !agent_ids.is_empty() && !agent_ids.contains(&target_raw) {
+        return Ok(false);
+    }
+    let mut subtree_roots = scope_string_values(
+        scope,
+        &[
+            "managerAgentId",
+            "managerAgentIds",
+            "managedSubtreeAgentId",
+            "managedSubtreeAgentIds",
+            "subtreeAgentId",
+            "subtreeAgentIds",
+            "subtreeRootAgentId",
+            "subtreeRootAgentIds",
+        ],
+    );
+    subtree_roots.extend(scope_prefixed_values(scope, "subtree:"));
+    if !subtree_roots.is_empty() {
+        if hierarchy.is_none() {
+            let agents = state
+                .store
+                .list_agents(company_id)
+                .await
+                .map_err(ApiError::from)?;
+            *hierarchy = Some(
+                agents
+                    .into_iter()
+                    .map(|agent| (agent.id, agent.reports_to))
+                    .collect(),
+            );
+        }
+        let map = hierarchy.as_ref().expect("loaded above");
+        let matched = subtree_roots.iter().any(|root| {
+            Uuid::parse_str(root)
+                .is_ok_and(|root_id| agent_in_subtree(map, root_id, target_agent_id))
+        });
+        if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn assert_instance_admin(actor: &Actor) -> Result<(), ApiError> {
     if is_instance_admin_actor(actor) {
         return Ok(());
