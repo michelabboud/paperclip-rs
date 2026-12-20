@@ -11,6 +11,20 @@
 //! created profile grants and denies nothing at runtime. See
 //! `docs/plans/parity/w3-17-tool-profiles.md`.
 //!
+//! W3-19 adds the 9 policy routes (policies CRUD/reorder,
+//! trust-rule list/revoke, `policy/test`) over migration
+//! 0086 with a live decide core: policies are stored AND
+//! decidable via `policy/test`, but live execution is NOT
+//! gated — gateway consumption lands in W3-21/W3-22 and
+//! `tool_call_events` second audit rows stay null until
+//! then (Q9/Q14). Recorded divergences: agent actors 403
+//! (bounded board guard, Q2); viewer mutation message
+//! `"Permission denied"` (TS: `"Viewer access is
+//! read-only"`); house 400/422 body messages instead of
+//! TS Zod envelopes (Q5); signed identity-hash secret
+//! falls back to redaction-sha256 when
+//! `PAPERCLIP_TOOL_ACTION_SIGNING_SECRET` is unset (U2).
+//!
 //! Bounded guard (frozen decision 1): masked-404 company fence;
 //! mutations require instance-admin/local-implicit OR
 //! `tools:manage_profiles` OR `tools:admin` (TS tools:admin
@@ -27,12 +41,15 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::{
-    DeleteToolProfileOutcome, NewToolProfile, NewToolProfileEntry, ReviewNewToolsOutcome,
-    TOOL_PROFILE_NAME_CONFLICT, ToolCatalogEntryRow, ToolConnectionInstallRow, ToolConnectionRow,
+    DeleteToolProfileOutcome, NewToolAccessAuditEvent, NewToolProfile, NewToolProfileEntry,
+    ReviewNewToolsOutcome, TOOL_PROFILE_NAME_CONFLICT, ToolAccessAuditEventRow,
+    ToolCatalogEntryRow, ToolConnectionInstallRow, ToolConnectionRow, ToolPolicyRow,
     ToolProfileBindingRow, ToolProfileEntryRow, ToolProfilePatch, ToolProfileRow,
     pending_catalog_entries,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -115,6 +132,31 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/tool-profile-entries/{id}",
             axum::routing::patch(patch_entry).delete(delete_entry),
         )
+        .route(
+            "/api/companies/{cid}/tools/policies",
+            get(list_tool_policies).post(create_tool_policy),
+        )
+        .route(
+            "/api/companies/{cid}/tools/policies/reorder",
+            post(reorder_tool_policies),
+        )
+        .route(
+            "/api/companies/{cid}/tools/policies/{policyId}/duplicate",
+            post(duplicate_tool_policy),
+        )
+        .route(
+            "/api/companies/{cid}/tools/policies/{policyId}",
+            axum::routing::patch(patch_tool_policy).delete(delete_tool_policy),
+        )
+        .route(
+            "/api/companies/{cid}/tools/trust-rules",
+            get(list_tool_trust_rules),
+        )
+        .route(
+            "/api/companies/{cid}/tools/trust-rules/{policyId}/revoke",
+            post(revoke_tool_trust_rule),
+        )
+        .route("/api/companies/{cid}/tools/policy/test", post(policy_test))
 }
 
 // -- gates -------------------------------------------------------------------
@@ -2288,6 +2330,4654 @@ async fn put_connection_installs(
     .into_response())
 }
 
+// -- decide core (W3-19, plan Q6-Q9) --------------------------------------
+//
+// Pure port of `decideInternal` + `loadContext`
+// (tool-access-policy.ts:1079-1827). Handler-owned store
+// reads; enforcement into live call paths stays inert
+// until W3-21/W3-22 gateway consumption (Q14). Admitted-
+// invocation and shared-rate options are stubbed empty
+// (W3-22 owns them).
+
+/// policy/test decide input (TS ToolAccessDecisionInput,
+/// types/tool-access.ts:1758-1796 subset loadContext reads).
+#[derive(Debug, Clone)]
+struct DecideInput {
+    company_id: Uuid,
+    actor_type: String,
+    actor_id: String,
+    agent_id: Option<String>,
+    run: Option<DecideRunContext>,
+    application_id: Option<String>,
+    connection_id: Option<String>,
+    catalog_entry_id: Option<String>,
+    provider_type: Option<String>,
+    application_key: Option<String>,
+    upstream_tool_name: Option<String>,
+    risk_level: Option<String>,
+    tool_name: String,
+    arguments: Value,
+    side_effecting: bool,
+    consume_rate_limit: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DecideRunContext {
+    heartbeat_run_id: Option<String>,
+    originating_agent_id: Option<String>,
+    issue_id: Option<String>,
+    project_id: Option<String>,
+    routine_id: Option<String>,
+    gateway_id: Option<String>,
+}
+
+/// TS ToolAccessContext (tool-access-policy.ts:76-101).
+#[derive(Debug, Clone)]
+struct DecideCtx {
+    company_id: Uuid,
+    actor_type: String,
+    actor_id: String,
+    agent_id: Option<String>,
+    heartbeat_run_id: Option<String>,
+    issue_id: Option<String>,
+    project_id: Option<String>,
+    routine_id: Option<String>,
+    gateway_id: Option<String>,
+    application_id: Option<String>,
+    connection_id: Option<String>,
+    catalog_entry_id: Option<String>,
+    catalog_status: Option<String>,
+    catalog_version_hash: Option<String>,
+    catalog_schema_hash: Option<String>,
+    provider_type: Option<String>,
+    connection_transport: Option<String>,
+    agent_access_configured: bool,
+    application_key: Option<String>,
+    upstream_tool_name: Option<String>,
+    tool_name: String,
+    risk_level: Option<String>,
+    arguments_hash: String,
+    arguments: Value,
+}
+
+/// TS `stableStringify` (:206-210): canonical JSON, object
+/// keys sorted. Scalars via serde_json (JS number formatting
+/// divergences are self-consistent inside Rust hashes).
+fn stable_stringify(value: &Value) -> String {
+    match value {
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(stable_stringify).collect();
+            format!("[{}]", parts.join(","))
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|key| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key.as_str()).unwrap_or_default(),
+                        stable_stringify(&map[*key])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_owned()),
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// JS truthiness for JSON values ({} and [] are truthy).
+fn js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
+/// TS `listValues` (policy-selector-index.ts:48-52):
+/// scalar non-blank string -> [trimmed]; array -> string
+/// items with trim>0 kept untrimmed; else [].
+fn list_values(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_owned()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// TS `nonBlankString` (:143-145): string with trim>0 kept
+/// untrimmed, else None.
+fn non_blank_string(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.trim().is_empty())
+}
+
+/// TS `asToolRiskLevel` (:422-435): exact enum strings only.
+fn as_tool_risk_level(value: Option<&Value>) -> Option<&'static str> {
+    match value.and_then(Value::as_str) {
+        Some("low") => Some("low"),
+        Some("medium") => Some("medium"),
+        Some("high") => Some("high"),
+        Some("critical") => Some("critical"),
+        Some("read") => Some("read"),
+        Some("write") => Some("write"),
+        Some("destructive") => Some("destructive"),
+        _ => None,
+    }
+}
+
+fn as_tool_risk_level_str(value: &str) -> Option<&'static str> {
+    as_tool_risk_level(Some(&Value::String(value.to_owned())))
+}
+
+/// TS `riskRank` (:485-491).
+fn risk_rank(value: Option<&str>) -> i64 {
+    match value {
+        Some("read") | Some("low") => 1,
+        Some("write") | Some("medium") => 2,
+        Some("destructive") | Some("high") => 3,
+        Some("critical") => 4,
+        _ => 0,
+    }
+}
+
+/// TS `boolCondition` (:493-495): boolean values pass,
+/// anything else is None (no constraint).
+fn bool_condition(value: Option<&Value>) -> Option<bool> {
+    value.and_then(Value::as_bool)
+}
+
+/// JS Date.parse approximation: RFC3339, else date-only
+/// (UTC midnight). Invalid -> None (TS isoDateOrNull).
+fn parse_iso(text: &str) -> Option<OffsetDateTime> {
+    if let Ok(parsed) = OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+    {
+        return Some(parsed);
+    }
+    let date = time::Date::parse(
+        text,
+        &time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .ok()?;
+    Some(date.with_hms(0, 0, 0).ok()?.assume_utc())
+}
+
+fn iso_ms(moment: OffsetDateTime) -> String {
+    moment
+        .format(&time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .unwrap_or_default()
+}
+
+/// UTC day of week, JS getUTCDay convention (Sunday=0).
+fn utc_day(moment: OffsetDateTime) -> i64 {
+    use time::Weekday;
+    match moment.weekday() {
+        Weekday::Sunday => 0,
+        Weekday::Monday => 1,
+        Weekday::Tuesday => 2,
+        Weekday::Wednesday => 3,
+        Weekday::Thursday => 4,
+        Weekday::Friday => 5,
+        Weekday::Saturday => 6,
+    }
+}
+
+/// TS `readPath` (:238-248): dot-split traversal, arrays by
+/// integer segment, missing -> None.
+fn read_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = root;
+    for segment in path.split('.') {
+        current = match current {
+            Value::Object(map) => map.get(segment)?,
+            Value::Array(items) => {
+                let index: usize = segment.parse().ok()?;
+                items.get(index)?
+            }
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn value_str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .as_object()
+        .and_then(|map| map.get(key))
+        .and_then(Value::as_str)
+}
+
+/// TS SENSITIVE_KEY_RE (:135) hand-port: camel-split the
+/// key, then a known secret phrase must sit at a
+/// start/`_`/`-` boundary and end at end/`_`/`-`.
+fn key_is_sensitive(key: &str) -> bool {
+    let mut normalized = String::with_capacity(key.len() + 4);
+    let chars: Vec<char> = key.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_ascii_uppercase()
+            && i > 0
+            && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit())
+        {
+            normalized.push('_');
+        }
+        normalized.push(c);
+    }
+    let lowered = normalized.to_lowercase();
+    const PHRASES: [&str; 23] = [
+        "api-key",
+        "api_key",
+        "apikey",
+        "authorization",
+        "bearer",
+        "client-secret",
+        "client_secret",
+        "clientsecret",
+        "cookie",
+        "credential",
+        "jwt",
+        "password",
+        "private-key",
+        "private_key",
+        "privatekey",
+        "refresh-token",
+        "refresh_token",
+        "refreshtoken",
+        "secret",
+        "session-token",
+        "session_token",
+        "sessiontoken",
+        "token",
+    ];
+    for phrase in PHRASES {
+        let mut from = 0;
+        while let Some(rel) = lowered[from..].find(phrase) {
+            let start = from + rel;
+            let end = start + phrase.len();
+            let before_ok = start == 0 || matches!(lowered.as_bytes()[start - 1], b'_' | b'-');
+            let after_ok = end == lowered.len() || matches!(lowered.as_bytes()[end], b'_' | b'-');
+            if before_ok && after_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+    }
+    false
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// TS SECRET_VALUE_RE (:137) hand-port (case-insensitive,
+/// \b boundaries): sk-..., ghp_..., xox[baprs]-...,
+/// bearer\s+... token runs of >= 12 class chars.
+fn value_has_secret(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let bytes: Vec<char> = lower.chars().collect();
+    let boundary_before = |pos: usize| pos == 0 || !is_word_char(bytes[pos - 1]);
+    let run_matches = |start: usize, class: &dyn Fn(char) -> bool| -> bool {
+        let mut end = start;
+        while end < bytes.len() && class(bytes[end]) {
+            end += 1;
+        }
+        // exists run length L>=12 with a word boundary after it
+        let mut len = end - start;
+        while len >= 12 {
+            let at = start + len;
+            let last_word = is_word_char(bytes[at - 1]);
+            let boundary = if at >= bytes.len() {
+                last_word
+            } else {
+                last_word != is_word_char(bytes[at])
+            };
+            if boundary {
+                return true;
+            }
+            len -= 1;
+        }
+        false
+    };
+    let starts_with_at = |pos: usize, needle: &str| -> bool {
+        let n: Vec<char> = needle.chars().collect();
+        pos + n.len() <= bytes.len() && bytes[pos..pos + n.len()] == n[..]
+    };
+    for pos in 0..bytes.len() {
+        if !boundary_before(pos) {
+            continue;
+        }
+        if starts_with_at(pos, "sk-")
+            && run_matches(pos + 3, &|c: char| {
+                c.is_ascii_alphanumeric() || c == '_' || c == '-'
+            })
+        {
+            return true;
+        }
+        if starts_with_at(pos, "ghp_")
+            && run_matches(pos + 4, &|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return true;
+        }
+        if starts_with_at(pos, "xox")
+            && pos + 4 < bytes.len()
+            && matches!(bytes[pos + 3], 'b' | 'a' | 'p' | 'r' | 's')
+            && bytes[pos + 4] == '-'
+            && run_matches(pos + 5, &|c: char| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return true;
+        }
+        if starts_with_at(pos, "bearer") {
+            let mut i = pos + 6;
+            let ws_start = i;
+            while i < bytes.len() && bytes[i].is_whitespace() {
+                i += 1;
+            }
+            if i > ws_start
+                && run_matches(i, &|c: char| {
+                    c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct Redaction {
+    summary: Value,
+    plan: Value,
+    redacted: Value,
+}
+
+/// TS `summarizeAndRedact` (:348-386) verbatim shape.
+fn summarize_and_redact(value: &Value) -> Redaction {
+    fn visit(current: &Value, path: &str, fields: &mut Vec<String>) -> Value {
+        match current {
+            Value::String(text) => {
+                if value_has_secret(text) {
+                    fields.push(if path.is_empty() {
+                        "$".to_owned()
+                    } else {
+                        path.to_owned()
+                    });
+                    return Value::String("[REDACTED]".to_owned());
+                }
+                if text.chars().count() > 500 {
+                    let head: String = text.chars().take(500).collect();
+                    return Value::String(format!("{head}...[truncated]"));
+                }
+                current.clone()
+            }
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .take(50)
+                    .enumerate()
+                    .map(|(index, entry)| visit(entry, &format!("{path}[{index}]"), fields))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, nested) in map {
+                    let nested_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    if key_is_sensitive(key) {
+                        fields.push(nested_path);
+                        out.insert(key.clone(), Value::String("[REDACTED]".to_owned()));
+                    } else {
+                        out.insert(key.clone(), visit(nested, &nested_path, fields));
+                    }
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+    let mut fields = Vec::new();
+    let redacted = visit(value, "", &mut fields);
+    let text = stable_stringify(&redacted);
+    let summary_text = if text.chars().count() > 4000 {
+        let head: String = text.chars().take(4000).collect();
+        format!("{head}...[truncated]")
+    } else {
+        text.clone()
+    };
+    Redaction {
+        summary: json!({
+            "summary": summary_text,
+            "sizeBytes": text.len(),
+            "sha256": sha256_hex(&text),
+            "redactedFields": fields.clone(),
+        }),
+        plan: json!({
+            "redactedFieldCount": fields.len(),
+            "redactedFields": fields,
+        }),
+        redacted,
+    }
+}
+
+// Minimal JS-RegExp engine for `fieldMatches` evaluation
+// (TS `new RegExp(pattern).test(actual)`, no flags). The
+// workspace has no regex crate and W3-19 adds no
+// dependencies, so this backtracking subset covers the
+// policy-pattern surface: literals, classes, escapes,
+// anchors, groups, alternation, greedy quantifiers,
+// lookahead. Backreferences fail compilation (-> no
+// match, TS write-time rejects them anyway). Compile
+// failure or budget exhaustion -> false (TS catch).
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ReKind {
+    Digit,
+    NotDigit,
+    Word,
+    NotWord,
+    Space,
+    NotSpace,
+}
+
+#[derive(Debug)]
+enum ReNode {
+    Empty,
+    Char(char),
+    AnyChar,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        kinds: Vec<ReKind>,
+    },
+    Start,
+    End,
+    Seq(Vec<ReNode>),
+    Alt(Vec<ReNode>),
+    Repeat(Box<ReNode>, u32, Option<u32>),
+    LookAhead(Box<ReNode>, bool),
+}
+
+struct ReParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl ReParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek();
+        if c.is_some() {
+            self.pos += 1;
+        }
+        c
+    }
+
+    fn parse_alt(&mut self) -> Option<ReNode> {
+        let mut branches = vec![self.parse_seq()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.parse_seq()?);
+        }
+        if branches.len() == 1 {
+            branches.pop()
+        } else {
+            Some(ReNode::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self) -> Option<ReNode> {
+        let mut nodes = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            nodes.push(self.parse_quantifier(atom)?);
+        }
+        match nodes.len() {
+            0 => Some(ReNode::Empty),
+            1 => nodes.pop(),
+            _ => Some(ReNode::Seq(nodes)),
+        }
+    }
+
+    fn parse_quantifier(&mut self, atom: ReNode) -> Option<ReNode> {
+        match self.peek() {
+            Some('*') => {
+                self.pos += 1;
+                self.skip_lazy();
+                Some(ReNode::Repeat(Box::new(atom), 0, None))
+            }
+            Some('+') => {
+                self.pos += 1;
+                self.skip_lazy();
+                Some(ReNode::Repeat(Box::new(atom), 1, None))
+            }
+            Some('?') => {
+                self.pos += 1;
+                self.skip_lazy();
+                Some(ReNode::Repeat(Box::new(atom), 0, Some(1)))
+            }
+            Some('{') => {
+                let save = self.pos;
+                match self.parse_bounds() {
+                    Some((lo, hi)) => {
+                        self.skip_lazy();
+                        Some(ReNode::Repeat(Box::new(atom), lo, hi))
+                    }
+                    None => {
+                        self.pos = save;
+                        Some(atom)
+                    }
+                }
+            }
+            _ => Some(atom),
+        }
+    }
+
+    fn skip_lazy(&mut self) {
+        if self.peek() == Some('?') {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_bounds(&mut self) -> Option<(u32, Option<u32>)> {
+        // at '{'
+        self.pos += 1;
+        let lo = self.parse_uint()?;
+        match self.peek()? {
+            '}' => {
+                self.pos += 1;
+                Some((lo, Some(lo)))
+            }
+            ',' => {
+                self.pos += 1;
+                if self.peek() == Some('}') {
+                    self.pos += 1;
+                    Some((lo, None))
+                } else {
+                    let hi = self.parse_uint()?;
+                    if self.peek() != Some('}') {
+                        return None;
+                    }
+                    self.pos += 1;
+                    if hi < lo { None } else { Some((lo, Some(hi))) }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_uint(&mut self) -> Option<u32> {
+        let mut value: u32 = 0;
+        let mut any = false;
+        while let Some(c) = self.peek() {
+            let digit = c.to_digit(10)?;
+            value = value.checked_mul(10)?.checked_add(digit)?;
+            any = true;
+            self.pos += 1;
+        }
+        if any { Some(value) } else { None }
+    }
+}
+
+impl ReParser {
+    fn parse_atom(&mut self) -> Option<ReNode> {
+        match self.bump()? {
+            '(' => self.parse_group(),
+            '[' => self.parse_class(),
+            '.' => Some(ReNode::AnyChar),
+            '^' => Some(ReNode::Start),
+            '$' => Some(ReNode::End),
+            '\\' => self.parse_escape(false),
+            '*' | '+' | '?' => None,
+            other => Some(ReNode::Char(other)),
+        }
+    }
+
+    fn parse_group(&mut self) -> Option<ReNode> {
+        let mut lookahead: Option<bool> = None;
+        if self.peek() == Some('?') {
+            self.pos += 1;
+            match self.bump()? {
+                ':' => {}
+                '=' => lookahead = Some(false),
+                '!' => lookahead = Some(true),
+                'P' => {
+                    if self.bump()? != '<' {
+                        return None;
+                    }
+                    while self.bump().is_some_and(|c| c != '>') {}
+                }
+                '<' => while self.bump().is_some_and(|c| c != '>') {},
+                _ => return None,
+            }
+        }
+        let inner = self.parse_alt()?;
+        if self.bump()? != ')' {
+            return None;
+        }
+        match lookahead {
+            Some(negated) => Some(ReNode::LookAhead(Box::new(inner), negated)),
+            None => Some(inner),
+        }
+    }
+
+    fn parse_class(&mut self) -> Option<ReNode> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut ranges: Vec<(char, char)> = Vec::new();
+        let mut kinds: Vec<ReKind> = Vec::new();
+        let mut first = true;
+        loop {
+            match self.peek()? {
+                ']' if !first => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {}
+            }
+            first = false;
+            let lo = self.parse_class_char(&mut kinds)?;
+            if let Some(lo_c) = lo {
+                if self.peek() == Some('-')
+                    && self.chars.get(self.pos + 1).is_some_and(|c| *c != ']')
+                {
+                    self.pos += 1;
+                    let hi = self.parse_class_char(&mut kinds)?;
+                    match hi {
+                        Some(hi_c) if hi_c >= lo_c => ranges.push((lo_c, hi_c)),
+                        _ => return None,
+                    }
+                } else {
+                    ranges.push((lo_c, lo_c));
+                }
+            }
+        }
+        Some(ReNode::Class {
+            negated,
+            ranges,
+            kinds,
+        })
+    }
+
+    /// One class item: Some(char) literal/range start, or
+    /// None when a \d-style kind was consumed.
+    fn parse_class_char(&mut self, kinds: &mut Vec<ReKind>) -> Option<Option<char>> {
+        match self.bump()? {
+            '\\' => match self.parse_escape(true)? {
+                ReNode::Char(c) => Some(Some(c)),
+                ReNode::Class { kinds: ks, .. } => {
+                    kinds.extend(ks);
+                    Some(None)
+                }
+                _ => None,
+            },
+            other => Some(Some(other)),
+        }
+    }
+
+    fn parse_escape(&mut self, _in_class: bool) -> Option<ReNode> {
+        let kind = |k: ReKind| ReNode::Class {
+            negated: false,
+            ranges: Vec::new(),
+            kinds: vec![k],
+        };
+        match self.bump()? {
+            'd' => Some(kind(ReKind::Digit)),
+            'D' => Some(kind(ReKind::NotDigit)),
+            'w' => Some(kind(ReKind::Word)),
+            'W' => Some(kind(ReKind::NotWord)),
+            's' => Some(kind(ReKind::Space)),
+            'S' => Some(kind(ReKind::NotSpace)),
+            'n' => Some(ReNode::Char('\n')),
+            'r' => Some(ReNode::Char('\r')),
+            't' => Some(ReNode::Char('\t')),
+            'f' => Some(ReNode::Char('\u{c}')),
+            'v' => Some(ReNode::Char('\u{b}')),
+            '0' => Some(ReNode::Char('\0')),
+            'x' => {
+                let h1 = self.bump()?;
+                let h2 = self.bump()?;
+                let v = u32::from_str_radix(&format!("{h1}{h2}"), 16).ok()?;
+                Some(ReNode::Char(char::from_u32(v)?))
+            }
+            'u' => {
+                if self.peek() == Some('{') {
+                    self.pos += 1;
+                    let value = self.parse_uint_hex()?;
+                    if self.bump()? != '}' {
+                        return None;
+                    }
+                    Some(ReNode::Char(char::from_u32(value)?))
+                } else {
+                    let mut text = String::new();
+                    for _ in 0..4 {
+                        text.push(self.bump()?);
+                    }
+                    let v = u32::from_str_radix(&text, 16).ok()?;
+                    Some(ReNode::Char(char::from_u32(v)?))
+                }
+            }
+            '1'..='9' => None,
+            other => Some(ReNode::Char(other)),
+        }
+    }
+
+    fn parse_uint_hex(&mut self) -> Option<u32> {
+        let mut value: u32 = 0;
+        let mut any = false;
+        while let Some(c) = self.peek() {
+            let digit = c.to_digit(16)?;
+            value = value.checked_mul(16)?.checked_add(digit)?;
+            any = true;
+            self.pos += 1;
+        }
+        if any { Some(value) } else { None }
+    }
+}
+
+fn re_class_matches(negated: bool, ranges: &[(char, char)], kinds: &[ReKind], c: char) -> bool {
+    let word = c.is_ascii_alphanumeric() || c == '_';
+    let space = matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}');
+    let mut hit = ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
+    for kind in kinds {
+        hit |= match kind {
+            ReKind::Digit => c.is_ascii_digit(),
+            ReKind::NotDigit => !c.is_ascii_digit(),
+            ReKind::Word => word,
+            ReKind::NotWord => !word,
+            ReKind::Space => space,
+            ReKind::NotSpace => !space,
+        };
+    }
+    hit != negated
+}
+
+fn re_match(node: &ReNode, text: &[char], pos: usize, budget: &mut u32) -> Vec<usize> {
+    if *budget == 0 {
+        return Vec::new();
+    }
+    *budget -= 1;
+    match node {
+        ReNode::Empty => vec![pos],
+        ReNode::Char(want) => {
+            if text.get(pos) == Some(want) {
+                vec![pos + 1]
+            } else {
+                Vec::new()
+            }
+        }
+        ReNode::AnyChar => {
+            if text
+                .get(pos)
+                .is_some_and(|c| !matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            {
+                vec![pos + 1]
+            } else {
+                Vec::new()
+            }
+        }
+        ReNode::Class {
+            negated,
+            ranges,
+            kinds,
+        } => match text.get(pos) {
+            Some(c) if re_class_matches(*negated, ranges, kinds, *c) => vec![pos + 1],
+            _ => Vec::new(),
+        },
+        ReNode::Start => {
+            if pos == 0 {
+                vec![pos]
+            } else {
+                Vec::new()
+            }
+        }
+        ReNode::End => {
+            if pos == text.len() {
+                vec![pos]
+            } else {
+                Vec::new()
+            }
+        }
+        ReNode::Seq(nodes) => {
+            let mut positions = vec![pos];
+            for child in nodes {
+                let mut next: Vec<usize> = Vec::new();
+                for p in &positions {
+                    for end in re_match(child, text, *p, budget) {
+                        if !next.contains(&end) {
+                            next.push(end);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    return Vec::new();
+                }
+                positions = next;
+            }
+            positions
+        }
+        ReNode::Alt(branches) => {
+            let mut out: Vec<usize> = Vec::new();
+            for branch in branches {
+                for end in re_match(branch, text, pos, budget) {
+                    if !out.contains(&end) {
+                        out.push(end);
+                    }
+                }
+            }
+            out
+        }
+        ReNode::LookAhead(inner, negated) => {
+            let hit = !re_match(inner, text, pos, budget).is_empty();
+            if hit != *negated {
+                vec![pos]
+            } else {
+                Vec::new()
+            }
+        }
+        ReNode::Repeat(inner, min, max) => {
+            let mut level = vec![pos];
+            let mut out: Vec<usize> = Vec::new();
+            if *min == 0 {
+                out.push(pos);
+            }
+            let mut count: u32 = 0;
+            loop {
+                let mut next: Vec<usize> = Vec::new();
+                for p in &level {
+                    for end in re_match(inner, text, *p, budget) {
+                        if !next.contains(&end) {
+                            next.push(end);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                count += 1;
+                let fixpoint = next.len() == level.len() && next.iter().all(|e| level.contains(e));
+                level = next;
+                if count >= *min {
+                    for end in &level {
+                        if !out.contains(end) {
+                            out.push(*end);
+                        }
+                    }
+                }
+                if max.is_some_and(|mx| count >= mx) || fixpoint {
+                    break;
+                }
+            }
+            out
+        }
+    }
+}
+
+/// TS `new RegExp(pattern).test(text)` (no flags):
+/// unanchored search; compile failure -> false.
+fn js_regex_test(pattern: &str, text: &str) -> bool {
+    let mut parser = ReParser {
+        chars: pattern.chars().collect(),
+        pos: 0,
+    };
+    let Some(ast) = parser.parse_alt() else {
+        return false;
+    };
+    if parser.pos != parser.chars.len() {
+        return false;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut budget: u32 = 200_000;
+    for start in 0..=chars.len() {
+        if !re_match(&ast, &chars, start, &mut budget).is_empty() {
+            return true;
+        }
+        if budget == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+/// TS `isSafePolicyRegex` (:740-746) hand-scan, verbatim
+/// heuristics: length>256; backreference \[1-9];
+/// unescaped `|`; nested-quantifier group.
+fn is_safe_policy_regex(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    if chars.len() > 256 {
+        return false;
+    }
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\\' && chars.get(i + 1).is_some_and(|n| ('1'..='9').contains(n)) {
+            return false;
+        }
+        if c == '|' && (i == 0 || chars[i - 1] != '\\') {
+            return false;
+        }
+    }
+    for i in 0..chars.len() {
+        if chars[i] != '(' {
+            continue;
+        }
+        let mut j = i + 1;
+        let mut saw_quantifier = false;
+        let mut closed_at: Option<usize> = None;
+        while j < chars.len() {
+            match chars[j] {
+                '\\' => j += 2,
+                '(' => break,
+                ')' => {
+                    closed_at = Some(j);
+                    break;
+                }
+                '+' | '*' => {
+                    saw_quantifier = true;
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        }
+        if let Some(close) = closed_at
+            && saw_quantifier
+            && chars
+                .get(close + 1)
+                .is_some_and(|n| matches!(n, '+' | '*' | '{'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// -- conditions strict-schema validator (W3-19 Q5/Q6) --
+//
+// Hand port of toolPolicyConditionsSchema (validators
+// :841-920). Returns zod-style (path, message) issues;
+// paths dot-join keys and array indices (U8). Zod default
+// messages are reproduced for the common shapes; the
+// three refine messages are verbatim.
+
+fn is_guid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn zod_received(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn cond_issue(issues: &mut Vec<(String, String)>, path: &str, message: String) {
+    issues.push((path.to_owned(), message));
+}
+
+fn cond_expect_object<'a>(
+    issues: &mut Vec<(String, String)>,
+    value: &'a Value,
+    path: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    match value.as_object() {
+        Some(map) => Some(map),
+        None => {
+            cond_issue(
+                issues,
+                path,
+                format!("Expected object, received {}", zod_received(value)),
+            );
+            None
+        }
+    }
+}
+
+fn cond_unknown_keys(
+    issues: &mut Vec<(String, String)>,
+    map: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    path: &str,
+) {
+    let unknown: Vec<&String> = map
+        .keys()
+        .filter(|key| !allowed.contains(&key.as_str()))
+        .collect();
+    if !unknown.is_empty() {
+        let listed = unknown
+            .iter()
+            .map(|key| format!("'{key}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        cond_issue(
+            issues,
+            path,
+            format!("Unrecognized key(s) in object: {listed}"),
+        );
+    }
+}
+
+fn cond_trim_string(
+    issues: &mut Vec<(String, String)>,
+    value: &Value,
+    path: &str,
+    min: usize,
+    max: usize,
+) {
+    let Some(text) = value.as_str() else {
+        cond_issue(
+            issues,
+            path,
+            format!("Expected string, received {}", zod_received(value)),
+        );
+        return;
+    };
+    let len = text.trim().chars().count();
+    if len < min {
+        cond_issue(
+            issues,
+            path,
+            format!("String must contain at least {min} character(s)"),
+        );
+    } else if len > max {
+        cond_issue(
+            issues,
+            path,
+            format!("String must contain at most {max} character(s)"),
+        );
+    }
+}
+
+fn cond_guid(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    match value.as_str() {
+        Some(text) if is_guid(text) => {}
+        Some(_) => cond_issue(
+            issues,
+            path,
+            "Invalid string: must be a valid UUID".to_owned(),
+        ),
+        None => cond_issue(
+            issues,
+            path,
+            format!("Expected string, received {}", zod_received(value)),
+        ),
+    }
+}
+
+fn cond_enum(issues: &mut Vec<(String, String)>, value: &Value, path: &str, values: &[&str]) {
+    if value.as_str().is_some_and(|text| values.contains(&text)) {
+        return;
+    }
+    let received = match value.as_str() {
+        Some(text) => format!("'{text}'"),
+        None => stable_stringify(value),
+    };
+    let expected = values
+        .iter()
+        .map(|v| format!("'{v}'"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    cond_issue(
+        issues,
+        path,
+        format!("Invalid enum value. Expected {expected}, received {received}"),
+    );
+}
+
+fn cond_bool(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    if !value.is_boolean() {
+        cond_issue(
+            issues,
+            path,
+            format!("Expected boolean, received {}", zod_received(value)),
+        );
+    }
+}
+
+fn cond_int_range(
+    issues: &mut Vec<(String, String)>,
+    value: &Value,
+    path: &str,
+    min: i64,
+    max: i64,
+) {
+    let Some(number) = value.as_f64() else {
+        cond_issue(
+            issues,
+            path,
+            format!("Expected number, received {}", zod_received(value)),
+        );
+        return;
+    };
+    if number.fract() != 0.0 {
+        cond_issue(issues, path, "Expected integer, received float".to_owned());
+        return;
+    }
+    if number < min as f64 {
+        cond_issue(
+            issues,
+            path,
+            format!("Number must be greater than or equal to {min}"),
+        );
+    } else if number > max as f64 {
+        cond_issue(
+            issues,
+            path,
+            format!("Number must be less than or equal to {max}"),
+        );
+    }
+}
+
+fn cond_array_len<'a>(
+    issues: &mut Vec<(String, String)>,
+    value: &'a Value,
+    path: &str,
+    min: usize,
+    max: usize,
+) -> Option<&'a Vec<Value>> {
+    let Some(items) = value.as_array() else {
+        cond_issue(
+            issues,
+            path,
+            format!("Expected array, received {}", zod_received(value)),
+        );
+        return None;
+    };
+    if items.len() < min {
+        cond_issue(
+            issues,
+            path,
+            format!("Array must contain at least {min} element(s)"),
+        );
+    } else if items.len() > max {
+        cond_issue(
+            issues,
+            path,
+            format!("Array must contain at most {max} element(s)"),
+        );
+    }
+    Some(items)
+}
+
+fn cond_guid_array(issues: &mut Vec<(String, String)>, value: &Value, path: &str, max: usize) {
+    if let Some(items) = cond_array_len(issues, value, path, 0, max) {
+        for (index, item) in items.iter().enumerate() {
+            cond_guid(issues, item, &format!("{path}.{index}"));
+        }
+    }
+}
+
+fn cond_trim_string_array(
+    issues: &mut Vec<(String, String)>,
+    value: &Value,
+    path: &str,
+    max_items: usize,
+    max_len: usize,
+) {
+    if let Some(items) = cond_array_len(issues, value, path, 0, max_items) {
+        for (index, item) in items.iter().enumerate() {
+            cond_trim_string(issues, item, &format!("{path}.{index}"), 1, max_len);
+        }
+    }
+}
+
+fn cond_enum_array(
+    issues: &mut Vec<(String, String)>,
+    value: &Value,
+    path: &str,
+    max_items: usize,
+    values: &[&str],
+) {
+    if let Some(items) = cond_array_len(issues, value, path, 0, max_items) {
+        for (index, item) in items.iter().enumerate() {
+            cond_enum(issues, item, &format!("{path}.{index}"), values);
+        }
+    }
+}
+
+fn cond_record_keys(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    match value.as_object() {
+        Some(map) => {
+            for key in map.keys() {
+                let len = key.trim().chars().count();
+                if len < 1 {
+                    cond_issue(
+                        issues,
+                        &format!("{path}.{key}"),
+                        "String must contain at least 1 character(s)".to_owned(),
+                    );
+                } else if len > 120 {
+                    cond_issue(
+                        issues,
+                        &format!("{path}.{key}"),
+                        "String must contain at most 120 character(s)".to_owned(),
+                    );
+                }
+            }
+        }
+        None => cond_issue(
+            issues,
+            path,
+            format!("Expected object, received {}", zod_received(value)),
+        ),
+    }
+}
+
+fn validate_argument_group(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    let before = issues.len();
+    let Some(map) = cond_expect_object(issues, value, path) else {
+        return;
+    };
+    cond_unknown_keys(
+        issues,
+        map,
+        &[
+            "fieldEquals",
+            "fieldNotEquals",
+            "fieldIn",
+            "fieldMatches",
+            "fieldExists",
+            "fieldAbsent",
+        ],
+        path,
+    );
+    for key in ["fieldEquals", "fieldNotEquals"] {
+        if let Some(v) = map.get(key) {
+            cond_record_keys(issues, v, &format!("{path}.{key}"));
+        }
+    }
+    if let Some(v) = map.get("fieldIn") {
+        let field_path = format!("{path}.fieldIn");
+        cond_record_keys(issues, v, &field_path);
+        if let Some(record) = v.as_object() {
+            for (key, item) in record {
+                cond_array_len(issues, item, &format!("{field_path}.{key}"), 1, 100);
+            }
+        }
+    }
+    if let Some(v) = map.get("fieldMatches") {
+        let field_path = format!("{path}.fieldMatches");
+        cond_record_keys(issues, v, &field_path);
+        if let Some(record) = v.as_object() {
+            for (key, item) in record {
+                cond_trim_string(issues, item, &format!("{field_path}.{key}"), 1, 500);
+            }
+        }
+    }
+    for key in ["fieldExists", "fieldAbsent"] {
+        if let Some(v) = map.get(key) {
+            cond_trim_string_array(issues, v, &format!("{path}.{key}"), 100, 120);
+        }
+    }
+    if issues.len() == before {
+        let any_predicate = map.values().any(|nested| match nested {
+            Value::Array(items) => !items.is_empty(),
+            other => {
+                js_truthy(other)
+                    && match other {
+                        Value::Object(o) => !o.is_empty(),
+                        Value::String(s2) => !s2.is_empty(),
+                        _ => false,
+                    }
+            }
+        });
+        if !any_predicate {
+            cond_issue(
+                issues,
+                path,
+                "Argument conditions must include at least one field predicate".to_owned(),
+            );
+        }
+    }
+}
+
+fn validate_time_window_group(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    let before = issues.len();
+    let Some(map) = cond_expect_object(issues, value, path) else {
+        return;
+    };
+    cond_unknown_keys(
+        issues,
+        map,
+        &[
+            "startAt",
+            "endAt",
+            "daysOfWeekUtc",
+            "startHourUtc",
+            "endHourUtc",
+        ],
+        path,
+    );
+    for key in ["startAt", "endAt"] {
+        if let Some(v) = map.get(key) {
+            let item_path = format!("{path}.{key}");
+            match v.as_str() {
+                Some(text) => {
+                    let trimmed = text.trim();
+                    let ok = trimmed.contains('T')
+                        && OffsetDateTime::parse(
+                            trimmed,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .is_ok();
+                    if !ok {
+                        cond_issue(
+                            issues,
+                            &item_path,
+                            "Invalid string: must be a valid date-time".to_owned(),
+                        );
+                    }
+                }
+                None => cond_issue(
+                    issues,
+                    &item_path,
+                    format!("Expected string, received {}", zod_received(v)),
+                ),
+            }
+        }
+    }
+    if let Some(v) = map.get("daysOfWeekUtc") {
+        let item_path = format!("{path}.daysOfWeekUtc");
+        if let Some(items) = cond_array_len(issues, v, &item_path, 0, 7) {
+            for (index, item) in items.iter().enumerate() {
+                cond_int_range(issues, item, &format!("{item_path}.{index}"), 0, 6);
+            }
+        }
+    }
+    if let Some(v) = map.get("startHourUtc") {
+        cond_int_range(issues, v, &format!("{path}.startHourUtc"), 0, 23);
+    }
+    if let Some(v) = map.get("endHourUtc") {
+        cond_int_range(issues, v, &format!("{path}.endHourUtc"), 0, 24);
+    }
+    if issues.len() == before {
+        let has_bound = ["startAt", "endAt"]
+            .iter()
+            .any(|key| map.get(*key).is_some_and(js_truthy))
+            || map.contains_key("startHourUtc")
+            || map.contains_key("endHourUtc")
+            || map
+                .get("daysOfWeekUtc")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty());
+        if !has_bound {
+            cond_issue(
+                issues,
+                path,
+                "timeWindow must include at least one bound".to_owned(),
+            );
+        }
+    }
+}
+
+const ACTOR_TYPES: [&str; 4] = ["agent", "user", "system", "plugin"];
+
+fn validate_actor_group(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    let Some(map) = cond_expect_object(issues, value, path) else {
+        return;
+    };
+    cond_unknown_keys(
+        issues,
+        map,
+        &["actorType", "actorTypes", "agentId", "agentIds"],
+        path,
+    );
+    if let Some(v) = map.get("actorType") {
+        cond_enum(issues, v, &format!("{path}.actorType"), &ACTOR_TYPES);
+    }
+    if let Some(v) = map.get("actorTypes") {
+        cond_enum_array(issues, v, &format!("{path}.actorTypes"), 20, &ACTOR_TYPES);
+    }
+    if let Some(v) = map.get("agentId") {
+        cond_guid(issues, v, &format!("{path}.agentId"));
+    }
+    if let Some(v) = map.get("agentIds") {
+        cond_guid_array(issues, v, &format!("{path}.agentIds"), 100);
+    }
+}
+
+fn validate_context_group(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    let Some(map) = cond_expect_object(issues, value, path) else {
+        return;
+    };
+    cond_unknown_keys(
+        issues,
+        map,
+        &[
+            "projectId",
+            "projectIds",
+            "routineId",
+            "routineIds",
+            "issueId",
+            "issueIds",
+            "requireIssue",
+            "requireProject",
+            "requireRoutine",
+        ],
+        path,
+    );
+    for key in ["projectId", "routineId", "issueId"] {
+        if let Some(v) = map.get(key) {
+            cond_guid(issues, v, &format!("{path}.{key}"));
+        }
+    }
+    for key in ["projectIds", "routineIds", "issueIds"] {
+        if let Some(v) = map.get(key) {
+            cond_guid_array(issues, v, &format!("{path}.{key}"), 100);
+        }
+    }
+    for key in ["requireIssue", "requireProject", "requireRoutine"] {
+        if let Some(v) = map.get(key) {
+            cond_bool(issues, v, &format!("{path}.{key}"));
+        }
+    }
+}
+
+fn validate_risk_group(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    let Some(map) = cond_expect_object(issues, value, path) else {
+        return;
+    };
+    cond_unknown_keys(
+        issues,
+        map,
+        &["levels", "max", "isWrite", "isDestructive"],
+        path,
+    );
+    if let Some(v) = map.get("levels") {
+        cond_enum_array(issues, v, &format!("{path}.levels"), 20, &RISK_LEVELS);
+    }
+    if let Some(v) = map.get("max") {
+        cond_enum(issues, v, &format!("{path}.max"), &RISK_LEVELS);
+    }
+    for key in ["isWrite", "isDestructive"] {
+        if let Some(v) = map.get(key) {
+            cond_bool(issues, v, &format!("{path}.{key}"));
+        }
+    }
+}
+
+fn validate_credential_scope_group(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    let Some(map) = cond_expect_object(issues, value, path) else {
+        return;
+    };
+    cond_unknown_keys(
+        issues,
+        map,
+        &[
+            "applicationId",
+            "applicationIds",
+            "connectionId",
+            "connectionIds",
+            "catalogEntryId",
+            "catalogEntryIds",
+            "applicationKey",
+            "applicationKeys",
+            "providerType",
+            "providerTypes",
+        ],
+        path,
+    );
+    for key in ["applicationId", "connectionId", "catalogEntryId"] {
+        if let Some(v) = map.get(key) {
+            cond_guid(issues, v, &format!("{path}.{key}"));
+        }
+    }
+    for key in ["applicationIds", "connectionIds", "catalogEntryIds"] {
+        if let Some(v) = map.get(key) {
+            cond_guid_array(issues, v, &format!("{path}.{key}"), 100);
+        }
+    }
+    for key in ["applicationKey", "providerType"] {
+        if let Some(v) = map.get(key) {
+            cond_trim_string(issues, v, &format!("{path}.{key}"), 1, 160);
+        }
+    }
+    for key in ["applicationKeys", "providerTypes"] {
+        if let Some(v) = map.get(key) {
+            cond_trim_string_array(issues, v, &format!("{path}.{key}"), 100, 160);
+        }
+    }
+}
+
+fn validate_trust_boundary_group(issues: &mut Vec<(String, String)>, value: &Value, path: &str) {
+    let Some(map) = cond_expect_object(issues, value, path) else {
+        return;
+    };
+    cond_unknown_keys(
+        issues,
+        map,
+        &[
+            "providerType",
+            "providerTypes",
+            "applicationKey",
+            "applicationKeys",
+            "remoteHttpOnly",
+            "paperclipSelfOnly",
+        ],
+        path,
+    );
+    for key in ["providerType", "applicationKey"] {
+        if let Some(v) = map.get(key) {
+            cond_trim_string(issues, v, &format!("{path}.{key}"), 1, 160);
+        }
+    }
+    for key in ["providerTypes", "applicationKeys"] {
+        if let Some(v) = map.get(key) {
+            cond_trim_string_array(issues, v, &format!("{path}.{key}"), 100, 160);
+        }
+    }
+    for key in ["remoteHttpOnly", "paperclipSelfOnly"] {
+        if let Some(v) = map.get(key) {
+            cond_bool(issues, v, &format!("{path}.{key}"));
+        }
+    }
+}
+
+/// Full strict port of toolPolicyConditionsSchema
+/// (validators :896-920) returning (path, message) issues.
+fn validate_conditions_issues(conditions: &Value) -> Vec<(String, String)> {
+    let mut issues: Vec<(String, String)> = Vec::new();
+    let Some(map) = cond_expect_object(&mut issues, conditions, "") else {
+        return issues;
+    };
+    cond_unknown_keys(
+        &mut issues,
+        map,
+        &[
+            "arguments",
+            "args",
+            "actor",
+            "context",
+            "risk",
+            "credentialScope",
+            "trustBoundary",
+            "timeWindow",
+        ],
+        "",
+    );
+    if let Some(v) = map.get("arguments") {
+        validate_argument_group(&mut issues, v, "arguments");
+    }
+    if let Some(v) = map.get("args") {
+        validate_argument_group(&mut issues, v, "args");
+    }
+    if let Some(v) = map.get("actor") {
+        validate_actor_group(&mut issues, v, "actor");
+    }
+    if let Some(v) = map.get("context") {
+        validate_context_group(&mut issues, v, "context");
+    }
+    if let Some(v) = map.get("risk") {
+        validate_risk_group(&mut issues, v, "risk");
+    }
+    if let Some(v) = map.get("credentialScope") {
+        validate_credential_scope_group(&mut issues, v, "credentialScope");
+    }
+    if let Some(v) = map.get("trustBoundary") {
+        validate_trust_boundary_group(&mut issues, v, "trustBoundary");
+    }
+    if let Some(v) = map.get("timeWindow") {
+        validate_time_window_group(&mut issues, v, "timeWindow");
+    }
+    if issues.is_empty() && map.is_empty() {
+        cond_issue(
+            &mut issues,
+            "",
+            "Tool policy conditions must include at least one supported condition group".to_owned(),
+        );
+    }
+    issues
+}
+
+/// TS `policyConditions` (:524-528): record with keys>0
+/// else None.
+fn policy_conditions(policy: &ToolPolicyRow) -> Option<Value> {
+    match &policy.conditions {
+        Some(Value::Object(map)) if !map.is_empty() => Some(Value::Object(map.clone())),
+        _ => None,
+    }
+}
+
+// -- selectors + conditions evaluation (W3-19 Q6) -------
+
+fn selector_dim(
+    selector: Option<&serde_json::Map<String, Value>>,
+    single_key: &str,
+    plural_key: &str,
+    actual: Option<&str>,
+) -> bool {
+    let single = selector
+        .and_then(|map| map.get(single_key))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let many = list_values(selector.and_then(|map| map.get(plural_key)));
+    (single.is_none() || actual == single)
+        && (many.is_empty() || actual.is_some_and(|a| many.iter().any(|m| m == a)))
+}
+
+/// TS `selectorMatches` (:437-467): 13 literal dimensions
+/// ANDed, single∧plural, toolName any-of
+/// [toolName, upstreamToolName]. No glob.
+fn selector_matches(selector: Option<&Value>, ctx: &DecideCtx) -> bool {
+    let map = selector.and_then(Value::as_object);
+    let dim = |single: &str, plural: &str, actual: Option<&str>| {
+        selector_dim(map, single, plural, actual)
+    };
+    let tool_single = map
+        .and_then(|m| m.get("toolName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let tool_many = list_values(map.and_then(|m| m.get("toolNames")));
+    let tool_values: Vec<&str> = [
+        Some(ctx.tool_name.as_str()),
+        ctx.upstream_tool_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    .collect();
+    let tool_ok = (tool_single.is_none()
+        || tool_single.is_some_and(|single| tool_values.contains(&single)))
+        && (tool_many.is_empty() || tool_many.iter().any(|m| tool_values.contains(&m.as_str())));
+    tool_ok
+        && dim("actorType", "actorTypes", Some(&ctx.actor_type))
+        && dim("agentId", "agentIds", ctx.agent_id.as_deref())
+        && dim("projectId", "projectIds", ctx.project_id.as_deref())
+        && dim("routineId", "routineIds", ctx.routine_id.as_deref())
+        && dim("issueId", "issueIds", ctx.issue_id.as_deref())
+        && dim("gatewayId", "gatewayIds", ctx.gateway_id.as_deref())
+        && dim(
+            "applicationId",
+            "applicationIds",
+            ctx.application_id.as_deref(),
+        )
+        && dim(
+            "connectionId",
+            "connectionIds",
+            ctx.connection_id.as_deref(),
+        )
+        && dim(
+            "catalogEntryId",
+            "catalogEntryIds",
+            ctx.catalog_entry_id.as_deref(),
+        )
+        && dim(
+            "applicationKey",
+            "applicationKeys",
+            ctx.application_key.as_deref(),
+        )
+        && dim(
+            "providerType",
+            "providerTypes",
+            ctx.provider_type.as_deref(),
+        )
+        && dim("riskLevel", "riskLevels", ctx.risk_level.as_deref())
+}
+
+/// TS `timeWindowMatches` (:497-522), all UTC.
+fn time_window_matches(window: &Value, now: OffsetDateTime) -> bool {
+    let start_at = value_str_field(window, "startAt").and_then(parse_iso);
+    let end_at = value_str_field(window, "endAt").and_then(parse_iso);
+    if start_at.is_some_and(|start| now < start) {
+        return false;
+    }
+    if end_at.is_some_and(|end| now > end) {
+        return false;
+    }
+    let days: Vec<i64> = window
+        .as_object()
+        .and_then(|map| map.get("daysOfWeekUtc"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let n = item.as_f64()?;
+                    if n.fract() == 0.0 && (0.0..=6.0).contains(&n) {
+                        Some(n as i64)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !days.is_empty() && !days.contains(&utc_day(now)) {
+        return false;
+    }
+    let start_hour = window
+        .as_object()
+        .and_then(|map| map.get("startHourUtc"))
+        .and_then(Value::as_f64);
+    let end_hour = window
+        .as_object()
+        .and_then(|map| map.get("endHourUtc"))
+        .and_then(Value::as_f64);
+    if start_hour.is_some() || end_hour.is_some() {
+        let start = start_hour.unwrap_or(0.0);
+        let end = end_hour.unwrap_or(24.0);
+        let hour = f64::from(now.hour());
+        if start == end {
+            return false;
+        }
+        if start < end {
+            if !(start <= hour && hour < end) {
+                return false;
+            }
+        } else if hour < start && hour >= end {
+            return false;
+        }
+    }
+    true
+}
+
+fn condition_record(value: Option<&Value>) -> Option<Value> {
+    match value {
+        Some(Value::Object(map)) if !map.is_empty() => Some(Value::Object(map.clone())),
+        _ => None,
+    }
+}
+
+fn stable_opt(value: Option<&Value>) -> Option<String> {
+    value.map(stable_stringify)
+}
+
+/// TS `argumentFiltersMatch` (:250-295): null/allowAny
+/// pass; populated checks fail closed; final gate needs
+/// at least one recognized predicate present.
+fn argument_filters_match(
+    filters: Option<&Value>,
+    arguments_hash: &str,
+    arguments: &Value,
+) -> bool {
+    let Some(filters) = filters else {
+        return true;
+    };
+    if !js_truthy(filters) {
+        return true;
+    }
+    let Some(map) = filters.as_object() else {
+        return false;
+    };
+    if map.get("allowAny").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let get = |key: &str| map.get(key);
+    if let Some(exact) = get("exactHash").filter(|v| js_truthy(v))
+        && exact.as_str() != Some(arguments_hash)
+    {
+        return false;
+    }
+    let allowed_hashes = get("allowedHashes").and_then(Value::as_array);
+    if let Some(hashes) = allowed_hashes
+        && !hashes.is_empty()
+        && !hashes.iter().any(|h| h.as_str() == Some(arguments_hash))
+    {
+        return false;
+    }
+    if let Some(record) = get("fieldEquals").and_then(Value::as_object) {
+        for (path, expected) in record {
+            if stable_opt(read_path(arguments, path)) != Some(stable_stringify(expected)) {
+                return false;
+            }
+        }
+    }
+    if let Some(record) = get("fieldNotEquals").and_then(Value::as_object) {
+        for (path, expected) in record {
+            if stable_opt(read_path(arguments, path)) == Some(stable_stringify(expected)) {
+                return false;
+            }
+        }
+    }
+    if let Some(record) = get("fieldIn").and_then(Value::as_object) {
+        for (path, allowed) in record {
+            let actual = stable_opt(read_path(arguments, path));
+            let Some(allowed_items) = allowed.as_array() else {
+                return false;
+            };
+            if !allowed_items
+                .iter()
+                .any(|candidate| stable_opt(Some(candidate)) == actual)
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(record) = get("fieldMatches").and_then(Value::as_object) {
+        for (path, pattern_value) in record {
+            let Some(actual) = read_path(arguments, path).and_then(Value::as_str) else {
+                return false;
+            };
+            let pattern = match pattern_value {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => return false,
+            };
+            if !js_regex_test(&pattern, actual) {
+                return false;
+            }
+        }
+    }
+    for path in list_values(get("fieldExists")) {
+        if read_path(arguments, &path).is_none() {
+            return false;
+        }
+    }
+    for path in list_values(get("fieldAbsent")) {
+        if read_path(arguments, &path).is_some() {
+            return false;
+        }
+    }
+    get("exactHash").is_some_and(js_truthy)
+        || allowed_hashes.is_some_and(|hashes| !hashes.is_empty())
+        || get("fieldEquals").is_some_and(js_truthy)
+        || get("fieldNotEquals").is_some_and(js_truthy)
+        || get("fieldIn").is_some_and(js_truthy)
+        || get("fieldMatches").is_some_and(js_truthy)
+        || !list_values(get("fieldExists")).is_empty()
+        || !list_values(get("fieldAbsent")).is_empty()
+}
+
+/// TS `argumentConditionMatches` (:473-483): policy-path
+/// filters carry no hashes; empty subrecords drop out.
+fn argument_condition_matches(record: &Value, ctx: &DecideCtx) -> bool {
+    let mut filters = serde_json::Map::new();
+    for key in ["fieldEquals", "fieldNotEquals", "fieldIn", "fieldMatches"] {
+        if let Some(sub) = record.as_object().and_then(|map| map.get(key))
+            && let Some(clean) = condition_record(Some(sub))
+        {
+            filters.insert(key.to_owned(), clean);
+        }
+    }
+    for key in ["fieldExists", "fieldAbsent"] {
+        let values = list_values(record.as_object().and_then(|map| map.get(key)));
+        if !values.is_empty() {
+            filters.insert(
+                key.to_owned(),
+                Value::Array(values.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    argument_filters_match(
+        Some(&Value::Object(filters)),
+        &ctx.arguments_hash,
+        &ctx.arguments,
+    )
+}
+
+fn ctx_id_missing(id: Option<&str>) -> bool {
+    id.is_none_or(|s| s.is_empty())
+}
+
+/// TS `evaluatePolicyConditions` (:534-638): fixed group
+/// order arguments, actor, context, risk, credentialScope,
+/// trustBoundary, timeWindow; first failure discards
+/// partial matchedGroups. Returns (matched, groups).
+fn evaluate_policy_conditions(
+    conditions: Option<&Value>,
+    ctx: &DecideCtx,
+    now: OffsetDateTime,
+) -> (bool, Vec<&'static str>) {
+    let Some(map) = conditions.and_then(Value::as_object) else {
+        return (true, Vec::new());
+    };
+    if map.is_empty() {
+        return (true, Vec::new());
+    }
+    let mut groups: Vec<&'static str> = Vec::new();
+    // (a) arguments (args alias only when arguments nullish;
+    // empty/non-record arguments record skips the group).
+    let raw_args = map
+        .get("arguments")
+        .filter(|v| !v.is_null())
+        .or_else(|| map.get("args"));
+    if let Some(record) = condition_record(raw_args) {
+        if !argument_condition_matches(&record, ctx) {
+            return (false, Vec::new());
+        }
+        groups.push("arguments");
+    }
+    // (b) actor: full selector over the group object.
+    if let Some(actor) = map.get("actor").filter(|v| js_truthy(v)) {
+        if !selector_matches(Some(actor), ctx) {
+            return (false, Vec::new());
+        }
+        groups.push("actor");
+    }
+    // (c) context: requires (===true only), then selector.
+    if let Some(context) = map.get("context").filter(|v| js_truthy(v)) {
+        let field = |key: &str| context.as_object().and_then(|m| m.get(key));
+        if bool_condition(field("requireIssue")) == Some(true)
+            && ctx_id_missing(ctx.issue_id.as_deref())
+        {
+            return (false, Vec::new());
+        }
+        if bool_condition(field("requireProject")) == Some(true)
+            && ctx_id_missing(ctx.project_id.as_deref())
+        {
+            return (false, Vec::new());
+        }
+        if bool_condition(field("requireRoutine")) == Some(true)
+            && ctx_id_missing(ctx.routine_id.as_deref())
+        {
+            return (false, Vec::new());
+        }
+        if !selector_matches(Some(context), ctx) {
+            return (false, Vec::new());
+        }
+        groups.push("context");
+    }
+    // (d) risk.
+    if let Some(risk) = map.get("risk").filter(|v| js_truthy(v)) {
+        let field = |key: &str| risk.as_object().and_then(|m| m.get(key));
+        let levels: Vec<&'static str> = list_values(field("levels"))
+            .iter()
+            .filter_map(|level| as_tool_risk_level_str(level))
+            .collect();
+        let ctx_risk = ctx.risk_level.as_deref().filter(|s| !s.is_empty());
+        if !levels.is_empty() && !ctx_risk.is_some_and(|risk_level| levels.contains(&risk_level)) {
+            return (false, Vec::new());
+        }
+        if let Some(max) = as_tool_risk_level(field("max"))
+            && risk_rank(ctx.risk_level.as_deref()) > risk_rank(Some(max))
+        {
+            return (false, Vec::new());
+        }
+        let derived_write = matches!(
+            ctx.risk_level.as_deref(),
+            Some("write" | "destructive" | "medium" | "high" | "critical")
+        );
+        if let Some(want) = bool_condition(field("isWrite"))
+            && derived_write != want
+        {
+            return (false, Vec::new());
+        }
+        let derived_destructive = matches!(
+            ctx.risk_level.as_deref(),
+            Some("destructive" | "high" | "critical")
+        );
+        if let Some(want) = bool_condition(field("isDestructive"))
+            && derived_destructive != want
+        {
+            return (false, Vec::new());
+        }
+        groups.push("risk");
+    }
+    // (e) credentialScope: full selector, then provider subset.
+    if let Some(scope) = map.get("credentialScope").filter(|v| js_truthy(v)) {
+        if !selector_matches(Some(scope), ctx) {
+            return (false, Vec::new());
+        }
+        let subset = credential_subset(scope);
+        if !store_selector_matches_subset(&subset, ctx) {
+            return (false, Vec::new());
+        }
+        groups.push("credentialScope");
+    }
+    // (f) trustBoundary: subset selector + provider gates.
+    if let Some(boundary) = map.get("trustBoundary").filter(|v| js_truthy(v)) {
+        let subset = credential_subset(boundary);
+        if !store_selector_matches_subset(&subset, ctx) {
+            return (false, Vec::new());
+        }
+        let field = |key: &str| boundary.as_object().and_then(|m| m.get(key));
+        if bool_condition(field("remoteHttpOnly")) == Some(true)
+            && ctx.provider_type.as_deref() != Some("mcp_remote_http")
+        {
+            return (false, Vec::new());
+        }
+        if bool_condition(field("paperclipSelfOnly")) == Some(true)
+            && ctx.provider_type.as_deref() != Some("paperclip_self")
+        {
+            return (false, Vec::new());
+        }
+        groups.push("trustBoundary");
+    }
+    // (g) timeWindow.
+    if let Some(window) = map.get("timeWindow").filter(|v| js_truthy(v)) {
+        if !time_window_matches(window, now) {
+            return (false, Vec::new());
+        }
+        groups.push("timeWindow");
+    }
+    (true, groups)
+}
+
+/// The {applicationKey(s), providerType(s)} subset object
+/// TS builds for credentialScope/trustBoundary checks.
+fn credential_subset(group: &Value) -> Value {
+    let get = |key: &str| {
+        group
+            .as_object()
+            .and_then(|map| map.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    json!({
+        "applicationKey": get("applicationKey"),
+        "applicationKeys": get("applicationKeys"),
+        "providerType": get("providerType"),
+        "providerTypes": get("providerTypes"),
+    })
+}
+
+fn store_selector_matches_subset(subset: &Value, ctx: &DecideCtx) -> bool {
+    let map = subset.as_object();
+    selector_dim(
+        map,
+        "applicationKey",
+        "applicationKeys",
+        ctx.application_key.as_deref(),
+    ) && selector_dim(
+        map,
+        "providerType",
+        "providerTypes",
+        ctx.provider_type.as_deref(),
+    )
+}
+
+/// TS `profileEntryMatches` (:695-704): single-dimension
+/// equality (tool_name vs ctx.toolName only), then entry
+/// conditions. No schema veto on this path.
+fn profile_entry_matches(
+    entry: &ToolProfileEntryRow,
+    ctx: &DecideCtx,
+    now: OffsetDateTime,
+) -> bool {
+    let uuid_eq = |id: Option<Uuid>, ctx_id: &Option<String>| id.map(|u| u.to_string()) == *ctx_id;
+    let selected = match entry.selector_type.as_str() {
+        "application" => uuid_eq(entry.application_id, &ctx.application_id),
+        "connection" => uuid_eq(entry.connection_id, &ctx.connection_id),
+        "catalog_entry" => uuid_eq(entry.catalog_entry_id, &ctx.catalog_entry_id),
+        "tool_name" => entry.tool_name.as_deref() == Some(ctx.tool_name.as_str()),
+        "risk_level" => entry.risk_level.as_deref() == ctx.risk_level.as_deref(),
+        _ => false,
+    };
+    if !selected {
+        return false;
+    }
+    let conditions = entry
+        .conditions
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(|v| v.is_object());
+    evaluate_policy_conditions(conditions.as_ref(), ctx, now).0
+}
+
+/// TS `targetMatches` (:706-714).
+fn target_matches(binding: &ToolProfileBindingRow, ctx: &DecideCtx) -> bool {
+    let want = match binding.target_type.as_str() {
+        "company" => Some(ctx.company_id.to_string()),
+        "agent" => ctx.agent_id.clone(),
+        "project" => ctx.project_id.clone(),
+        "routine" => ctx.routine_id.clone(),
+        "issue" => ctx.issue_id.clone(),
+        "gateway" => ctx.gateway_id.clone(),
+        _ => return false,
+    };
+    want.as_deref() == Some(binding.target_id.as_str())
+}
+
+// -- rate-limit / trust-rule / grant helpers (Q7/Q8) ----
+
+/// CamelCase ToolPolicy row JSON (types :935-950).
+fn policy_json(policy: &ToolPolicyRow) -> Value {
+    json!({
+        "id": policy.id.to_string(),
+        "companyId": policy.company_id.to_string(),
+        "name": policy.name,
+        "description": policy.description,
+        "policyType": policy.policy_type,
+        "priority": policy.priority,
+        "enabled": policy.enabled,
+        "selectors": policy.selectors,
+        "conditions": policy.conditions,
+        "config": policy.config,
+        "createdByAgentId": policy.created_by_agent_id.map(|u| u.to_string()),
+        "createdByUserId": policy.created_by_user_id,
+        "createdAt": policy.created_at,
+        "updatedAt": policy.updated_at,
+    })
+}
+
+fn rate_policy_version_hash(policy: &ToolPolicyRow) -> String {
+    sha256_hex(&stable_stringify(&policy_json(policy)))
+}
+
+struct RateRule {
+    limit: i64,
+    window_seconds: i64,
+    key_by: Vec<String>,
+}
+
+/// TS `rateLimitRule` (:716-729): raw = config.rateLimit
+/// record else flat config; numeric limit/window > 0
+/// floored; keyBy strings only.
+fn rate_limit_rule(config: Option<&Value>) -> Option<RateRule> {
+    let config_map = config.and_then(Value::as_object)?;
+    let raw: &serde_json::Map<String, Value> = match config_map.get("rateLimit") {
+        Some(Value::Object(nested)) => nested,
+        _ => config_map,
+    };
+    let positive = |key: &str| -> Option<i64> {
+        let n = raw.get(key).and_then(Value::as_f64)?;
+        if n > 0.0 && n.is_finite() {
+            Some(n.floor() as i64)
+        } else {
+            None
+        }
+    };
+    let limit = positive("limit")?;
+    let window_seconds = positive("windowSeconds")?;
+    if limit <= 0 || window_seconds <= 0 {
+        return None;
+    }
+    let key_by = raw
+        .get("keyBy")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(RateRule {
+        limit,
+        window_seconds,
+        key_by,
+    })
+}
+
+/// TS `windowKind` (:811-816).
+fn rate_window_kind(window_seconds: i64) -> &'static str {
+    if window_seconds <= 60 {
+        "minute"
+    } else if window_seconds <= 3600 {
+        "hour"
+    } else if window_seconds <= 86_400 {
+        "day"
+    } else {
+        "month"
+    }
+}
+
+/// TS `windowStart` (:818-820): epoch-aligned fixed bucket.
+fn rate_window_start_ms(now_ms: i64, window_seconds: i64) -> i64 {
+    let width = window_seconds * 1000;
+    now_ms.div_euclid(width) * width
+}
+
+/// TS `rateBucket` (:822-831).
+fn rate_bucket(rule: &RateRule, ctx: &DecideCtx) -> String {
+    const DEFAULT_KEY_BY: [&str; 4] = ["company", "agent", "connection", "tool"];
+    let parts: Vec<&str> = if rule.key_by.is_empty() {
+        DEFAULT_KEY_BY.to_vec()
+    } else {
+        rule.key_by.iter().map(String::as_str).collect()
+    };
+    parts
+        .into_iter()
+        .map(|part| match part {
+            "company" => format!("company:{}", ctx.company_id),
+            "agent" => format!("agent:{}", ctx.agent_id.as_deref().unwrap_or("none")),
+            "application" => format!(
+                "application:{}",
+                ctx.application_id.as_deref().unwrap_or("none")
+            ),
+            "connection" => format!(
+                "connection:{}",
+                ctx.connection_id.as_deref().unwrap_or("none")
+            ),
+            _ => format!("tool:{}", ctx.tool_name),
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// config.trustRule record clone (TS trustRuleConfig).
+fn trust_rule_of(policy: &ToolPolicyRow) -> Option<Value> {
+    policy
+        .config
+        .as_ref()
+        .and_then(|config| config.as_object())
+        .and_then(|map| map.get("trustRule"))
+        .filter(|v| v.is_object())
+        .cloned()
+}
+
+/// TS `trustRuleIsActive` (:310-319): revoked -> false;
+/// parseable expiresAt <= now -> false; invalid expiry
+/// stays active.
+fn trust_rule_is_active(rule: &Value, now: OffsetDateTime) -> bool {
+    if rule.get("revokedAt").is_some_and(js_truthy) {
+        return false;
+    }
+    let expired = match rule.get("expiresAt") {
+        Some(Value::String(text)) => {
+            matches!(parse_iso(text), Some(expiry) if expiry <= now)
+        }
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|ms| {
+            matches!(
+                OffsetDateTime::from_unix_timestamp_nanos((ms * 1_000_000.0) as i128),
+                Ok(expiry) if expiry <= now
+            )
+        }),
+        _ => false,
+    };
+    !expired
+}
+
+/// TS `trustRuleNeedsReview` (:297-308).
+fn trust_rule_needs_review(rule: &Value, ctx: &DecideCtx) -> bool {
+    if ctx_id_missing(ctx.catalog_entry_id.as_deref()) {
+        return false;
+    }
+    if matches!(
+        ctx.catalog_status.as_deref(),
+        Some("quarantined") | Some("removed")
+    ) {
+        return true;
+    }
+    let stored_version = value_str_field(rule, "catalogVersionHash").filter(|s| !s.is_empty());
+    let stored_schema = value_str_field(rule, "schemaHash").filter(|s| !s.is_empty());
+    let version_differs = stored_version.is_some()
+        && ctx
+            .catalog_version_hash
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        && stored_version != ctx.catalog_version_hash.as_deref();
+    let schema_differs = stored_schema.is_some()
+        && ctx
+            .catalog_schema_hash
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        && stored_schema != ctx.catalog_schema_hash.as_deref();
+    version_differs || schema_differs
+}
+
+const TOOL_GRANT_TARGET_SCOPE_KEYS: [&str; 11] = [
+    "allow",
+    "toolName",
+    "toolNames",
+    "catalogEntryId",
+    "catalogEntryIds",
+    "connectionId",
+    "connectionIds",
+    "applicationId",
+    "applicationIds",
+    "applicationKey",
+    "applicationKeys",
+];
+
+/// TS `isToolTargetedGrant` (:846-848).
+fn is_tool_targeted_grant(scope: &Value) -> bool {
+    scope.as_object().is_some_and(|map| {
+        map.keys()
+            .any(|key| TOOL_GRANT_TARGET_SCOPE_KEYS.contains(&key.as_str()))
+    })
+}
+
+/// TS `scopeAllowsTool` (:850-880): null/empty allow-all;
+/// `allow` list must name the tool/connection/application;
+/// remaining keys fail closed on unknown shapes, then
+/// selector matching.
+fn scope_allows_tool(scope: &Value, ctx: &DecideCtx) -> bool {
+    if scope.is_null() {
+        return true;
+    }
+    let Some(map) = scope.as_object() else {
+        return false;
+    };
+    if map.is_empty() {
+        return true;
+    }
+    if let Some(allow) = map.get("allow") {
+        let values: Vec<&Value> = match allow {
+            Value::String(_) => vec![allow],
+            Value::Array(items) => items.iter().collect(),
+            _ => return false,
+        };
+        if values.is_empty()
+            || !values
+                .iter()
+                .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        {
+            return false;
+        }
+        let mut targets: Vec<String> = vec![format!("tool:{}", ctx.tool_name)];
+        if let Some(up) = ctx.upstream_tool_name.as_deref().filter(|s| !s.is_empty()) {
+            targets.push(format!("tool:{up}"));
+        }
+        if let Some(conn) = ctx.connection_id.as_deref().filter(|s| !s.is_empty()) {
+            targets.push(format!("connection:{conn}"));
+        }
+        if let Some(app) = ctx.application_id.as_deref().filter(|s| !s.is_empty()) {
+            targets.push(format!("application:{app}"));
+        }
+        let named = values
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|v| targets.iter().any(|t| t == v));
+        if !named {
+            return false;
+        }
+    }
+    const SINGULARS: [&str; 13] = [
+        "actorType",
+        "agentId",
+        "projectId",
+        "routineId",
+        "issueId",
+        "gatewayId",
+        "applicationId",
+        "connectionId",
+        "catalogEntryId",
+        "applicationKey",
+        "providerType",
+        "toolName",
+        "riskLevel",
+    ];
+    for (key, value) in map {
+        if key == "allow" {
+            continue;
+        }
+        if SINGULARS.contains(&key.as_str()) {
+            if !value.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                return false;
+            }
+        } else if key.ends_with('s') && SINGULARS.iter().any(|one| *one == &key[..key.len() - 1]) {
+            let Some(items) = value.as_array() else {
+                return false;
+            };
+            if items.is_empty()
+                || !items
+                    .iter()
+                    .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    let rest: Value = Value::Object(
+        map.iter()
+            .filter(|(key, _)| *key != "allow")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    selector_matches(Some(&rest), ctx)
+}
+
+// -- loadContext (W3-19 Q6 step 1) -----------------------
+
+struct LoadedCtx {
+    ctx: Option<DecideCtx>,
+    redaction: Redaction,
+    deny: Option<Value>,
+}
+
+fn early_deny(reason_code: &str, explanation: &str, redaction: &Redaction) -> Value {
+    json!({
+        "decision": "deny",
+        "allowed": false,
+        "reasonCode": reason_code,
+        "explanation": explanation,
+        "effectiveProfileIds": [],
+        "matchedPolicyIds": [],
+        "redactionPlan": redaction.plan,
+    })
+}
+
+fn deny_ctx(redaction: &Redaction, reason_code: &str, explanation: &str) -> LoadedCtx {
+    LoadedCtx {
+        ctx: None,
+        redaction: Redaction {
+            summary: redaction.summary.clone(),
+            plan: redaction.plan.clone(),
+            redacted: redaction.redacted.clone(),
+        },
+        deny: Some(early_deny(reason_code, explanation, redaction)),
+    }
+}
+
+fn truthy_id(value: &Option<String>) -> bool {
+    value.as_deref().is_some_and(|s| !s.is_empty())
+}
+
+fn input_uuid(value: &Option<String>) -> Option<Uuid> {
+    value.as_deref().and_then(|s| Uuid::parse_str(s).ok())
+}
+
+/// TS `toolRequestIdentityHash` (tool-content-guards
+/// :93-102): sensitive arguments -> HMAC with the signing
+/// secret (env; U2 default: without a secret the
+/// redaction sha256 is used, self-consistent in-Rust).
+fn tool_request_identity_hash(arguments: &Value, summary: &Value) -> String {
+    let canonical = stable_stringify(arguments);
+    let fallback = summary
+        .get("sha256")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let secret = std::env::var("PAPERCLIP_TOOL_ACTION_SIGNING_SECRET")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let Some(secret) = secret else {
+        return fallback;
+    };
+    let sensitive = value_has_secret(&canonical)
+        || canonical.contains("X-Amz-Signature")
+        || summary
+            .get("redactedFields")
+            .and_then(Value::as_array)
+            .is_some_and(|fields| !fields.is_empty());
+    if !sensitive {
+        return sha256_hex(&canonical);
+    }
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(b"paperclip:tool-request-identity:v1\0");
+    mac.update(canonical.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Port of `loadContext` (:1079-1295). Store reads are
+/// handler-owned; early denies carry empty profile/policy
+/// ids and bypass policies entirely.
+async fn load_context(
+    store: &paperclip_db::Store,
+    input: &DecideInput,
+    _now: OffsetDateTime,
+) -> Result<LoadedCtx, paperclip_db::StoreError> {
+    let arguments = if input.arguments.is_null() {
+        json!({})
+    } else {
+        input.arguments.clone()
+    };
+    let redaction = summarize_and_redact(&arguments);
+    let run = input.run.clone().unwrap_or_default();
+    let mut agent_id: Option<String> = input.agent_id.clone().or_else(|| {
+        if input.actor_type == "agent" {
+            Some(input.actor_id.clone())
+        } else {
+            None
+        }
+    });
+    let mut issue_id = run.issue_id.clone();
+    let mut project_id = run.project_id.clone();
+    let mut routine_id = run.routine_id.clone();
+
+    // 1. Agent existence (agent actors only).
+    if input.actor_type == "agent" {
+        let lookup = agent_id.clone().unwrap_or_default();
+        let found = match Uuid::parse_str(&lookup) {
+            Ok(uuid) => store
+                .get_agent(uuid)
+                .await
+                .ok()
+                .filter(|agent| agent.company_id == input.company_id),
+            Err(_) => None,
+        };
+        match found {
+            Some(agent) => agent_id = Some(agent.id.to_string()),
+            None => {
+                return Ok(deny_ctx(
+                    &redaction,
+                    "deny_missing_agent",
+                    "Authenticated agent was not found in the company.",
+                ));
+            }
+        }
+    }
+
+    // 2. Originating-agent check (raw actorId compare).
+    let originating = run.originating_agent_id.clone().filter(|s| !s.is_empty());
+    if let Some(origin) = &originating
+        && (input.actor_type != "agent" || &input.actor_id != origin)
+    {
+        return Ok(deny_ctx(
+            &redaction,
+            "deny_run_context_mismatch",
+            "Run origin does not match the authenticated actor.",
+        ));
+    }
+
+    // 3. Heartbeat-run snapshot validation.
+    if truthy_id(&run.heartbeat_run_id) {
+        let run_uuid = input_uuid(&run.heartbeat_run_id);
+        let run_row = match run_uuid {
+            Some(uuid) => store.get_run(uuid).await.ok(),
+            None => None,
+        };
+        let Some(run_row) = run_row else {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_run_context_mismatch",
+                "Supplied run context does not match the authenticated actor.",
+            ));
+        };
+        let agent_mismatch = run_row.company_id != input.company_id
+            || (input.actor_type == "agent"
+                && Some(run_row.agent_id.to_string())
+                    != originating.clone().or_else(|| agent_id.clone()));
+        if agent_mismatch {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_run_context_mismatch",
+                "Supplied run context does not match the authenticated actor.",
+            ));
+        }
+        if originating.is_none() {
+            agent_id = Some(run_row.agent_id.to_string());
+        }
+        let snapshot = match run_uuid {
+            Some(uuid) => store.get_run_context_snapshot(uuid).await.ok().flatten(),
+            None => None,
+        };
+        let snap_str = |key: &str| {
+            snapshot
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|map| map.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        // U3: Rust has no native_issue_id column; bound
+        // issue = issue_id column, else trimmed snapshot
+        // issueId, else trimmed snapshot taskId.
+        let bound_issue = run_row
+            .issue_id
+            .map(|u| u.to_string())
+            .or_else(|| {
+                snap_str("issueId")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                snap_str("taskId")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+        let run_issue = non_blank_string(bound_issue);
+        let run_project = non_blank_string(snap_str("projectId"));
+        let run_routine = non_blank_string(snap_str("routineId"));
+        let both_present_mismatch = |supplied: &Option<String>, stored: &Option<String>| {
+            supplied.as_deref().is_some_and(|s| !s.is_empty())
+                && stored.is_some()
+                && supplied != stored
+        };
+        if both_present_mismatch(&issue_id, &run_issue)
+            || both_present_mismatch(&project_id, &run_project)
+            || both_present_mismatch(&routine_id, &run_routine)
+        {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_run_context_mismatch",
+                "Supplied run context does not match the stored heartbeat context.",
+            ));
+        }
+        if run_issue.is_some() {
+            issue_id = run_issue;
+        }
+        if run_project.is_some() {
+            project_id = run_project;
+        }
+        if run_routine.is_some() {
+            routine_id = run_routine;
+        }
+    }
+
+    // 4. Issue validation + project fill.
+    if truthy_id(&issue_id) {
+        let issue = match input_uuid(&issue_id) {
+            Some(uuid) => store.get_issue(uuid).await.ok(),
+            None => None,
+        };
+        let Some(issue) = issue.filter(|i| i.company_id == input.company_id) else {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_company_boundary",
+                "Issue context is outside the company.",
+            ));
+        };
+        if truthy_id(&project_id) && project_id != issue.project_id.map(|u| u.to_string()) {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_run_context_mismatch",
+                "Project context does not match the issue context.",
+            ));
+        }
+        if project_id.is_none() {
+            project_id = issue.project_id.map(|u| u.to_string());
+        }
+    }
+
+    // 5. Project validation.
+    if truthy_id(&project_id) {
+        let found = match input_uuid(&project_id) {
+            Some(uuid) => store
+                .get_project(uuid)
+                .await
+                .ok()
+                .filter(|project| project.company_id == input.company_id),
+            None => None,
+        };
+        if found.is_none() {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_company_boundary",
+                "Project context is outside the company.",
+            ));
+        }
+    }
+
+    // 6. Routine validation.
+    if truthy_id(&routine_id) {
+        let found = match input_uuid(&routine_id) {
+            Some(uuid) => store.get_routine(uuid).await.ok().filter(|routine| {
+                routine.get("companyId").and_then(Value::as_str)
+                    == Some(input.company_id.to_string().as_str())
+            }),
+            None => None,
+        };
+        if found.is_none() {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_company_boundary",
+                "Routine context is outside the company.",
+            ));
+        }
+    }
+
+    // 7. Request-derived locals.
+    let mut application_id = input.application_id.clone();
+    let mut connection_id = input.connection_id.clone();
+    let mut catalog_entry_id = input.catalog_entry_id.clone();
+    let mut catalog_status: Option<String> = None;
+    let mut catalog_version_hash: Option<String> = None;
+    let mut catalog_schema_hash: Option<String> = None;
+    let mut risk_level: Option<String> = input
+        .risk_level
+        .as_deref()
+        .and_then(as_tool_risk_level_str)
+        .map(str::to_owned);
+    let mut upstream_tool_name = input.upstream_tool_name.clone();
+    let mut application_key = input.application_key.clone();
+    let mut connection_transport: Option<String> = None;
+    let mut agent_access_configured = false;
+    let mut application_type: Option<String> = None;
+
+    // 8. Catalog-entry resolution.
+    if truthy_id(&catalog_entry_id) {
+        let entry = match input_uuid(&catalog_entry_id) {
+            Some(uuid) => store
+                .list_company_catalog_entries(input.company_id)
+                .await?
+                .into_iter()
+                .find(|row| row.id == uuid),
+            None => None,
+        };
+        let Some(entry) = entry else {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_missing_tool",
+                "Requested tool is not in the company catalog.",
+            ));
+        };
+        connection_id = Some(entry.connection_id.to_string());
+        risk_level = Some(entry.risk_level.clone());
+        catalog_status = Some(entry.status.clone());
+        catalog_version_hash = Some(entry.version_hash.clone());
+        catalog_schema_hash = entry.schema_hash.clone();
+        if entry.application_id.is_some() {
+            application_id = entry.application_id.map(|u| u.to_string());
+        }
+        if upstream_tool_name.is_none() {
+            upstream_tool_name = Some(entry.tool_name.clone());
+        }
+        catalog_entry_id = Some(entry.id.to_string());
+    } else if truthy_id(&connection_id) {
+        let entries = match input_uuid(&connection_id) {
+            Some(uuid) => {
+                store
+                    .list_tool_catalog_entries(input.company_id, uuid)
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        if let Some(entry) = entries
+            .into_iter()
+            .find(|row| row.name == input.tool_name || row.tool_name == input.tool_name)
+        {
+            catalog_entry_id = Some(entry.id.to_string());
+            if entry.application_id.is_some() {
+                application_id = entry.application_id.map(|u| u.to_string());
+            }
+            risk_level = Some(entry.risk_level.clone());
+            if upstream_tool_name.is_none() {
+                upstream_tool_name = Some(entry.tool_name.clone());
+            }
+            catalog_status = Some(entry.status.clone());
+            catalog_version_hash = Some(entry.version_hash.clone());
+            catalog_schema_hash = entry.schema_hash.clone();
+        }
+    }
+
+    // 9. Connection fill (overwrites applicationId).
+    if truthy_id(&connection_id) {
+        let conn = match input_uuid(&connection_id) {
+            Some(uuid) => {
+                store
+                    .get_tool_connection_in_company(input.company_id, uuid)
+                    .await?
+            }
+            None => None,
+        };
+        let Some(conn) = conn else {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_company_boundary",
+                "Connection is outside the company.",
+            ));
+        };
+        if !conn.enabled || conn.status == "disabled" || conn.status == "archived" {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_disabled_connection",
+                "Connection is disabled.",
+            ));
+        }
+        application_id = Some(conn.application_id.to_string());
+        connection_transport = Some(conn.transport.clone());
+        agent_access_configured = has_access_marker(&conn);
+    }
+
+    // 10. Application fill.
+    if truthy_id(&application_id) {
+        let app = match input_uuid(&application_id) {
+            Some(uuid) => store.get_tool_application(input.company_id, uuid).await?,
+            None => None,
+        };
+        let Some(app) = app else {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_company_boundary",
+                "Application is outside the company.",
+            ));
+        };
+        if app.status == "disabled" {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_disabled_application",
+                "Application is disabled.",
+            ));
+        }
+        if app.status == "archived" {
+            return Ok(deny_ctx(
+                &redaction,
+                "deny_archived_application",
+                "Application is archived.",
+            ));
+        }
+        if application_key.is_none() {
+            application_key = app.application_key.clone();
+        }
+        application_type = Some(app.type_.clone());
+    }
+
+    // 11. providerType derivation.
+    let provider_type = input.provider_type.clone().or_else(|| {
+        match (application_type.as_deref(), connection_transport.as_deref()) {
+            (Some("mcp_http"), Some("mcp_remote")) => Some("mcp_remote_http".to_owned()),
+            (Some("mcp_stdio"), Some("local_stdio")) => Some("mcp_local_stdio".to_owned()),
+            _ => None,
+        }
+    });
+
+    // 12. Success context.
+    let arguments_hash = if input.side_effecting {
+        tool_request_identity_hash(&arguments, &redaction.summary)
+    } else {
+        redaction
+            .summary
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let ctx = DecideCtx {
+        company_id: input.company_id,
+        actor_type: input.actor_type.clone(),
+        actor_id: input.actor_id.clone(),
+        agent_id,
+        heartbeat_run_id: run.heartbeat_run_id.clone(),
+        issue_id,
+        project_id,
+        routine_id,
+        gateway_id: run.gateway_id.clone(),
+        application_id,
+        connection_id,
+        catalog_entry_id,
+        catalog_status,
+        catalog_version_hash,
+        catalog_schema_hash,
+        provider_type,
+        connection_transport,
+        agent_access_configured,
+        application_key,
+        upstream_tool_name,
+        tool_name: input.tool_name.clone(),
+        risk_level,
+        arguments_hash,
+        arguments,
+    };
+    Ok(LoadedCtx {
+        ctx: Some(ctx),
+        redaction,
+        deny: None,
+    })
+}
+
+// -- decide walk (W3-19 Q6-Q9) ---------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn decide_value(
+    kind: &str,
+    reason_code: &str,
+    explanation: &str,
+    effective_profile_ids: &[String],
+    matched_policy_ids: &[String],
+    redaction: &Redaction,
+    policy_explanation: Option<Value>,
+    rate_limit_state: Option<Value>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("decision".to_owned(), Value::String(kind.to_owned()));
+    obj.insert("allowed".to_owned(), Value::Bool(kind == "allow"));
+    obj.insert(
+        "reasonCode".to_owned(),
+        Value::String(reason_code.to_owned()),
+    );
+    obj.insert(
+        "explanation".to_owned(),
+        Value::String(explanation.to_owned()),
+    );
+    obj.insert(
+        "effectiveProfileIds".to_owned(),
+        json!(effective_profile_ids),
+    );
+    obj.insert("matchedPolicyIds".to_owned(), json!(matched_policy_ids));
+    obj.insert("redactionPlan".to_owned(), redaction.plan.clone());
+    if let Some(pe) = policy_explanation {
+        obj.insert("policyExplanation".to_owned(), pe);
+    }
+    if let Some(state) = rate_limit_state {
+        obj.insert("rateLimitState".to_owned(), state);
+    }
+    Value::Object(obj)
+}
+
+struct ConnBoundary {
+    installed_for_agent: bool,
+    has_managed_profile: bool,
+    requires_install: bool,
+}
+
+/// TS connectionAccessBoundary wrapper (:1341-1359) +
+/// readConnectionAccessBoundaries inputs. None unless
+/// agent actor with a connection.
+async fn connection_boundary(
+    store: &paperclip_db::Store,
+    ctx: &DecideCtx,
+) -> Result<Option<ConnBoundary>, paperclip_db::StoreError> {
+    if ctx.actor_type != "agent" {
+        return Ok(None);
+    }
+    let Some(conn_id) = ctx
+        .connection_id
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(None);
+    };
+    let installs = store
+        .list_connection_installs(ctx.company_id, conn_id)
+        .await?;
+    let agent_id = ctx.agent_id.as_deref();
+    let installed = installs.iter().any(|install| {
+        (install.target_type == "company" && install.target_id == ctx.company_id.to_string())
+            || (install.target_type == "agent" && Some(install.target_id.as_str()) == agent_id)
+    });
+    let managed = store
+        .list_active_managed_profiles(ctx.company_id, &[conn_id])
+        .await?;
+    let has_managed = !managed.is_empty();
+    let bound = store
+        .profile_ids_with_bindings(
+            ctx.company_id,
+            &managed.iter().map(|p| p.id).collect::<Vec<_>>(),
+        )
+        .await?;
+    let has_unbound = has_managed && managed.iter().all(|p| !bound.contains(&p.id));
+    let requires = connection_requires_install(
+        ctx.connection_transport.as_deref(),
+        !installs.is_empty(),
+        ctx.agent_access_configured,
+        has_unbound,
+    );
+    Ok(Some(ConnBoundary {
+        installed_for_agent: installed,
+        has_managed_profile: has_managed,
+        requires_install: requires,
+    }))
+}
+
+struct RateState {
+    limited: bool,
+    count: i64,
+    bucket_key: String,
+}
+
+/// TS `enforceRateLimit` (:1378-1441): peek reads count
+/// without writing; consume is the atomic upsert.
+async fn enforce_rate_limit(
+    store: &paperclip_db::Store,
+    policy: &ToolPolicyRow,
+    rule: &RateRule,
+    ctx: &DecideCtx,
+    consume: bool,
+    now: OffsetDateTime,
+) -> Result<RateState, paperclip_db::StoreError> {
+    let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+    let start_ms = rate_window_start_ms(now_ms, rule.window_seconds);
+    let start_dt = OffsetDateTime::from_unix_timestamp(start_ms.div_euclid(1000)).unwrap_or(now);
+    let reset_dt = start_dt + TimeDuration::seconds(rule.window_seconds);
+    let kind = rate_window_kind(rule.window_seconds);
+    let bucket_key = format!("{}:{}", policy.id, rate_bucket(rule, ctx));
+    let window_start = iso_ms(start_dt);
+    if consume {
+        let remaining = store
+            .consume_rate_counter(
+                ctx.company_id,
+                policy.id,
+                &bucket_key,
+                kind,
+                &window_start,
+                &iso_ms(reset_dt),
+                rule.limit,
+            )
+            .await?;
+        return Ok(match remaining {
+            Some(remaining) => RateState {
+                limited: false,
+                count: (rule.limit - remaining).max(0),
+                bucket_key,
+            },
+            None => RateState {
+                limited: true,
+                count: rule.limit,
+                bucket_key,
+            },
+        });
+    }
+    let row = store
+        .peek_rate_counter(ctx.company_id, policy.id, &bucket_key, kind, &window_start)
+        .await?;
+    let count = row
+        .map(|row| (row.limit - row.remaining).max(0))
+        .unwrap_or(0);
+    Ok(RateState {
+        limited: count >= rule.limit,
+        count,
+        bucket_key,
+    })
+}
+
+fn profile_permits(
+    profile: &ToolProfileRow,
+    entries: &[ToolProfileEntryRow],
+    ctx: &DecideCtx,
+    now: OffsetDateTime,
+) -> bool {
+    let mut any_include = false;
+    for entry in entries {
+        if profile_entry_matches(entry, ctx, now) {
+            if entry.effect == "exclude" {
+                return false;
+            }
+            if entry.effect == "include" {
+                any_include = true;
+            }
+        }
+    }
+    profile.default_action == "allow" || any_include
+}
+
+/// TS `explicitGrant` (:1361-1376) over
+/// principal_permission_grants tools:use rows.
+async fn explicit_grant(
+    store: &paperclip_db::Store,
+    ctx: &DecideCtx,
+    tool_targeted_only: bool,
+) -> Result<bool, paperclip_db::StoreError> {
+    let (principal_type, principal_id): (&str, String) = match ctx.actor_type.as_str() {
+        "agent" => match &ctx.agent_id {
+            Some(id) => ("agent", id.clone()),
+            None => return Ok(false),
+        },
+        "user" => ("user", ctx.actor_id.clone()),
+        _ => return Ok(false),
+    };
+    if principal_id.is_empty() {
+        return Ok(false);
+    }
+    let grants = store
+        .list_principal_grants(ctx.company_id, principal_type, &principal_id)
+        .await?;
+    Ok(grants
+        .iter()
+        .filter(|grant| grant.get("permissionKey").and_then(Value::as_str) == Some("tools:use"))
+        .any(|grant| {
+            let scope = grant.get("scope").cloned().unwrap_or(Value::Null);
+            (!tool_targeted_only || is_tool_targeted_grant(&scope))
+                && scope_allows_tool(&scope, ctx)
+        }))
+}
+
+async fn insert_trust_hit_audit(
+    store: &paperclip_db::Store,
+    ctx: &DecideCtx,
+    policy_id: Uuid,
+    hit_count: i64,
+    redaction: &Redaction,
+) -> Result<(), paperclip_db::StoreError> {
+    store
+        .insert_audit_event(
+            ctx.company_id,
+            &NewToolAccessAuditEvent {
+                connection_id: ctx
+                    .connection_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+                catalog_entry_id: ctx
+                    .catalog_entry_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+                actor_type: ctx.actor_type.clone(),
+                actor_id: Some(ctx.actor_id.clone()),
+                action: "tool_access.trust_rule_used".to_owned(),
+                outcome: "success".to_owned(),
+                reason_code: Some("allow_trust_rule".to_owned()),
+                details: json!({
+                    "policyId": policy_id.to_string(),
+                    "agentId": ctx.agent_id,
+                    "issueId": ctx.issue_id,
+                    "runId": ctx.heartbeat_run_id,
+                    "toolName": ctx.tool_name,
+                    "hitCount": hit_count,
+                    "argumentsSummary": redaction.summary,
+                }),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+struct DecideOutcome {
+    decision: Value,
+    ctx: Option<DecideCtx>,
+    redaction: Redaction,
+}
+
+/// Port of `decide` wrapper + `decideInternal`
+/// (:1607-1827) minus admitted/shared-rate options
+/// (W3-22). `now` is threaded for timeWindow/trust/rate.
+async fn decide_tool_access(
+    store: &paperclip_db::Store,
+    input: &DecideInput,
+) -> Result<DecideOutcome, paperclip_db::StoreError> {
+    let now = OffsetDateTime::now_utc();
+    let loaded = load_context(store, input, now).await?;
+    let redaction = loaded.redaction;
+    let Some(ctx) = loaded.ctx else {
+        return Ok(DecideOutcome {
+            decision: loaded.deny.expect("deny decision when no ctx"),
+            ctx: None,
+            redaction,
+        });
+    };
+
+    // Step 3: CAB plugin immediate deny (pre-profiles).
+    let boundary = connection_boundary(store, &ctx).await?;
+    if ctx.actor_type == "agent"
+        && truthy_id(&ctx.connection_id)
+        && ctx.connection_transport.as_deref() == Some("plugin")
+        && !boundary.as_ref().is_some_and(|b| b.installed_for_agent)
+    {
+        let decision = decide_value(
+            "deny",
+            "deny_connection_not_installed",
+            "This connection is not installed for this agent.",
+            &[],
+            &[],
+            &redaction,
+            None,
+            None,
+        );
+        return Ok(DecideOutcome {
+            decision,
+            ctx: Some(ctx),
+            redaction,
+        });
+    }
+    let blocked = boundary
+        .as_ref()
+        .is_some_and(|b| b.requires_install && !b.installed_for_agent);
+
+    // Step 5: effective profiles (decide flavor; gateway
+    // rows absent pre-W3-21 so additive is always on, U9).
+    let all_bindings = store
+        .list_bindings_for_company_scope(ctx.company_id)
+        .await?;
+    let filtered: Vec<ToolProfileBindingRow> = all_bindings
+        .iter()
+        .filter(|binding| target_matches(binding, &ctx))
+        .cloned()
+        .collect();
+    let all_profiles = store.list_tool_profiles(ctx.company_id).await?;
+    let selection = effective_profile_bindings(&filtered, &all_profiles);
+    let by_id: HashMap<Uuid, &ToolProfileRow> = all_profiles.iter().map(|p| (p.id, p)).collect();
+    let mut active_profiles: Vec<ToolProfileRow> = Vec::new();
+    for profile_id in profile_ids_in_binding_order(&selection) {
+        if let Some(profile) = by_id.get(&profile_id)
+            && profile.status == "active"
+        {
+            active_profiles.push((*profile).clone());
+        }
+    }
+    let effective_ids: Vec<String> = active_profiles.iter().map(|p| p.id.to_string()).collect();
+    let mut entries_by_profile: Vec<Vec<ToolProfileEntryRow>> =
+        Vec::with_capacity(active_profiles.len());
+    for profile in &active_profiles {
+        entries_by_profile.push(store.list_profile_entries(profile.id).await?);
+    }
+
+    // Step 6: permitting profiles.
+    let permitting: Vec<bool> = if blocked {
+        vec![false; active_profiles.len()]
+    } else {
+        active_profiles
+            .iter()
+            .zip(&entries_by_profile)
+            .map(|(profile, entries)| profile_permits(profile, entries, &ctx, now))
+            .collect()
+    };
+    let permitted_by_profile = permitting.iter().any(|flag| *flag);
+
+    // Step 7: selector match + unsupported-conditions veto.
+    let policies = store.list_enabled_policies(ctx.company_id).await?;
+    let selected: Vec<&ToolPolicyRow> = policies
+        .iter()
+        .filter(|policy| selector_matches(Some(&policy.selectors), &ctx))
+        .collect();
+    for policy in &selected {
+        if let Some(conditions) = policy_conditions(policy) {
+            let issues = validate_conditions_issues(&conditions);
+            if !issues.is_empty() {
+                let explanation = json!({
+                    "policyId": policy.id.to_string(),
+                    "policyType": policy.policy_type,
+                    "selectorMatched": true,
+                    "conditionsError": issues
+                        .iter()
+                        .map(|(path, message)| json!({"path": path, "message": message}))
+                        .collect::<Vec<_>>(),
+                });
+                let decision = decide_value(
+                    "deny",
+                    "deny_policy_block",
+                    "Tool access denied because a matching policy uses unsupported runtime conditions.",
+                    &effective_ids,
+                    &[policy.id.to_string()],
+                    &redaction,
+                    Some(explanation),
+                    None,
+                );
+                return Ok(DecideOutcome {
+                    decision,
+                    ctx: Some(ctx),
+                    redaction,
+                });
+            }
+        }
+    }
+    let mut matched_policies: Vec<(&ToolPolicyRow, Vec<&'static str>)> = Vec::new();
+    for policy in &selected {
+        let (matched, groups) =
+            evaluate_policy_conditions(policy_conditions(policy).as_ref(), &ctx, now);
+        if matched {
+            matched_policies.push((policy, groups));
+        }
+    }
+    let explicit_block: Option<&ToolPolicyRow> = matched_policies
+        .iter()
+        .find(|(policy, _)| policy.policy_type == "block")
+        .map(|(policy, _)| *policy);
+    let block_override = |redaction: &Redaction| {
+        let block = explicit_block.expect("explicit block present");
+        decide_value(
+            "deny",
+            "deny_policy_block",
+            block
+                .description
+                .as_deref()
+                .unwrap_or("Tool access is blocked by policy."),
+            &effective_ids,
+            &[block.id.to_string()],
+            redaction,
+            None,
+            None,
+        )
+    };
+
+    // Step 10: ordered walk, first terminal wins.
+    let mut consumed: Vec<Value> = Vec::new();
+    let mut outcome: Option<Value> = None;
+    'walk: for (policy, groups) in &matched_policies {
+        let policy_id = policy.id.to_string();
+        let explanation = json!({
+            "policyId": policy_id,
+            "policyType": policy.policy_type,
+            "selectorMatched": true,
+            "conditionsMatched": groups,
+        });
+        match policy.policy_type.as_str() {
+            "redact" | "validate" => {
+                outcome = Some(decide_value(
+                    "deny",
+                    "deny_policy_block",
+                    "Tool access denied because a matching policy uses unsupported runtime semantics.",
+                    &effective_ids,
+                    &[policy_id],
+                    &redaction,
+                    Some(explanation),
+                    None,
+                ));
+                break 'walk;
+            }
+            "block" => {
+                outcome = Some(decide_value(
+                    "deny",
+                    "deny_policy_block",
+                    policy
+                        .description
+                        .as_deref()
+                        .unwrap_or("Tool access is blocked by policy."),
+                    &effective_ids,
+                    &[policy_id],
+                    &redaction,
+                    Some(explanation),
+                    None,
+                ));
+                break 'walk;
+            }
+            "rate_limit" => {
+                let Some(rule) = rate_limit_rule(policy.config.as_ref()) else {
+                    outcome = Some(decide_value(
+                        "deny",
+                        "deny_policy_block",
+                        "Tool access denied because a matching rate-limit policy has invalid runtime config.",
+                        &effective_ids,
+                        &[policy_id],
+                        &redaction,
+                        Some(explanation),
+                        None,
+                    ));
+                    break 'walk;
+                };
+                let state =
+                    enforce_rate_limit(store, policy, &rule, &ctx, input.consume_rate_limit, now)
+                        .await?;
+                if state.limited {
+                    let rate_state = json!({
+                        "limited": true,
+                        "count": state.count,
+                        "limit": rule.limit,
+                        "windowSeconds": rule.window_seconds,
+                        "bucketKey": state.bucket_key,
+                    });
+                    outcome = Some(decide_value(
+                        "rate_limited",
+                        "rate_limited",
+                        "Tool access rate limit exceeded.",
+                        &effective_ids,
+                        &[policy_id],
+                        &redaction,
+                        Some(explanation),
+                        Some(rate_state),
+                    ));
+                    break 'walk;
+                }
+                if input.consume_rate_limit {
+                    consumed.push(json!({
+                        "policyId": policy_id,
+                        "versionHash": rate_policy_version_hash(policy),
+                        "bucketKey": state.bucket_key,
+                    }));
+                }
+            }
+            "trust_rule" => {
+                if blocked {
+                    continue 'walk;
+                }
+                let Some(rule) = trust_rule_of(policy) else {
+                    continue 'walk;
+                };
+                if !trust_rule_is_active(&rule, now) {
+                    continue 'walk;
+                }
+                if !argument_filters_match(
+                    rule.get("argumentFilters"),
+                    &ctx.arguments_hash,
+                    &ctx.arguments,
+                ) {
+                    continue 'walk;
+                }
+                if explicit_block.is_some() {
+                    outcome = Some(block_override(&redaction));
+                    break 'walk;
+                }
+                if trust_rule_needs_review(&rule, &ctx) {
+                    outcome = Some(decide_value(
+                        "require_approval",
+                        "requires_review_changed_tool",
+                        "Tool definition changed or was quarantined after this trust rule was created; review is required.",
+                        &effective_ids,
+                        &[policy_id],
+                        &redaction,
+                        Some(explanation),
+                        None,
+                    ));
+                    break 'walk;
+                }
+                if input.consume_rate_limit {
+                    let hits = store.record_trust_rule_hit(policy.id, &iso_ms(now)).await?;
+                    insert_trust_hit_audit(store, &ctx, policy.id, hits, &redaction).await?;
+                }
+                outcome = Some(decide_value(
+                    "allow",
+                    "allow_trust_rule",
+                    policy
+                        .description
+                        .as_deref()
+                        .unwrap_or("Tool access allowed by trust rule."),
+                    &effective_ids,
+                    &[policy_id],
+                    &redaction,
+                    Some(explanation),
+                    None,
+                ));
+                break 'walk;
+            }
+            "require_approval" => {
+                let config = policy.config.as_ref().and_then(Value::as_object);
+                let source = config
+                    .and_then(|map| map.get("source"))
+                    .and_then(Value::as_str);
+                if source == Some("app_gallery_finish") && !permitted_by_profile {
+                    continue 'walk;
+                }
+                if source == Some("connection_intent") {
+                    if !permitted_by_profile {
+                        continue 'walk;
+                    }
+                    let intent_conn = config
+                        .and_then(|map| map.get("connectionId"))
+                        .and_then(Value::as_str);
+                    let intent_agent = config
+                        .and_then(|map| map.get("agentId"))
+                        .and_then(Value::as_str);
+                    if let (Some(intent_conn), Some(intent_agent)) = (intent_conn, intent_agent) {
+                        let expected = format!("connection-intent:{intent_conn}:{intent_agent}");
+                        let ok =
+                            active_profiles
+                                .iter()
+                                .zip(&permitting)
+                                .any(|(profile, permitted)| {
+                                    *permitted
+                                        && profile.profile_key == expected
+                                        && is_connection_access_profile(profile, Some(intent_conn))
+                                });
+                        if !ok {
+                            continue 'walk;
+                        }
+                    }
+                }
+                if blocked {
+                    outcome = Some(if explicit_block.is_some() {
+                        block_override(&redaction)
+                    } else {
+                        decide_value(
+                            "deny",
+                            "deny_connection_not_installed",
+                            "This connection is not installed for this agent.",
+                            &effective_ids,
+                            &[],
+                            &redaction,
+                            None,
+                            None,
+                        )
+                    });
+                    break 'walk;
+                }
+                if source == Some("connection_intent") && explicit_block.is_some() {
+                    outcome = Some(block_override(&redaction));
+                    break 'walk;
+                }
+                outcome = Some(decide_value(
+                    "require_approval",
+                    "requires_approval_policy",
+                    policy
+                        .description
+                        .as_deref()
+                        .unwrap_or("Tool access requires approval."),
+                    &effective_ids,
+                    &[policy_id],
+                    &redaction,
+                    Some(explanation),
+                    None,
+                ));
+                break 'walk;
+            }
+            "allow" => {
+                outcome = Some(decide_value(
+                    "allow",
+                    "allow_policy",
+                    "Tool access allowed by policy.",
+                    &effective_ids,
+                    &[policy_id],
+                    &redaction,
+                    Some(explanation),
+                    None,
+                ));
+                break 'walk;
+            }
+            _ => continue 'walk,
+        }
+    }
+
+    // Steps 11-14: grant fallback, install denial,
+    // profile allow, deny_default.
+    if outcome.is_none() {
+        let governed = ctx.actor_type == "agent"
+            && truthy_id(&ctx.connection_id)
+            && (boundary
+                .as_ref()
+                .is_some_and(|b| b.requires_install || b.has_managed_profile)
+                || active_profiles.iter().any(|profile| {
+                    is_connection_access_profile(profile, ctx.connection_id.as_deref())
+                })
+                || entries_by_profile.iter().flatten().any(|entry| {
+                    entry.connection_id.map(|u| u.to_string()) == ctx.connection_id
+                        || profile_entry_matches(entry, &ctx, now)
+                }));
+        let granted = explicit_grant(store, &ctx, governed).await?;
+        outcome = Some(if granted {
+            decide_value(
+                "allow",
+                "allow_explicit_grant",
+                "Tool access allowed by explicit grant.",
+                &effective_ids,
+                &[],
+                &redaction,
+                None,
+                None,
+            )
+        } else if blocked {
+            decide_value(
+                "deny",
+                "deny_connection_not_installed",
+                "This connection is not installed for this agent.",
+                &effective_ids,
+                &[],
+                &redaction,
+                None,
+                None,
+            )
+        } else if permitting.iter().any(|flag| *flag) {
+            decide_value(
+                "allow",
+                "allow_profile",
+                "Tool access allowed by effective profile.",
+                &effective_ids,
+                &[],
+                &redaction,
+                None,
+                None,
+            )
+        } else {
+            decide_value(
+                "deny",
+                "deny_default",
+                "No effective tool profile, grant, or allow policy permits this call.",
+                &effective_ids,
+                &[],
+                &redaction,
+                None,
+                None,
+            )
+        });
+    }
+
+    // Wrapper: attach consumedRateAdmissions iff non-empty.
+    let mut decision = outcome.expect("walk or post-loop always decides");
+    if !consumed.is_empty() {
+        let mut obj = decision.as_object().cloned().unwrap_or_default();
+        let mut explanation = obj
+            .get("policyExplanation")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        explanation.insert("consumedRateAdmissions".to_owned(), Value::Array(consumed));
+        obj.insert("policyExplanation".to_owned(), Value::Object(explanation));
+        decision = Value::Object(obj);
+    }
+    Ok(DecideOutcome {
+        decision,
+        ctx: Some(ctx),
+        redaction,
+    })
+}
+
+// -- policy route bodies + shape asserts (W3-19 Q4/Q5) --
+
+const POLICY_NAME_422: &str = "name must be 1..160 characters";
+const POLICY_DESCRIPTION_422: &str = "description must be at most 4000 characters";
+const POLICY_TYPE_422: &str = "Invalid option: expected one of \"allow\"|\"block\"|\"require_approval\"|\"trust_rule\"|\"rate_limit\"";
+const POLICY_PRIORITY_422: &str = "priority must be an integer between 0 and 10000";
+const POLICY_ENABLED_422: &str = "enabled must be a boolean";
+const POLICY_SELECTORS_422: &str = "selectors must be an object";
+const POLICY_CONDITIONS_422: &str = "conditions must be an object";
+const POLICY_CONFIG_422: &str = "config must be an object";
+const POLICY_AT_LEAST_ONE_422: &str = "At least one tool policy field is required";
+const POLICY_IDS_422: &str = "policyIds must be an array of 1..500 resource identifiers";
+const POLICY_REASON_422: &str = "reason must be at most 1000 characters";
+
+const TOOL_POLICY_TYPES: [&str; 5] = [
+    "allow",
+    "block",
+    "require_approval",
+    "trust_rule",
+    "rate_limit",
+];
+
+fn body_object(body: &Value) -> Result<&serde_json::Map<String, Value>, ApiError> {
+    body.as_object()
+        .ok_or_else(|| ApiError::validation("Request body must be an object"))
+}
+
+fn req_trim_string(
+    body: &serde_json::Map<String, Value>,
+    key: &str,
+    min: usize,
+    max: usize,
+    message: &str,
+) -> Result<String, ApiError> {
+    match body.get(key).and_then(Value::as_str) {
+        Some(text) => {
+            let trimmed = text.trim();
+            let len = trimmed.chars().count();
+            if (min..=max).contains(&len) {
+                Ok(trimmed.to_owned())
+            } else {
+                Err(ApiError::validation(message))
+            }
+        }
+        None => Err(ApiError::validation(message)),
+    }
+}
+
+fn opt_trim_nullable(
+    body: &serde_json::Map<String, Value>,
+    key: &str,
+    min: usize,
+    max: usize,
+    message: &str,
+) -> Result<Option<String>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            let len = trimmed.chars().count();
+            if (min..=max).contains(&len) {
+                Ok(Some(trimmed.to_owned()))
+            } else {
+                Err(ApiError::validation(message))
+            }
+        }
+        Some(_) => Err(ApiError::validation(message)),
+    }
+}
+
+fn opt_guid_nullable(
+    body: &serde_json::Map<String, Value>,
+    key: &str,
+    message: &str,
+) -> Result<Option<String>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if is_guid(text) => Ok(Some(text.clone())),
+        _ => Err(ApiError::validation(message)),
+    }
+}
+
+fn int_in_range(value: &Value, min: i64, max: i64) -> Option<i64> {
+    let n = value.as_f64()?;
+    if n.fract() == 0.0 && n >= min as f64 && n <= max as f64 {
+        Some(n as i64)
+    } else {
+        None
+    }
+}
+
+fn record_or_null(
+    body: &serde_json::Map<String, Value>,
+    key: &str,
+    message: &str,
+) -> Result<Option<Value>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v @ Value::Object(_)) => Ok(Some(v.clone())),
+        Some(_) => Err(ApiError::validation(message)),
+    }
+}
+
+struct PolicyCreateBody {
+    name: String,
+    description: Option<String>,
+    policy_type: String,
+    priority: i64,
+    enabled: bool,
+    selectors: Value,
+    conditions: Option<Value>,
+    config: Option<Value>,
+}
+
+fn create_policy_body(body: &Value) -> Result<PolicyCreateBody, ApiError> {
+    let map = body_object(body)?;
+    let name = req_trim_string(map, "name", 1, 160, POLICY_NAME_422)?;
+    let description = match map.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.chars().count() <= 4000 => Some(text.clone()),
+        Some(_) => return Err(ApiError::validation(POLICY_DESCRIPTION_422)),
+    };
+    let policy_type = match map.get("policyType").and_then(Value::as_str) {
+        Some(text) if TOOL_POLICY_TYPES.contains(&text) => text.to_owned(),
+        _ => return Err(ApiError::validation(POLICY_TYPE_422)),
+    };
+    let priority = match map.get("priority") {
+        None => 100,
+        Some(v) => {
+            int_in_range(v, 0, 10_000).ok_or_else(|| ApiError::validation(POLICY_PRIORITY_422))?
+        }
+    };
+    let enabled = match map.get("enabled") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::validation(POLICY_ENABLED_422)),
+    };
+    let selectors = match map.get("selectors") {
+        None => json!({}),
+        Some(v @ Value::Object(_)) => v.clone(),
+        Some(_) => return Err(ApiError::validation(POLICY_SELECTORS_422)),
+    };
+    let conditions = record_or_null(map, "conditions", POLICY_CONDITIONS_422)?;
+    let config = record_or_null(map, "config", POLICY_CONFIG_422)?;
+    Ok(PolicyCreateBody {
+        name,
+        description,
+        policy_type,
+        priority,
+        enabled,
+        selectors,
+        conditions,
+        config,
+    })
+}
+
+fn update_policy_body(body: &Value) -> Result<paperclip_db::ToolPolicyPatch, ApiError> {
+    let map = body_object(body)?;
+    const KNOWN: [&str; 8] = [
+        "name",
+        "description",
+        "policyType",
+        "priority",
+        "enabled",
+        "selectors",
+        "conditions",
+        "config",
+    ];
+    let present = KNOWN.iter().filter(|key| map.contains_key(**key)).count();
+    if present == 0 {
+        return Err(ApiError::validation(POLICY_AT_LEAST_ONE_422));
+    }
+    let mut patch = paperclip_db::ToolPolicyPatch::default();
+    if map.contains_key("name") {
+        patch.name = Some(req_trim_string(map, "name", 1, 160, POLICY_NAME_422)?);
+    }
+    if map.contains_key("description") {
+        patch.description = Some(match map.get("description") {
+            Some(Value::Null) => None,
+            Some(Value::String(text)) if text.chars().count() <= 4000 => Some(text.clone()),
+            _ => return Err(ApiError::validation(POLICY_DESCRIPTION_422)),
+        });
+    }
+    if map.contains_key("policyType") {
+        patch.policy_type = Some(match map.get("policyType").and_then(Value::as_str) {
+            Some(text) if TOOL_POLICY_TYPES.contains(&text) => text.to_owned(),
+            _ => return Err(ApiError::validation(POLICY_TYPE_422)),
+        });
+    }
+    if map.contains_key("priority") {
+        patch.priority = Some(
+            map.get("priority")
+                .and_then(|v| int_in_range(v, 0, 10_000))
+                .ok_or_else(|| ApiError::validation(POLICY_PRIORITY_422))?,
+        );
+    }
+    if map.contains_key("enabled") {
+        patch.enabled = Some(match map.get("enabled") {
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(ApiError::validation(POLICY_ENABLED_422)),
+        });
+    }
+    if map.contains_key("selectors") {
+        patch.selectors = Some(match map.get("selectors") {
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => return Err(ApiError::validation(POLICY_SELECTORS_422)),
+        });
+    }
+    if map.contains_key("conditions") {
+        patch.conditions = Some(record_or_null(map, "conditions", POLICY_CONDITIONS_422)?);
+    }
+    if map.contains_key("config") {
+        patch.config = Some(record_or_null(map, "config", POLICY_CONFIG_422)?);
+    }
+    Ok(patch)
+}
+
+fn duplicate_policy_body(body: &Value) -> Result<Option<String>, ApiError> {
+    let map = body_object(body)?;
+    match map.get("name") {
+        None => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            let len = trimmed.chars().count();
+            if (1..=160).contains(&len) {
+                Ok(Some(trimmed.to_owned()))
+            } else {
+                Err(ApiError::validation(POLICY_NAME_422))
+            }
+        }
+        Some(_) => Err(ApiError::validation(POLICY_NAME_422)),
+    }
+}
+
+fn reorder_policy_body(body: &Value) -> Result<Vec<Uuid>, ApiError> {
+    let map = body_object(body)?;
+    let Some(items) = map.get("policyIds").and_then(Value::as_array) else {
+        return Err(ApiError::validation(POLICY_IDS_422));
+    };
+    if items.is_empty() || items.len() > 500 {
+        return Err(ApiError::validation(POLICY_IDS_422));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item.as_str().and_then(|text| Uuid::parse_str(text).ok()) {
+            Some(uuid) => out.push(uuid),
+            None => return Err(ApiError::validation(POLICY_IDS_422)),
+        }
+    }
+    Ok(out)
+}
+
+fn revoke_policy_body(body: &Value) -> Result<Option<String>, ApiError> {
+    let map = body_object(body)?;
+    opt_trim_nullable(map, "reason", 0, 1000, POLICY_REASON_422)
+}
+
+/// TS write-time rate config check (:777-795): raw
+/// numbers > 0 (no flooring).
+fn rate_config_writes_valid(config: &Option<Value>) -> bool {
+    let Some(map) = config.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    let raw = match map.get("rateLimit") {
+        Some(Value::Object(nested)) => nested,
+        _ => map,
+    };
+    let positive = |key: &str| {
+        raw.get(key)
+            .and_then(Value::as_f64)
+            .is_some_and(|n| n > 0.0 && n.is_finite())
+    };
+    positive("limit") && positive("windowSeconds")
+}
+
+/// Service shape asserts (:731-795), verbatim messages.
+/// Returns the hand-built 422 response when violated.
+fn policy_shape_error(
+    policy_type: &str,
+    conditions: &Option<Value>,
+    config: &Option<Value>,
+) -> Option<Response> {
+    let plain = |message: &str| {
+        Some(
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": message})),
+            )
+                .into_response(),
+        )
+    };
+    if policy_type == "trust_rule" {
+        return plain(
+            "Trust rules are managed through the trust-rule promotion and revoke endpoints",
+        );
+    }
+    if policy_type == "redact" || policy_type == "validate" {
+        return plain(&format!(
+            "Tool policy type '{policy_type}' is not supported at runtime"
+        ));
+    }
+    let normalized = conditions
+        .as_ref()
+        .filter(|v| matches!(v, Value::Object(map) if !map.is_empty()));
+    if let Some(conds) = normalized {
+        let issues = validate_conditions_issues(conds);
+        if !issues.is_empty() {
+            return Some(
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": "Tool policy conditions include unsupported runtime semantics",
+                        "details": {"issues": issues
+                            .iter()
+                            .map(|(path, message)| json!({"path": path, "message": message}))
+                            .collect::<Vec<_>>()},
+                    })),
+                )
+                    .into_response(),
+            );
+        }
+        for group_key in ["arguments", "args"] {
+            let patterns = conds
+                .as_object()
+                .and_then(|map| map.get(group_key))
+                .and_then(Value::as_object)
+                .and_then(|group| group.get("fieldMatches"))
+                .and_then(Value::as_object);
+            if let Some(patterns) = patterns {
+                for pattern in patterns.values() {
+                    if let Some(text) = pattern.as_str()
+                        && !is_safe_policy_regex(text)
+                    {
+                        return plain(
+                            "Tool policy fieldMatches includes an unsafe regular expression",
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let has_config = matches!(config, Some(Value::Object(map)) if !map.is_empty());
+    if policy_type != "rate_limit" && has_config {
+        return plain(&format!(
+            "Tool policy type '{policy_type}' does not support config"
+        ));
+    }
+    if policy_type == "rate_limit" && !rate_config_writes_valid(config) {
+        return plain("Rate-limit policy config requires positive numeric limit and windowSeconds");
+    }
+    None
+}
+
+fn is_safe_key(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+}
+
+struct PolicyTestBody {
+    input: DecideInput,
+    write_audit_event: bool,
+}
+
+/// toolPolicyTestRequestSchema (:1093-1124) house port.
+/// Unknown keys stripped (TS non-strict objects); the
+/// schema carries no providerType/applicationKey/
+/// upstreamToolName/riskLevel on request, so those stay
+/// unset over HTTP (decide-internal callers only).
+fn policy_test_body(body: &Value) -> Result<PolicyTestBody, ApiError> {
+    let guid_err =
+        |field: &str| ApiError::validation(format!("{field} must be a resource identifier"));
+    let map = body_object(body)?;
+    match map.get("companyId") {
+        Some(Value::String(text)) if is_guid(text) => {}
+        _ => return Err(guid_err("companyId")),
+    }
+    let actor_map = map
+        .get("actor")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ApiError::validation("actor is required and must be an object"))?;
+    let actor_type = match actor_map.get("actorType").and_then(Value::as_str) {
+        Some(text) if ACTOR_TYPES.contains(&text) => text.to_owned(),
+        _ => {
+            return Err(ApiError::validation(
+                "Invalid option: expected one of \"agent\"|\"user\"|\"system\"|\"plugin\"",
+            ));
+        }
+    };
+    let actor_id = req_trim_string(
+        actor_map,
+        "actorId",
+        1,
+        240,
+        "actorId must be 1..240 characters",
+    )?;
+    let agent_id = opt_guid_nullable(
+        actor_map,
+        "agentId",
+        "agentId must be a resource identifier",
+    )?;
+
+    let mut run_context = DecideRunContext::default();
+    match map.get("runContext") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(rc)) => {
+            run_context.heartbeat_run_id = opt_guid_nullable(
+                rc,
+                "heartbeatRunId",
+                "heartbeatRunId must be a resource identifier",
+            )?;
+            run_context.issue_id =
+                opt_guid_nullable(rc, "issueId", "issueId must be a resource identifier")?;
+            run_context.project_id =
+                opt_guid_nullable(rc, "projectId", "projectId must be a resource identifier")?;
+            run_context.routine_id =
+                opt_guid_nullable(rc, "routineId", "routineId must be a resource identifier")?;
+            run_context.gateway_id =
+                opt_guid_nullable(rc, "gatewayId", "gatewayId must be a resource identifier")?;
+            let _ = opt_guid_nullable(
+                rc,
+                "gatewayTokenId",
+                "gatewayTokenId must be a resource identifier",
+            )?;
+            if let Some(public) = opt_trim_nullable(
+                rc,
+                "gatewayPublicId",
+                1,
+                120,
+                "gatewayPublicId must be 1..120 characters",
+            )? && !is_safe_key(&public)
+            {
+                return Err(ApiError::validation("gatewayPublicId must be a valid key"));
+            }
+            if let Some(subject) = opt_trim_nullable(
+                rc,
+                "clientSubjectType",
+                1,
+                1000,
+                "clientSubjectType is invalid",
+            )? && !["gateway_client", "heartbeat_run", "board_user", "agent"]
+                .contains(&subject.as_str())
+            {
+                return Err(ApiError::validation("clientSubjectType is invalid"));
+            }
+            let _ = opt_trim_nullable(
+                rc,
+                "clientSubjectId",
+                1,
+                240,
+                "clientSubjectId must be 1..240 characters",
+            )?;
+            let _ = opt_trim_nullable(
+                rc,
+                "clientName",
+                1,
+                160,
+                "clientName must be 1..160 characters",
+            )?;
+            if let Some(v) = rc.get("externalClient")
+                && !v.is_boolean()
+                && !v.is_null()
+            {
+                return Err(ApiError::validation("externalClient must be a boolean"));
+            }
+        }
+        Some(_) => return Err(ApiError::validation("runContext must be an object")),
+    }
+
+    let request_map = map
+        .get("request")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ApiError::validation("request is required and must be an object"))?;
+    let application_id = opt_guid_nullable(
+        request_map,
+        "applicationId",
+        "applicationId must be a resource identifier",
+    )?;
+    let connection_id = opt_guid_nullable(
+        request_map,
+        "connectionId",
+        "connectionId must be a resource identifier",
+    )?;
+    let catalog_entry_id = opt_guid_nullable(
+        request_map,
+        "catalogEntryId",
+        "catalogEntryId must be a resource identifier",
+    )?;
+    let tool_name = req_trim_string(
+        request_map,
+        "toolName",
+        1,
+        240,
+        "toolName must be 1..240 characters",
+    )?;
+    let arguments = request_map.get("arguments").cloned().unwrap_or(Value::Null);
+    let _ = opt_trim_nullable(
+        request_map,
+        "idempotencyKey",
+        1,
+        512,
+        "idempotencyKey must be 1..512 characters",
+    )?;
+    let opt_bool = |source: &serde_json::Map<String, Value>, key: &str| -> Result<bool, ApiError> {
+        match source.get(key) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(ApiError::validation(format!("{key} must be a boolean"))),
+        }
+    };
+    let side_effecting = opt_bool(request_map, "sideEffecting")?;
+    let consume_rate_limit = opt_bool(map, "consumeRateLimit")?;
+    let write_audit_event = opt_bool(map, "writeAuditEvent")?;
+
+    Ok(PolicyTestBody {
+        input: DecideInput {
+            company_id: Uuid::nil(),
+            actor_type,
+            actor_id,
+            agent_id,
+            run: Some(run_context),
+            application_id,
+            connection_id,
+            catalog_entry_id,
+            provider_type: None,
+            application_key: None,
+            upstream_tool_name: None,
+            risk_level: None,
+            tool_name,
+            arguments,
+            side_effecting,
+            consume_rate_limit,
+        },
+        write_audit_event,
+    })
+}
+
+fn audit_event_json(row: &ToolAccessAuditEventRow) -> Value {
+    json!({
+        "id": row.id.to_string(),
+        "companyId": row.company_id.to_string(),
+        "gatewayId": row.gateway_id,
+        "gatewayTokenId": row.gateway_token_id,
+        "gatewayPublicId": row.gateway_public_id,
+        "clientName": row.client_name,
+        "correlationId": row.correlation_id,
+        "connectionId": row.connection_id.map(|u| u.to_string()),
+        "catalogEntryId": row.catalog_entry_id.map(|u| u.to_string()),
+        "actorType": row.actor_type,
+        "actorId": row.actor_id,
+        "action": row.action,
+        "outcome": row.outcome,
+        "reasonCode": row.reason_code,
+        "details": row.details,
+        "createdAt": row.created_at,
+    })
+}
+
+/// TS `writeAudit` first row (:1855-1882). The
+/// toolCallEvents second row is deferred to W3-22
+/// (Q9): callers emit `toolCallEvent: null`.
+async fn write_policy_decision_audit(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    input: &DecideInput,
+    outcome: &DecideOutcome,
+) -> Result<ToolAccessAuditEventRow, paperclip_db::StoreError> {
+    let decision = &outcome.decision;
+    let outcome_str = |key: &str| decision.get(key).and_then(Value::as_str).map(str::to_owned);
+    let (
+        connection_id,
+        catalog_entry_id,
+        actor_type,
+        actor_id,
+        agent_id,
+        issue_id,
+        run_id,
+        tool_name,
+        risk_level,
+        application_id,
+        application_key,
+        provider_type,
+        upstream_tool_name,
+    ) = match &outcome.ctx {
+        Some(ctx) => (
+            ctx.connection_id.clone(),
+            ctx.catalog_entry_id.clone(),
+            ctx.actor_type.clone(),
+            ctx.actor_id.clone(),
+            ctx.agent_id.clone(),
+            ctx.issue_id.clone(),
+            ctx.heartbeat_run_id.clone(),
+            ctx.tool_name.clone(),
+            ctx.risk_level.clone(),
+            ctx.application_id.clone(),
+            ctx.application_key.clone(),
+            ctx.provider_type.clone(),
+            ctx.upstream_tool_name.clone(),
+        ),
+        None => {
+            // loadContext denied before a full ctx
+            // existed: project the input best-effort
+            // (TS re-loads context in writeAudit; the
+            // denied-path projection is UNVERIFIED).
+            let run = input.run.clone().unwrap_or_default();
+            (
+                input.connection_id.clone(),
+                input.catalog_entry_id.clone(),
+                input.actor_type.clone(),
+                input.actor_id.clone(),
+                input.agent_id.clone().or_else(|| {
+                    if input.actor_type == "agent" {
+                        Some(input.actor_id.clone())
+                    } else {
+                        None
+                    }
+                }),
+                run.issue_id.clone(),
+                run.heartbeat_run_id.clone(),
+                input.tool_name.clone(),
+                input.risk_level.clone(),
+                input.application_id.clone(),
+                input.application_key.clone(),
+                input.provider_type.clone(),
+                input.upstream_tool_name.clone(),
+            )
+        }
+    };
+    let details = json!({
+        "decision": outcome_str("decision"),
+        "matchedPolicyIds": decision.get("matchedPolicyIds").cloned().unwrap_or(json!([])),
+        "effectiveProfileIds": decision.get("effectiveProfileIds").cloned().unwrap_or(json!([])),
+        "applicationId": application_id,
+        "applicationKey": application_key,
+        "providerType": provider_type,
+        "upstreamToolName": upstream_tool_name,
+        "agentId": agent_id,
+        "issueId": issue_id,
+        "runId": run_id,
+        "toolName": tool_name,
+        "riskLevel": risk_level,
+        "argumentsSummary": outcome.redaction.summary,
+        "redactionPlan": outcome.redaction.plan,
+        "policyExplanation": decision.get("policyExplanation").cloned().unwrap_or(Value::Null),
+        "rateLimitState": decision.get("rateLimitState").cloned().unwrap_or(Value::Null),
+    });
+    store
+        .insert_audit_event(
+            company_id,
+            &NewToolAccessAuditEvent {
+                connection_id: connection_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+                catalog_entry_id: catalog_entry_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+                actor_type,
+                actor_id: Some(actor_id),
+                action: "tool_access.policy_decision".to_owned(),
+                outcome: if decision.get("allowed").and_then(Value::as_bool) == Some(true) {
+                    "success".to_owned()
+                } else {
+                    "denied".to_owned()
+                },
+                reason_code: outcome_str("reasonCode"),
+                details,
+            },
+        )
+        .await
+}
+
+// -- policy routes (W3-19 Q3/Q4/Q10) ---------------------
+
+fn policy_store_not_found(err: paperclip_db::StoreError) -> ApiError {
+    match err {
+        paperclip_db::StoreError::NotFound(_) => ApiError::not_found("Tool policy not found"),
+        other => other.into(),
+    }
+}
+
+async fn list_tool_policies(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> Result<Response, ApiError> {
+    let cid = path_uuid(&cid)?;
+    read_gate(&actor)?;
+    actor.require_company(cid)?;
+    let policies = state.store.list_policies(cid).await?;
+    Ok(Json(json!({
+        "policies": policies.iter().map(policy_json).collect::<Vec<_>>(),
+    }))
+    .into_response())
+}
+
+async fn list_tool_trust_rules(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+) -> Result<Response, ApiError> {
+    let cid = path_uuid(&cid)?;
+    read_gate(&actor)?;
+    actor.require_company(cid)?;
+    let rules = state.store.list_trust_rules(cid).await?;
+    Ok(Json(json!({
+        "trustRules": rules.iter().map(policy_json).collect::<Vec<_>>(),
+    }))
+    .into_response())
+}
+
+async fn create_tool_policy(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let cid = path_uuid(&cid)?;
+    mutation_gate(&state, &actor, cid, "resource not found").await?;
+    let parsed = create_policy_body(&body)?;
+    if let Some(response) =
+        policy_shape_error(&parsed.policy_type, &parsed.conditions, &parsed.config)
+    {
+        return Ok(response);
+    }
+    let created_by_user_id = board_actor_id(&actor);
+    let policy = state
+        .store
+        .create_policy(
+            cid,
+            &paperclip_db::NewToolPolicy {
+                name: parsed.name,
+                description: parsed.description,
+                policy_type: parsed.policy_type,
+                priority: parsed.priority,
+                enabled: parsed.enabled,
+                selectors: parsed.selectors,
+                conditions: parsed.conditions,
+                config: parsed.config,
+                created_by_agent_id: None,
+                created_by_user_id: Some(created_by_user_id),
+            },
+        )
+        .await?;
+    log_profile_activity(
+        &state,
+        &actor,
+        cid,
+        "tool_policy.created",
+        "tool_policy",
+        policy.id,
+        json!({
+            "name": policy.name,
+            "policyType": policy.policy_type,
+            "priority": policy.priority,
+        }),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(policy_json(&policy))).into_response())
+}
+
+async fn reorder_tool_policies(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let cid = path_uuid(&cid)?;
+    mutation_gate(&state, &actor, cid, "resource not found").await?;
+    let ordered_ids = reorder_policy_body(&body)?;
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for id in &ordered_ids {
+        if !seen.insert(*id) {
+            return Err(ApiError::bad_request(
+                "policyIds must not contain duplicates",
+            ));
+        }
+    }
+    let outcome = state.store.reorder_policies(cid, &ordered_ids).await?;
+    match outcome {
+        paperclip_db::ReorderPoliciesOutcome::Applied(rows) => {
+            log_profile_activity(
+                &state,
+                &actor,
+                cid,
+                "tool_policy.reordered",
+                "tool_policy",
+                cid,
+                json!({
+                    "policyIds": ordered_ids
+                        .iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>(),
+                    "priorityStep": 100,
+                }),
+            )
+            .await?;
+            Ok(Json(json!({
+                "policies": rows.iter().map(policy_json).collect::<Vec<_>>(),
+            }))
+            .into_response())
+        }
+        paperclip_db::ReorderPoliciesOutcome::Missing(missing) => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "All reordered policies must belong to the company",
+                "details": {"missingPolicyIds": missing
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()},
+            })),
+        )
+            .into_response()),
+        paperclip_db::ReorderPoliciesOutcome::Incomplete { expected, received } => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "Reorder must include every non-trust policy for the company",
+                "details": {
+                    "expectedPolicyCount": expected,
+                    "receivedPolicyCount": received,
+                },
+            })),
+        )
+            .into_response()),
+    }
+}
+
+async fn duplicate_tool_policy(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, policy_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let cid = path_uuid(&cid)?;
+    mutation_gate(&state, &actor, cid, "resource not found").await?;
+    let source_id = parse_resource_id(&policy_id)?;
+    let requested_name = duplicate_policy_body(&body)?;
+    let created_by_user_id = board_actor_id(&actor);
+    let policy = state
+        .store
+        .duplicate_policy(
+            cid,
+            source_id,
+            requested_name.as_deref(),
+            None,
+            Some(&created_by_user_id),
+        )
+        .await
+        .map_err(policy_store_not_found)?;
+    log_profile_activity(
+        &state,
+        &actor,
+        cid,
+        "tool_policy.duplicated",
+        "tool_policy",
+        policy.id,
+        json!({
+            "sourcePolicyId": source_id.to_string(),
+            "name": policy.name,
+            "enabled": policy.enabled,
+            "priority": policy.priority,
+        }),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(policy_json(&policy))).into_response())
+}
+
+async fn patch_tool_policy(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, policy_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let cid = path_uuid(&cid)?;
+    mutation_gate(&state, &actor, cid, "resource not found").await?;
+    let target_id = parse_resource_id(&policy_id)?;
+    let patch = update_policy_body(&body)?;
+    let existing = state
+        .store
+        .find_generic_policy(cid, target_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Tool policy not found"))?;
+    let merged_type = patch
+        .policy_type
+        .clone()
+        .unwrap_or_else(|| existing.policy_type.clone());
+    let merged_conditions = match &patch.conditions {
+        Some(value) => value.clone(),
+        None => existing.conditions.clone(),
+    };
+    let merged_config = match &patch.config {
+        Some(value) => value.clone(),
+        None => existing.config.clone(),
+    };
+    if let Some(response) = policy_shape_error(&merged_type, &merged_conditions, &merged_config) {
+        return Ok(response);
+    }
+    let policy = state
+        .store
+        .update_policy(target_id, &patch)
+        .await
+        .map_err(policy_store_not_found)?;
+    log_profile_activity(
+        &state,
+        &actor,
+        cid,
+        "tool_policy.updated",
+        "tool_policy",
+        policy.id,
+        json!({
+            "name": policy.name,
+            "policyType": policy.policy_type,
+            "enabled": policy.enabled,
+            "priority": policy.priority,
+        }),
+    )
+    .await?;
+    Ok(Json(policy_json(&policy)).into_response())
+}
+
+async fn delete_tool_policy(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, policy_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let cid = path_uuid(&cid)?;
+    mutation_gate(&state, &actor, cid, "resource not found").await?;
+    let target_id = parse_resource_id(&policy_id)?;
+    let existing = state
+        .store
+        .find_generic_policy(cid, target_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Tool policy not found"))?;
+    let deleted = state
+        .store
+        .delete_policy(existing.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Tool policy not found"))?;
+    log_profile_activity(
+        &state,
+        &actor,
+        cid,
+        "tool_policy.deleted",
+        "tool_policy",
+        deleted.id,
+        json!({
+            "name": deleted.name,
+            "policyType": deleted.policy_type,
+        }),
+    )
+    .await?;
+    Ok(Json(policy_json(&deleted)).into_response())
+}
+
+async fn revoke_tool_trust_rule(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, policy_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let cid = path_uuid(&cid)?;
+    mutation_gate(&state, &actor, cid, "resource not found").await?;
+    let target_id = parse_resource_id(&policy_id)?;
+    let reason = revoke_policy_body(&body)?;
+    let revoked_by_user_id = board_actor_id(&actor);
+    let policy = state
+        .store
+        .revoke_trust_rule(
+            cid,
+            target_id,
+            reason.as_deref(),
+            None,
+            Some(&revoked_by_user_id),
+        )
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::NotFound(_) => {
+                ApiError::not_found("Tool trust rule not found")
+            }
+            other => other.into(),
+        })?;
+    state
+        .store
+        .insert_audit_event(
+            cid,
+            &NewToolAccessAuditEvent {
+                connection_id: None,
+                catalog_entry_id: None,
+                actor_type: "user".to_owned(),
+                actor_id: Some(revoked_by_user_id),
+                action: "tool_access.trust_rule_revoked".to_owned(),
+                outcome: "success".to_owned(),
+                reason_code: Some("trust_rule_revoked".to_owned()),
+                details: json!({
+                    "policyId": policy.id.to_string(),
+                    "reason": reason,
+                }),
+            },
+        )
+        .await?;
+    log_profile_activity(
+        &state,
+        &actor,
+        cid,
+        "tool_trust_rule.revoked",
+        "tool_policy",
+        policy.id,
+        json!({"reason": reason}),
+    )
+    .await?;
+    Ok(Json(policy_json(&policy)).into_response())
+}
+
+async fn policy_test(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let cid = path_uuid(&cid)?;
+    read_gate(&actor)?;
+    actor.require_company(cid)?;
+    let parsed = policy_test_body(&body)?;
+    let mut input = parsed.input;
+    input.company_id = cid;
+    let outcome = decide_tool_access(&state.store, &input).await?;
+    let audit_event = if parsed.write_audit_event {
+        let row = write_policy_decision_audit(&state.store, cid, &input, &outcome).await?;
+        json!({
+            "legacyAuditEvent": audit_event_json(&row),
+            "toolCallEvent": Value::Null,
+        })
+    } else {
+        Value::Null
+    };
+    Ok(Json(json!({
+        "decision": outcome.decision,
+        "auditEvent": audit_event,
+    }))
+    .into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2444,6 +7134,1682 @@ mod tests {
         .fetch_one(state.store.pool())
         .await
         .expect("count activity")
+    }
+
+    // -- W3-19 decide-core test helpers -------------------
+
+    fn decide_input(company_id: Uuid, tool_name: &str) -> DecideInput {
+        DecideInput {
+            company_id,
+            actor_type: "user".to_owned(),
+            actor_id: "user-1".to_owned(),
+            agent_id: None,
+            run: None,
+            application_id: None,
+            connection_id: None,
+            catalog_entry_id: None,
+            provider_type: None,
+            application_key: None,
+            upstream_tool_name: None,
+            risk_level: None,
+            tool_name: tool_name.to_owned(),
+            arguments: json!({}),
+            side_effecting: false,
+            consume_rate_limit: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_decide_policy(
+        state: &AppState,
+        cid: Uuid,
+        name: &str,
+        policy_type: &str,
+        priority: i64,
+        selectors: Value,
+        conditions: Option<Value>,
+        config: Option<Value>,
+    ) -> Uuid {
+        state
+            .store
+            .create_policy(
+                cid,
+                &paperclip_db::NewToolPolicy {
+                    name: name.to_owned(),
+                    description: None,
+                    policy_type: policy_type.to_owned(),
+                    priority,
+                    enabled: true,
+                    selectors,
+                    conditions,
+                    config,
+                    created_by_agent_id: None,
+                    created_by_user_id: None,
+                },
+            )
+            .await
+            .expect("decide policy")
+            .id
+    }
+
+    async fn seed_allow_profile(state: &AppState, cid: Uuid, key: &str, tool_name: &str) -> Uuid {
+        let profile = state
+            .store
+            .create_tool_profile(
+                cid,
+                &paperclip_db::NewToolProfile {
+                    profile_key: key.to_owned(),
+                    name: key.to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    default_action: "deny".to_owned(),
+                    metadata: json!({}),
+                    entries: vec![paperclip_db::NewToolProfileEntry {
+                        selector_type: "tool_name".to_owned(),
+                        effect: "include".to_owned(),
+                        application_id: None,
+                        connection_id: None,
+                        catalog_entry_id: None,
+                        tool_name: Some(tool_name.to_owned()),
+                        risk_level: None,
+                        conditions: None,
+                    }],
+                },
+            )
+            .await
+            .expect("decide profile");
+        state
+            .store
+            .create_profile_binding(
+                cid,
+                profile.id,
+                "company",
+                &cid.to_string(),
+                100,
+                &json!({}),
+                None,
+                None,
+            )
+            .await
+            .expect("decide binding");
+        profile.id
+    }
+
+    async fn seed_enabled_connection(
+        state: &AppState,
+        cid: Uuid,
+        transport: &str,
+        status: &str,
+        enabled: i64,
+    ) -> (Uuid, Uuid) {
+        let app = state
+            .store
+            .create_tool_application(
+                cid,
+                &NewToolApplicationFull {
+                    application_key: Some(format!("app-{}", Uuid::new_v4())),
+                    name: format!("App-{}", Uuid::new_v4()),
+                    type_: "rest_api".to_owned(),
+                    status: "active".to_owned(),
+                    description: None,
+                    plugin_id: None,
+                    owner_agent_id: None,
+                    owner_user_id: None,
+                    metadata: "{}".to_owned(),
+                },
+            )
+            .await
+            .expect("app");
+        let conn_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_connections (id, company_id, application_id, name, uid, \
+             transport, status, enabled, created_at, updated_at) \
+             VALUES (?, ?, ?, 'Conn', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(conn_id.to_string())
+        .bind(cid.to_string())
+        .bind(app.id.to_string())
+        .bind(format!("conn/{conn_id}"))
+        .bind(transport)
+        .bind(status)
+        .bind(enabled)
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed enabled connection");
+        (app.id, conn_id)
+    }
+
+    async fn seed_grant(
+        state: &AppState,
+        cid: Uuid,
+        principal_type: &str,
+        principal_id: &str,
+        scope: Option<Value>,
+    ) {
+        sqlx::query(
+            "INSERT INTO principal_permission_grants \
+             (id, company_id, principal_type, principal_id, permission_key, scope, \
+              created_at, updated_at) VALUES (?, ?, ?, ?, 'tools:use', ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(cid.to_string())
+        .bind(principal_type)
+        .bind(principal_id)
+        .bind(scope.map(|s| s.to_string()))
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed grant");
+    }
+
+    async fn seed_install(
+        state: &AppState,
+        cid: Uuid,
+        conn: Uuid,
+        target_type: &str,
+        target_id: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO tool_connection_installs \
+             (id, company_id, connection_id, target_type, target_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(cid.to_string())
+        .bind(conn.to_string())
+        .bind(target_type)
+        .bind(target_id)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed install");
+    }
+
+    async fn seed_run(state: &AppState, cid: Uuid, agent: Uuid, snapshot: Value) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO heartbeat_runs \
+             (id, company_id, agent_id, scope_kind, context_snapshot, created_at, updated_at) \
+             VALUES (?, ?, ?, 'company', ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(cid.to_string())
+        .bind(agent.to_string())
+        .bind(snapshot.to_string())
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed run");
+        id
+    }
+
+    #[tokio::test]
+    async fn decide_first_match_and_reorder_flip() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19A").await;
+        let allow_id =
+            seed_decide_policy(&state, cid, "AllowP", "allow", 100, json!({}), None, None).await;
+        let block_id =
+            seed_decide_policy(&state, cid, "BlockP", "block", 200, json!({}), None, None).await;
+        let input = decide_input(cid, "send_email");
+        let first = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide 1");
+        assert_eq!(first.decision["decision"], json!("allow"));
+        assert_eq!(first.decision["reasonCode"], json!("allow_policy"));
+        assert_eq!(
+            first.decision["explanation"],
+            json!("Tool access allowed by policy.")
+        );
+        assert_eq!(
+            first.decision["matchedPolicyIds"],
+            json!([allow_id.to_string()])
+        );
+
+        let applied = state
+            .store
+            .reorder_policies(cid, &[block_id, allow_id])
+            .await
+            .expect("reorder");
+        assert!(matches!(
+            applied,
+            paperclip_db::ReorderPoliciesOutcome::Applied(_)
+        ));
+        let second = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide 2");
+        assert_eq!(second.decision["decision"], json!("deny"));
+        assert_eq!(second.decision["reasonCode"], json!("deny_policy_block"));
+        assert_eq!(
+            second.decision["explanation"],
+            json!("Tool access is blocked by policy.")
+        );
+        assert_eq!(
+            second.decision["matchedPolicyIds"],
+            json!([block_id.to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_selector_glob_literal_and_upstream() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19B").await;
+        seed_allow_profile(&state, cid, "prof-b", "send_email").await;
+        // Glob-looking selector is literal: '*send*' never
+        // matches 'send_email' (TS test :664).
+        seed_decide_policy(
+            &state,
+            cid,
+            "GlobP",
+            "block",
+            1,
+            json!({"toolName": "*send*"}),
+            None,
+            None,
+        )
+        .await;
+        let input = decide_input(cid, "send_email");
+        let got = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide glob");
+        assert_eq!(got.decision["decision"], json!("allow"));
+        assert_eq!(got.decision["reasonCode"], json!("allow_profile"));
+        assert_eq!(got.decision["matchedPolicyIds"], json!([]));
+
+        // Upstream any-of: toolNames hits upstreamToolName.
+        let cid2 = seed_company(&state, "W19C").await;
+        let policy_id = seed_decide_policy(
+            &state,
+            cid2,
+            "UpP",
+            "require_approval",
+            1,
+            json!({"toolNames": ["todo.add"]}),
+            None,
+            None,
+        )
+        .await;
+        let mut input2 = decide_input(cid2, "mcp.smoke-fixture:todo-add");
+        input2.upstream_tool_name = Some("todo.add".to_owned());
+        let got2 = decide_tool_access(&state.store, &input2)
+            .await
+            .expect("decide upstream");
+        assert_eq!(got2.decision["decision"], json!("require_approval"));
+        assert_eq!(
+            got2.decision["reasonCode"],
+            json!("requires_approval_policy")
+        );
+        assert_eq!(
+            got2.decision["matchedPolicyIds"],
+            json!([policy_id.to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_selector_single_plural_and_null_actual() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19D").await;
+        // Single AND plural must both hold: plural misses.
+        seed_decide_policy(
+            &state,
+            cid,
+            "AndP",
+            "block",
+            1,
+            json!({"toolName": "send_email", "toolNames": ["other"]}),
+            None,
+            None,
+        )
+        .await;
+        // Null actual (user actor has no agentId) fails a
+        // present agentId selector dimension.
+        seed_decide_policy(
+            &state,
+            cid,
+            "AgentP",
+            "block",
+            2,
+            json!({"agentId": Uuid::new_v4().to_string()}),
+            None,
+            None,
+        )
+        .await;
+        let input = decide_input(cid, "send_email");
+        let got = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide and/null");
+        assert_eq!(got.decision["reasonCode"], json!("deny_default"));
+        assert_eq!(got.decision["matchedPolicyIds"], json!([]));
+
+        // Empty selector matches everything.
+        let cid2 = seed_company(&state, "W19E").await;
+        let empty_id =
+            seed_decide_policy(&state, cid2, "EmptyP", "block", 1, json!({}), None, None).await;
+        let got2 = decide_tool_access(&state.store, &decide_input(cid2, "anything"))
+            .await
+            .expect("decide empty selector");
+        assert_eq!(got2.decision["reasonCode"], json!("deny_policy_block"));
+        assert_eq!(
+            got2.decision["matchedPolicyIds"],
+            json!([empty_id.to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_conditions_groups_matched_and_skip() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19F").await;
+        let allow_id = seed_decide_policy(
+            &state,
+            cid,
+            "CondP",
+            "allow",
+            10,
+            json!({}),
+            Some(json!({
+                "arguments": {"fieldEquals": {"body": "safe"}},
+                "risk": {"levels": ["write"]}
+            })),
+            None,
+        )
+        .await;
+        let mut input = decide_input(cid, "send_email");
+        input.risk_level = Some("write".to_owned());
+        input.arguments = json!({"body": "safe"});
+        let got = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide conditions match");
+        assert_eq!(got.decision["reasonCode"], json!("allow_policy"));
+        assert_eq!(
+            got.decision["matchedPolicyIds"],
+            json!([allow_id.to_string()])
+        );
+        assert_eq!(
+            got.decision["policyExplanation"]["conditionsMatched"],
+            json!(["arguments", "risk"])
+        );
+
+        // Mismatch = silent skip (not veto): same policy,
+        // unsafe argument -> falls through to deny_default.
+        input.arguments = json!({"body": "unsafe"});
+        let skipped = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide conditions mismatch");
+        assert_eq!(skipped.decision["reasonCode"], json!("deny_default"));
+        assert_eq!(skipped.decision["matchedPolicyIds"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn decide_unsupported_conditions_veto_beats_allow() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19G").await;
+        seed_decide_policy(&state, cid, "EarlyAllow", "allow", 1, json!({}), None, None).await;
+        // Legacy `args` shape with unknown key `body` fails
+        // the strict conditions schema -> global veto.
+        let veto_id = seed_decide_policy(
+            &state,
+            cid,
+            "LegacyCond",
+            "allow",
+            2,
+            json!({}),
+            Some(json!({"args": {"body": "safe"}})),
+            None,
+        )
+        .await;
+        let got = decide_tool_access(&state.store, &decide_input(cid, "send_email"))
+            .await
+            .expect("decide veto");
+        assert_eq!(got.decision["decision"], json!("deny"));
+        assert_eq!(got.decision["reasonCode"], json!("deny_policy_block"));
+        assert_eq!(
+            got.decision["explanation"],
+            json!(
+                "Tool access denied because a matching policy uses unsupported runtime conditions."
+            )
+        );
+        assert_eq!(
+            got.decision["matchedPolicyIds"],
+            json!([veto_id.to_string()])
+        );
+        let errors = got.decision["policyExplanation"]["conditionsError"]
+            .as_array()
+            .expect("conditionsError array");
+        assert!(!errors.is_empty());
+        assert_eq!(errors[0]["path"], json!("args"));
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .expect("message")
+                .contains("Unrecognized")
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_legacy_types_fail_closed() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19H").await;
+        seed_allow_profile(&state, cid, "prof-h", "tool_a").await;
+        seed_allow_profile(&state, cid, "prof-h2", "tool_b").await;
+        seed_allow_profile(&state, cid, "prof-h3", "tool_c").await;
+        let redact_id = seed_decide_policy(
+            &state,
+            cid,
+            "LegacyRedact",
+            "redact",
+            1,
+            json!({"toolName": "tool_a"}),
+            None,
+            None,
+        )
+        .await;
+        let validate_id = seed_decide_policy(
+            &state,
+            cid,
+            "LegacyValidate",
+            "validate",
+            1,
+            json!({"toolName": "tool_b"}),
+            None,
+            None,
+        )
+        .await;
+        let rate_id = seed_decide_policy(
+            &state,
+            cid,
+            "LegacyRate",
+            "rate_limit",
+            1,
+            json!({"toolName": "tool_c"}),
+            None,
+            Some(json!({"limit": 0, "windowSeconds": 60})),
+        )
+        .await;
+
+        let got_a = decide_tool_access(&state.store, &decide_input(cid, "tool_a"))
+            .await
+            .expect("decide redact");
+        assert_eq!(got_a.decision["reasonCode"], json!("deny_policy_block"));
+        assert_eq!(
+            got_a.decision["explanation"],
+            json!(
+                "Tool access denied because a matching policy uses unsupported runtime semantics."
+            )
+        );
+        assert_eq!(
+            got_a.decision["matchedPolicyIds"],
+            json!([redact_id.to_string()])
+        );
+
+        let got_b = decide_tool_access(&state.store, &decide_input(cid, "tool_b"))
+            .await
+            .expect("decide validate");
+        assert_eq!(got_b.decision["reasonCode"], json!("deny_policy_block"));
+        assert_eq!(
+            got_b.decision["matchedPolicyIds"],
+            json!([validate_id.to_string()])
+        );
+
+        let got_c = decide_tool_access(&state.store, &decide_input(cid, "tool_c"))
+            .await
+            .expect("decide bad rate");
+        assert_eq!(got_c.decision["reasonCode"], json!("deny_policy_block"));
+        assert_eq!(
+            got_c.decision["explanation"],
+            json!(
+                "Tool access denied because a matching rate-limit policy has invalid runtime config."
+            )
+        );
+        assert_eq!(
+            got_c.decision["matchedPolicyIds"],
+            json!([rate_id.to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_rate_limit_peek_and_consume() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19I").await;
+        let policy_id = seed_decide_policy(
+            &state,
+            cid,
+            "RateP",
+            "rate_limit",
+            1,
+            json!({}),
+            None,
+            Some(json!({"limit": 1, "windowSeconds": 60, "keyBy": ["agent", "tool"]})),
+        )
+        .await;
+        let peek_input = decide_input(cid, "send_email");
+        for _ in 0..2 {
+            let peeked = decide_tool_access(&state.store, &peek_input)
+                .await
+                .expect("decide peek");
+            assert_eq!(peeked.decision["reasonCode"], json!("deny_default"));
+        }
+
+        let mut consume_input = decide_input(cid, "send_email");
+        consume_input.consume_rate_limit = true;
+        let first = decide_tool_access(&state.store, &consume_input)
+            .await
+            .expect("decide consume 1");
+        assert_eq!(first.decision["reasonCode"], json!("deny_default"));
+        let admissions = first.decision["policyExplanation"]["consumedRateAdmissions"]
+            .as_array()
+            .expect("consumed admissions");
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0]["policyId"], json!(policy_id.to_string()));
+        assert!(
+            admissions[0]["bucketKey"]
+                .as_str()
+                .expect("bucketKey")
+                .starts_with(&policy_id.to_string())
+        );
+
+        let second = decide_tool_access(&state.store, &consume_input)
+            .await
+            .expect("decide consume 2");
+        assert_eq!(second.decision["decision"], json!("rate_limited"));
+        assert_eq!(second.decision["reasonCode"], json!("rate_limited"));
+        assert_eq!(
+            second.decision["explanation"],
+            json!("Tool access rate limit exceeded.")
+        );
+        assert_eq!(
+            second.decision["matchedPolicyIds"],
+            json!([policy_id.to_string()])
+        );
+        assert_eq!(second.decision["rateLimitState"]["limited"], json!(true));
+        assert_eq!(second.decision["rateLimitState"]["count"], json!(1));
+        assert_eq!(second.decision["rateLimitState"]["limit"], json!(1));
+        assert_eq!(
+            second.decision["rateLimitState"]["windowSeconds"],
+            json!(60)
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_trust_rule_allow_hit_expired_changed() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19J").await;
+        let trust_id = seed_decide_policy(
+            &state,
+            cid,
+            "TrustP",
+            "trust_rule",
+            1,
+            json!({}),
+            None,
+            Some(json!({"trustRule": {"hitCount": 0}})),
+        )
+        .await;
+        let input = decide_input(cid, "send_email");
+        let got = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide trust");
+        assert_eq!(got.decision["reasonCode"], json!("allow_trust_rule"));
+        assert_eq!(
+            got.decision["explanation"],
+            json!("Tool access allowed by trust rule.")
+        );
+        assert_eq!(
+            got.decision["matchedPolicyIds"],
+            json!([trust_id.to_string()])
+        );
+
+        // Consuming records the hit + trust audit row.
+        let mut consume_input = decide_input(cid, "send_email");
+        consume_input.consume_rate_limit = true;
+        let consumed = decide_tool_access(&state.store, &consume_input)
+            .await
+            .expect("decide trust consume");
+        assert_eq!(consumed.decision["reasonCode"], json!("allow_trust_rule"));
+        let stored = state
+            .store
+            .find_policy(trust_id)
+            .await
+            .expect("find trust")
+            .expect("trust row");
+        let config = stored.config.expect("trust config");
+        assert_eq!(config["trustRule"]["hitCount"], json!(1));
+        assert!(config["trustRule"]["lastHitAt"].as_str().is_some());
+        let events = state
+            .store
+            .list_audit_events(cid, 10)
+            .await
+            .expect("audit events");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.action == "tool_access.trust_rule_used")
+        );
+
+        // Expired trust rule is inactive -> skipped.
+        let cid2 = seed_company(&state, "W19K").await;
+        seed_decide_policy(
+            &state,
+            cid2,
+            "ExpiredTrust",
+            "trust_rule",
+            1,
+            json!({}),
+            None,
+            Some(json!({"trustRule": {"expiresAt": "2020-01-01T00:00:00.000Z"}})),
+        )
+        .await;
+        let expired = decide_tool_access(&state.store, &decide_input(cid2, "send_email"))
+            .await
+            .expect("decide expired trust");
+        assert_eq!(expired.decision["reasonCode"], json!("deny_default"));
+
+        // Revoked trust rule is inactive -> skipped.
+        let cid3 = seed_company(&state, "W19L").await;
+        seed_decide_policy(
+            &state,
+            cid3,
+            "RevokedTrust",
+            "trust_rule",
+            1,
+            json!({}),
+            None,
+            Some(json!({"trustRule": {"revokedAt": "2026-01-01T00:00:00.000Z"}})),
+        )
+        .await;
+        let revoked = decide_tool_access(&state.store, &decide_input(cid3, "send_email"))
+            .await
+            .expect("decide revoked trust");
+        assert_eq!(revoked.decision["reasonCode"], json!("deny_default"));
+
+        // Changed catalog version -> needs review.
+        let cid4 = seed_company(&state, "W19M").await;
+        let (_app, conn) = seed_enabled_connection(&state, cid4, "mcp_remote", "active", 1).await;
+        let entry_id = seed_catalog_entry(&state, cid4, conn, "send_email", AT).await;
+        let changed_id = seed_decide_policy(
+            &state,
+            cid4,
+            "ChangedTrust",
+            "trust_rule",
+            1,
+            json!({}),
+            None,
+            Some(json!({"trustRule": {"catalogVersionHash": "other-hash"}})),
+        )
+        .await;
+        let mut changed_input = decide_input(cid4, "send_email");
+        changed_input.catalog_entry_id = Some(entry_id.to_string());
+        let changed = decide_tool_access(&state.store, &changed_input)
+            .await
+            .expect("decide changed trust");
+        assert_eq!(changed.decision["decision"], json!("require_approval"));
+        assert_eq!(
+            changed.decision["reasonCode"],
+            json!("requires_review_changed_tool")
+        );
+        assert_eq!(
+            changed.decision["matchedPolicyIds"],
+            json!([changed_id.to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_explicit_block_scoped_overrides() {
+        let (_router, state) = local_router().await;
+        // Trust + later block -> block wins (priority inverted).
+        let cid = seed_company(&state, "W19N").await;
+        seed_decide_policy(
+            &state,
+            cid,
+            "TrustFirst",
+            "trust_rule",
+            10,
+            json!({}),
+            None,
+            Some(json!({"trustRule": {}})),
+        )
+        .await;
+        let block_id = seed_decide_policy(
+            &state,
+            cid,
+            "BlockLater",
+            "block",
+            20,
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+        let got = decide_tool_access(&state.store, &decide_input(cid, "send_email"))
+            .await
+            .expect("decide trust vs block");
+        assert_eq!(got.decision["reasonCode"], json!("deny_policy_block"));
+        assert_eq!(
+            got.decision["matchedPolicyIds"],
+            json!([block_id.to_string()])
+        );
+        assert!(got.decision.get("policyExplanation").is_none());
+
+        // Allow beats later block (first-match priority).
+        let cid2 = seed_company(&state, "W19O").await;
+        let allow_id = seed_decide_policy(
+            &state,
+            cid2,
+            "AllowFirst",
+            "allow",
+            5,
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+        seed_decide_policy(
+            &state,
+            cid2,
+            "BlockLater2",
+            "block",
+            20,
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+        let got2 = decide_tool_access(&state.store, &decide_input(cid2, "send_email"))
+            .await
+            .expect("decide allow vs block");
+        assert_eq!(got2.decision["reasonCode"], json!("allow_policy"));
+        assert_eq!(
+            got2.decision["matchedPolicyIds"],
+            json!([allow_id.to_string()])
+        );
+
+        // Plain require_approval is NOT overridden by block.
+        let cid3 = seed_company(&state, "W19P").await;
+        let req_id = seed_decide_policy(
+            &state,
+            cid3,
+            "ReqFirst",
+            "require_approval",
+            10,
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+        seed_decide_policy(
+            &state,
+            cid3,
+            "BlockLater3",
+            "block",
+            20,
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+        let got3 = decide_tool_access(&state.store, &decide_input(cid3, "send_email"))
+            .await
+            .expect("decide require vs block");
+        assert_eq!(
+            got3.decision["reasonCode"],
+            json!("requires_approval_policy")
+        );
+        assert_eq!(
+            got3.decision["matchedPolicyIds"],
+            json!([req_id.to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_grant_governed_targeted_only() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19Q").await;
+        let agent = seed_agent(&state, cid).await;
+        let other_agent = seed_agent(&state, cid).await;
+        let (_app, conn) = seed_enabled_connection(&state, cid, "rest_api", "active", 1).await;
+        // Install exists for another agent only: the
+        // connection requires install for this agent, so
+        // the grant fallback is governed (targeted-only).
+        seed_install(&state, cid, conn, "agent", &other_agent.to_string()).await;
+        let mut input = decide_input(cid, "send_email");
+        input.actor_type = "agent".to_owned();
+        input.actor_id = agent.to_string();
+        input.agent_id = Some(agent.to_string());
+        input.connection_id = Some(conn.to_string());
+
+        // Unscoped grant cannot satisfy governed fallback.
+        seed_grant(&state, cid, "agent", &agent.to_string(), None).await;
+        let unscoped = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide governed unscoped grant");
+        assert_eq!(
+            unscoped.decision["reasonCode"],
+            json!("deny_connection_not_installed")
+        );
+
+        // Tool-targeted grant beats the install denial
+        // (grants are unique per principal+key: update the
+        // seeded row's scope).
+        sqlx::query(
+            "UPDATE principal_permission_grants SET scope = ? \
+             WHERE company_id = ? AND principal_id = ? AND permission_key = 'tools:use'",
+        )
+        .bind(json!({"toolName": "send_email"}).to_string())
+        .bind(cid.to_string())
+        .bind(agent.to_string())
+        .execute(state.store.pool())
+        .await
+        .expect("retarget grant");
+        let targeted = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide governed targeted grant");
+        assert_eq!(
+            targeted.decision["reasonCode"],
+            json!("allow_explicit_grant")
+        );
+        assert_eq!(
+            targeted.decision["explanation"],
+            json!("Tool access allowed by explicit grant.")
+        );
+        assert_eq!(targeted.decision["matchedPolicyIds"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn decide_install_precedence_and_plugin_deny() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19R").await;
+        let agent = seed_agent(&state, cid).await;
+        let (_app, conn) = seed_enabled_connection(&state, cid, "plugin", "active", 1).await;
+        seed_decide_policy(&state, cid, "AllowP", "allow", 1, json!({}), None, None).await;
+        let mut input = decide_input(cid, "send_email");
+        input.actor_type = "agent".to_owned();
+        input.actor_id = agent.to_string();
+        input.agent_id = Some(agent.to_string());
+        input.connection_id = Some(conn.to_string());
+
+        // Plugin transport + not installed: immediate deny
+        // before profiles/policies (explicit allow no bypass).
+        let denied = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide plugin uninstalled");
+        assert_eq!(
+            denied.decision["reasonCode"],
+            json!("deny_connection_not_installed")
+        );
+        assert_eq!(denied.decision["effectiveProfileIds"], json!([]));
+        assert_eq!(denied.decision["matchedPolicyIds"], json!([]));
+
+        seed_install(&state, cid, conn, "agent", &agent.to_string()).await;
+        let allowed = decide_tool_access(&state.store, &input)
+            .await
+            .expect("decide plugin installed");
+        assert_eq!(allowed.decision["reasonCode"], json!("allow_policy"));
+    }
+
+    #[tokio::test]
+    async fn decide_early_denies() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19S").await;
+
+        // Missing agent.
+        let mut missing = decide_input(cid, "send_email");
+        missing.actor_type = "agent".to_owned();
+        missing.actor_id = Uuid::new_v4().to_string();
+        let got = decide_tool_access(&state.store, &missing)
+            .await
+            .expect("decide missing agent");
+        assert_eq!(got.decision["decision"], json!("deny"));
+        assert_eq!(got.decision["allowed"], json!(false));
+        assert_eq!(got.decision["reasonCode"], json!("deny_missing_agent"));
+        assert_eq!(
+            got.decision["explanation"],
+            json!("Authenticated agent was not found in the company.")
+        );
+        assert_eq!(got.decision["effectiveProfileIds"], json!([]));
+
+        // Run owned by another agent.
+        let agent_a = seed_agent(&state, cid).await;
+        let agent_b = seed_agent(&state, cid).await;
+        let run_id = seed_run(&state, cid, agent_a, json!({})).await;
+        let mut spoof = decide_input(cid, "send_email");
+        spoof.actor_type = "agent".to_owned();
+        spoof.actor_id = agent_b.to_string();
+        spoof.agent_id = Some(agent_b.to_string());
+        spoof.run = Some(DecideRunContext {
+            heartbeat_run_id: Some(run_id.to_string()),
+            ..Default::default()
+        });
+        let got = decide_tool_access(&state.store, &spoof)
+            .await
+            .expect("decide run spoof");
+        assert_eq!(
+            got.decision["reasonCode"],
+            json!("deny_run_context_mismatch")
+        );
+        assert_eq!(
+            got.decision["explanation"],
+            json!("Supplied run context does not match the authenticated actor.")
+        );
+
+        // Supplied issue vs stored snapshot issue.
+        let stored_issue = Uuid::new_v4();
+        let run_id2 = seed_run(
+            &state,
+            cid,
+            agent_a,
+            json!({"issueId": stored_issue.to_string()}),
+        )
+        .await;
+        let mut spoof2 = decide_input(cid, "send_email");
+        spoof2.actor_type = "agent".to_owned();
+        spoof2.actor_id = agent_a.to_string();
+        spoof2.agent_id = Some(agent_a.to_string());
+        spoof2.run = Some(DecideRunContext {
+            heartbeat_run_id: Some(run_id2.to_string()),
+            issue_id: Some(Uuid::new_v4().to_string()),
+            ..Default::default()
+        });
+        let got = decide_tool_access(&state.store, &spoof2)
+            .await
+            .expect("decide issue spoof");
+        assert_eq!(
+            got.decision["reasonCode"],
+            json!("deny_run_context_mismatch")
+        );
+        assert_eq!(
+            got.decision["explanation"],
+            json!("Supplied run context does not match the stored heartbeat context.")
+        );
+
+        // Disabled connection.
+        let (_app, conn_off) = seed_enabled_connection(&state, cid, "rest_api", "active", 0).await;
+        let mut off_input = decide_input(cid, "send_email");
+        off_input.connection_id = Some(conn_off.to_string());
+        let got = decide_tool_access(&state.store, &off_input)
+            .await
+            .expect("decide disabled connection");
+        assert_eq!(
+            got.decision["reasonCode"],
+            json!("deny_disabled_connection")
+        );
+        assert_eq!(
+            got.decision["explanation"],
+            json!("Connection is disabled.")
+        );
+
+        // Disabled application (distinct from archived).
+        let (app_id, conn_on) = seed_enabled_connection(&state, cid, "rest_api", "active", 1).await;
+        sqlx::query("UPDATE tool_applications SET status = 'disabled' WHERE id = ?")
+            .bind(app_id.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("disable app");
+        let mut app_input = decide_input(cid, "send_email");
+        app_input.connection_id = Some(conn_on.to_string());
+        let got = decide_tool_access(&state.store, &app_input)
+            .await
+            .expect("decide disabled application");
+        assert_eq!(
+            got.decision["reasonCode"],
+            json!("deny_disabled_application")
+        );
+        assert_eq!(
+            got.decision["explanation"],
+            json!("Application is disabled.")
+        );
+    }
+
+    #[test]
+    fn decide_pure_regex_safety_and_redaction_pins() {
+        // isSafePolicyRegex verbatim heuristics (:740).
+        assert!(!is_safe_policy_regex("^(a+)+$"));
+        assert!(!is_safe_policy_regex("^(a|aa)*b$"));
+        assert!(!is_safe_policy_regex("a|b"));
+        assert!(!is_safe_policy_regex(&"x".repeat(257)));
+        assert!(is_safe_policy_regex("^safe$"));
+        assert!(!is_safe_policy_regex(r"tool\.(read|write)"));
+        assert!(is_safe_policy_regex(r"^tool\.[a-z]+$"));
+
+        // fieldMatches engine basics.
+        assert!(js_regex_test("^safe$", "safe"));
+        assert!(!js_regex_test("^safe$", "unsafe"));
+        assert!(js_regex_test("sa.e", "xxsafe yy"));
+        assert!(js_regex_test("[a-c]+$", "xxabc"));
+        assert!(!js_regex_test("[a-c]+$", "xxabd"));
+        assert!(!js_regex_test("(", "x"));
+
+        // Redaction: sensitive key + secret value.
+        let redacted = summarize_and_redact(&json!({
+            "apiKey": "not-a-real-secret-value",
+            "note": "prefix sk-abcdefghijklmnop suffix",
+            "keep": "visible"
+        }));
+        assert_eq!(redacted.redacted["apiKey"], json!("[REDACTED]"));
+        assert_eq!(redacted.redacted["note"], json!("[REDACTED]"));
+        assert_eq!(redacted.redacted["keep"], json!("visible"));
+        assert_eq!(redacted.plan["redactedFieldCount"], json!(2));
+        assert_eq!(redacted.plan["redactedFields"], json!(["apiKey", "note"]));
+    }
+
+    #[tokio::test]
+    async fn policy_crud_shapes_statuses_and_422s() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "W19T").await;
+        let base = format!("/api/companies/{cid}/tools/policies");
+
+        let (status, body) = send(router.clone(), request(Method::GET, &base, None, true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["policies"], json!([]));
+
+        let (status, created) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({"name": "P1", "policyType": "allow"})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["name"], json!("P1"));
+        assert_eq!(created["priority"], json!(100));
+        assert_eq!(created["enabled"], json!(true));
+        assert_eq!(created["selectors"], json!({}));
+        assert_eq!(created["policyType"], json!("allow"));
+        let policy_id = created["id"].as_str().expect("id").to_owned();
+
+        // Duplicate name -> 409 verbatim.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({"name": "P1", "policyType": "block"})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("A tool policy with that name already exists")
+        );
+
+        // trust_rule via generic create -> 422 managed message.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({"name": "T1", "policyType": "trust_rule"})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Trust rules are managed through the trust-rule promotion and revoke endpoints")
+        );
+
+        // Non-rate_limit with config -> 422 verbatim.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({"name": "B1", "policyType": "block", "config": {"x": 1}})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Tool policy type 'block' does not support config")
+        );
+
+        // rate_limit without positive limit/window -> 422.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({"name": "R1", "policyType": "rate_limit", "config": {}})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Rate-limit policy config requires positive numeric limit and windowSeconds")
+        );
+
+        // Unsupported conditions -> 422 with details.issues.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({
+                    "name": "C1",
+                    "policyType": "allow",
+                    "conditions": {"args": {"body": "safe"}}
+                })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Tool policy conditions include unsupported runtime semantics")
+        );
+        assert_eq!(body["details"]["issues"][0]["path"], json!("args"));
+        assert!(
+            body["details"]["issues"][0]["message"]
+                .as_str()
+                .expect("issue message")
+                .contains("Unrecognized")
+        );
+
+        // Unsafe regex -> 422 verbatim.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &base,
+                Some(json!({
+                    "name": "RX1",
+                    "policyType": "allow",
+                    "conditions": {"arguments": {"fieldMatches": {"x": "^(a+)+$"}}}
+                })),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Tool policy fieldMatches includes an unsafe regular expression")
+        );
+
+        // PATCH: priority update; empty patch refine; bad id 400.
+        let patch_url = format!("{base}/{policy_id}");
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::PATCH,
+                &patch_url,
+                Some(json!({"priority": 55})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["priority"], json!(55));
+
+        let (status, body) = send(
+            router.clone(),
+            request(Method::PATCH, &patch_url, Some(json!({})), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("At least one tool policy field is required")
+        );
+
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::PATCH,
+                &format!("{base}/not-a-uuid"),
+                Some(json!({"priority": 1})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], json!("Expected a resource identifier"));
+
+        // Cross-company PATCH -> masked generic 404.
+        let other_cid = seed_company(&state, "W19U").await;
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::PATCH,
+                &format!("/api/companies/{other_cid}/tools/policies/{policy_id}"),
+                Some(json!({"priority": 1})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Tool policy not found"));
+
+        // DELETE returns bare row; second delete 404s.
+        let (status, body) = send(
+            router.clone(),
+            request(Method::DELETE, &patch_url, None, true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], json!(policy_id));
+        let (status, _) = send(
+            router.clone(),
+            request(Method::DELETE, &patch_url, None, true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn policy_duplicate_and_reorder_routes() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "W19V").await;
+        let base = format!("/api/companies/{cid}/tools/policies");
+
+        let create =
+            |name: &str, policy_type: &str| json!({"name": name, "policyType": policy_type});
+        let (_, first) = send(
+            router.clone(),
+            request(Method::POST, &base, Some(create("Alpha", "allow")), true),
+        )
+        .await;
+        let (_, second) = send(
+            router.clone(),
+            request(Method::POST, &base, Some(create("Beta", "block")), true),
+        )
+        .await;
+        let first_id = first["id"].as_str().expect("first id").to_owned();
+        let second_id = second["id"].as_str().expect("second id").to_owned();
+
+        // Duplicate: "<name> copy", priority+1, enabled=false.
+        let (status, dup) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &format!("{base}/{first_id}/duplicate"),
+                Some(json!({})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{dup}");
+        assert_eq!(dup["name"], json!("Alpha copy"));
+        assert_eq!(dup["enabled"], json!(false));
+        assert_eq!(dup["priority"], json!(101));
+        assert_eq!(dup["policyType"], json!("allow"));
+        let dup_id = dup["id"].as_str().expect("dup id").to_owned();
+
+        let (status, dup2) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &format!("{base}/{first_id}/duplicate"),
+                Some(json!({})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{dup2}");
+        assert_eq!(dup2["name"], json!("Alpha copy 2"));
+        let dup2_id = dup2["id"].as_str().expect("dup2 id").to_owned();
+
+        // Reorder in sent order -> priorities 100,200,300,400.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &format!("{base}/reorder"),
+                Some(json!({"policyIds": [second_id, first_id, dup_id, dup2_id]})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Vec<Value> = body["policies"]
+            .as_array()
+            .expect("policies")
+            .iter()
+            .map(|row| row["name"].clone())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                json!("Beta"),
+                json!("Alpha"),
+                json!("Alpha copy"),
+                json!("Alpha copy 2")
+            ]
+        );
+        let priorities: Vec<Value> = body["policies"]
+            .as_array()
+            .expect("policies")
+            .iter()
+            .map(|row| row["priority"].clone())
+            .collect();
+        assert_eq!(
+            priorities,
+            vec![json!(100), json!(200), json!(300), json!(400)]
+        );
+        assert_eq!(
+            activity_count(&state, "tool_policy.reordered", cid).await,
+            1
+        );
+
+        // Duplicate ids -> 400 verbatim.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &format!("{base}/reorder"),
+                Some(json!({"policyIds": [first_id.clone(), first_id]})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("policyIds must not contain duplicates")
+        );
+
+        // Foreign id -> 422 with missingPolicyIds details.
+        let other_cid = seed_company(&state, "W19W").await;
+        let foreign = seed_decide_policy(
+            &state,
+            other_cid,
+            "Foreign",
+            "allow",
+            1,
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &format!("{base}/reorder"),
+                Some(json!({"policyIds": [
+                    second_id, first_id.clone(), dup_id.clone(), dup2_id.clone(),
+                    foreign.to_string()
+                ]})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("All reordered policies must belong to the company")
+        );
+        assert_eq!(
+            body["details"]["missingPolicyIds"],
+            json!([foreign.to_string()])
+        );
+
+        // Incomplete set -> 422 with count details.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &format!("{base}/reorder"),
+                Some(json!({"policyIds": [first_id]})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Reorder must include every non-trust policy for the company")
+        );
+        assert_eq!(body["details"]["expectedPolicyCount"], json!(4));
+        assert_eq!(body["details"]["receivedPolicyCount"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn trust_rules_list_and_revoke_routes() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "W19X").await;
+        let trust_id = seed_decide_policy(
+            &state,
+            cid,
+            "TrustRule",
+            "trust_rule",
+            1,
+            json!({}),
+            None,
+            Some(json!({"trustRule": {"hitCount": 3}})),
+        )
+        .await;
+        let generic_id =
+            seed_decide_policy(&state, cid, "Generic", "allow", 1, json!({}), None, None).await;
+
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::GET,
+                &format!("/api/companies/{cid}/tools/trust-rules"),
+                None,
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["trustRules"].as_array().expect("trustRules").len(), 1);
+        assert_eq!(body["trustRules"][0]["id"], json!(trust_id.to_string()));
+
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::GET,
+                &format!("/api/companies/{cid}/tools/policies"),
+                None,
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["policies"].as_array().expect("policies").len(), 1);
+        assert_eq!(body["policies"][0]["id"], json!(generic_id.to_string()));
+
+        // Revoke: soft, 200 bare, reason stamped, audit row.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &format!("/api/companies/{cid}/tools/trust-rules/{trust_id}/revoke"),
+                Some(json!({"reason": "Tool scope changed"})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], json!(false));
+        assert_eq!(
+            body["config"]["trustRule"]["revocationReason"],
+            json!("Tool scope changed")
+        );
+        assert_eq!(body["config"]["trustRule"]["hitCount"], json!(3));
+        assert!(body["config"]["trustRule"]["revokedAt"].as_str().is_some());
+        let events = state.store.list_audit_events(cid, 10).await.expect("audit");
+        let revoke_event = events
+            .iter()
+            .find(|event| event.action == "tool_access.trust_rule_revoked")
+            .expect("revoke audit row");
+        assert_eq!(revoke_event.outcome, "success");
+        assert_eq!(
+            revoke_event.reason_code.as_deref(),
+            Some("trust_rule_revoked")
+        );
+        assert_eq!(revoke_event.details["reason"], json!("Tool scope changed"));
+
+        // Revoke a generic policy -> 404 verbatim.
+        let (status, body) = send(
+            router.clone(),
+            request(
+                Method::POST,
+                &format!("/api/companies/{cid}/tools/trust-rules/{generic_id}/revoke"),
+                Some(json!({})),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Tool trust rule not found"));
+    }
+
+    #[tokio::test]
+    async fn policy_test_route_decisions_and_audit() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "W19Y").await;
+        seed_allow_profile(&state, cid, "prof-y", "send_email").await;
+        let url = format!("/api/companies/{cid}/tools/policy/test");
+        let test_body = |extra: Value| {
+            let mut body = json!({
+                "companyId": cid.to_string(),
+                "actor": {"actorType": "user", "actorId": "user-1"},
+                "request": {"toolName": "send_email"},
+            });
+            body.as_object_mut()
+                .expect("body object")
+                .extend(extra.as_object().expect("extra object").clone());
+            body
+        };
+
+        // No writeAuditEvent -> auditEvent null.
+        let (status, body) = send(
+            router.clone(),
+            request(Method::POST, &url, Some(test_body(json!({}))), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["decision"]["reasonCode"], json!("allow_profile"));
+        assert_eq!(body["decision"]["allowed"], json!(true));
+        assert_eq!(body["auditEvent"], Value::Null);
+
+        // writeAuditEvent -> legacy row, secret redacted,
+        // toolCallEvent null (deferred W3-22).
+        let mut with_secret = test_body(json!({"writeAuditEvent": true}));
+        with_secret["request"]["arguments"] =
+            json!({"apiKey": "sk-abcdefghijklmnop", "body": "hi"});
+        let (status, body) = send(
+            router.clone(),
+            request(Method::POST, &url, Some(with_secret), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let legacy = &body["auditEvent"]["legacyAuditEvent"];
+        assert_eq!(legacy["action"], json!("tool_access.policy_decision"));
+        assert_eq!(legacy["outcome"], json!("success"));
+        assert_eq!(legacy["reasonCode"], json!("allow_profile"));
+        assert_eq!(body["auditEvent"]["toolCallEvent"], Value::Null);
+        let serialized = body.to_string();
+        assert!(!serialized.contains("sk-abcdefghijklmnop"), "{body}");
+        assert!(serialized.contains("[REDACTED]"), "{body}");
+        assert_eq!(
+            legacy["details"]["argumentsSummary"]["redactedFields"],
+            json!(["apiKey"])
+        );
+
+        // Plugin connection + uninstalled agent actor (in
+        // body) -> immediate install deny as a 200 decision.
+        let agent = seed_agent(&state, cid).await;
+        let (_app, conn) = seed_enabled_connection(&state, cid, "plugin", "active", 1).await;
+        let mut plugin_body = test_body(json!({}));
+        plugin_body["actor"] = json!({"actorType": "agent", "actorId": agent.to_string()});
+        plugin_body["request"]["connectionId"] = json!(conn.to_string());
+        let (status, body) = send(
+            router.clone(),
+            request(Method::POST, &url, Some(plugin_body.clone()), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["decision"]["decision"], json!("deny"));
+        assert_eq!(
+            body["decision"]["reasonCode"],
+            json!("deny_connection_not_installed")
+        );
+
+        seed_install(&state, cid, conn, "agent", &agent.to_string()).await;
+        let (status, body) = send(
+            router.clone(),
+            request(Method::POST, &url, Some(plugin_body), true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["decision"]["reasonCode"], json!("allow_profile"));
+    }
+
+    #[tokio::test]
+    async fn policy_routes_viewer_agent_gates() {
+        let (_router, state) = local_router().await;
+        let cid = seed_company(&state, "W19Z").await;
+        let agent = seed_agent(&state, cid).await;
+
+        // Viewer: GET passes read gate, mutations 403.
+        let viewer = member_with_role(&state, cid, "viewer", "ViewerZ").await;
+        let result = list_tool_policies(
+            State(state.clone()),
+            session_board(viewer, vec![cid]),
+            Path(cid.to_string()),
+        )
+        .await;
+        let (status, body) = finish(result).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["policies"], json!([]));
+
+        let result = create_tool_policy(
+            State(state.clone()),
+            session_board(viewer, vec![cid]),
+            Path(cid.to_string()),
+            Json(json!({"name": "Nope", "policyType": "allow"})),
+        )
+        .await;
+        let (status, body) = finish(result).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], json!("Permission denied"));
+
+        // Agent actor: denied at the board gate.
+        let agent_actor = Actor::Agent {
+            agent_id: agent,
+            company_id: cid,
+            responsible_user_id: "local-board".to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let result = list_tool_policies(
+            State(state.clone()),
+            agent_actor.clone(),
+            Path(cid.to_string()),
+        )
+        .await;
+        let (status, _) = finish(result).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let result = policy_test(
+            State(state.clone()),
+            agent_actor,
+            Path(cid.to_string()),
+            Json(json!({
+                "companyId": cid.to_string(),
+                "actor": {"actorType": "user", "actorId": "user-1"},
+                "request": {"toolName": "send_email"},
+            })),
+        )
+        .await;
+        let (status, _) = finish(result).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

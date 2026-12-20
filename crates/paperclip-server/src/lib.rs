@@ -2321,6 +2321,41 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Effective tool profile access for an agent",
     ),
     (
+        "/api/companies/{cid}/tools/policies",
+        &["get", "post"],
+        "List or create tool policies in a company",
+    ),
+    (
+        "/api/companies/{cid}/tools/policies/reorder",
+        &["post"],
+        "Reorder tool policies",
+    ),
+    (
+        "/api/companies/{cid}/tools/policies/{policyId}/duplicate",
+        &["post"],
+        "Duplicate a tool policy",
+    ),
+    (
+        "/api/companies/{cid}/tools/policies/{policyId}",
+        &["patch", "delete"],
+        "Update or delete a tool policy",
+    ),
+    (
+        "/api/companies/{cid}/tools/trust-rules",
+        &["get"],
+        "List tool trust rules",
+    ),
+    (
+        "/api/companies/{cid}/tools/trust-rules/{policyId}/revoke",
+        &["post"],
+        "Revoke a tool trust rule",
+    ),
+    (
+        "/api/companies/{cid}/tools/policy/test",
+        &["post"],
+        "Test a tool access decision",
+    ),
+    (
         "/api/tool-connections/{id}/profile-configuration",
         &["get"],
         "Saved profile configuration for a tool connection",

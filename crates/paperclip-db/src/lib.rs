@@ -401,6 +401,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0085_tool_connection_installs",
         include_str!("../migrations/0085_tool_connection_installs.sql"),
     ),
+    (
+        "0086_tool_policies_audit_counters",
+        include_str!("../migrations/0086_tool_policies_audit_counters.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -6318,6 +6322,28 @@ impl Store {
         Ok(out)
     }
 
+    /// All bindings for a company (W3-19 decide reads):
+    /// effective-profile resolution filters these by
+    /// targetMatches over the decide context (company /
+    /// agent / project / routine / issue / gateway tiers).
+    pub async fn list_bindings_for_company_scope(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ToolProfileBindingRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_BINDING_COLUMNS} FROM tool_profile_bindings \
+             WHERE company_id = ? ORDER BY priority ASC, created_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_profile_binding_from(row)?);
+        }
+        Ok(out)
+    }
+
     /// Install rows granting one agent (W3-18 boundary +
     /// installedConnections inputs): company-wide + agent rows.
     pub async fn list_installs_for_agent_scope(
@@ -6497,6 +6523,671 @@ impl Store {
             out.insert(parse_uuid("profile_id", &text(row, "profile_id")?)?);
         }
         Ok(out)
+    }
+
+    /// Generic policies (non-trust), priority ASC then
+    /// updated_at DESC (W3-19; TS `listPolicies`).
+    pub async fn list_policies(&self, company_id: Uuid) -> StoreResult<Vec<ToolPolicyRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies \
+             WHERE company_id = ? AND policy_type <> 'trust_rule' \
+             ORDER BY priority ASC, updated_at DESC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_policy_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Trust-rule policies, updated_at DESC (W3-19; TS
+    /// `listTrustRules`).
+    pub async fn list_trust_rules(&self, company_id: Uuid) -> StoreResult<Vec<ToolPolicyRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies \
+             WHERE company_id = ? AND policy_type = 'trust_rule' \
+             ORDER BY updated_at DESC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_policy_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Enabled policies in decide order: priority ASC,
+    /// created_at ASC (W3-19 Q6).
+    pub async fn list_enabled_policies(&self, company_id: Uuid) -> StoreResult<Vec<ToolPolicyRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies \
+             WHERE company_id = ? AND enabled <> 0 \
+             ORDER BY priority ASC, created_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_policy_from(row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn find_policy(&self, policy_id: Uuid) -> StoreResult<Option<ToolPolicyRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies WHERE id = ?"
+        )))
+        .bind(policy_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_policy_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Generic (non-trust) policy scoped to company (W3-19;
+    /// TS `getGenericPolicyRow`).
+    pub async fn find_generic_policy(
+        &self,
+        company_id: Uuid,
+        policy_id: Uuid,
+    ) -> StoreResult<Option<ToolPolicyRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies \
+             WHERE id = ? AND company_id = ? AND policy_type <> 'trust_rule'"
+        )))
+        .bind(policy_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_policy_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Create a policy row (W3-19): name pre-check in tx ->
+    /// Conflict with the TS duplicate-name message.
+    pub async fn create_policy(
+        &self,
+        company_id: Uuid,
+        new: &NewToolPolicy,
+    ) -> StoreResult<ToolPolicyRow> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let dup: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_policies WHERE company_id = ? AND name = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(&new.name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if dup > 0 {
+            return Err(StoreError::Conflict(
+                "A tool policy with that name already exists".to_owned(),
+            ));
+        }
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_policies \
+             (id, company_id, name, description, policy_type, priority, enabled, \
+              selectors, conditions, config, created_by_agent_id, \
+              created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(&new.name)
+        .bind(&new.description)
+        .bind(&new.policy_type)
+        .bind(new.priority)
+        .bind(i64::from(new.enabled))
+        .bind(new.selectors.to_string())
+        .bind(new.conditions.as_ref().map(Value::to_string))
+        .bind(new.config.as_ref().map(Value::to_string))
+        .bind(new.created_by_agent_id.map(|u| u.to_string()))
+        .bind(&new.created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let created = tool_policy_from(&row)?;
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    /// Presence-aware update (W3-19; TS `updatePolicy` set
+    /// spreads). Name conflicts surface as Conflict.
+    pub async fn update_policy(
+        &self,
+        policy_id: Uuid,
+        patch: &ToolPolicyPatch,
+    ) -> StoreResult<ToolPolicyRow> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        if let Some(name) = &patch.name {
+            let company_id: String =
+                sqlx::query_scalar("SELECT company_id FROM tool_policies WHERE id = ?")
+                    .bind(policy_id.to_string())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let dup: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM tool_policies \
+                 WHERE company_id = ? AND name = ? AND id <> ?",
+            )
+            .bind(&company_id)
+            .bind(name)
+            .bind(policy_id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            if dup > 0 {
+                return Err(StoreError::Conflict(
+                    "A tool policy with that name already exists".to_owned(),
+                ));
+            }
+        }
+        let mut sets: Vec<String> = vec!["updated_at = ?".to_owned()];
+        let mut binds: Vec<Option<String>> = vec![Some(stamp)];
+        let push_text =
+            |sets: &mut Vec<String>, binds: &mut Vec<Option<String>>, col: &str, value: &str| {
+                sets.push(format!("{col} = ?"));
+                binds.push(Some(value.to_owned()));
+            };
+        if let Some(name) = &patch.name {
+            push_text(&mut sets, &mut binds, "name", name);
+        }
+        if let Some(description) = &patch.description {
+            sets.push("description = ?".to_owned());
+            binds.push(description.clone());
+        }
+        if let Some(policy_type) = &patch.policy_type {
+            push_text(&mut sets, &mut binds, "policy_type", policy_type);
+        }
+        if let Some(priority) = patch.priority {
+            sets.push("priority = ?".to_owned());
+            binds.push(Some(priority.to_string()));
+        }
+        if let Some(enabled) = patch.enabled {
+            sets.push("enabled = ?".to_owned());
+            binds.push(Some(i64::from(enabled).to_string()));
+        }
+        if let Some(selectors) = &patch.selectors {
+            push_text(&mut sets, &mut binds, "selectors", &selectors.to_string());
+        }
+        if let Some(conditions) = &patch.conditions {
+            sets.push("conditions = ?".to_owned());
+            binds.push(conditions.as_ref().map(Value::to_string));
+        }
+        if let Some(config) = &patch.config {
+            sets.push("config = ?".to_owned());
+            binds.push(config.as_ref().map(Value::to_string));
+        }
+        let sql = format!("UPDATE tool_policies SET {} WHERE id = ?", sets.join(", "));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        for value in &binds {
+            query = query.bind(value.clone());
+        }
+        query = query.bind(policy_id.to_string());
+        query.execute(&mut *tx).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies WHERE id = ?"
+        )))
+        .bind(policy_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let updated = tool_policy_from(&row)?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// Hard-delete a policy, returning the deleted row
+    /// (W3-19; TS `deletePolicy`). Caller fences genericity.
+    pub async fn delete_policy(&self, policy_id: Uuid) -> StoreResult<Option<ToolPolicyRow>> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies WHERE id = ?"
+        )))
+        .bind(policy_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let existing = tool_policy_from(&row)?;
+        sqlx::query("DELETE FROM tool_policies WHERE id = ?")
+            .bind(policy_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(existing))
+    }
+
+    /// Copy a policy (W3-19): requested name or
+    /// `"<name> copy"`, suffixes `" 2"`, `" 3"`, ... until
+    /// unused in the company; `priority + 1`,
+    /// `enabled = false`. Source must be generic (caller
+    /// checked); NotFound inside when it vanished.
+    pub async fn duplicate_policy(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+        requested_name: Option<&str>,
+        created_by_agent_id: Option<Uuid>,
+        created_by_user_id: Option<&str>,
+    ) -> StoreResult<ToolPolicyRow> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies \
+             WHERE id = ? AND company_id = ? AND policy_type <> 'trust_rule'"
+        )))
+        .bind(source_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound("Tool policy not found".to_owned()));
+        };
+        let source = tool_policy_from(&row)?;
+        let names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM tool_policies WHERE company_id = ?")
+                .bind(company_id.to_string())
+                .fetch_all(&mut *tx)
+                .await?;
+        let taken: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        let base = requested_name
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{} copy", source.name));
+        let mut name = base.clone();
+        if taken.contains(name.as_str()) {
+            let mut suffix = 2;
+            loop {
+                let candidate = format!("{base} {suffix}");
+                if !taken.contains(candidate.as_str()) {
+                    name = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_policies \
+             (id, company_id, name, description, policy_type, priority, enabled, \
+              selectors, conditions, config, created_by_agent_id, \
+              created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(&name)
+        .bind(&source.description)
+        .bind(&source.policy_type)
+        .bind(source.priority + 1)
+        .bind(source.selectors.to_string())
+        .bind(source.conditions.as_ref().map(Value::to_string))
+        .bind(source.config.as_ref().map(Value::to_string))
+        .bind(created_by_agent_id.map(|u| u.to_string()))
+        .bind(created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let copied = tool_policy_from(&row)?;
+        tx.commit().await?;
+        Ok(copied)
+    }
+
+    /// Reorder generic policies in one tx (W3-19): priority =
+    /// 1-based ordinality * 100. Duplicate-id and foreign-id
+    /// checks are the caller's (TS service order).
+    pub async fn reorder_policies(
+        &self,
+        company_id: Uuid,
+        ordered_ids: &[Uuid],
+    ) -> StoreResult<ReorderPoliciesOutcome> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies \
+             WHERE company_id = ? AND policy_type <> 'trust_rule'"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let known: std::collections::HashSet<Uuid> = rows
+            .iter()
+            .map(|row| tool_policy_from(row).map(|p| p.id))
+            .collect::<StoreResult<std::collections::HashSet<Uuid>>>()?;
+        let missing: Vec<Uuid> = ordered_ids
+            .iter()
+            .filter(|id| !known.contains(id))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            return Ok(ReorderPoliciesOutcome::Missing(missing));
+        }
+        if ordered_ids.len() != known.len() {
+            return Ok(ReorderPoliciesOutcome::Incomplete {
+                expected: known.len(),
+                received: ordered_ids.len(),
+            });
+        }
+        for (index, policy_id) in ordered_ids.iter().enumerate() {
+            let priority = (index as i64 + 1) * 100;
+            sqlx::query(
+                "UPDATE tool_policies SET priority = ?, updated_at = ? \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(priority)
+            .bind(&stamp)
+            .bind(policy_id.to_string())
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(ReorderPoliciesOutcome::Applied(
+            self.list_policies(company_id).await?,
+        ))
+    }
+
+    /// Soft-revoke a trust rule (W3-19; TS `revokeTrustRule`
+    /// policy half): `enabled = false`, config.trustRule
+    /// merge with `revokedAt` preserved on re-revoke.
+    /// Returns the updated row, or NotFound (message verbatim).
+    pub async fn revoke_trust_rule(
+        &self,
+        company_id: Uuid,
+        policy_id: Uuid,
+        reason: Option<&str>,
+        revoked_by_agent_id: Option<Uuid>,
+        revoked_by_user_id: Option<&str>,
+    ) -> StoreResult<ToolPolicyRow> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies \
+             WHERE id = ? AND company_id = ?"
+        )))
+        .bind(policy_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound("Tool trust rule not found".to_owned()));
+        };
+        let existing = tool_policy_from(&row)?;
+        if existing.policy_type != "trust_rule" {
+            return Err(StoreError::NotFound("Tool trust rule not found".to_owned()));
+        }
+        let mut config = existing
+            .config
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut rule = config
+            .get("trustRule")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if !rule.contains_key("revokedAt") || rule.get("revokedAt").is_none_or(Value::is_null) {
+            rule.insert("revokedAt".to_owned(), Value::String(stamp.clone()));
+        }
+        rule.insert(
+            "revokedByAgentId".to_owned(),
+            revoked_by_agent_id
+                .map(|u| Value::String(u.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        rule.insert(
+            "revokedByUserId".to_owned(),
+            revoked_by_user_id
+                .map(|u| Value::String(u.to_owned()))
+                .unwrap_or(Value::Null),
+        );
+        rule.insert(
+            "revocationReason".to_owned(),
+            reason
+                .map(|r| Value::String(r.to_owned()))
+                .unwrap_or(Value::Null),
+        );
+        config.insert("trustRule".to_owned(), Value::Object(rule));
+        sqlx::query(
+            "UPDATE tool_policies SET enabled = 0, config = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(Value::Object(config).to_string())
+        .bind(&stamp)
+        .bind(policy_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies WHERE id = ?"
+        )))
+        .bind(policy_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let updated = tool_policy_from(&row)?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// Record a trust-rule hit (W3-19): hitCount++, lastHitAt,
+    /// in config.trustRule (one tx). Returns the new hit count.
+    pub async fn record_trust_rule_hit(&self, policy_id: Uuid, now_iso: &str) -> StoreResult<i64> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_POLICY_COLUMNS} FROM tool_policies WHERE id = ?"
+        )))
+        .bind(policy_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let existing = tool_policy_from(&row)?;
+        let mut config = existing
+            .config
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut rule = config
+            .get("trustRule")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let hits = rule
+            .get("hitCount")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as i64
+            + 1;
+        rule.insert("hitCount".to_owned(), Value::from(hits));
+        rule.insert("lastHitAt".to_owned(), Value::String(now_iso.to_owned()));
+        config.insert("trustRule".to_owned(), Value::Object(rule));
+        sqlx::query("UPDATE tool_policies SET config = ?, updated_at = ? WHERE id = ?")
+            .bind(Value::Object(config).to_string())
+            .bind(now_iso)
+            .bind(policy_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(hits)
+    }
+
+    /// Insert one `tool_access_audit_events` row (W3-19).
+    pub async fn insert_audit_event(
+        &self,
+        company_id: Uuid,
+        event: &NewToolAccessAuditEvent,
+    ) -> StoreResult<ToolAccessAuditEventRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_access_audit_events \
+             (id, company_id, gateway_id, gateway_token_id, gateway_public_id, \
+              client_name, correlation_id, connection_id, catalog_entry_id, \
+              actor_type, actor_id, action, outcome, reason_code, details, created_at) \
+             VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(event.connection_id.map(|u| u.to_string()))
+        .bind(event.catalog_entry_id.map(|u| u.to_string()))
+        .bind(&event.actor_type)
+        .bind(&event.actor_id)
+        .bind(&event.action)
+        .bind(&event.outcome)
+        .bind(&event.reason_code)
+        .bind(event.details.to_string())
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        match self.get_audit_event_by_id(id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound(format!("audit event {id}"))),
+        }
+    }
+
+    pub async fn get_audit_event_by_id(
+        &self,
+        event_id: Uuid,
+    ) -> StoreResult<Option<ToolAccessAuditEventRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_ACCESS_AUDIT_EVENT_COLUMNS} \
+             FROM tool_access_audit_events WHERE id = ?"
+        )))
+        .bind(event_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_access_audit_event_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Recent audit events for a company, newest first
+    /// (test/close-out reads; W3-22 owns the HTTP feed).
+    pub async fn list_audit_events(
+        &self,
+        company_id: Uuid,
+        limit: i64,
+    ) -> StoreResult<Vec<ToolAccessAuditEventRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_ACCESS_AUDIT_EVENT_COLUMNS} \
+             FROM tool_access_audit_events WHERE company_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_access_audit_event_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Peek a rate-limit counter row (W3-19 Q7).
+    pub async fn peek_rate_counter(
+        &self,
+        company_id: Uuid,
+        policy_id: Uuid,
+        counter_key: &str,
+        window_kind: &str,
+        window_start_at: &str,
+    ) -> StoreResult<Option<ToolRateLimitCounterRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_RATE_LIMIT_COUNTER_COLUMNS} FROM tool_rate_limit_counters \
+             WHERE company_id = ? AND policy_id = ? AND counter_key = ? \
+             AND window_kind = ? AND window_start_at = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(policy_id.to_string())
+        .bind(counter_key)
+        .bind(window_kind)
+        .bind(window_start_at)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_rate_limit_counter_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Consume one rate-limit admission atomically (W3-19
+    /// Q7; TS `enforceRateLimit` upsert): preserves spent
+    /// across limit edits; returns remaining after consume,
+    /// or None when already at/over limit (setWhere spent<limit).
+    pub async fn consume_rate_counter(
+        &self,
+        company_id: Uuid,
+        policy_id: Uuid,
+        counter_key: &str,
+        window_kind: &str,
+        window_start_at: &str,
+        window_reset_at: &str,
+        limit: i64,
+    ) -> StoreResult<Option<i64>> {
+        let stamp = fmt_time(now());
+        let row = sqlx::query(
+            "INSERT INTO tool_rate_limit_counters \
+             (id, company_id, policy_id, counter_key, scope_type, scope_id, \
+              window_kind, window_start_at, \"limit\", remaining, reset_at, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'policy', ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, policy_id, counter_key, window_kind, \
+              window_start_at) \
+             DO UPDATE SET \"limit\" = ?, \
+              remaining = max(0, ? - (\"limit\" - remaining) - 1), \
+              reset_at = ?, updated_at = ? \
+             WHERE \"limit\" - remaining < ? \
+             RETURNING remaining",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(policy_id.to_string())
+        .bind(counter_key)
+        .bind(policy_id.to_string())
+        .bind(window_kind)
+        .bind(window_start_at)
+        .bind(limit)
+        .bind(limit - 1)
+        .bind(window_reset_at)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(limit)
+        .bind(limit)
+        .bind(window_reset_at)
+        .bind(&stamp)
+        .bind(limit)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(int(&row, "remaining")?)),
+            None => Ok(None),
+        }
     }
 
     /// The company-default profile id via its company binding
@@ -13912,6 +14603,115 @@ pub struct SkillTestRunTemplatePatch {
     pub updated_by_user_id: Option<Option<String>>,
 }
 
+/// One `tool_policies` row (W3-19, migration 0086). JSON
+/// columns stay parsed `Value`s (TEXT at rest).
+#[derive(Debug, Clone)]
+pub struct ToolPolicyRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+    pub policy_type: String,
+    pub priority: i64,
+    pub enabled: bool,
+    pub selectors: Value,
+    pub conditions: Option<Value>,
+    pub config: Option<Value>,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Create input for `tool_policies` (W3-19).
+#[derive(Debug, Clone)]
+pub struct NewToolPolicy {
+    pub name: String,
+    pub description: Option<String>,
+    pub policy_type: String,
+    pub priority: i64,
+    pub enabled: bool,
+    pub selectors: Value,
+    pub conditions: Option<Value>,
+    pub config: Option<Value>,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+}
+
+/// Presence-aware patch (W3-19 update): `Some` applies.
+#[derive(Debug, Clone, Default)]
+pub struct ToolPolicyPatch {
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    pub policy_type: Option<String>,
+    pub priority: Option<i64>,
+    pub enabled: Option<bool>,
+    pub selectors: Option<Value>,
+    pub conditions: Option<Option<Value>>,
+    pub config: Option<Option<Value>>,
+}
+
+/// Reorder outcome (W3-19): applied list, or the exact
+/// failure the route renders as a details-carrying 422.
+#[derive(Debug, Clone)]
+pub enum ReorderPoliciesOutcome {
+    Applied(Vec<ToolPolicyRow>),
+    Missing(Vec<Uuid>),
+    Incomplete { expected: usize, received: usize },
+}
+
+/// One `tool_access_audit_events` row (W3-19, 0086).
+#[derive(Debug, Clone)]
+pub struct ToolAccessAuditEventRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub gateway_id: Option<String>,
+    pub gateway_token_id: Option<String>,
+    pub gateway_public_id: Option<String>,
+    pub client_name: Option<String>,
+    pub correlation_id: Option<String>,
+    pub connection_id: Option<Uuid>,
+    pub catalog_entry_id: Option<Uuid>,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub action: String,
+    pub outcome: String,
+    pub reason_code: Option<String>,
+    pub details: Value,
+    pub created_at: String,
+}
+
+/// Insert input for `tool_access_audit_events` (W3-19).
+#[derive(Debug, Clone)]
+pub struct NewToolAccessAuditEvent {
+    pub connection_id: Option<Uuid>,
+    pub catalog_entry_id: Option<Uuid>,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub action: String,
+    pub outcome: String,
+    pub reason_code: Option<String>,
+    pub details: Value,
+}
+
+/// One `tool_rate_limit_counters` row (W3-19, 0086).
+#[derive(Debug, Clone)]
+pub struct ToolRateLimitCounterRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub policy_id: Uuid,
+    pub counter_key: String,
+    pub scope_type: String,
+    pub scope_id: String,
+    pub window_kind: String,
+    pub window_start_at: String,
+    pub limit: i64,
+    pub remaining: i64,
+    pub reset_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// One `tool_profiles` row (W3-17, migration 0079).
 #[derive(Debug, Clone)]
 pub struct ToolProfileRow {
@@ -14391,6 +15191,81 @@ fn tool_connection_install_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConn
         created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
         created_by_user_id: opt_text(row, "created_by_user_id")?,
         created_at: text(row, "created_at")?,
+    })
+}
+
+const TOOL_POLICY_COLUMNS: &str = "id, company_id, name, description, policy_type, \
+    priority, enabled, selectors, conditions, config, created_by_agent_id, \
+    created_by_user_id, created_at, updated_at";
+
+fn json_or_null(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+fn tool_policy_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolPolicyRow> {
+    Ok(ToolPolicyRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        name: text(row, "name")?,
+        description: opt_text(row, "description")?,
+        policy_type: text(row, "policy_type")?,
+        priority: int(row, "priority")?,
+        enabled: int(row, "enabled")? != 0,
+        selectors: json_or_null(&text(row, "selectors")?),
+        conditions: opt_text(row, "conditions")?.map(|raw| json_or_null(&raw)),
+        config: opt_text(row, "config")?.map(|raw| json_or_null(&raw)),
+        created_by_agent_id: opt_uuid(row, "created_by_agent_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+const TOOL_ACCESS_AUDIT_EVENT_COLUMNS: &str = "id, company_id, gateway_id, \
+    gateway_token_id, gateway_public_id, client_name, correlation_id, \
+    connection_id, catalog_entry_id, actor_type, actor_id, action, outcome, \
+    reason_code, details, created_at";
+
+fn tool_access_audit_event_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolAccessAuditEventRow> {
+    Ok(ToolAccessAuditEventRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        gateway_id: opt_text(row, "gateway_id")?,
+        gateway_token_id: opt_text(row, "gateway_token_id")?,
+        gateway_public_id: opt_text(row, "gateway_public_id")?,
+        client_name: opt_text(row, "client_name")?,
+        correlation_id: opt_text(row, "correlation_id")?,
+        connection_id: opt_uuid(row, "connection_id")?,
+        catalog_entry_id: opt_uuid(row, "catalog_entry_id")?,
+        actor_type: text(row, "actor_type")?,
+        actor_id: opt_text(row, "actor_id")?,
+        action: text(row, "action")?,
+        outcome: text(row, "outcome")?,
+        reason_code: opt_text(row, "reason_code")?,
+        details: json_or_null(&text(row, "details")?),
+        created_at: text(row, "created_at")?,
+    })
+}
+
+const TOOL_RATE_LIMIT_COUNTER_COLUMNS: &str = "id, company_id, policy_id, \
+    counter_key, scope_type, scope_id, window_kind, window_start_at, \
+    \"limit\", remaining, reset_at, created_at, updated_at";
+
+fn tool_rate_limit_counter_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolRateLimitCounterRow> {
+    Ok(ToolRateLimitCounterRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        policy_id: parse_uuid("policy_id", &text(row, "policy_id")?)?,
+        counter_key: text(row, "counter_key")?,
+        scope_type: text(row, "scope_type")?,
+        scope_id: text(row, "scope_id")?,
+        window_kind: text(row, "window_kind")?,
+        window_start_at: text(row, "window_start_at")?,
+        limit: int(row, "limit")?,
+        remaining: int(row, "remaining")?,
+        reset_at: text(row, "reset_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
     })
 }
 
