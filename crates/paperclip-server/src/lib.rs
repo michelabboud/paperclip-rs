@@ -80,6 +80,7 @@ pub mod routes_tool_catalog;
 pub mod routes_tool_connection_read_views;
 pub mod routes_tool_connections;
 pub mod routes_tool_content_deletion;
+pub mod routes_tool_gateway_execution;
 pub mod routes_tool_gateways;
 pub mod routes_tool_profiles;
 pub mod routes_tree_control;
@@ -312,6 +313,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_catalog::routes())
         .merge(routes_tool_content_deletion::routes())
         .merge(routes_tool_gateways::routes())
+        .merge(routes_tool_gateway_execution::routes())
         .merge(routes_agent_interactions::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_profiles::routes())
@@ -528,6 +530,16 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
                 && let Some(id) = rest.strip_suffix("/mcp")
             {
                 return !id.is_empty() && !id.contains('/');
+            }
+            // Tool gateway sessions/tools (W3-22): handlers
+            // self-authenticate with the x-paperclip-tool-
+            // gateway-token header; session create/revoke take
+            // board-or-agent actors via the normal extractor.
+            if *method == Method::GET && path == "/api/tool-gateway/tools" {
+                return true;
+            }
+            if *method == Method::POST && path == "/api/tool-gateway/tools/call" {
+                return true;
             }
             let Some(rest) = path.strip_prefix("/api/board-claim/") else {
                 return false;
@@ -2403,6 +2415,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-gateway/gateways/{gatewayId}/mcp",
         &["get", "post"],
         "MCP protocol for a named gateway by id (bearer-authorized)",
+    ),
+    (
+        "/api/tool-gateway/sessions",
+        &["post"],
+        "Create a tool gateway session",
+    ),
+    (
+        "/api/tool-gateway/sessions/{sessionId}/revoke",
+        &["post"],
+        "Revoke a tool gateway session",
+    ),
+    (
+        "/api/tool-gateway/tools",
+        &["get"],
+        "List tools for the gateway session in the token header",
+    ),
+    (
+        "/api/tool-gateway/tools/call",
+        &["post"],
+        "Call a tool through the gateway session in the token header",
     ),
     (
         "/api/tool-connections/{id}/profile-configuration",

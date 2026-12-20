@@ -1328,7 +1328,6 @@ async fn revoke_token(
 //   TS counts past the limit. Audit `requestCount` differs there.
 // - tool_error allow text is house-chosen (below).
 
-const TOOL_EXECUTION_UNAVAILABLE: &str = "Tool execution is not available yet.";
 const TOOL_APPROVAL_DESCRIPTION_SUFFIX: &str = "Requires human approval: calling it posts an approval card on your task and you will be woken with the result once decided.";
 const MAX_GATEWAY_TOOL_NAME_LENGTH: usize = 128 - 25;
 
@@ -1622,6 +1621,12 @@ struct GatewaySession {
     issue_id: Option<Uuid>,
     project_id: Option<Uuid>,
     originating_agent_id: Option<Uuid>,
+    created_by_user_id: Option<String>,
+    responsible_user_id: Option<String>,
+    client_subject_type: Option<String>,
+    client_subject_id: Option<String>,
+    client_name: Option<String>,
+    correlation_id: Option<String>,
     allowed_actions: Vec<String>,
     actor_type: String,
     actor_id: String,
@@ -2256,6 +2261,12 @@ async fn session_from_bearer(
         issue_id: gateway.issue_id,
         project_id: gateway.project_id,
         originating_agent_id,
+        created_by_user_id: token_row.created_by_user_id.clone(),
+        responsible_user_id: responsible_user_id.clone(),
+        client_subject_type: Some(token_row.subject_type.clone()),
+        client_subject_id: token_row.subject_id.clone(),
+        client_name: meta.client_name.clone(),
+        correlation_id: meta.correlation_id.clone(),
         allowed_actions: normalize_token_actions(&token_row.allowed_actions),
         actor_type: actor_type.to_owned(),
         actor_id,
@@ -2346,23 +2357,28 @@ fn risk_from_catalog(entry: &paperclip_db::ToolCatalogEntryRow) -> String {
 }
 
 #[derive(Clone)]
-struct GatewayDescriptor {
-    name: String,
-    display_name: String,
-    description: Option<String>,
-    parameters_schema: Option<Value>,
-    provider_type: String,
-    risk: String,
-    application_id: Option<Uuid>,
-    application_key: Option<String>,
-    connection_id: Option<Uuid>,
-    catalog_entry_id: Uuid,
-    upstream_tool_name: String,
+pub(crate) struct GatewayDescriptor {
+    pub(crate) name: String,
+    pub(crate) display_name: String,
+    pub(crate) description: Option<String>,
+    pub(crate) parameters_schema: Option<Value>,
+    pub(crate) provider_type: String,
+    pub(crate) risk: String,
+    pub(crate) application_id: Option<Uuid>,
+    pub(crate) application_key: Option<String>,
+    pub(crate) application_name: Option<String>,
+    pub(crate) connection_id: Option<Uuid>,
+    pub(crate) catalog_entry_id: Uuid,
+    pub(crate) upstream_tool_name: String,
+    pub(crate) catalog_name: String,
+    pub(crate) transport: String,
+    pub(crate) output_schema: Option<Value>,
+    pub(crate) annotations: Option<Value>,
 }
 
 /// Stored-catalog descriptors (TS `buildConnectedCatalogDescriptors`
 /// subset; see step-5 divergences in the section header).
-async fn build_descriptors(
+pub(crate) async fn build_descriptors(
     state: &AppState,
     company_id: Uuid,
 ) -> Result<Vec<GatewayDescriptor>, ApiError> {
@@ -2453,9 +2469,20 @@ async fn build_descriptors(
                 application_key: application
                     .as_ref()
                     .and_then(|app| app.application_key.clone()),
+                application_name: application.as_ref().map(|app| app.name.clone()),
                 connection_id: Some(entry.connection_id),
                 catalog_entry_id: entry.id,
                 upstream_tool_name: entry.tool_name.clone(),
+                catalog_name: entry.name.clone(),
+                transport: connection.transport.clone(),
+                output_schema: serde_json::from_str::<Value>(
+                    &entry.output_schema.clone().unwrap_or_default(),
+                )
+                .ok()
+                .filter(|v| !v.is_null()),
+                annotations: serde_json::from_str::<Value>(&entry.annotations)
+                    .ok()
+                    .filter(|v| !v.is_null()),
             },
         });
     }
@@ -2898,76 +2925,83 @@ async fn tools_call(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let input = decide_input_for(&session, descriptor, arguments, true);
-    let outcome = match decide_tool_access(&state.store, &input).await {
-        Ok(outcome) => outcome,
-        Err(error) => return ApiError::from(error).into_response(),
+    let exec_session = crate::routes_tool_gateway_execution::ExecutionSession {
+        company_id: session.company_id,
+        agent_id: session.agent_id,
+        run_id: session.run_id,
+        issue_id: session.issue_id,
+        project_id: session.project_id,
+        gateway_id: Some(session.gateway_id),
+        gateway_token_id: Some(session.gateway_token_id),
+        gateway_public_id: Some(session.gateway_public_id.clone()),
+        client_subject_type: session.client_subject_type.clone(),
+        client_subject_id: session.client_subject_id.clone(),
+        client_name: session.client_name.clone(),
+        correlation_id: session.correlation_id.clone(),
+        mcp_session_id: None,
+        originating_agent_id: session.originating_agent_id,
+        responsible_user_id: session.responsible_user_id.clone(),
+        created_by_user_id: session.created_by_user_id.clone(),
+        actor_type: session.actor_type.clone(),
+        actor_id: session.actor_id.clone(),
+        source: crate::routes_tool_gateway_execution::SessionSource::Named,
     };
-    let decision = &outcome.decision;
-    let allowed = decision
-        .get("allowed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if allowed {
-        // Live dispatch is W3-22 (plan Q7): the consuming decide
-        // side effects have landed; execution itself is stubbed.
-        return jsonrpc_result(
+    let tool_name = name.clone();
+    match crate::routes_tool_gateway_execution::execute_recorded(
+        state,
+        &exec_session,
+        descriptor,
+        arguments,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(crate::routes_tool_gateway_execution::ExecOutcome::Completed {
+            result_content,
+            result_data,
+            ..
+        }) => jsonrpc_result(
             id,
             json!({
-                "content": [{ "type": "text", "text": TOOL_EXECUTION_UNAVAILABLE }],
-                "isError": true,
+                "content": [{ "type": "text", "text": result_content }],
+                "structuredContent": result_data,
+                "isError": false,
             }),
-        );
+        ),
+        Ok(crate::routes_tool_gateway_execution::ExecOutcome::Stub { message, .. }) => {
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true,
+                }),
+            )
+        }
+        Ok(crate::routes_tool_gateway_execution::ExecOutcome::Replay { invocation }) => {
+            let text = invocation
+                .result_summary
+                .as_ref()
+                .map(|summary| summary.to_string())
+                .unwrap_or_default();
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false,
+                }),
+            )
+        }
+        Err(error) => {
+            let mut details = error.details.clone();
+            if let Some(object) = details.as_object_mut()
+                && !object.contains_key("tool")
+            {
+                object.insert("tool".to_owned(), Value::String(tool_name.clone()));
+            }
+            ProtocolError::new(error.status, &error.message, &error.reason_code, details).render(id)
+        }
     }
-    let decision_kind = decision_str(decision, "decision").unwrap_or("deny");
-    let reason_code = decision_str(decision, "reasonCode").unwrap_or(decision_kind);
-    let explanation = decision_str(decision, "explanation").unwrap_or(reason_code);
-    let matched_policy_ids = decision
-        .get("matchedPolicyIds")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    let rate_limit_state = decision
-        .get("rateLimitState")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let _ = protocol_audit(
-        state,
-        session.company_id,
-        Some(session.gateway_id),
-        Some(session.gateway_token_id),
-        Some(session.gateway_public_id.clone()),
-        meta,
-        &session.actor_type,
-        &session.actor_id,
-        "tool_gateway.call_denied",
-        "denied",
-        Some(reason_code),
-        json!({
-            "decision": decision_kind,
-            "reasonCode": reason_code,
-            "matchedPolicyIds": matched_policy_ids,
-            "tool": name,
-            "rateLimitState": rate_limit_state,
-        }),
-    )
-    .await;
-    let status = if decision_kind == "rate_limited" {
-        StatusCode::TOO_MANY_REQUESTS
-    } else {
-        StatusCode::FORBIDDEN
-    };
-    ProtocolError::new(
-        status,
-        explanation,
-        reason_code,
-        json!({
-            "tool": name,
-            "decision": decision_kind,
-            "matchedPolicyIds": matched_policy_ids,
-            "rateLimitState": rate_limit_state,
-        }),
-    )
-    .render(id)
 }
 
 #[cfg(test)]

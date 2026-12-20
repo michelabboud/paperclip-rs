@@ -409,6 +409,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0087_tool_mcp_gateways",
         include_str!("../migrations/0087_tool_mcp_gateways.sql"),
     ),
+    (
+        "0088_tool_gateway_execution",
+        include_str!("../migrations/0088_tool_gateway_execution.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -49458,6 +49462,1516 @@ impl Store {
                 )
             })?;
         Ok(())
+    }
+}
+
+// -- W3-22 tool gateway sessions / invocations / action
+// requests / call events (0088). TS types are text vocabularies
+// over constants.ts; no DB enums upstream.
+
+#[derive(Debug, Clone)]
+pub struct ToolGatewaySessionRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub agent_id: Uuid,
+    pub run_id: Uuid,
+    pub issue_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub gateway_id: Option<Uuid>,
+    pub gateway_token_id: Option<Uuid>,
+    pub gateway_public_id: Option<String>,
+    pub client_subject_type: Option<String>,
+    pub client_subject_id: Option<String>,
+    pub client_name: Option<String>,
+    pub mcp_session_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub created_by_user_id: Option<String>,
+    pub token_hash: String,
+    pub expires_at: String,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewToolGatewaySession {
+    pub company_id: Uuid,
+    pub agent_id: Uuid,
+    pub run_id: Uuid,
+    pub issue_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub gateway_id: Option<Uuid>,
+    pub gateway_token_id: Option<Uuid>,
+    pub gateway_public_id: Option<String>,
+    pub client_subject_type: Option<String>,
+    pub client_subject_id: Option<String>,
+    pub client_name: Option<String>,
+    pub mcp_session_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub created_by_user_id: Option<String>,
+    pub token_hash: String,
+    pub expires_at: String,
+}
+
+const TOOL_GATEWAY_SESSION_COLUMNS: &str = "id, company_id, agent_id, run_id, issue_id, project_id, gateway_id, gateway_token_id, gateway_public_id, client_subject_type, client_subject_id, client_name, mcp_session_id, correlation_id, created_by_user_id, token_hash, expires_at, last_used_at, revoked_at, created_at, updated_at";
+
+fn opt_json_value(row: &sqlx::any::AnyRow, name: &str) -> StoreResult<Option<Value>> {
+    match opt_text(row, name)? {
+        Some(raw) => Ok(serde_json::from_str(&raw).ok()),
+        None => Ok(None),
+    }
+}
+
+fn tool_gateway_session_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolGatewaySessionRow> {
+    Ok(ToolGatewaySessionRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        agent_id: parse_uuid("agent_id", &text(row, "agent_id")?)?,
+        run_id: parse_uuid("run_id", &text(row, "run_id")?)?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        project_id: opt_uuid(row, "project_id")?,
+        gateway_id: opt_uuid(row, "gateway_id")?,
+        gateway_token_id: opt_uuid(row, "gateway_token_id")?,
+        gateway_public_id: opt_text(row, "gateway_public_id")?,
+        client_subject_type: opt_text(row, "client_subject_type")?,
+        client_subject_id: opt_text(row, "client_subject_id")?,
+        client_name: opt_text(row, "client_name")?,
+        mcp_session_id: opt_text(row, "mcp_session_id")?,
+        correlation_id: opt_text(row, "correlation_id")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        token_hash: text(row, "token_hash")?,
+        expires_at: text(row, "expires_at")?,
+        last_used_at: opt_text(row, "last_used_at")?,
+        revoked_at: opt_text(row, "revoked_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+impl Store {
+    pub async fn insert_gateway_session(
+        &self,
+        session_id: Uuid,
+        new: &NewToolGatewaySession,
+    ) -> StoreResult<ToolGatewaySessionRow> {
+        let stamp = fmt_time(now());
+        let id = session_id;
+        sqlx::query(
+            "INSERT INTO tool_gateway_sessions (id, company_id, agent_id, run_id, issue_id, project_id, gateway_id, gateway_token_id, gateway_public_id, client_subject_type, client_subject_id, client_name, mcp_session_id, correlation_id, created_by_user_id, token_hash, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(new.agent_id.to_string())
+        .bind(new.run_id.to_string())
+        .bind(new.issue_id.map(|v| v.to_string()))
+        .bind(new.project_id.map(|v| v.to_string()))
+        .bind(new.gateway_id.map(|v| v.to_string()))
+        .bind(new.gateway_token_id.map(|v| v.to_string()))
+        .bind(&new.gateway_public_id)
+        .bind(&new.client_subject_type)
+        .bind(&new.client_subject_id)
+        .bind(&new.client_name)
+        .bind(&new.mcp_session_id)
+        .bind(&new.correlation_id)
+        .bind(&new.created_by_user_id)
+        .bind(&new.token_hash)
+        .bind(&new.expires_at)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_gateway_session_in_company(new.company_id, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool_gateway_session {id}")))
+    }
+
+    pub async fn find_gateway_session_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> StoreResult<Option<ToolGatewaySessionRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_GATEWAY_SESSION_COLUMNS} FROM tool_gateway_sessions WHERE token_hash = ?"
+        )))
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_gateway_session_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn find_gateway_session_by_id(
+        &self,
+        session_id: Uuid,
+    ) -> StoreResult<Option<ToolGatewaySessionRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_GATEWAY_SESSION_COLUMNS} FROM tool_gateway_sessions WHERE id = ?"
+        )))
+        .bind(session_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_gateway_session_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_gateway_session_in_company(
+        &self,
+        company_id: Uuid,
+        session_id: Uuid,
+    ) -> StoreResult<Option<ToolGatewaySessionRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_GATEWAY_SESSION_COLUMNS} FROM tool_gateway_sessions WHERE id = ? AND company_id = ?"
+        )))
+        .bind(session_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_gateway_session_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn touch_gateway_session(
+        &self,
+        company_id: Uuid,
+        session_id: Uuid,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE tool_gateway_sessions SET last_used_at = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(session_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn revoke_gateway_session(
+        &self,
+        company_id: Uuid,
+        session_id: Uuid,
+    ) -> StoreResult<Option<ToolGatewaySessionRow>> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE tool_gateway_sessions SET revoked_at = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(session_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_gateway_session_in_company(company_id, session_id)
+            .await
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolInvocationRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub idempotency_key: Option<String>,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub agent_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub execution_run_id: Option<Uuid>,
+    pub gateway_id: Option<Uuid>,
+    pub gateway_token_id: Option<Uuid>,
+    pub gateway_public_id: Option<String>,
+    pub client_subject_type: Option<String>,
+    pub client_subject_id: Option<String>,
+    pub client_name: Option<String>,
+    pub mcp_session_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub application_id: Option<Uuid>,
+    pub connection_id: Option<Uuid>,
+    pub catalog_entry_id: Option<Uuid>,
+    pub catalog_version_hash: Option<String>,
+    pub catalog_schema_hash: Option<String>,
+    pub provider_type: Option<String>,
+    pub application_key: Option<String>,
+    pub upstream_tool_name: Option<String>,
+    pub risk_level: Option<String>,
+    pub tool_name: String,
+    pub arguments_hash: Option<String>,
+    pub arguments_summary: Option<Value>,
+    pub policy_decision: Option<String>,
+    pub matched_policy_ids: Value,
+    pub policy_explanation: Option<Value>,
+    pub credential_scope_summary: Option<Value>,
+    pub header_policy_summary: Option<Value>,
+    pub approval_state: String,
+    pub status: String,
+    pub upstream_request_id: Option<String>,
+    pub result_hash: Option<String>,
+    pub result_summary: Option<Value>,
+    pub result_size_bytes: Option<i64>,
+    pub result_artifact_id: Option<Uuid>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub progress: Option<Value>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewToolInvocation {
+    pub company_id: Uuid,
+    pub idempotency_key: Option<String>,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub agent_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub execution_run_id: Option<Uuid>,
+    pub gateway_id: Option<Uuid>,
+    pub gateway_token_id: Option<Uuid>,
+    pub gateway_public_id: Option<String>,
+    pub client_subject_type: Option<String>,
+    pub client_subject_id: Option<String>,
+    pub client_name: Option<String>,
+    pub mcp_session_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub application_id: Option<Uuid>,
+    pub connection_id: Option<Uuid>,
+    pub catalog_entry_id: Option<Uuid>,
+    pub catalog_version_hash: Option<String>,
+    pub catalog_schema_hash: Option<String>,
+    pub provider_type: Option<String>,
+    pub application_key: Option<String>,
+    pub upstream_tool_name: Option<String>,
+    pub risk_level: Option<String>,
+    pub tool_name: String,
+    pub arguments_hash: Option<String>,
+    pub arguments_summary: Option<Value>,
+    pub policy_decision: Option<String>,
+    pub matched_policy_ids: Value,
+    pub policy_explanation: Option<Value>,
+    pub credential_scope_summary: Option<Value>,
+    pub header_policy_summary: Option<Value>,
+    pub approval_state: String,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InvocationPatch {
+    pub status: Option<String>,
+    pub approval_state: Option<String>,
+    pub error_code: Option<Option<String>>,
+    pub error_message: Option<Option<String>>,
+    pub result_summary: Option<Option<Value>>,
+    pub result_hash: Option<Option<String>>,
+    pub result_size_bytes: Option<Option<i64>>,
+    pub started_at: Option<Option<String>>,
+    pub completed_at: Option<Option<String>>,
+    pub upstream_request_id: Option<Option<String>>,
+    pub execution_run_id: Option<Option<Uuid>>,
+}
+
+const TOOL_INVOCATION_COLUMNS: &str = "id, company_id, idempotency_key, actor_type, actor_id, agent_id, issue_id, run_id, execution_run_id, gateway_id, gateway_token_id, gateway_public_id, client_subject_type, client_subject_id, client_name, mcp_session_id, correlation_id, application_id, connection_id, catalog_entry_id, catalog_version_hash, catalog_schema_hash, provider_type, application_key, upstream_tool_name, risk_level, tool_name, arguments_hash, arguments_summary, policy_decision, matched_policy_ids, policy_explanation, credential_scope_summary, header_policy_summary, approval_state, status, upstream_request_id, result_hash, result_summary, result_size_bytes, result_artifact_id, error_code, error_message, started_at, completed_at, progress, created_at, updated_at";
+
+fn opt_value_text(value: &Option<Value>) -> Option<String> {
+    value.as_ref().map(|v| v.to_string())
+}
+
+fn tool_invocation_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolInvocationRow> {
+    Ok(ToolInvocationRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        idempotency_key: opt_text(row, "idempotency_key")?,
+        actor_type: text(row, "actor_type")?,
+        actor_id: opt_text(row, "actor_id")?,
+        agent_id: opt_uuid(row, "agent_id")?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        run_id: opt_uuid(row, "run_id")?,
+        execution_run_id: opt_uuid(row, "execution_run_id")?,
+        gateway_id: opt_uuid(row, "gateway_id")?,
+        gateway_token_id: opt_uuid(row, "gateway_token_id")?,
+        gateway_public_id: opt_text(row, "gateway_public_id")?,
+        client_subject_type: opt_text(row, "client_subject_type")?,
+        client_subject_id: opt_text(row, "client_subject_id")?,
+        client_name: opt_text(row, "client_name")?,
+        mcp_session_id: opt_text(row, "mcp_session_id")?,
+        correlation_id: opt_text(row, "correlation_id")?,
+        application_id: opt_uuid(row, "application_id")?,
+        connection_id: opt_uuid(row, "connection_id")?,
+        catalog_entry_id: opt_uuid(row, "catalog_entry_id")?,
+        catalog_version_hash: opt_text(row, "catalog_version_hash")?,
+        catalog_schema_hash: opt_text(row, "catalog_schema_hash")?,
+        provider_type: opt_text(row, "provider_type")?,
+        application_key: opt_text(row, "application_key")?,
+        upstream_tool_name: opt_text(row, "upstream_tool_name")?,
+        risk_level: opt_text(row, "risk_level")?,
+        tool_name: text(row, "tool_name")?,
+        arguments_hash: opt_text(row, "arguments_hash")?,
+        arguments_summary: opt_json_value(row, "arguments_summary")?,
+        policy_decision: opt_text(row, "policy_decision")?,
+        matched_policy_ids: json_or_null(&text(row, "matched_policy_ids")?),
+        policy_explanation: opt_json_value(row, "policy_explanation")?,
+        credential_scope_summary: opt_json_value(row, "credential_scope_summary")?,
+        header_policy_summary: opt_json_value(row, "header_policy_summary")?,
+        approval_state: text(row, "approval_state")?,
+        status: text(row, "status")?,
+        upstream_request_id: opt_text(row, "upstream_request_id")?,
+        result_hash: opt_text(row, "result_hash")?,
+        result_summary: opt_json_value(row, "result_summary")?,
+        result_size_bytes: row.try_get::<Option<i64>, _>("result_size_bytes")?,
+        result_artifact_id: opt_uuid(row, "result_artifact_id")?,
+        error_code: opt_text(row, "error_code")?,
+        error_message: opt_text(row, "error_message")?,
+        started_at: opt_text(row, "started_at")?,
+        completed_at: opt_text(row, "completed_at")?,
+        progress: opt_json_value(row, "progress")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolActionRequestRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub invocation_id: Uuid,
+    pub issue_id: Option<Uuid>,
+    pub interaction_id: Option<Uuid>,
+    pub approval_id: Option<Uuid>,
+    pub status: String,
+    pub canonical_arguments_hash: String,
+    pub canonical_arguments_summary: Value,
+    pub signed_arguments: Option<String>,
+    pub preview_markdown: Option<String>,
+    pub requested_by_agent_id: Option<Uuid>,
+    pub requested_by_user_id: Option<String>,
+    pub resolved_by_agent_id: Option<Uuid>,
+    pub resolved_by_user_id: Option<String>,
+    pub decided_by_agent_id: Option<Uuid>,
+    pub decided_by_user_id: Option<String>,
+    pub decided_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub resolved_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewToolActionRequest {
+    pub company_id: Uuid,
+    pub invocation_id: Uuid,
+    pub issue_id: Option<Uuid>,
+    pub status: String,
+    pub canonical_arguments_hash: String,
+    pub canonical_arguments_summary: Value,
+    pub requested_by_agent_id: Option<Uuid>,
+    pub requested_by_user_id: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ActionRequestResolvePatch {
+    pub status: Option<String>,
+    pub resolved_by_agent_id: Option<Option<Uuid>>,
+    pub resolved_by_user_id: Option<Option<String>>,
+    pub decided_by_agent_id: Option<Option<Uuid>>,
+    pub decided_by_user_id: Option<Option<String>>,
+    pub decided_at: Option<Option<String>>,
+    pub resolved_at: Option<Option<String>>,
+}
+
+const TOOL_ACTION_REQUEST_COLUMNS: &str = "id, company_id, invocation_id, issue_id, interaction_id, approval_id, status, canonical_arguments_hash, canonical_arguments_summary, signed_arguments, preview_markdown, requested_by_agent_id, requested_by_user_id, resolved_by_agent_id, resolved_by_user_id, decided_by_agent_id, decided_by_user_id, decided_at, expires_at, resolved_at, created_at, updated_at";
+
+fn tool_action_request_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolActionRequestRow> {
+    Ok(ToolActionRequestRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        invocation_id: parse_uuid("invocation_id", &text(row, "invocation_id")?)?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        interaction_id: opt_uuid(row, "interaction_id")?,
+        approval_id: opt_uuid(row, "approval_id")?,
+        status: text(row, "status")?,
+        canonical_arguments_hash: text(row, "canonical_arguments_hash")?,
+        canonical_arguments_summary: json_or_null(&text(row, "canonical_arguments_summary")?),
+        signed_arguments: opt_text(row, "signed_arguments")?,
+        preview_markdown: opt_text(row, "preview_markdown")?,
+        requested_by_agent_id: opt_uuid(row, "requested_by_agent_id")?,
+        requested_by_user_id: opt_text(row, "requested_by_user_id")?,
+        resolved_by_agent_id: opt_uuid(row, "resolved_by_agent_id")?,
+        resolved_by_user_id: opt_text(row, "resolved_by_user_id")?,
+        decided_by_agent_id: opt_uuid(row, "decided_by_agent_id")?,
+        decided_by_user_id: opt_text(row, "decided_by_user_id")?,
+        decided_at: opt_text(row, "decided_at")?,
+        expires_at: opt_text(row, "expires_at")?,
+        resolved_at: opt_text(row, "resolved_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+impl Store {
+    pub async fn insert_invocation(
+        &self,
+        new: &NewToolInvocation,
+    ) -> StoreResult<ToolInvocationRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_invocations (id, company_id, idempotency_key, actor_type, actor_id, agent_id, issue_id, run_id, execution_run_id, gateway_id, gateway_token_id, gateway_public_id, client_subject_type, client_subject_id, client_name, mcp_session_id, correlation_id, application_id, connection_id, catalog_entry_id, catalog_version_hash, catalog_schema_hash, provider_type, application_key, upstream_tool_name, risk_level, tool_name, arguments_hash, arguments_summary, policy_decision, matched_policy_ids, policy_explanation, credential_scope_summary, header_policy_summary, approval_state, status, error_code, error_message, started_at, completed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(&new.idempotency_key)
+        .bind(&new.actor_type)
+        .bind(&new.actor_id)
+        .bind(new.agent_id.map(|v| v.to_string()))
+        .bind(new.issue_id.map(|v| v.to_string()))
+        .bind(new.run_id.map(|v| v.to_string()))
+        .bind(new.execution_run_id.map(|v| v.to_string()))
+        .bind(new.gateway_id.map(|v| v.to_string()))
+        .bind(new.gateway_token_id.map(|v| v.to_string()))
+        .bind(&new.gateway_public_id)
+        .bind(&new.client_subject_type)
+        .bind(&new.client_subject_id)
+        .bind(&new.client_name)
+        .bind(&new.mcp_session_id)
+        .bind(&new.correlation_id)
+        .bind(new.application_id.map(|v| v.to_string()))
+        .bind(new.connection_id.map(|v| v.to_string()))
+        .bind(new.catalog_entry_id.map(|v| v.to_string()))
+        .bind(&new.catalog_version_hash)
+        .bind(&new.catalog_schema_hash)
+        .bind(&new.provider_type)
+        .bind(&new.application_key)
+        .bind(&new.upstream_tool_name)
+        .bind(&new.risk_level)
+        .bind(&new.tool_name)
+        .bind(&new.arguments_hash)
+        .bind(opt_value_text(&new.arguments_summary))
+        .bind(&new.policy_decision)
+        .bind(new.matched_policy_ids.to_string())
+        .bind(opt_value_text(&new.policy_explanation))
+        .bind(opt_value_text(&new.credential_scope_summary))
+        .bind(opt_value_text(&new.header_policy_summary))
+        .bind(&new.approval_state)
+        .bind(&new.status)
+        .bind(&new.error_code)
+        .bind(&new.error_message)
+        .bind(&new.started_at)
+        .bind(&new.completed_at)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_invocation_in_company(new.company_id, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool_invocation {id}")))
+    }
+
+    pub async fn get_invocation_in_company(
+        &self,
+        company_id: Uuid,
+        invocation_id: Uuid,
+    ) -> StoreResult<Option<ToolInvocationRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_INVOCATION_COLUMNS} FROM tool_invocations WHERE id = ? AND company_id = ?"
+        )))
+        .bind(invocation_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_invocation_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn find_invocation_by_idempotency_key(
+        &self,
+        company_id: Uuid,
+        idempotency_key: &str,
+    ) -> StoreResult<Option<ToolInvocationRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_INVOCATION_COLUMNS} FROM tool_invocations WHERE company_id = ? AND idempotency_key = ? ORDER BY created_at ASC LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_invocation_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn update_invocation(
+        &self,
+        company_id: Uuid,
+        invocation_id: Uuid,
+        patch: &InvocationPatch,
+    ) -> StoreResult<Option<ToolInvocationRow>> {
+        let stamp = fmt_time(now());
+        let mut sets: Vec<&str> = vec!["updated_at = ?"];
+        let mut sql = String::from("UPDATE tool_invocations SET ");
+        let mut binds: Vec<String> = vec![stamp.clone()];
+        let push_text = |sets: &mut Vec<&str>,
+                         sql: &mut String,
+                         binds: &mut Vec<String>,
+                         col: &'static str,
+                         value: &str| {
+            sets.push(match col {
+                "status" => "status = ?",
+                "approval_state" => "approval_state = ?",
+                "error_code" => "error_code = ?",
+                "error_message" => "error_message = ?",
+                "result_hash" => "result_hash = ?",
+                "started_at" => "started_at = ?",
+                "completed_at" => "completed_at = ?",
+                "upstream_request_id" => "upstream_request_id = ?",
+                _ => "updated_at = ?",
+            });
+            binds.push(value.to_owned());
+            let _ = sql;
+        };
+        if let Some(value) = &patch.status {
+            push_text(&mut sets, &mut sql, &mut binds, "status", value);
+        }
+        if let Some(value) = &patch.approval_state {
+            push_text(&mut sets, &mut sql, &mut binds, "approval_state", value);
+        }
+        if let Some(value) = &patch.error_code {
+            match value {
+                Some(v) => push_text(&mut sets, &mut sql, &mut binds, "error_code", v),
+                None => sets.push("error_code = NULL"),
+            }
+        }
+        if let Some(value) = &patch.error_message {
+            match value {
+                Some(v) => push_text(&mut sets, &mut sql, &mut binds, "error_message", v),
+                None => sets.push("error_message = NULL"),
+            }
+        }
+        if let Some(value) = &patch.result_hash {
+            match value {
+                Some(v) => push_text(&mut sets, &mut sql, &mut binds, "result_hash", v),
+                None => sets.push("result_hash = NULL"),
+            }
+        }
+        if let Some(value) = &patch.started_at {
+            match value {
+                Some(v) => push_text(&mut sets, &mut sql, &mut binds, "started_at", v),
+                None => sets.push("started_at = NULL"),
+            }
+        }
+        if let Some(value) = &patch.completed_at {
+            match value {
+                Some(v) => push_text(&mut sets, &mut sql, &mut binds, "completed_at", v),
+                None => sets.push("completed_at = NULL"),
+            }
+        }
+        if let Some(value) = &patch.upstream_request_id {
+            match value {
+                Some(v) => push_text(&mut sets, &mut sql, &mut binds, "upstream_request_id", v),
+                None => sets.push("upstream_request_id = NULL"),
+            }
+        }
+        if let Some(value) = &patch.result_summary {
+            match value {
+                Some(v) => {
+                    sets.push("result_summary = ?");
+                    binds.push(v.to_string());
+                }
+                None => sets.push("result_summary = NULL"),
+            }
+        }
+        if let Some(value) = &patch.result_size_bytes {
+            match value {
+                Some(v) => {
+                    sets.push("result_size_bytes = ?");
+                    binds.push(v.to_string());
+                }
+                None => sets.push("result_size_bytes = NULL"),
+            }
+        }
+        if let Some(value) = &patch.execution_run_id {
+            match value {
+                Some(v) => {
+                    sets.push("execution_run_id = ?");
+                    binds.push(v.to_string());
+                }
+                None => sets.push("execution_run_id = NULL"),
+            }
+        }
+        sql.push_str(&sets.join(", "));
+        sql.push_str(" WHERE id = ? AND company_id = ?");
+        binds.push(invocation_id.to_string());
+        binds.push(company_id.to_string());
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for bind in &binds {
+            query = query.bind(bind);
+        }
+        query.execute(&self.pool).await?;
+        self.get_invocation_in_company(company_id, invocation_id)
+            .await
+    }
+
+    pub async fn insert_action_request(
+        &self,
+        new: &NewToolActionRequest,
+    ) -> StoreResult<ToolActionRequestRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_action_requests (id, company_id, invocation_id, issue_id, status, canonical_arguments_hash, canonical_arguments_summary, requested_by_agent_id, requested_by_user_id, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(new.invocation_id.to_string())
+        .bind(new.issue_id.map(|v| v.to_string()))
+        .bind(&new.status)
+        .bind(&new.canonical_arguments_hash)
+        .bind(new.canonical_arguments_summary.to_string())
+        .bind(new.requested_by_agent_id.map(|v| v.to_string()))
+        .bind(&new.requested_by_user_id)
+        .bind(&new.expires_at)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_action_request_in_company(new.company_id, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("tool_action_request {id}")))
+    }
+
+    pub async fn get_action_request_in_company(
+        &self,
+        company_id: Uuid,
+        action_request_id: Uuid,
+    ) -> StoreResult<Option<ToolActionRequestRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_ACTION_REQUEST_COLUMNS} FROM tool_action_requests WHERE id = ? AND company_id = ?"
+        )))
+        .bind(action_request_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_action_request_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_action_request_by_invocation(
+        &self,
+        company_id: Uuid,
+        invocation_id: Uuid,
+    ) -> StoreResult<Option<ToolActionRequestRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_ACTION_REQUEST_COLUMNS} FROM tool_action_requests WHERE invocation_id = ? AND company_id = ? ORDER BY created_at ASC LIMIT 1"
+        )))
+        .bind(invocation_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_action_request_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list_action_requests(
+        &self,
+        company_id: Uuid,
+        status: &str,
+    ) -> StoreResult<Vec<ToolActionRequestRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_ACTION_REQUEST_COLUMNS} FROM tool_action_requests WHERE company_id = ? AND status = ? ORDER BY created_at DESC, id DESC"
+        )))
+        .bind(company_id.to_string())
+        .bind(status)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tool_action_request_from).collect()
+    }
+
+    pub async fn sign_action_request(
+        &self,
+        company_id: Uuid,
+        action_request_id: Uuid,
+        signed_arguments: &str,
+        preview_markdown: Option<&str>,
+        interaction_id: Option<Uuid>,
+        approval_id: Option<Uuid>,
+    ) -> StoreResult<bool> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE tool_action_requests SET signed_arguments = ?, preview_markdown = ?, interaction_id = ?, approval_id = ?, updated_at = ? WHERE id = ? AND company_id = ? AND status = 'pending'",
+        )
+        .bind(signed_arguments)
+        .bind(preview_markdown)
+        .bind(interaction_id.map(|v| v.to_string()))
+        .bind(approval_id.map(|v| v.to_string()))
+        .bind(&stamp)
+        .bind(action_request_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn resolve_action_request(
+        &self,
+        company_id: Uuid,
+        action_request_id: Uuid,
+        patch: &ActionRequestResolvePatch,
+    ) -> StoreResult<Option<ToolActionRequestRow>> {
+        let stamp = fmt_time(now());
+        let mut sets: Vec<&str> = vec!["updated_at = ?"];
+        let mut binds: Vec<String> = vec![stamp.clone()];
+        if let Some(value) = &patch.status {
+            sets.push("status = ?");
+            binds.push(value.clone());
+        }
+        if let Some(value) = &patch.resolved_by_agent_id {
+            match value {
+                Some(v) => {
+                    sets.push("resolved_by_agent_id = ?");
+                    binds.push(v.to_string());
+                }
+                None => sets.push("resolved_by_agent_id = NULL"),
+            }
+        }
+        if let Some(value) = &patch.resolved_by_user_id {
+            match value {
+                Some(v) => {
+                    sets.push("resolved_by_user_id = ?");
+                    binds.push(v.clone());
+                }
+                None => sets.push("resolved_by_user_id = NULL"),
+            }
+        }
+        if let Some(value) = &patch.decided_by_agent_id {
+            match value {
+                Some(v) => {
+                    sets.push("decided_by_agent_id = ?");
+                    binds.push(v.to_string());
+                }
+                None => sets.push("decided_by_agent_id = NULL"),
+            }
+        }
+        if let Some(value) = &patch.decided_by_user_id {
+            match value {
+                Some(v) => {
+                    sets.push("decided_by_user_id = ?");
+                    binds.push(v.clone());
+                }
+                None => sets.push("decided_by_user_id = NULL"),
+            }
+        }
+        if let Some(value) = &patch.decided_at {
+            match value {
+                Some(v) => {
+                    sets.push("decided_at = ?");
+                    binds.push(v.clone());
+                }
+                None => sets.push("decided_at = NULL"),
+            }
+        }
+        if let Some(value) = &patch.resolved_at {
+            match value {
+                Some(v) => {
+                    sets.push("resolved_at = ?");
+                    binds.push(v.clone());
+                }
+                None => sets.push("resolved_at = NULL"),
+            }
+        }
+        let mut sql = String::from("UPDATE tool_action_requests SET ");
+        sql.push_str(&sets.join(", "));
+        sql.push_str(" WHERE id = ? AND company_id = ?");
+        binds.push(action_request_id.to_string());
+        binds.push(company_id.to_string());
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for bind in &binds {
+            query = query.bind(bind);
+        }
+        query.execute(&self.pool).await?;
+        self.get_action_request_in_company(company_id, action_request_id)
+            .await
+    }
+
+    pub async fn claim_action_request_executing(
+        &self,
+        company_id: Uuid,
+        action_request_id: Uuid,
+    ) -> StoreResult<bool> {
+        let stamp = fmt_time(now());
+        let result = sqlx::query(
+            "UPDATE tool_action_requests SET status = 'executing', updated_at = ? WHERE id = ? AND company_id = ? AND status = 'approved'",
+        )
+        .bind(&stamp)
+        .bind(action_request_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn insert_action_delivery(
+        &self,
+        company_id: Uuid,
+        action_request_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT OR IGNORE INTO tool_action_deliveries (action_request_id, company_id, issue_id, interaction_id, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(action_request_id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolCallEventRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub event_type: String,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub agent_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub gateway_id: Option<Uuid>,
+    pub gateway_token_id: Option<Uuid>,
+    pub gateway_public_id: Option<String>,
+    pub client_subject_type: Option<String>,
+    pub client_subject_id: Option<String>,
+    pub client_name: Option<String>,
+    pub mcp_session_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub application_id: Option<Uuid>,
+    pub connection_id: Option<Uuid>,
+    pub catalog_entry_id: Option<Uuid>,
+    pub invocation_id: Option<Uuid>,
+    pub action_request_id: Option<Uuid>,
+    pub runtime_slot_id: Option<Uuid>,
+    pub tool_name: Option<String>,
+    pub decision: Option<String>,
+    pub matched_policy_ids: Value,
+    pub reason_code: Option<String>,
+    pub policy_explanation: Option<Value>,
+    pub credential_scope_summary: Option<Value>,
+    pub header_policy_summary: Option<Value>,
+    pub outcome: String,
+    pub latency_ms: Option<i64>,
+    pub arguments_summary: Option<Value>,
+    pub request_hash: Option<String>,
+    pub request_summary: Option<Value>,
+    pub result_hash: Option<String>,
+    pub result_summary: Option<Value>,
+    pub result_size_bytes: Option<i64>,
+    pub redaction_plan: Option<Value>,
+    pub rate_limit_state: Option<Value>,
+    pub metadata: Option<Value>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewToolCallEvent {
+    pub company_id: Uuid,
+    pub event_type: String,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub agent_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub gateway_id: Option<Uuid>,
+    pub gateway_token_id: Option<Uuid>,
+    pub gateway_public_id: Option<String>,
+    pub client_subject_type: Option<String>,
+    pub client_subject_id: Option<String>,
+    pub client_name: Option<String>,
+    pub mcp_session_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub application_id: Option<Uuid>,
+    pub connection_id: Option<Uuid>,
+    pub catalog_entry_id: Option<Uuid>,
+    pub invocation_id: Option<Uuid>,
+    pub action_request_id: Option<Uuid>,
+    pub runtime_slot_id: Option<Uuid>,
+    pub tool_name: Option<String>,
+    pub decision: Option<String>,
+    pub matched_policy_ids: Value,
+    pub reason_code: Option<String>,
+    pub policy_explanation: Option<Value>,
+    pub credential_scope_summary: Option<Value>,
+    pub header_policy_summary: Option<Value>,
+    pub outcome: String,
+    pub latency_ms: Option<i64>,
+    pub arguments_summary: Option<Value>,
+    pub request_hash: Option<String>,
+    pub request_summary: Option<Value>,
+    pub result_hash: Option<String>,
+    pub result_summary: Option<Value>,
+    pub result_size_bytes: Option<i64>,
+    pub redaction_plan: Option<Value>,
+    pub rate_limit_state: Option<Value>,
+    pub metadata: Option<Value>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+const TOOL_CALL_EVENT_COLUMNS: &str = "id, company_id, event_type, actor_type, actor_id, agent_id, run_id, issue_id, gateway_id, gateway_token_id, gateway_public_id, client_subject_type, client_subject_id, client_name, mcp_session_id, correlation_id, application_id, connection_id, catalog_entry_id, invocation_id, action_request_id, runtime_slot_id, tool_name, decision, matched_policy_ids, reason_code, policy_explanation, credential_scope_summary, header_policy_summary, outcome, latency_ms, arguments_summary, request_hash, request_summary, result_hash, result_summary, result_size_bytes, redaction_plan, rate_limit_state, metadata, error_code, error_message, created_at";
+
+fn tool_call_event_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolCallEventRow> {
+    Ok(ToolCallEventRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        event_type: text(row, "event_type")?,
+        actor_type: text(row, "actor_type")?,
+        actor_id: opt_text(row, "actor_id")?,
+        agent_id: opt_uuid(row, "agent_id")?,
+        run_id: opt_uuid(row, "run_id")?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        gateway_id: opt_uuid(row, "gateway_id")?,
+        gateway_token_id: opt_uuid(row, "gateway_token_id")?,
+        gateway_public_id: opt_text(row, "gateway_public_id")?,
+        client_subject_type: opt_text(row, "client_subject_type")?,
+        client_subject_id: opt_text(row, "client_subject_id")?,
+        client_name: opt_text(row, "client_name")?,
+        mcp_session_id: opt_text(row, "mcp_session_id")?,
+        correlation_id: opt_text(row, "correlation_id")?,
+        application_id: opt_uuid(row, "application_id")?,
+        connection_id: opt_uuid(row, "connection_id")?,
+        catalog_entry_id: opt_uuid(row, "catalog_entry_id")?,
+        invocation_id: opt_uuid(row, "invocation_id")?,
+        action_request_id: opt_uuid(row, "action_request_id")?,
+        runtime_slot_id: opt_uuid(row, "runtime_slot_id")?,
+        tool_name: opt_text(row, "tool_name")?,
+        decision: opt_text(row, "decision")?,
+        matched_policy_ids: json_or_null(&text(row, "matched_policy_ids")?),
+        reason_code: opt_text(row, "reason_code")?,
+        policy_explanation: opt_json_value(row, "policy_explanation")?,
+        credential_scope_summary: opt_json_value(row, "credential_scope_summary")?,
+        header_policy_summary: opt_json_value(row, "header_policy_summary")?,
+        outcome: text(row, "outcome")?,
+        latency_ms: row.try_get::<Option<i64>, _>("latency_ms")?,
+        arguments_summary: opt_json_value(row, "arguments_summary")?,
+        request_hash: opt_text(row, "request_hash")?,
+        request_summary: opt_json_value(row, "request_summary")?,
+        result_hash: opt_text(row, "result_hash")?,
+        result_summary: opt_json_value(row, "result_summary")?,
+        result_size_bytes: row.try_get::<Option<i64>, _>("result_size_bytes")?,
+        redaction_plan: opt_json_value(row, "redaction_plan")?,
+        rate_limit_state: opt_json_value(row, "rate_limit_state")?,
+        metadata: opt_json_value(row, "metadata")?,
+        error_code: opt_text(row, "error_code")?,
+        error_message: opt_text(row, "error_message")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditFeedFilter {
+    pub gateway_id: Option<Uuid>,
+    /// Matches application_id OR connection_id on event/invocation.
+    pub application_id: Option<Uuid>,
+    pub agent_id: Option<Uuid>,
+    pub window_started_at: Option<String>,
+    pub cursor: Option<(String, String)>,
+    /// Normalized outcome group: allowed|blocked|asked_first|waiting|failed.
+    pub outcome_group: Option<String>,
+    pub search_pattern: Option<String>,
+    pub search_agent_ids: Vec<Uuid>,
+    pub search_application_ids: Vec<Uuid>,
+    pub search_connection_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditFeedCallRow {
+    pub event: ToolCallEventRow,
+    pub inv_tool_name: Option<String>,
+    pub inv_status: Option<String>,
+    pub inv_policy_decision: Option<String>,
+    pub inv_approval_state: Option<String>,
+    pub inv_arguments_summary: Option<Value>,
+    pub inv_result_summary: Option<Value>,
+    pub inv_result_size_bytes: Option<i64>,
+    pub inv_error_code: Option<String>,
+    pub inv_error_message: Option<String>,
+    pub inv_started_at: Option<String>,
+    pub inv_completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditNameMatches {
+    pub agent_ids: Vec<Uuid>,
+    pub application_ids: Vec<Uuid>,
+    pub connection_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditLifecycleRow {
+    pub id: String,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub action: String,
+    pub entity_id: Option<String>,
+    pub details: Option<Value>,
+    pub agent_id: Option<Uuid>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunGatewayContext {
+    pub company_id: Uuid,
+    pub agent_id: Uuid,
+    pub status: String,
+    pub bound_issue_id: Option<Uuid>,
+    pub snapshot_project_id: Option<Uuid>,
+    pub snapshot_routine_id: Option<Uuid>,
+    pub responsible_user_id: Option<String>,
+}
+
+fn like_escape(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for ch in term.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+impl Store {
+    pub async fn insert_call_event(&self, new: &NewToolCallEvent) -> StoreResult<ToolCallEventRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_call_events (id, company_id, event_type, actor_type, actor_id, agent_id, run_id, issue_id, gateway_id, gateway_token_id, gateway_public_id, client_subject_type, client_subject_id, client_name, mcp_session_id, correlation_id, application_id, connection_id, catalog_entry_id, invocation_id, action_request_id, runtime_slot_id, tool_name, decision, matched_policy_ids, reason_code, policy_explanation, credential_scope_summary, header_policy_summary, outcome, latency_ms, arguments_summary, request_hash, request_summary, result_hash, result_summary, result_size_bytes, redaction_plan, rate_limit_state, metadata, error_code, error_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(&new.event_type)
+        .bind(&new.actor_type)
+        .bind(&new.actor_id)
+        .bind(new.agent_id.map(|v| v.to_string()))
+        .bind(new.run_id.map(|v| v.to_string()))
+        .bind(new.issue_id.map(|v| v.to_string()))
+        .bind(new.gateway_id.map(|v| v.to_string()))
+        .bind(new.gateway_token_id.map(|v| v.to_string()))
+        .bind(&new.gateway_public_id)
+        .bind(&new.client_subject_type)
+        .bind(&new.client_subject_id)
+        .bind(&new.client_name)
+        .bind(&new.mcp_session_id)
+        .bind(&new.correlation_id)
+        .bind(new.application_id.map(|v| v.to_string()))
+        .bind(new.connection_id.map(|v| v.to_string()))
+        .bind(new.catalog_entry_id.map(|v| v.to_string()))
+        .bind(new.invocation_id.map(|v| v.to_string()))
+        .bind(new.action_request_id.map(|v| v.to_string()))
+        .bind(new.runtime_slot_id.map(|v| v.to_string()))
+        .bind(&new.tool_name)
+        .bind(&new.decision)
+        .bind(new.matched_policy_ids.to_string())
+        .bind(&new.reason_code)
+        .bind(opt_value_text(&new.policy_explanation))
+        .bind(opt_value_text(&new.credential_scope_summary))
+        .bind(opt_value_text(&new.header_policy_summary))
+        .bind(&new.outcome)
+        .bind(new.latency_ms)
+        .bind(opt_value_text(&new.arguments_summary))
+        .bind(&new.request_hash)
+        .bind(opt_value_text(&new.request_summary))
+        .bind(&new.result_hash)
+        .bind(opt_value_text(&new.result_summary))
+        .bind(new.result_size_bytes)
+        .bind(opt_value_text(&new.redaction_plan))
+        .bind(opt_value_text(&new.rate_limit_state))
+        .bind(opt_value_text(&new.metadata))
+        .bind(&new.error_code)
+        .bind(&new.error_message)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CALL_EVENT_COLUMNS} FROM tool_call_events WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => tool_call_event_from(&row),
+            None => Err(StoreError::NotFound(format!("tool_call_event {id}"))),
+        }
+    }
+
+    /// Audit feed call-events page (TS route query): activity
+    /// event types joined LEFT to invocations, keyset desc.
+    pub async fn list_audit_feed_call_events(
+        &self,
+        company_id: Uuid,
+        filter: &AuditFeedFilter,
+        limit: i64,
+    ) -> StoreResult<Vec<AuditFeedCallRow>> {
+        let mut sql = String::from(
+            "SELECT e.*, i.tool_name AS inv_tool_name, i.status AS inv_status, i.policy_decision AS inv_policy_decision, i.approval_state AS inv_approval_state, i.arguments_summary AS inv_arguments_summary, i.result_summary AS inv_result_summary, i.result_size_bytes AS inv_result_size_bytes, i.error_code AS inv_error_code, i.error_message AS inv_error_message, i.started_at AS inv_started_at, i.completed_at AS inv_completed_at FROM tool_call_events e LEFT JOIN tool_invocations i ON i.id = e.invocation_id WHERE e.company_id = ? AND e.event_type IN ('call_completed', 'call_failed', 'call_denied', 'approval_requested', 'approval_resolved')",
+        );
+        if filter.window_started_at.is_some() {
+            sql.push_str(" AND e.created_at >= ?");
+        }
+        if filter.cursor.is_some() {
+            sql.push_str(" AND (e.created_at < ? OR (e.created_at = ? AND e.id < ?))");
+        }
+        if filter.gateway_id.is_some() {
+            sql.push_str(" AND (e.gateway_id = ? OR i.gateway_id = ?)");
+        }
+        if filter.application_id.is_some() {
+            sql.push_str(" AND (e.application_id = ? OR e.connection_id = ? OR i.application_id = ? OR i.connection_id = ?)");
+        }
+        if filter.agent_id.is_some() {
+            sql.push_str(" AND (e.agent_id = ? OR i.agent_id = ?)");
+        }
+        match filter.outcome_group.as_deref() {
+            Some("allowed") => {
+                sql.push_str(" AND (e.event_type = 'call_completed' OR (e.event_type = 'approval_resolved' AND e.outcome = 'success') OR e.decision = 'allow')");
+            }
+            Some("blocked") => {
+                sql.push_str(" AND (e.event_type = 'call_denied' OR e.outcome = 'denied' OR e.decision = 'deny')");
+            }
+            Some("asked_first") => {
+                sql.push_str(" AND e.event_type = 'approval_requested'");
+            }
+            Some("waiting") => {
+                sql.push_str(" AND e.decision = 'defer_runtime'");
+            }
+            Some("failed") => {
+                sql.push_str(" AND (e.event_type = 'call_failed' OR e.outcome IN ('failure', 'timeout', 'cancelled')) AND e.decision != 'defer_runtime'");
+            }
+            _ => {}
+        }
+        if filter.search_pattern.is_some() {
+            sql.push_str(" AND (e.event_type LIKE ? ESCAPE '\\' OR e.tool_name LIKE ? ESCAPE '\\' OR e.reason_code LIKE ? ESCAPE '\\' OR json_extract(e.metadata, '$.upstreamToolName') LIKE ? ESCAPE '\\' OR i.tool_name LIKE ? ESCAPE '\\'");
+            for (column, ids) in [
+                ("e.agent_id", filter.search_agent_ids.len()),
+                ("i.agent_id", filter.search_agent_ids.len()),
+                ("e.application_id", filter.search_application_ids.len()),
+                ("i.application_id", filter.search_application_ids.len()),
+                ("e.connection_id", filter.search_connection_ids.len()),
+                ("i.connection_id", filter.search_connection_ids.len()),
+            ] {
+                if ids == 0 {
+                    sql.push_str(" OR 1 = 0");
+                } else {
+                    let placeholders: Vec<&str> = (0..ids).map(|_| "?").collect();
+                    sql.push_str(&format!(" OR {column} IN ({})", placeholders.join(",")));
+                }
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY e.created_at DESC, e.id DESC LIMIT ?");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        if let Some(started) = &filter.window_started_at {
+            query = query.bind(started.clone());
+        }
+        if let Some((created_at, id)) = &filter.cursor {
+            query = query
+                .bind(created_at.clone())
+                .bind(created_at.clone())
+                .bind(id.clone());
+        }
+        if let Some(gateway_id) = filter.gateway_id {
+            let value = gateway_id.to_string();
+            query = query.bind(value.clone()).bind(value);
+        }
+        if let Some(application_id) = filter.application_id {
+            let value = application_id.to_string();
+            query = query
+                .bind(value.clone())
+                .bind(value.clone())
+                .bind(value.clone())
+                .bind(value);
+        }
+        if let Some(agent_id) = filter.agent_id {
+            let value = agent_id.to_string();
+            query = query.bind(value.clone()).bind(value);
+        }
+        if let Some(pattern) = &filter.search_pattern {
+            for _ in 0..5 {
+                query = query.bind(pattern.clone());
+            }
+            for ids in [
+                &filter.search_agent_ids,
+                &filter.search_agent_ids,
+                &filter.search_application_ids,
+                &filter.search_application_ids,
+                &filter.search_connection_ids,
+                &filter.search_connection_ids,
+            ] {
+                for id in ids {
+                    query = query.bind(id.to_string());
+                }
+            }
+        }
+        query = query.bind(limit);
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(AuditFeedCallRow {
+                event: tool_call_event_from(row)?,
+                inv_tool_name: opt_text(row, "inv_tool_name")?,
+                inv_status: opt_text(row, "inv_status")?,
+                inv_policy_decision: opt_text(row, "inv_policy_decision")?,
+                inv_approval_state: opt_text(row, "inv_approval_state")?,
+                inv_arguments_summary: opt_json_value(row, "inv_arguments_summary")?,
+                inv_result_summary: opt_json_value(row, "inv_result_summary")?,
+                inv_result_size_bytes: row.try_get::<Option<i64>, _>("inv_result_size_bytes")?,
+                inv_error_code: opt_text(row, "inv_error_code")?,
+                inv_error_message: opt_text(row, "inv_error_message")?,
+                inv_started_at: opt_text(row, "inv_started_at")?,
+                inv_completed_at: opt_text(row, "inv_completed_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn search_audit_names(
+        &self,
+        company_id: Uuid,
+        term: &str,
+    ) -> StoreResult<AuditNameMatches> {
+        let pattern = format!("%{}%", like_escape(term.trim()));
+        let parse_ids = |rows: Vec<String>| -> Vec<Uuid> {
+            rows.iter()
+                .filter_map(|raw| Uuid::parse_str(raw).ok())
+                .collect()
+        };
+        let agents = parse_ids(
+            sqlx::query_scalar(
+                "SELECT id FROM agents WHERE company_id = ? AND name LIKE ? ESCAPE '\\'",
+            )
+            .bind(company_id.to_string())
+            .bind(&pattern)
+            .fetch_all(&self.pool)
+            .await?,
+        );
+        let applications = parse_ids(
+            sqlx::query_scalar(
+                "SELECT id FROM tool_applications WHERE company_id = ? AND name LIKE ? ESCAPE '\\'",
+            )
+            .bind(company_id.to_string())
+            .bind(&pattern)
+            .fetch_all(&self.pool)
+            .await?,
+        );
+        let mut connections = parse_ids(
+            sqlx::query_scalar(
+                "SELECT id FROM tool_connections WHERE company_id = ? AND name LIKE ? ESCAPE '\\'",
+            )
+            .bind(company_id.to_string())
+            .bind(&pattern)
+            .fetch_all(&self.pool)
+            .await?,
+        );
+        for app in &applications {
+            let rows: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM tool_connections WHERE company_id = ? AND application_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(app.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+            connections.extend(parse_ids(rows));
+        }
+        connections.sort();
+        connections.dedup();
+        Ok(AuditNameMatches {
+            agent_ids: agents,
+            application_ids: applications,
+            connection_ids: connections,
+        })
+    }
+
+    /// Lifecycle activity rows for the audit feed merge:
+    /// tool_connection activity_log rows with the given actions.
+    pub async fn list_audit_lifecycle_activity(
+        &self,
+        company_id: Uuid,
+        actions: &[String],
+        connection_ids: Option<&[Uuid]>,
+        window_started_at: Option<&str>,
+        cursor: Option<&(String, String)>,
+        limit: i64,
+    ) -> StoreResult<Vec<AuditLifecycleRow>> {
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(ids) = connection_ids
+            && ids.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let placeholders: Vec<&str> = actions.iter().map(|_| "?").collect();
+        let mut sql = format!(
+            "SELECT id, actor_type, actor_id, action, entity_id, details, agent_id, created_at FROM activity_log WHERE company_id = ? AND entity_type = 'tool_connection' AND action IN ({})",
+            placeholders.join(",")
+        );
+        if let Some(ids) = connection_ids {
+            let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
+            sql.push_str(&format!(" AND entity_id IN ({})", placeholders.join(",")));
+        }
+        if window_started_at.is_some() {
+            sql.push_str(" AND created_at >= ?");
+        }
+        if cursor.is_some() {
+            sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        for action in actions {
+            query = query.bind(action.clone());
+        }
+        if let Some(ids) = connection_ids {
+            for id in ids {
+                query = query.bind(id.to_string());
+            }
+        }
+        if let Some(started) = window_started_at {
+            query = query.bind(started.to_owned());
+        }
+        if let Some((created_at, id)) = cursor {
+            query = query
+                .bind(created_at.clone())
+                .bind(created_at.clone())
+                .bind(id.clone());
+        }
+        query = query.bind(limit);
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(AuditLifecycleRow {
+                    id: text(row, "id")?,
+                    actor_type: text(row, "actor_type")?,
+                    actor_id: opt_text(row, "actor_id")?,
+                    action: text(row, "action")?,
+                    entity_id: opt_text(row, "entity_id")?,
+                    details: opt_json_value(row, "details")?,
+                    agent_id: opt_uuid(row, "agent_id")?,
+                    created_at: text(row, "created_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Quarantine lifecycle rows from catalog-refresh audit
+    /// events (details.quarantinedCount > 0).
+    pub async fn list_audit_lifecycle_quarantine(
+        &self,
+        company_id: Uuid,
+        window_started_at: Option<&str>,
+        cursor: Option<&(String, String)>,
+        limit: i64,
+    ) -> StoreResult<Vec<AuditLifecycleRow>> {
+        let mut sql = String::from(
+            "SELECT id, actor_type, actor_id, action, connection_id, details, created_at FROM tool_access_audit_events WHERE company_id = ? AND action = 'tool_connection.catalog_refresh' AND CAST(json_extract(details, '$.quarantinedCount') AS INTEGER) > 0",
+        );
+        if window_started_at.is_some() {
+            sql.push_str(" AND created_at >= ?");
+        }
+        if cursor.is_some() {
+            sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        if let Some(started) = window_started_at {
+            query = query.bind(started.to_owned());
+        }
+        if let Some((created_at, id)) = cursor {
+            query = query
+                .bind(created_at.clone())
+                .bind(created_at.clone())
+                .bind(id.clone());
+        }
+        query = query.bind(limit);
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(AuditLifecycleRow {
+                    id: text(row, "id")?,
+                    actor_type: text(row, "actor_type")?,
+                    actor_id: opt_text(row, "actor_id")?,
+                    action: text(row, "action")?,
+                    entity_id: opt_text(row, "connection_id")?,
+                    details: opt_json_value(row, "details")?,
+                    agent_id: None,
+                    created_at: text(row, "created_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Run row fields for TS resolveRunContext: company/agent/
+    /// status + bound issue (issue_id ?? snapshot.issueId ??
+    /// snapshot.taskId) + snapshot project/routine. The TS
+    /// native_issue_id column does not exist in house runs.
+    pub async fn get_run_gateway_context(
+        &self,
+        run_id: Uuid,
+    ) -> StoreResult<Option<RunGatewayContext>> {
+        let row = sqlx::query(
+            "SELECT company_id, agent_id, status, responsible_user_id, issue_id, context_snapshot FROM heartbeat_runs WHERE id = ?",
+        )
+        .bind(run_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let snapshot: Value = opt_text(&row, "context_snapshot")?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(Value::Null);
+        let snap_uuid = |key: &str| -> Option<Uuid> {
+            snapshot
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        };
+        Ok(Some(RunGatewayContext {
+            company_id: parse_uuid("company_id", &text(&row, "company_id")?)?,
+            agent_id: parse_uuid("agent_id", &text(&row, "agent_id")?)?,
+            status: text(&row, "status")?,
+            bound_issue_id: opt_uuid(&row, "issue_id")?
+                .or_else(|| snap_uuid("issueId"))
+                .or_else(|| snap_uuid("taskId")),
+            snapshot_project_id: snap_uuid("projectId"),
+            snapshot_routine_id: snap_uuid("routineId"),
+            responsible_user_id: opt_text(&row, "responsible_user_id")?,
+        }))
     }
 }
 

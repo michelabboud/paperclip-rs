@@ -2409,7 +2409,7 @@ struct DecideCtx {
 /// TS `stableStringify` (:206-210): canonical JSON, object
 /// keys sorted. Scalars via serde_json (JS number formatting
 /// divergences are self-consistent inside Rust hashes).
-fn stable_stringify(value: &Value) -> String {
+pub(crate) fn stable_stringify(value: &Value) -> String {
     match value {
         Value::Array(items) => {
             let parts: Vec<String> = items.iter().map(stable_stringify).collect();
@@ -2434,7 +2434,7 @@ fn stable_stringify(value: &Value) -> String {
     }
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -2704,14 +2704,14 @@ fn value_has_secret(text: &str) -> bool {
     false
 }
 
-struct Redaction {
-    summary: Value,
-    plan: Value,
-    redacted: Value,
+pub(crate) struct Redaction {
+    pub(crate) summary: Value,
+    pub(crate) plan: Value,
+    pub(crate) redacted: Value,
 }
 
 /// TS `summarizeAndRedact` (:348-386) verbatim shape.
-fn summarize_and_redact(value: &Value) -> Redaction {
+pub(crate) fn summarize_and_redact(value: &Value) -> Redaction {
     fn visit(current: &Value, path: &str, fields: &mut Vec<String>) -> Value {
         match current {
             Value::String(text) => {
@@ -4798,7 +4798,7 @@ fn input_uuid(value: &Option<String>) -> Option<Uuid> {
 /// :93-102): sensitive arguments -> HMAC with the signing
 /// secret (env; U2 default: without a secret the
 /// redaction sha256 is used, self-consistent in-Rust).
-fn tool_request_identity_hash(arguments: &Value, summary: &Value) -> String {
+pub(crate) fn tool_request_identity_hash(arguments: &Value, summary: &Value) -> String {
     let canonical = stable_stringify(arguments);
     let fallback = summary
         .get("sha256")
@@ -5492,6 +5492,24 @@ pub(crate) struct DecideOutcome {
     pub(crate) decision: Value,
     ctx: Option<DecideCtx>,
     redaction: Redaction,
+}
+
+impl DecideOutcome {
+    pub(crate) fn ctx_arguments_hash(&self) -> Option<String> {
+        self.ctx.as_ref().map(|ctx| ctx.arguments_hash.clone())
+    }
+
+    pub(crate) fn ctx_catalog_version_hash(&self) -> Option<String> {
+        self.ctx
+            .as_ref()
+            .and_then(|ctx| ctx.catalog_version_hash.clone())
+    }
+
+    pub(crate) fn ctx_catalog_schema_hash(&self) -> Option<String> {
+        self.ctx
+            .as_ref()
+            .and_then(|ctx| ctx.catalog_schema_hash.clone())
+    }
 }
 
 /// Port of `decide` wrapper + `decideInternal`
@@ -7029,9 +7047,129 @@ async fn policy_test(
     let outcome = decide_tool_access(&state.store, &input).await?;
     let audit_event = if parsed.write_audit_event {
         let row = write_policy_decision_audit(&state.store, cid, &input, &outcome).await?;
+        // W3-22: pair the legacy audit row with a tool_call_events
+        // policy_decision row (TS policy writeAudit pairing) and
+        // surface it as toolCallEvent. Serializer is the minimal
+        // house shape (full feed shape lands with the audit route).
+        let decision = &outcome.decision;
+        let kind = decision
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("deny")
+            .to_owned();
+        let outcome_name = match kind.as_str() {
+            "allow" => "success",
+            "require_approval" => "pending",
+            "defer_runtime" => "timeout",
+            _ => "denied",
+        };
+        let summary = summarize_and_redact(&input.arguments).summary;
+        let parse_opt = |raw: &Option<String>| raw.as_ref().and_then(|v| Uuid::parse_str(v).ok());
+        let (
+            agent_id,
+            run_id,
+            issue_id,
+            gateway_id,
+            gateway_token_id,
+            application_id,
+            connection_id,
+            catalog_entry_id,
+        ) = match &outcome.ctx {
+            Some(ctx) => (
+                parse_opt(&ctx.agent_id),
+                parse_opt(&ctx.heartbeat_run_id),
+                parse_opt(&ctx.issue_id),
+                parse_opt(&ctx.gateway_id),
+                parse_opt(&ctx.gateway_token_id),
+                parse_opt(&ctx.application_id),
+                parse_opt(&ctx.connection_id),
+                parse_opt(&ctx.catalog_entry_id),
+            ),
+            None => {
+                let run = input.run.clone().unwrap_or_default();
+                (
+                    parse_opt(&input.agent_id),
+                    parse_opt(&run.heartbeat_run_id),
+                    parse_opt(&run.issue_id),
+                    parse_opt(&run.gateway_id),
+                    parse_opt(&run.gateway_token_id),
+                    parse_opt(&input.application_id),
+                    parse_opt(&input.connection_id),
+                    parse_opt(&input.catalog_entry_id),
+                )
+            }
+        };
+        let event = state
+            .store
+            .insert_call_event(&paperclip_db::NewToolCallEvent {
+                company_id: cid,
+                event_type: "policy_decision".to_owned(),
+                actor_type: input.actor_type.clone(),
+                actor_id: Some(input.actor_id.clone()),
+                agent_id,
+                run_id,
+                issue_id,
+                gateway_id,
+                gateway_token_id,
+                gateway_public_id: input
+                    .run
+                    .as_ref()
+                    .and_then(|run| run.gateway_public_id.clone()),
+                client_subject_type: None,
+                client_subject_id: None,
+                client_name: input.run.as_ref().and_then(|run| run.client_name.clone()),
+                mcp_session_id: None,
+                correlation_id: None,
+                application_id,
+                connection_id,
+                catalog_entry_id,
+                invocation_id: None,
+                action_request_id: None,
+                runtime_slot_id: None,
+                tool_name: Some(input.tool_name.clone()),
+                decision: Some(kind.clone()),
+                matched_policy_ids: json!([]),
+                reason_code: decision
+                    .get("reasonCode")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                policy_explanation: decision
+                    .get("explanation")
+                    .map(|e| json!({ "explanation": e })),
+                credential_scope_summary: None,
+                header_policy_summary: None,
+                outcome: outcome_name.to_owned(),
+                latency_ms: None,
+                arguments_summary: Some(summary.clone()),
+                request_hash: summary
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                request_summary: Some(summary),
+                result_hash: None,
+                result_summary: None,
+                result_size_bytes: None,
+                redaction_plan: None,
+                rate_limit_state: decision
+                    .get("rateLimitState")
+                    .cloned()
+                    .filter(|v| !v.is_null()),
+                metadata: Some(json!({ "legacyAuditEventId": row.id.to_string() })),
+                error_code: None,
+                error_message: None,
+            })
+            .await?;
         json!({
             "legacyAuditEvent": audit_event_json(&row),
-            "toolCallEvent": Value::Null,
+            "toolCallEvent": {
+                "id": event.id.to_string(),
+                "companyId": event.company_id.to_string(),
+                "eventType": event.event_type,
+                "outcome": event.outcome,
+                "decision": event.decision,
+                "toolName": event.tool_name,
+                "createdAt": event.created_at,
+            },
         })
     } else {
         Value::Null
@@ -8778,7 +8916,18 @@ mod tests {
         assert_eq!(legacy["action"], json!("tool_access.policy_decision"));
         assert_eq!(legacy["outcome"], json!("success"));
         assert_eq!(legacy["reasonCode"], json!("allow_profile"));
-        assert_eq!(body["auditEvent"]["toolCallEvent"], Value::Null);
+        let call_event = &body["auditEvent"]["toolCallEvent"];
+        assert_eq!(call_event["eventType"], json!("policy_decision"));
+        assert_eq!(call_event["outcome"], json!("success"));
+        assert_eq!(call_event["decision"], json!("allow"));
+        assert_eq!(call_event["toolName"], json!("send_email"));
+        assert_eq!(call_event["companyId"], json!(cid.to_string()));
+        assert!(call_event["id"].as_str().is_some_and(|d| !d.is_empty()));
+        assert!(
+            call_event["createdAt"]
+                .as_str()
+                .is_some_and(|d| !d.is_empty())
+        );
         let serialized = body.to_string();
         assert!(!serialized.contains("sk-abcdefghijklmnop"), "{body}");
         assert!(serialized.contains("[REDACTED]"), "{body}");
