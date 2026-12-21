@@ -88,6 +88,7 @@ pub mod routes_tool_content_deletion;
 pub mod routes_tool_gallery;
 pub mod routes_tool_gateway_execution;
 pub mod routes_tool_gateways;
+pub mod routes_tool_machine_signin;
 pub mod routes_tool_profiles;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
@@ -328,6 +329,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_gallery::routes())
+        .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())

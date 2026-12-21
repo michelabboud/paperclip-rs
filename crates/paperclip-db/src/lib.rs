@@ -22567,6 +22567,52 @@ impl Store {
         }
     }
 
+    /// Replace one grant's `provider_tenant` JSON (W3-11 machine
+    /// sign-in test stamps `providerTenant.oauth` timestamps).
+    /// Company-fenced; `false` when no row matched.
+    pub async fn set_connection_grant_provider_tenant(
+        &self,
+        company_id: Uuid,
+        grant_id: &str,
+        provider_tenant_json: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE connection_grants SET provider_tenant = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(provider_tenant_json)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Replace one grant's `credential_secret_refs` JSON (W3-11
+    /// Railway SSH vault refs ride the grant, TS parity).
+    /// Company-fenced; `false` when no row matched.
+    pub async fn set_connection_grant_credential_refs(
+        &self,
+        company_id: Uuid,
+        grant_id: &str,
+        refs_json: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE connection_grants SET credential_secret_refs = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(refs_json)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// The grant of [`Self::get_tool_connection_grant_in_company`]
     /// plus the user ids of its audience, read by ONE
     /// statement. An empty audience means "open to every

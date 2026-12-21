@@ -24,7 +24,7 @@ use crate::routes_cimd::resolve_base;
 use crate::routes_github_oauth::rfc3339_now;
 use crate::ssrf;
 
-const ORG_GRANT_REASON: &str = "Only a company owner, administrator, or connection manager can share this credential with the organization.";
+pub(crate) const ORG_GRANT_REASON: &str = "Only a company owner, administrator, or connection manager can share this credential with the organization.";
 const COMPANY_INSTALL_REASON: &str =
     "Only someone who can configure this connection can choose this.";
 const AGENT_GRANT_REASON: &str =
@@ -97,17 +97,17 @@ pub(crate) fn find_gallery_app(slug: &str) -> Option<Value> {
 // not ported — plan D3)
 // ----------------------------------------------------------------
 
-fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("Company not found"))
 }
 
-struct Membership {
-    status: String,
-    role: Option<String>,
-    user_id: String,
+pub(crate) struct Membership {
+    pub(crate) status: String,
+    pub(crate) role: Option<String>,
+    pub(crate) user_id: String,
 }
 
-async fn board_membership(
+pub(crate) async fn board_membership(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -148,7 +148,10 @@ async fn board_membership(
 /// Active non-viewer membership (TS `activeToolMembership` minus
 /// its local-implicit/instance-admin passes, which house
 /// `require_company` already covers structurally).
-fn require_active_non_viewer(membership: &Membership, actor: &Actor) -> Result<(), ApiError> {
+pub(crate) fn require_active_non_viewer(
+    membership: &Membership,
+    actor: &Actor,
+) -> Result<(), ApiError> {
     if matches!(
         actor,
         Actor::Board {
@@ -195,7 +198,7 @@ fn is_unrestricted(actor: &Actor) -> bool {
 /// unrestricted → true; inactive/viewer → false; owner/admin
 /// role → true; else `tools:manage_connections` (role-derived or
 /// explicit company-scoped principal grant).
-async fn is_manager_quiet(
+pub(crate) async fn is_manager_quiet(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -697,7 +700,7 @@ const SUPPORTED_PROTOCOLS: [&str; 5] = [
 const PROBE_CAP: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
-enum ProbeOutcome {
+pub(crate) enum ProbeOutcome {
     /// tools/list (or initialize-carried) tools confirmed.
     Tools {
         tools: Vec<Value>,
@@ -739,7 +742,7 @@ fn sanitize_suggested_name(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-struct RpcResponse {
+pub(crate) struct RpcResponse {
     status: u16,
     session_id: Option<String>,
     body: Option<Value>,
@@ -809,7 +812,7 @@ fn rpc_tools(body: &Option<Value>) -> Option<Vec<Value>> {
 /// Probe one MCP endpoint: modern `server/discover` negotiation,
 /// legacy `initialize` fallback, direct `tools/list` on init
 /// 400/405. Auth challenges surface for classification.
-async fn mcp_probe_tools(
+pub(crate) async fn mcp_probe_tools(
     endpoint: &ssrf::GuardedEndpoint,
     extra_headers: &[(String, String)],
 ) -> Result<ProbeOutcome, ApiError> {
@@ -944,7 +947,7 @@ async fn legacy_probe(
     finish_tools(list, suggested_name.take())
 }
 
-async fn tools_list(
+pub(crate) async fn tools_list(
     endpoint: &ssrf::GuardedEndpoint,
     extra_headers: &[(String, String)],
     session_headers: Option<&[(String, String)]>,
@@ -1614,7 +1617,7 @@ fn parse_connect_body(body: &Value) -> Result<ConnectBody, ApiError> {
     })
 }
 
-fn application_projection(app: &paperclip_db::ToolApplicationRow) -> Value {
+pub(crate) fn application_projection(app: &paperclip_db::ToolApplicationRow) -> Value {
     json!({
         "id": app.id.to_string(),
         "companyId": app.company_id.to_string(),
@@ -1633,7 +1636,7 @@ fn application_projection(app: &paperclip_db::ToolApplicationRow) -> Value {
     })
 }
 
-fn connection_projection(row: &ToolConnectionRow) -> Value {
+pub(crate) fn connection_projection(row: &ToolConnectionRow) -> Value {
     json!({
         "id": row.id.to_string(),
         "companyId": row.company_id.to_string(),
@@ -2483,7 +2486,7 @@ async fn connect_handler(
 }
 
 /// Insert probed tools as catalog entries (W3-09 substrate).
-async fn insert_catalog_entries(
+pub(crate) async fn insert_catalog_entries(
     state: &AppState,
     company_id: Uuid,
     application: &paperclip_db::ToolApplicationRow,
