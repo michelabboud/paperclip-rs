@@ -29,7 +29,7 @@ jobs:
       - name: Clippy (db + server)
         run: cargo clippy -j 8 -p paperclip-db -p paperclip-server --all-targets -- -D warnings
       - name: DB ledger + recovery/tool store tests
-        run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store --test tool_applications_store --test tool_catalog_store --test tool_content_deletion_store --test agent_interactions_store --test agent_project_access_store --test tool_profiles_store --test tool_policies_store --test tool_gateways_store --test tool_gateway_execution_store --test skill_test_fixtures_store --test skill_test_runs_store --test plugin_registry_store --test plugin_jobs_store --test tool_oauth_states_store --test connection_grant_delegations_store --test oauth_states_widening_store
+        run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store --test tool_applications_store --test tool_catalog_store --test tool_content_deletion_store --test tool_arcade_store --test agent_interactions_store --test agent_project_access_store --test tool_profiles_store --test tool_policies_store --test tool_gateways_store --test tool_gateway_execution_store --test skill_test_fixtures_store --test skill_test_runs_store --test plugin_registry_store --test plugin_jobs_store --test tool_oauth_states_store --test connection_grant_delegations_store --test oauth_states_widening_store
       - name: Recovery + attention + tool route tests
         run: |
           cargo test -j 8 -p paperclip-server --lib routes_recovery
@@ -50,6 +50,7 @@ jobs:
           cargo test -j 8 -p paperclip-server --lib routes_tool_access_handoff
           cargo test -j 8 -p paperclip-server --lib routes_tool_machine_signin
           cargo test -j 8 -p paperclip-server --lib routes_tool_cloud_connector
+          cargo test -j 8 -p paperclip-server --lib routes_tool_arcade
           cargo test -j 8 -p paperclip-server --lib cloud_crypto
           cargo test -j 8 -p paperclip-server --lib routes_tool_connection_read_views
           cargo test -j 8 -p paperclip-server --lib routes_skill_test_fixtures

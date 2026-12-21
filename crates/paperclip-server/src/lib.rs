@@ -81,6 +81,7 @@ pub mod routes_skills;
 pub mod routes_tool_access_handoff;
 pub mod routes_tool_applications;
 pub mod routes_tool_applications_list;
+pub mod routes_tool_arcade;
 pub mod routes_tool_catalog;
 pub mod routes_tool_cloud_connector;
 pub mod routes_tool_connection_read_views;
@@ -148,6 +149,10 @@ pub struct AppState {
     /// once in `AppState::new` when `PAPERCLIP_SERVER_METRICS`
     /// enables the route; `None` keeps it concealed behind 404.
     pub(crate) server_metrics: Option<routes_instance_server_metrics::ServerMetrics>,
+    /// W3-15 Arcade REST transport slot: production is the
+    /// ssrf-guarded client; tests assign a fake after
+    /// `AppState::new` (skill_scan injection precedent).
+    pub arcade_http: std::sync::Arc<dyn routes_tool_arcade::ArcadeHttp>,
     ready: watch::Sender<bool>,
 }
 
@@ -191,6 +196,7 @@ impl AppState {
         let server_metrics = config
             .server_metrics_enabled
             .then(routes_instance_server_metrics::ServerMetrics::new);
+        let arcade_allow_private = crate::ssrf::allow_private_for(&config);
         Self {
             store,
             config,
@@ -202,6 +208,9 @@ impl AppState {
             skill_scan_shared,
             production_skill_scan,
             server_metrics,
+            arcade_http: std::sync::Arc::new(routes_tool_arcade::SsrfArcadeHttp::new(
+                arcade_allow_private,
+            )),
             ready: tx,
         }
     }
@@ -333,6 +342,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_cloud_connector::routes())
+        .merge(routes_tool_arcade::routes())
         .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
@@ -2389,6 +2399,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-connections/{id}/stored-content/deletion",
         &["get", "post"],
         "Request or read a stored-content deletion",
+    ),
+    (
+        "/api/tool-connections/{connectionId}/aggregator/apps",
+        &["get"],
+        "List aggregator apps for a tool connection",
+    ),
+    (
+        "/api/tool-connections/{connectionId}/aggregator/apps/sync",
+        &["post"],
+        "Sync aggregator apps for a tool connection",
+    ),
+    (
+        "/api/tool-connections/{connectionId}/aggregator/apps/refresh",
+        &["post"],
+        "Refresh aggregator apps for a tool connection",
+    ),
+    (
+        "/api/tool-connections/{connectionId}/aggregator/discovery",
+        &["put"],
+        "Configure aggregator discovery credentials",
     ),
     (
         "/api/companies/{cid}/tools/profiles",

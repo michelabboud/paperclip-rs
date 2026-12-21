@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 94);
+        assert_eq!(versions.len(), 95);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -340,6 +340,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[91], "0092_tool_oauth_states_widening");
         assert_eq!(versions[92], "0093_connection_token_issuances_broker");
         assert_eq!(versions[93], "0094_vercel_connect_credential");
+        assert_eq!(versions[94], "0095_aggregator_app_snapshots");
     });
 }
 
