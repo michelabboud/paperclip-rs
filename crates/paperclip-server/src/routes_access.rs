@@ -199,7 +199,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Upstream `PERMISSION_KEYS` (`packages/shared/src/constants.ts`).
-const PERMISSION_KEYS: [&str; 23] = [
+pub(crate) const PERMISSION_KEYS: [&str; 23] = [
     "agents:create",
     "agents:read",
     "agents:configure",

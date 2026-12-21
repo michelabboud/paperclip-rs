@@ -18,6 +18,7 @@ pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_adapters;
 pub mod routes_agent_interactions;
+pub mod routes_agent_permission_grants;
 pub mod routes_agent_project_access;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
@@ -321,6 +322,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_connection_views::routes())
         .merge(routes_github_oauth::routes())
         .merge(routes_agent_interactions::routes())
+        .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
@@ -887,6 +889,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agents/{id}/interaction-permissions",
         &["get", "patch"],
         "Get or update agent interaction permissions",
+    ),
+    (
+        "/api/agents/{id}/permission-grants",
+        &["patch"],
+        "Enable or disable one agent permission grant",
     ),
     (
         "/api/agents/{id}/project-access",

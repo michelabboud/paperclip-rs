@@ -45,6 +45,7 @@ jobs:
           cargo test -j 8 -p paperclip-server --lib routes_tool_connection_views
           cargo test -j 8 -p paperclip-server --lib routes_plugin_tools
           cargo test -j 8 -p paperclip-server --lib routes_github_oauth
+          cargo test -j 8 -p paperclip-server --lib routes_agent_permission_grants
           cargo test -j 8 -p paperclip-server --lib routes_tool_connection_read_views
           cargo test -j 8 -p paperclip-server --lib routes_skill_test_fixtures
           cargo test -j 8 -p paperclip-server --lib routes_skill_test_runs

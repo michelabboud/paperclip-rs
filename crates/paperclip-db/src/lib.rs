@@ -16405,6 +16405,16 @@ pub enum ReplaceSharedAgentsOutcome {
     InvalidAgents,
 }
 
+/// Outcome of `set_agent_permission_grant` (W3-03), in TS check
+/// order: agent fence, enable-only status guard, membership guard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetAgentGrantOutcome {
+    Updated,
+    AgentNotFound,
+    BadAgentStatus,
+    MembershipNotActive,
+}
+
 /// Outcome of `add_connection_installation` (W3-02).
 #[derive(Debug)]
 pub enum AddInstallationOutcome {
@@ -23050,6 +23060,130 @@ impl Store {
                 updated_at: stamp,
             },
         )))
+    }
+
+    /// Single-key agent permission-grant toggle (W3-03, TS
+    /// `agent-permission-grants.ts`): one write tx that re-reads
+    /// the agent in the company, applies the enable-only guards
+    /// (agent status, active agent membership), upserts
+    /// (`scope` forced NULL) or deletes exactly one
+    /// `principal_permission_grants` row, and writes the
+    /// `agent.permission_grant_updated` activity in the same tx
+    /// (audit failure rolls the grant write back). Other keys —
+    /// including scoped rows — are never touched. `set_principal_grants`
+    /// is replace-all and self-committing, so it cannot serve here.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_agent_permission_grant(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        permission_key: &str,
+        enabled: bool,
+        granted_by_user_id: Option<&str>,
+        actor_stamp: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<SetAgentGrantOutcome> {
+        let stamp = now_rfc3339.to_owned();
+        let mut tx = self.begin_write().await?;
+        let agent_row = sqlx::query("SELECT status FROM agents WHERE id = ? AND company_id = ?")
+            .bind(agent_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(agent_row) = agent_row else {
+            return Ok(SetAgentGrantOutcome::AgentNotFound);
+        };
+        if enabled {
+            let status = text(&agent_row, "status")?;
+            if status == "pending_approval" || status == "terminated" {
+                return Ok(SetAgentGrantOutcome::BadAgentStatus);
+            }
+            let membership = sqlx::query(
+                "SELECT status FROM company_memberships \
+                 WHERE company_id = ? AND principal_type = 'agent' AND principal_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(agent_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let active = membership
+                .as_ref()
+                .and_then(|row| text(row, "status").ok())
+                .as_deref()
+                == Some("active");
+            if !active {
+                return Ok(SetAgentGrantOutcome::MembershipNotActive);
+            }
+            // Upsert the single key; scope forced NULL on both
+            // insert and conflict (created_at preserved).
+            let existing = sqlx::query(
+                "SELECT id FROM principal_permission_grants \
+                 WHERE company_id = ? AND principal_type = 'agent' \
+                   AND principal_id = ? AND permission_key = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(agent_id.to_string())
+            .bind(permission_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(existing) = existing {
+                let existing_id = text(&existing, "id")?;
+                sqlx::query(
+                    "UPDATE principal_permission_grants \
+                     SET scope = NULL, granted_by_user_id = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(granted_by_user_id)
+                .bind(&stamp)
+                .bind(existing_id)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO principal_permission_grants \
+                     (id, company_id, principal_type, principal_id, permission_key, \
+                      scope, granted_by_user_id, created_at, updated_at) \
+                     VALUES (?, ?, 'agent', ?, ?, NULL, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(company_id.to_string())
+                .bind(agent_id.to_string())
+                .bind(permission_key)
+                .bind(granted_by_user_id)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+            }
+        } else {
+            sqlx::query(
+                "DELETE FROM principal_permission_grants \
+                 WHERE company_id = ? AND principal_type = 'agent' \
+                   AND principal_id = ? AND permission_key = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(agent_id.to_string())
+            .bind(permission_key)
+            .execute(&mut *tx)
+            .await?;
+        }
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_stamp,
+            "agent.permission_grant_updated",
+            "agent",
+            &agent_id.to_string(),
+            None,
+            None,
+            &serde_json::json!({
+                "permissionKey": permission_key,
+                "enabled": enabled,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(SetAgentGrantOutcome::Updated)
     }
 
     /// One `tool_applications` row, company-scoped
