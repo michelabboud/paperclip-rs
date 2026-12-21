@@ -3171,8 +3171,289 @@ async fn vercel_callback_route(
     vercel_callback_inner(&state, &headers, &query, &actor).await
 }
 
+// ---------------------------------------------------------------------------
+// W3-13: Cloud control assertion verifier + connector event wake
+// (TS middleware/cloud-control.ts + services/cloud-runtime-identity.ts)
+// ---------------------------------------------------------------------------
+
+const CLOUD_CONTROL_HEADER: &str = "x-paperclip-cloud-control";
+const CLOUD_CONTROL_AUDIENCE: &str = "paperclip-cloud-control/v1";
+const CLOUD_CONTROL_JWS_TYPE: &str = "paperclip-cloud-control+jwt";
+const CLOUD_RUNTIME_ISSUER: &str = "paperclip-cloud";
+const CLOUD_CONTROL_MAX_LIFETIME_SECONDS: i64 = 5 * 60;
+const MAX_CLOCK_SKEW_SECONDS: i64 = 30;
+const WAKE_ACTION: &str = "connector-events:wake";
+
+const CLOUD_CONTROL_ACTIONS: &[&str] = &[
+    "ephemeral-enrollment:prepare",
+    "ephemeral-enrollment:eligibility",
+    "ephemeral-enrollment:migrate",
+    "task-drain:read",
+    "task-drain:read-body",
+    "task-drain:start",
+    "task-drain:stop",
+    "lifecycle:read",
+    "lifecycle:unarchive-primary",
+    "connector-events:wake",
+    "mcp-device:mint",
+    "mcp-dot:principal",
+];
+
+fn replay_fence() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    static FENCE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        OnceLock::new();
+    FENCE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[allow(dead_code)]
+pub(crate) fn reset_cloud_control_replay_fence_for_tests() {
+    replay_fence().lock().expect("fence").clear();
+}
+
+fn consume_control_request_id(request_id: &str, exp_seconds: i64, now_ms: i64) -> bool {
+    let mut fence = replay_fence().lock().expect("fence lock");
+    fence.retain(|_, expires_at_ms| *expires_at_ms > now_ms);
+    if fence.contains_key(request_id) {
+        return false;
+    }
+    fence.insert(request_id.to_string(), exp_seconds * 1000);
+    true
+}
+
+fn cloud_runtime_public_key_for_kid(kid: &str) -> Result<[u8; 32], String> {
+    let raw = env_get("PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS")
+        .ok_or_else(|| "PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS is not configured".to_string())?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|_| "PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS is invalid".to_string())?;
+    let keys = parsed
+        .get("keys")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS is invalid".to_string())?;
+    let matches: Vec<&Value> = keys
+        .iter()
+        .filter(|k| k.get("kid").and_then(Value::as_str) == Some(kid))
+        .collect();
+    if matches.len() != 1 {
+        return Err("Cloud runtime identity uses an unknown signing key".to_string());
+    }
+    let jwk = matches[0];
+    let x = jwk.get("x").and_then(Value::as_str).unwrap_or_default();
+    if jwk.get("kty").and_then(Value::as_str) != Some("OKP")
+        || jwk.get("crv").and_then(Value::as_str) != Some("Ed25519")
+        || jwk.get("use").and_then(Value::as_str) != Some("sig")
+        || jwk.get("alg").and_then(Value::as_str) != Some("EdDSA")
+        || x.is_empty()
+        || jwk.get("d").is_some()
+    {
+        return Err("Cloud runtime identity signing key is invalid".to_string());
+    }
+    let bytes = b64url_decode(x)
+        .map_err(|_| "Cloud runtime identity signing key is invalid".to_string())?;
+    if bytes.len() != 32 {
+        return Err("Cloud runtime identity signing key is invalid".to_string());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct CloudControlClaims {
+    pub action: String,
+    pub request_id: String,
+    pub subject: String,
+}
+
+/// TS verifyCloudControlAssertion for expected_action, error strings
+/// verbatim. Consumes the replay fence LAST.
+pub(crate) fn verify_cloud_control_assertion(
+    compact_jws: &str,
+    expected_action: &str,
+) -> Result<CloudControlClaims, String> {
+    let parts: Vec<&str> = compact_jws.split('.').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        return Err("Cloud control assertion is not a compact JWS".to_string());
+    }
+    let header: Value = b64url_decode(parts[0])
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| "Cloud control protected header is invalid".to_string())?;
+    let kid = header
+        .get("kid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if header.get("alg").and_then(Value::as_str) != Some("EdDSA")
+        || header.get("typ").and_then(Value::as_str) != Some(CLOUD_CONTROL_JWS_TYPE)
+        || kid.is_empty()
+    {
+        return Err("Cloud control protected header is invalid".to_string());
+    }
+    let public_raw = cloud_runtime_public_key_for_kid(kid)?;
+    let signature =
+        b64url_decode(parts[2]).map_err(|_| "Cloud control signature is invalid".to_string())?;
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    if !crate::cloud_crypto::ed25519_verify(&public_raw, signing_input.as_bytes(), &signature) {
+        return Err("Cloud control signature is invalid".to_string());
+    }
+    let payload: Value = b64url_decode(parts[1])
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| "Cloud control claims are incomplete".to_string())?;
+    let sub = payload
+        .get("sub")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let action = payload
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let request_id = payload
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let iat = payload.get("iat").and_then(Value::as_i64);
+    let exp = payload.get("exp").and_then(Value::as_i64);
+    let shape_ok = payload.get("v").and_then(Value::as_i64) == Some(1)
+        && payload.get("iss").and_then(Value::as_str) == Some(CLOUD_RUNTIME_ISSUER)
+        && payload.get("aud").and_then(Value::as_str) == Some(CLOUD_CONTROL_AUDIENCE)
+        && payload.get("sub").is_some_and(Value::is_string)
+        && payload.get("action").is_some_and(Value::is_string)
+        && payload.get("requestId").is_some_and(Value::is_string)
+        && payload
+            .get("iat")
+            .and_then(Value::as_f64)
+            .is_some_and(|f| f.fract() == 0.0)
+        && payload
+            .get("exp")
+            .and_then(Value::as_f64)
+            .is_some_and(|f| f.fract() == 0.0);
+    if !shape_ok {
+        return Err("Cloud control claims are incomplete".to_string());
+    }
+    let (iat, exp) = (iat.unwrap(), exp.unwrap());
+    let stack_id = env_get("PAPERCLIP_CLOUD_STACK_ID").unwrap_or_default();
+    if stack_id.is_empty() || sub != stack_id {
+        return Err("Cloud control assertion stack does not match this instance".to_string());
+    }
+    if !CLOUD_CONTROL_ACTIONS.contains(&action.as_str()) || action != expected_action {
+        return Err("Cloud control assertion does not authorize this action".to_string());
+    }
+    if request_id.is_empty() || request_id.trim() != request_id || request_id.len() > 256 {
+        return Err("Cloud control assertion request id is invalid".to_string());
+    }
+    let now_seconds = now_unix();
+    if exp <= now_seconds
+        || iat > now_seconds + MAX_CLOCK_SKEW_SECONDS
+        || exp <= iat
+        || exp - iat > CLOUD_CONTROL_MAX_LIFETIME_SECONDS
+    {
+        return Err("Cloud control assertion is expired or has an invalid lifetime".to_string());
+    }
+    // Non-task-drain actions reject body binding claims (wake included).
+    if payload.get("bodySha256").is_some() {
+        return Err("Cloud body binding requires task-drain:read-body".to_string());
+    }
+    if payload.get("idleCapabilities").is_some() {
+        return Err("Idle capabilities require task-drain:read".to_string());
+    }
+    // Consumed LAST, only after every other check passed.
+    if !consume_control_request_id(
+        &request_id,
+        exp + MAX_CLOCK_SKEW_SECONDS,
+        now_seconds * 1000,
+    ) {
+        return Err("Cloud control assertion has already been used".to_string());
+    }
+    Ok(CloudControlClaims {
+        action,
+        request_id,
+        subject: sub,
+    })
+}
+
+// Receiver slot (TS connection-event-wake.ts WeakMap; OD-4/D2 process-global).
+type WakeReceiver = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+fn wake_receiver_slot() -> &'static std::sync::Mutex<Option<WakeReceiver>> {
+    static SLOT: OnceLock<std::sync::Mutex<Option<WakeReceiver>>> = OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[allow(dead_code)]
+pub(crate) fn register_connection_event_wake(
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> impl Fn() {
+    *wake_receiver_slot().lock().expect("slot") = Some(wake.clone());
+    move || {
+        let mut slot = wake_receiver_slot().lock().expect("slot");
+        if matches!(&*slot, Some(existing) if std::sync::Arc::ptr_eq(existing, &wake)) {
+            *slot = None;
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn has_connection_event_wake_receiver() -> bool {
+    wake_receiver_slot().lock().expect("slot").is_some()
+}
+
+fn wake_connection_events() -> Result<bool, ApiError> {
+    let receiver = wake_receiver_slot().lock().expect("slot").clone();
+    let Some(receiver) = receiver else {
+        return Ok(false);
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| receiver()))
+        .map_err(|_| ApiError::internal("connector event wake failed"))?;
+    Ok(true)
+}
+
+async fn connector_events_wake_route(
+    State(_state): State<AppState>,
+    headers: HeaderMap,
+    method: axum::http::Method,
+) -> Result<Response, ApiError> {
+    let assertion = headers
+        .get(CLOUD_CONTROL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if method != axum::http::Method::POST {
+        return Err(match assertion {
+            Some(_) => ApiError::bad_request("cloud_control_wrong_endpoint"),
+            None => ApiError::not_found("Not found"),
+        });
+    }
+    let Some(compact_jws) = assertion else {
+        return Err(ApiError::forbidden("cloud_control_required"));
+    };
+    verify_cloud_control_assertion(compact_jws, WAKE_ACTION)
+        .map_err(|_| ApiError::unauthorized("invalid_cloud_control_assertion"))?;
+    if !wake_connection_events()? {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(json!({"error": "connection_event_receiver_unavailable"})),
+        )
+            .into_response());
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({"accepted": true})),
+    )
+        .into_response())
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/instance/connector-events/wake",
+            axum::routing::any(connector_events_wake_route),
+        )
         .route(
             "/api/tools/oauth/cloud-connector/enrollment",
             get(enrollment_status_route).post(enrollment_start_route),
@@ -3930,6 +4211,157 @@ mod tests {
             std::env::remove_var("PAPERCLIP_VERCEL_CONNECT_BASE_URL");
             std::env::remove_var("VERCEL_OIDC_TOKEN");
         }
+    }
+
+    fn sign_wake_assertion(
+        seed: &[u8; 32],
+        action: &str,
+        request_id: &str,
+        sub: &str,
+        iat: i64,
+        exp: i64,
+    ) -> String {
+        let header = json!({"alg": "EdDSA", "typ": CLOUD_CONTROL_JWS_TYPE, "kid": "k1"});
+        let claims = json!({
+            "v": 1,
+            "iss": CLOUD_RUNTIME_ISSUER,
+            "aud": CLOUD_CONTROL_AUDIENCE,
+            "sub": sub,
+            "action": action,
+            "requestId": request_id,
+            "iat": iat,
+            "exp": exp,
+        });
+        let input = format!(
+            "{}.{}",
+            b64url_encode(serde_json::to_string(&header).unwrap().as_bytes()),
+            b64url_encode(serde_json::to_string(&claims).unwrap().as_bytes())
+        );
+        let sig = crate::cloud_crypto::ed25519_sign(seed, input.as_bytes()).expect("sign");
+        format!("{input}.{}", b64url_encode(&sig))
+    }
+
+    fn wake_headers(token: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(t) = token {
+            h.insert(
+                CLOUD_CONTROL_HEADER,
+                axum::http::header::HeaderValue::from_str(t).expect("header"),
+            );
+        }
+        h
+    }
+
+    #[tokio::test]
+    async fn wake_flow_mirrors_ts_drain_test() {
+        let (seed, public) = crate::cloud_crypto::generate_raw_keypair("ed25519").expect("keygen");
+        let jwks = json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "use": "sig", "alg": "EdDSA",
+            "kid": "k1", "x": b64url_encode(&public)
+        }]})
+        .to_string();
+        // SAFETY: env mutation is test-only and restored at the end.
+        unsafe {
+            std::env::set_var("PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS", &jwks);
+            std::env::set_var("PAPERCLIP_CLOUD_STACK_ID", "stack-1");
+        }
+        reset_cloud_control_replay_fence_for_tests();
+        let app_state = local_state().await;
+        let now = now_unix();
+        let fresh = |action: &str, rid: &str| {
+            sign_wake_assertion(&seed, action, rid, "stack-1", now, now + 60)
+        };
+        let post = |token: Option<String>| {
+            connector_events_wake_route(
+                State(app_state.clone()),
+                wake_headers(token.as_deref()),
+                axum::http::Method::POST,
+            )
+        };
+
+        // (1) no header -> 403
+        let (status, _) = respond(post(None)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // (2) wrong action -> 401
+        let (status, _) = respond(post(Some(fresh("lifecycle:read", "r-wrong-action")))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // rejected does not burn requestId: same id, correct action -> 503 (verified)
+        let (status, _) = respond(post(Some(fresh(WAKE_ACTION, "r-wrong-action")))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // (3) correct action, no receiver -> 503 verbatim body
+        let (status, body) = respond(post(Some(fresh(WAKE_ACTION, "r-1")))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body.get("error").and_then(Value::as_str),
+            Some("connection_event_receiver_unavailable")
+        );
+        // (4) register wake -> 202, count 1
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = count.clone();
+        let unregister = register_connection_event_wake(std::sync::Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        assert!(has_connection_event_wake_receiver());
+        let token = fresh(WAKE_ACTION, "r-2");
+        let (status, body) = respond(post(Some(token.clone()))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+        assert_eq!(body.get("accepted"), Some(&json!(true)));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // (5) replay -> 401, count still 1
+        let (status, _) = respond(post(Some(token))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // (6) fresh token -> 202, count 2
+        let (status, _) = respond(post(Some(fresh(WAKE_ACTION, "r-3")))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // wrong method with header -> 400; without -> 404
+        let (status, _) = respond(connector_events_wake_route(
+            State(app_state.clone()),
+            wake_headers(Some(&fresh(WAKE_ACTION, "r-4"))),
+            axum::http::Method::GET,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = respond(connector_events_wake_route(
+            State(app_state.clone()),
+            HeaderMap::new(),
+            axum::http::Method::GET,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // (7) unregister -> 503 again
+        unregister();
+        assert!(!has_connection_event_wake_receiver());
+        let (status, _) = respond(post(Some(fresh(WAKE_ACTION, "r-5")))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Verifier branch checks (verbatim messages).
+        let expired =
+            sign_wake_assertion(&seed, WAKE_ACTION, "r-exp", "stack-1", now - 120, now - 60);
+        assert_eq!(
+            verify_cloud_control_assertion(&expired, WAKE_ACTION).unwrap_err(),
+            "Cloud control assertion is expired or has an invalid lifetime"
+        );
+        let bad_stack = sign_wake_assertion(&seed, WAKE_ACTION, "r-stack", "other", now, now + 60);
+        assert_eq!(
+            verify_cloud_control_assertion(&bad_stack, WAKE_ACTION).unwrap_err(),
+            "Cloud control assertion stack does not match this instance"
+        );
+        let long_lived =
+            sign_wake_assertion(&seed, WAKE_ACTION, "r-long", "stack-1", now, now + 3600);
+        assert_eq!(
+            verify_cloud_control_assertion(&long_lived, WAKE_ACTION).unwrap_err(),
+            "Cloud control assertion is expired or has an invalid lifetime"
+        );
+
+        // SAFETY: restore env.
+        unsafe {
+            std::env::remove_var("PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS");
+            std::env::remove_var("PAPERCLIP_CLOUD_STACK_ID");
+        }
+        reset_cloud_control_replay_fence_for_tests();
     }
 
     #[test]

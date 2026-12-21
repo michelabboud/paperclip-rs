@@ -448,6 +448,41 @@ pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, ApiError
     Ok(sig)
 }
 
+/// Ed25519 verify (raw input) via openssl pkeyutl -verify -rawin.
+pub fn ed25519_verify(public_raw: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
+    if signature.len() != 64 {
+        return false;
+    }
+    let Ok(dir) = TempDir::new("cloud-verify") else {
+        return false;
+    };
+    let pub_path = dir.path("pub.pem");
+    let msg_path = dir.path("msg.bin");
+    let sig_path = dir.path("sig.bin");
+    if std::fs::write(&pub_path, ed25519_public_pem(public_raw)).is_err()
+        || std::fs::write(&msg_path, message).is_err()
+        || std::fs::write(&sig_path, signature).is_err()
+    {
+        return false;
+    }
+    let out = std::process::Command::new("openssl")
+        .args([
+            "pkeyutl",
+            "-verify",
+            "-pubin",
+            "-inkey",
+            &pub_path.to_string_lossy(),
+            "-rawin",
+            "-in",
+            &msg_path.to_string_lossy(),
+            "-sigfile",
+            &sig_path.to_string_lossy(),
+        ])
+        .env("PATH", "/usr/bin:/bin")
+        .output();
+    matches!(out, Ok(o) if o.status.success())
+}
+
 /// Generate a raw 32-byte seed keypair for Ed25519 or X25519 via openssl;
 /// returns (seed, public_raw).
 pub fn generate_raw_keypair(algorithm: &str) -> Result<([u8; 32], [u8; 32]), ApiError> {
@@ -805,6 +840,17 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ed25519_verify_roundtrip() {
+        let (seed, public) = generate_raw_keypair("ed25519").expect("keygen");
+        let sig = ed25519_sign(&seed, b"hello").expect("sign");
+        assert!(ed25519_verify(&public, b"hello", &sig));
+        assert!(!ed25519_verify(&public, b"hellp", &sig));
+        let mut bad = sig.clone();
+        bad[0] ^= 1;
+        assert!(!ed25519_verify(&public, b"hello", &bad));
     }
 
     #[test]
