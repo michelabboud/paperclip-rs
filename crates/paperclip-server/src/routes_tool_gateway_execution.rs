@@ -185,6 +185,7 @@ impl From<ApiError> for GatewayHttpError {
             | ApiError::PayloadTooLarge(msg)
             | ApiError::UnsupportedMediaType(msg) => msg.clone(),
             ApiError::IssuePaused { .. } => error.to_string(),
+            ApiError::Detailed { message, .. } => message.clone(),
         };
         Self {
             status,

@@ -275,7 +275,7 @@ fn config_flag(connection: &ToolConnectionRow, key: &str) -> bool {
 /// dedupe last-wins, change/quarantine cascade, plugin-only
 /// removal sweep, 500-row chunks (partial-commit parity).
 /// Returns `(discovered_count, quarantined_count)`.
-async fn publish_catalog(
+pub(crate) async fn publish_catalog(
     state: &AppState,
     connection: &ToolConnectionRow,
     descriptors: Vec<ToolDescriptor>,
@@ -419,7 +419,7 @@ async fn publish_catalog(
 
 // -- failure classifier ---------------------------------------------------------
 
-fn failure_http_status(code: &str) -> u16 {
+pub(crate) fn failure_http_status(code: &str) -> u16 {
     const CODES_422: &[&str] = &[
         "oauth_challenge",
         "oauth_refresh_missing",
@@ -447,7 +447,7 @@ fn failure_http_status(code: &str) -> u16 {
     }
 }
 
-fn sanitize_failure_message(code: &str, raw: &str) -> String {
+pub(crate) fn sanitize_failure_message(code: &str, raw: &str) -> String {
     match code {
         "oauth_challenge" => "This app needs you to sign in.".to_owned(),
         "oauth_refresh_missing" => {

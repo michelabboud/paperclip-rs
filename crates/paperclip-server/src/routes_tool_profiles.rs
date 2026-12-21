@@ -6555,7 +6555,7 @@ fn audit_event_json(row: &ToolAccessAuditEventRow) -> Value {
 /// TS `writeAudit` first row (:1855-1882). The
 /// toolCallEvents second row is deferred to W3-22
 /// (Q9): callers emit `toolCallEvent: null`.
-async fn write_policy_decision_audit(
+pub(crate) async fn write_policy_decision_audit(
     store: &paperclip_db::Store,
     company_id: Uuid,
     input: &DecideInput,

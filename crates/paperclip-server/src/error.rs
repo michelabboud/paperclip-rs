@@ -43,6 +43,15 @@ pub enum ApiError {
     /// Request media type is not accepted (415).
     #[error("unsupported media type: {0}")]
     UnsupportedMediaType(String),
+    /// Coded error with a details object (W3-20b health/refresh
+    /// failures): body `{error, code, details}` (TS HttpError).
+    #[error("{message}")]
+    Detailed {
+        status: StatusCode,
+        message: String,
+        code: String,
+        details: serde_json::Value,
+    },
 }
 
 impl ApiError {
@@ -90,6 +99,20 @@ impl ApiError {
         Self::UnsupportedMediaType(message.into())
     }
 
+    pub fn detailed(
+        status: StatusCode,
+        message: impl Into<String>,
+        code: impl Into<String>,
+        details: serde_json::Value,
+    ) -> Self {
+        Self::Detailed {
+            status,
+            message: message.into(),
+            code: code.into(),
+            details,
+        }
+    }
+
     pub(crate) async fn with_tree_access<T>(
         state: &crate::AppState,
         actor: &crate::auth::Actor,
@@ -126,6 +149,7 @@ impl ApiError {
             Self::Conflict(_) | Self::IssuePaused { .. } => StatusCode::CONFLICT,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::Detailed { status, .. } => *status,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -158,6 +182,23 @@ impl From<paperclip_db::StoreError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
+        if let Self::Detailed {
+            status,
+            message,
+            code,
+            details,
+        } = &self
+        {
+            return (
+                *status,
+                Json(json!({
+                    "error": message,
+                    "code": code,
+                    "details": details,
+                })),
+            )
+                .into_response();
+        }
         let message = match &self {
             Self::Internal(detail) => {
                 tracing::error!(error = %detail, "internal api error");
@@ -200,6 +241,7 @@ impl IntoResponse for ApiError {
             | Self::UnsupportedMediaType(msg)
             | Self::Validation(msg)
             | Self::BadRequest(msg) => msg.clone(),
+            Self::Detailed { message, .. } => message.clone(),
         };
         (status, Json(json!({ "error": message }))).into_response()
     }

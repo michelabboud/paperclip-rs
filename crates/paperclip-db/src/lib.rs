@@ -6227,6 +6227,41 @@ impl Store {
     /// the coded 409). Bumps the profile stamp. Caller runs
     /// target existence checks first (TS `bindProfile` order:
     /// target checks -> dup check -> insert).
+    /// Update one binding's priority+metadata in place
+    /// (W3-20b example binding upsert). Returns the row.
+    pub async fn update_profile_binding(
+        &self,
+        company_id: Uuid,
+        binding_id: Uuid,
+        priority: i64,
+        metadata: &Value,
+    ) -> StoreResult<Option<ToolProfileBindingRow>> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE tool_profile_bindings SET priority = ?, metadata = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(priority)
+        .bind(metadata.to_string())
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(binding_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_BINDING_COLUMNS} FROM tool_profile_bindings \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(binding_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_profile_binding_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     pub async fn create_profile_binding(
         &self,
         company_id: Uuid,
@@ -16688,6 +16723,7 @@ pub enum SigninCancelBegin {
     Abandoned,
 }
 
+#[derive(Clone)]
 pub struct ConnectionGrantRow {
     pub id: String,
     pub company_id: String,
@@ -22946,6 +22982,26 @@ impl Store {
     /// so a cross-company id never resolves; callers MUST
     /// use this (never `get_tool_connection_by_id`) when
     /// resolving a wire-supplied `connectionId`.
+    /// Clear `last_error` on one connection (W3-20b reconnect
+    /// rotation leg). Returns the updated row when present.
+    pub async fn clear_connection_last_error(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        sqlx::query(
+            "UPDATE tool_connections SET last_error = NULL, updated_at = ? \
+         WHERE company_id = ? AND id = ?",
+        )
+        .bind(fmt_time(now()))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_tool_connection_in_company(company_id, connection_id)
+            .await
+    }
+
     pub async fn get_tool_connection_in_company(
         &self,
         company_id: Uuid,
@@ -24631,6 +24687,100 @@ impl Store {
         .await?;
         self.get_tool_connection_in_company(company_id, connection_id)
             .await
+    }
+
+    /// Patch selected grant fields (W3-20b reconnect grant
+    /// writes): refs/status always set when present; revoke
+    /// stamps cleared when `clear_revoked_stamps`; authorizer
+    /// (created_by) updated when present. Returns the row.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_connection_grant_fields(
+        &self,
+        company_id: Uuid,
+        grant_id: &str,
+        credential_secret_refs_json: Option<&str>,
+        status: Option<&str>,
+        clear_revoked_stamps: bool,
+        created_by_user_id: Option<&str>,
+        now_rfc3339: &str,
+    ) -> StoreResult<Option<ConnectionGrantRow>> {
+        let mut tx = self.begin_write().await?;
+        let current = sqlx::query(
+            "SELECT credential_secret_refs, status, revoked_at, \
+             revoked_by_agent_id, revoked_by_user_id, created_by_user_id \
+             FROM connection_grants WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let refs = credential_secret_refs_json
+            .map(str::to_owned)
+            .unwrap_or_else(|| text(&current, "credential_secret_refs").unwrap_or_default());
+        let next_status = status
+            .map(str::to_owned)
+            .unwrap_or_else(|| text(&current, "status").unwrap_or_default());
+        let (revoked_at, revoked_by_agent, revoked_by_user) = if clear_revoked_stamps {
+            (None, None, None)
+        } else {
+            (
+                opt_text(&current, "revoked_at")?,
+                opt_text(&current, "revoked_by_agent_id")?,
+                opt_text(&current, "revoked_by_user_id")?,
+            )
+        };
+        let next_created_by = created_by_user_id
+            .map(str::to_owned)
+            .or_else(|| opt_text(&current, "created_by_user_id").ok().flatten());
+        sqlx::query(
+            "UPDATE connection_grants SET credential_secret_refs = ?, status = ?, \
+             revoked_at = ?, revoked_by_agent_id = ?, revoked_by_user_id = ?, \
+             created_by_user_id = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(&refs)
+        .bind(&next_status)
+        .bind(revoked_at)
+        .bind(revoked_by_agent)
+        .bind(revoked_by_user)
+        .bind(next_created_by)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let updated = connection_grant_from(&row)?;
+        tx.commit().await?;
+        Ok(Some(updated))
+    }
+
+    /// Delete every delegation of one grant (W3-20b agent-grant
+    /// reauthorization); rows removed.
+    pub async fn delete_connection_grant_delegations_for_grant(
+        &self,
+        company_id: Uuid,
+        grant_id: &str,
+    ) -> StoreResult<u64> {
+        let res = sqlx::query(
+            "DELETE FROM connection_grant_delegations \
+             WHERE company_id = ? AND grant_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     /// Empty the credential refs of every revoked grant of one

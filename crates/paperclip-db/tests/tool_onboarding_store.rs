@@ -704,3 +704,59 @@ fn gateway_credentials_revoke_leg() {
         assert_eq!((tokens, sessions), (0, 0));
     });
 }
+
+#[test]
+fn update_profile_binding_priority_and_metadata() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory store");
+        let (cid, _, conn) = setup(&store, "OBB").await;
+        let profile_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_profiles (id, company_id, profile_key, name, status, \
+             default_action, metadata, created_at, updated_at) \
+             VALUES (?, ?, ?, 'P', 'active', 'deny', '{}', ?, ?)",
+        )
+        .bind(profile_id.to_string())
+        .bind(cid.to_string())
+        .bind(format!("app:{conn}"))
+        .bind(AT)
+        .bind(AT)
+        .execute(store.pool())
+        .await
+        .expect("seed profile");
+        let binding = store
+            .create_profile_binding(
+                cid,
+                profile_id,
+                "company",
+                &cid.to_string(),
+                10,
+                &serde_json::json!({ "source": "old" }),
+                None,
+                Some("user-1"),
+            )
+            .await
+            .expect("binding");
+        let updated = store
+            .update_profile_binding(
+                cid,
+                binding.id,
+                100,
+                &serde_json::json!({ "source": "paperclip_example", "safeDefault": true }),
+            )
+            .await
+            .expect("update binding")
+            .expect("binding present");
+        assert_eq!(updated.id, binding.id);
+        assert_eq!(updated.priority, 100);
+        assert_eq!(updated.metadata["source"], "paperclip_example");
+        assert_eq!(updated.metadata["safeDefault"], true);
+        assert!(
+            store
+                .update_profile_binding(Uuid::now_v7(), binding.id, 1, &serde_json::json!({}))
+                .await
+                .expect("cross update")
+                .is_none()
+        );
+    });
+}

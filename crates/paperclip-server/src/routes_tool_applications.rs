@@ -168,7 +168,7 @@ fn object_json(text: &str) -> Value {
 /// Single route-layer projection (TS `projection.ts`): exactly
 /// the 14 read-model keys; `applicationKey` is omitted when
 /// null. Timestamps echo the stored TEXT verbatim.
-fn application_json(row: &ToolApplicationRow) -> Value {
+pub(crate) fn application_json(row: &ToolApplicationRow) -> Value {
     let mut map = Map::new();
     map.insert("id".to_owned(), Value::String(row.id.to_string()));
     map.insert(

@@ -158,6 +158,8 @@ pub struct AppState {
     pub arcade_http: std::sync::Arc<dyn routes_tool_arcade::ArcadeHttp>,
     /// W3-16 Composio MCP transport slot (fake in tests).
     pub composio_http: std::sync::Arc<dyn routes_tool_composio::ComposioMcpHttp>,
+    /// W3-20b remote-tool probe slot (fake in tests).
+    pub tool_probe_http: std::sync::Arc<dyn routes_tool_onboarding::ToolProbeHttp>,
     ready: watch::Sender<bool>,
 }
 
@@ -221,6 +223,9 @@ impl AppState {
                 arcade_allow_private,
             )),
             composio_http,
+            tool_probe_http: std::sync::Arc::new(routes_tool_onboarding::SsrfToolProbeHttp::new(
+                arcade_allow_private,
+            )),
             ready: tx,
         }
     }
@@ -2461,6 +2466,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/tools/apps/{connectionId}/finalize-oauth-access",
         &["post"],
         "Finalize OAuth access for a tool connection",
+    ),
+    (
+        "/api/tool-connections/{connectionId}/reconnect",
+        &["post"],
+        "Reconnect a tool connection with replacement credentials",
+    ),
+    (
+        "/api/companies/{companyId}/tools/examples/{exampleId}/install",
+        &["post"],
+        "Install a tool example fixture",
+    ),
+    (
+        "/api/companies/{companyId}/tools/examples/{exampleId}/smoke",
+        &["post"],
+        "Run smoke checks for an installed tool example",
     ),
     (
         "/api/companies/{companyId}/tools/apps/{connectionId}/finish",
