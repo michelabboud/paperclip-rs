@@ -429,6 +429,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0092_tool_oauth_states_widening",
         include_str!("../migrations/0092_tool_oauth_states_widening.sql"),
     ),
+    (
+        "0093_connection_token_issuances_broker",
+        include_str!("../migrations/0093_connection_token_issuances_broker.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -16387,6 +16391,67 @@ pub struct ConnectionGrantDelegationRow {
     pub created_at: String,
 }
 
+/// Row of `connection_token_issuances` (0089 + 0093 broker
+/// columns). `token_hash` is sha256-hex only, never plaintext.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionTokenIssuanceRow {
+    pub id: String,
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub created_at: String,
+    pub outcome: String,
+    pub path: String,
+    pub application_id: Option<Uuid>,
+    pub agent_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub responsible_user_id: String,
+    pub requested_scope: String,
+    pub issued_scope: String,
+    pub ttl_seconds: Option<i64>,
+    pub expires_at: Option<String>,
+    pub token_hash: Option<String>,
+    pub error_code: Option<String>,
+    pub metadata: String,
+}
+
+/// Insert input for `record_connection_token_issuance` (W3-10).
+/// Scope columns carry JSON text (TS stores arrays as JSON).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewConnectionTokenIssuance {
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub created_at: String,
+    pub outcome: String,
+    pub path: String,
+    pub application_id: Option<Uuid>,
+    pub agent_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub responsible_user_id: String,
+    pub requested_scope: String,
+    pub issued_scope: String,
+    pub ttl_seconds: Option<i64>,
+    pub expires_at: Option<String>,
+    pub token_hash: Option<String>,
+    pub error_code: Option<String>,
+    pub metadata: String,
+}
+
+/// Broker admission view of one heartbeat run (W3-10).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrokerRunContext {
+    pub company_id: Uuid,
+    pub agent_id: Uuid,
+    pub status: String,
+    pub issue_id: Option<String>,
+    pub responsible_user_id: Option<String>,
+    pub invocation_source: String,
+    pub context_snapshot: Option<String>,
+}
+
 /// Outcome of `create_connection_grant_delegation` (W3-02): the
 /// row (created or pre-existing), or the first fence that failed,
 /// in TS check order (membership, grant ownership, agent).
@@ -23325,6 +23390,146 @@ impl Store {
             created_at: stamp.clone(),
             updated_at: stamp,
         })
+    }
+
+    /// Insert one token-broker issuance row (W3-10, TS
+    /// `recordConnectionTokenIssuance`). `token_hash` is a sha256
+    /// hex digest only — plaintext never reaches this table.
+    pub async fn record_connection_token_issuance(
+        &self,
+        new: &NewConnectionTokenIssuance,
+    ) -> StoreResult<ConnectionTokenIssuanceRow> {
+        let id = new_id().to_string();
+        sqlx::query(
+            "INSERT INTO connection_token_issuances \
+             (id, company_id, connection_id, created_at, outcome, path, \
+              application_id, agent_id, run_id, issue_id, project_id, \
+              responsible_user_id, requested_scope, issued_scope, ttl_seconds, \
+              expires_at, token_hash, error_code, metadata) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(new.company_id.to_string())
+        .bind(new.connection_id.to_string())
+        .bind(&new.created_at)
+        .bind(&new.outcome)
+        .bind(&new.path)
+        .bind(new.application_id.as_ref().map(|v| v.to_string()))
+        .bind(new.agent_id.as_ref().map(|v| v.to_string()))
+        .bind(new.run_id.as_ref().map(|v| v.to_string()))
+        .bind(new.issue_id.as_ref().map(|v| v.to_string()))
+        .bind(new.project_id.as_ref().map(|v| v.to_string()))
+        .bind(&new.responsible_user_id)
+        .bind(&new.requested_scope)
+        .bind(&new.issued_scope)
+        .bind(new.ttl_seconds)
+        .bind(&new.expires_at)
+        .bind(&new.token_hash)
+        .bind(&new.error_code)
+        .bind(&new.metadata)
+        .execute(&self.pool)
+        .await?;
+        Ok(ConnectionTokenIssuanceRow {
+            id: id.clone(),
+            company_id: new.company_id,
+            connection_id: new.connection_id,
+            created_at: new.created_at.clone(),
+            outcome: new.outcome.clone(),
+            path: new.path.clone(),
+            application_id: new.application_id,
+            agent_id: new.agent_id,
+            run_id: new.run_id,
+            issue_id: new.issue_id,
+            project_id: new.project_id,
+            responsible_user_id: new.responsible_user_id.clone(),
+            requested_scope: new.requested_scope.clone(),
+            issued_scope: new.issued_scope.clone(),
+            ttl_seconds: new.ttl_seconds,
+            expires_at: new.expires_at.clone(),
+            token_hash: new.token_hash.clone(),
+            error_code: new.error_code.clone(),
+            metadata: new.metadata.clone(),
+        })
+    }
+
+    /// Count successful issuances for one company+connection+agent
+    /// since `since_rfc3339` (broker rate window, W3-10 admission).
+    pub async fn count_successful_token_issuances_since(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        agent_id: Uuid,
+        since_rfc3339: &str,
+    ) -> StoreResult<i64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM connection_token_issuances \
+             WHERE company_id = ? AND connection_id = ? AND agent_id = ? \
+               AND outcome = 'success' AND created_at >= ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(since_rfc3339)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// Stamp the OAuth client binding onto a connection (W3-10
+    /// start final tx): config + transport_config JSON and
+    /// `auth_kind = 'oauth'` in one update. Absent/cross-company
+    /// rows answer `false`.
+    pub async fn stamp_connection_oauth_config(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        config_json: &str,
+        transport_config_json: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE tool_connections \
+             SET config = ?, transport_config = ?, auth_kind = 'oauth', updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(config_json)
+        .bind(transport_config_json)
+        .bind(now_rfc3339)
+        .bind(connection_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Broker run context (W3-10 admission): run row fields the
+    /// token broker binds against. `active_identity_context_id`
+    /// and `project_id` have no house columns (plan D10/D12) and
+    /// answer None.
+    pub async fn get_broker_run_context(
+        &self,
+        run_id: Uuid,
+    ) -> StoreResult<Option<BrokerRunContext>> {
+        let row = sqlx::query(
+            "SELECT company_id, agent_id, status, issue_id, responsible_user_id, \
+                    invocation_source, context_snapshot \
+             FROM heartbeat_runs WHERE id = ?",
+        )
+        .bind(run_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(BrokerRunContext {
+                company_id: parse_uuid("company_id", &text(&row, "company_id")?)?,
+                agent_id: parse_uuid("agent_id", &text(&row, "agent_id")?)?,
+                status: text(&row, "status")?,
+                issue_id: opt_text(&row, "issue_id")?,
+                responsible_user_id: opt_text(&row, "responsible_user_id")?,
+                invocation_source: text(&row, "invocation_source")?,
+                context_snapshot: opt_text(&row, "context_snapshot")?,
+            })),
+        }
     }
 
     /// One `tool_applications` row, company-scoped

@@ -77,6 +77,7 @@ pub mod routes_skill_test_fixtures;
 pub mod routes_skill_test_reads;
 pub mod routes_skill_test_runs;
 pub mod routes_skills;
+pub mod routes_tool_access_handoff;
 pub mod routes_tool_applications;
 pub mod routes_tool_applications_list;
 pub mod routes_tool_catalog;
@@ -327,6 +328,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_gallery::routes())
+        .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
         .merge(routes_skill_test_fixtures::routes())
@@ -922,6 +924,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/tools/apps/probe-mcp",
         &["post"],
         "Probe a remote MCP endpoint",
+    ),
+    (
+        "/api/companies/{companyId}/tools/connections/{connectionId}/start-authorization",
+        &["post"],
+        "Start a connection authorization",
+    ),
+    (
+        "/api/agents/me/connections/{connectionId}/start-authorization",
+        &["post"],
+        "Start an agent connection authorization handoff",
+    ),
+    (
+        "/api/agents/me/connections/{connectionId}/token",
+        &["post"],
+        "Mint a connection token for an agent run",
     ),
     (
         "/api/companies/{companyId}/tools/mcp/import-json",

@@ -67,7 +67,7 @@ fn gallery_asset() -> &'static Value {
     })
 }
 
-fn slug_set(key: &str) -> HashSet<String> {
+pub(crate) fn slug_set(key: &str) -> HashSet<String> {
     gallery_asset()
         .get(key)
         .and_then(Value::as_array)
@@ -85,7 +85,7 @@ fn app_slug(app: &Value) -> &str {
     app.get("slug").and_then(Value::as_str).unwrap_or_default()
 }
 
-fn find_gallery_app(slug: &str) -> Option<Value> {
+pub(crate) fn find_gallery_app(slug: &str) -> Option<Value> {
     gallery_asset()
         .get("apps")
         .and_then(Value::as_array)
@@ -292,7 +292,7 @@ fn cloud_filter(app: &Value, cloud_hosted: bool, profiles: &[String]) -> Value {
     app
 }
 
-fn oauth_callback_url(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn oauth_callback_url(headers: &HeaderMap) -> Option<String> {
     let host = headers
         .get(axum::http::header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -455,7 +455,7 @@ struct PreflightQuery {
 /// TS `connectionMethodFor`: purpose tool-only (channel/ai
 /// filtered), chat_sdk/runtime_auth transports filtered, gmail
 /// paperclip-id-oauth→paperclip-draft alias.
-fn resolve_method<'a>(app: &'a Value, method_key: Option<&str>) -> Option<&'a Value> {
+pub(crate) fn resolve_method<'a>(app: &'a Value, method_key: Option<&str>) -> Option<&'a Value> {
     let methods = app.get("methods")?.as_array()?;
     let wanted = match (app_slug(app), method_key) {
         ("gmail", Some("paperclip-id-oauth")) => Some("paperclip-draft"),
@@ -629,7 +629,10 @@ async fn preflight_handler(
         }
         if let Some(host) = endpoint.url.host_str() {
             let scheme = endpoint.url.scheme();
-            let origin = format!("{scheme}://{host}");
+            let origin = match endpoint.url.port() {
+                Some(port) => format!("{scheme}://{host}:{port}"),
+                None => format!("{scheme}://{host}"),
+            };
             queue.push(format!("{origin}/.well-known/oauth-authorization-server"));
             queue.push(format!("{origin}/.well-known/openid-configuration"));
             queue.push(format!("{origin}/.well-known/oauth-protected-resource"));
@@ -1072,8 +1075,14 @@ async fn classify_auth_challenge(
     callback_url: Option<&str>,
 ) -> OAuthDiscovery {
     let allow_private = ssrf::allow_private_for(&state.config);
-    let origin_of =
-        |url: &reqwest::Url| format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+    let origin_of = |url: &reqwest::Url| match url.port() {
+        Some(port) => format!(
+            "{}://{}:{port}",
+            url.scheme(),
+            url.host_str().unwrap_or_default()
+        ),
+        None => format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default()),
+    };
     let mut prm_url: Option<String> = www_authenticate.and_then(|header| {
         header.split("resource_metadata=").nth(1).map(|rest| {
             rest.trim()
@@ -1713,7 +1722,7 @@ fn extract_url_credential(raw: &str) -> (String, Option<String>) {
     (url.to_string(), secret)
 }
 
-fn random_token_hex(bytes: usize) -> String {
+pub(crate) fn random_token_hex(bytes: usize) -> String {
     use base64::Engine as _;
     let mut buf = vec![0u8; bytes];
     // OS-seeded via timestamp+pid mixing through std hash of
@@ -1734,7 +1743,7 @@ fn random_token_hex(bytes: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 
-fn pkce_challenge(verifier: &str) -> String {
+pub(crate) fn pkce_challenge(verifier: &str) -> String {
     use base64::Engine as _;
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(verifier.as_bytes());
@@ -2763,7 +2772,7 @@ async fn start_generic_oauth(
     }))
 }
 
-fn urlencoding_component(value: &str) -> String {
+pub(crate) fn urlencoding_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
