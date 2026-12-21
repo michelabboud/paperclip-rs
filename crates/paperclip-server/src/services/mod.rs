@@ -6,6 +6,7 @@ pub mod cron;
 pub mod decision_signing;
 pub mod external_object_refresh;
 pub mod heartbeat;
+pub mod public_mcp_oauth;
 pub mod routines;
 pub mod run_token;
 pub mod runtime_tools_token;

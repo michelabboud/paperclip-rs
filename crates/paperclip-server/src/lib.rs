@@ -62,6 +62,7 @@ pub mod routes_plugins;
 pub mod routes_portability;
 pub mod routes_primary_agent;
 pub mod routes_project_side_panels;
+pub mod routes_public_mcp;
 pub mod routes_queued_comments;
 pub mod routes_recent_tasks;
 pub mod routes_recovery_actions;
@@ -391,6 +392,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_github_oauth::routes())
         .merge(routes_agent_interactions::routes())
         .merge(routes_connection_intents::board_routes())
+        .merge(routes_public_mcp::management_routes())
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_gallery::routes())
@@ -433,6 +435,10 @@ pub fn app(state: AppState) -> Router {
         // outside require_auth (TS app.ts before actor middleware);
         // host_origin_guard below still applies.
         .merge(routes_connection_intents::runtime_routes())
+        // Public MCP OAuth ingress (W3-28): unauthenticated OAuth
+        // server + endpoint shell + setup page, also outside
+        // require_auth; handlers resolve config per request.
+        .merge(routes_public_mcp::public_routes())
         .layer(axum::middleware::from_fn_with_state(
             guard_state,
             host_origin_guard,
@@ -2521,6 +2527,84 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/connection-intents/{interactionId}/decline",
         &["post"],
         "Decline a connection intent",
+    ),
+    (
+        "/.well-known/oauth-protected-resource",
+        &["get"],
+        "OAuth protected-resource metadata",
+    ),
+    (
+        "/.well-known/oauth-protected-resource/mcp/paperclip",
+        &["get"],
+        "OAuth protected-resource metadata (endpoint-scoped)",
+    ),
+    (
+        "/.well-known/oauth-authorization-server",
+        &["get"],
+        "OAuth authorization-server metadata",
+    ),
+    ("/mcp/setup", &["get"], "Public MCP setup page (HTML)"),
+    (
+        "/mcp/setup.md",
+        &["get"],
+        "Public MCP setup instructions (Markdown)",
+    ),
+    (
+        "/mcp/oauth/register",
+        &["post"],
+        "Dynamic client registration",
+    ),
+    (
+        "/mcp/oauth/device_authorization",
+        &["post"],
+        "Device authorization request",
+    ),
+    (
+        "/mcp/oauth/authorize",
+        &["get"],
+        "Authorization request entry (redirects to consent)",
+    ),
+    ("/mcp/oauth/token", &["post"], "OAuth token endpoint"),
+    ("/mcp/oauth/revoke", &["post"], "OAuth token revocation"),
+    (
+        "/mcp/paperclip",
+        &["post"],
+        "Public MCP endpoint (personal assistant)",
+    ),
+    (
+        "/api/mcp/setup",
+        &["get"],
+        "MCP setup JSON for the signed-in user",
+    ),
+    (
+        "/api/mcp/device",
+        &["get"],
+        "Describe a device authorization by user code",
+    ),
+    (
+        "/api/mcp/device/consent",
+        &["post"],
+        "Approve or deny a device authorization",
+    ),
+    (
+        "/api/mcp/requests/{id}",
+        &["get"],
+        "Describe a pending connection request",
+    ),
+    (
+        "/api/mcp/requests/{id}/consent",
+        &["post"],
+        "Approve or deny a connection request",
+    ),
+    (
+        "/api/mcp/connections",
+        &["get"],
+        "List the signed-in user's assistant connections",
+    ),
+    (
+        "/api/mcp/connections/{id}",
+        &["delete"],
+        "Revoke an assistant connection",
     ),
     (
         "/api/tool-connections/{id}/stored-content",

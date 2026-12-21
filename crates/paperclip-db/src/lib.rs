@@ -454,6 +454,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0098_connection_intent_deliveries",
         include_str!("../migrations/0098_connection_intent_deliveries.sql"),
     ),
+    (
+        "0099_public_mcp_oauth",
+        include_str!("../migrations/0099_public_mcp_oauth.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -34490,6 +34494,595 @@ impl Store {
         Ok(())
     }
 
+    // -- public MCP OAuth (W3-28, migration 0099) ------------------------
+
+    /// Register a public MCP OAuth client (DCR; id is the generated
+    /// `pcmcp_client_…` secret, caller-supplied).
+    pub async fn insert_mcp_oauth_client(
+        &self,
+        new: &NewMcpOAuthClient,
+    ) -> StoreResult<McpOAuthClientRow> {
+        sqlx::query(
+            "INSERT INTO mcp_oauth_clients (id, name, registration_source_hash, \
+             redirect_uris, grant_types, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&new.id)
+        .bind(&new.name)
+        .bind(&new.registration_source_hash)
+        .bind(&new.redirect_uris)
+        .bind(&new.grant_types)
+        .bind(&new.created_at)
+        .execute(&self.pool)
+        .await?;
+        self.get_mcp_oauth_client(&new.id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("mcp oauth client just inserted".to_owned()))
+    }
+
+    pub async fn get_mcp_oauth_client(
+        &self,
+        client_id: &str,
+    ) -> StoreResult<Option<McpOAuthClientRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MCP_OAUTH_CLIENT_COLUMNS} FROM mcp_oauth_clients WHERE id = ?"
+        )))
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(mcp_oauth_client_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Prune stale unreferenced clients (TS pruneClients: older than
+    /// the cutoff with no grants/requests/device requests).
+    pub async fn prune_mcp_oauth_clients(&self, cutoff_rfc3339: &str) -> StoreResult<u64> {
+        let result = sqlx::query(
+            "DELETE FROM mcp_oauth_clients WHERE created_at < ? \
+             AND NOT EXISTS (SELECT 1 FROM mcp_oauth_grants g WHERE g.client_id = mcp_oauth_clients.id) \
+             AND NOT EXISTS (SELECT 1 FROM mcp_oauth_requests r WHERE r.client_id = mcp_oauth_clients.id) \
+             AND NOT EXISTS (SELECT 1 FROM mcp_oauth_device_requests d WHERE d.client_id = mcp_oauth_clients.id)",
+        )
+        .bind(cutoff_rfc3339)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn count_mcp_oauth_clients(&self) -> StoreResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM mcp_oauth_clients")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(StoreError::from)
+    }
+
+    /// Recent grantless registrations (TS admitClient counts only
+    /// clients with no grants).
+    pub async fn count_recent_mcp_oauth_clients(&self, since_rfc3339: &str) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mcp_oauth_clients c \
+             WHERE c.created_at > ? \
+             AND NOT EXISTS (SELECT 1 FROM mcp_oauth_grants g WHERE g.client_id = c.id)",
+        )
+        .bind(since_rfc3339)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    /// Per-source grantless registration totals (TS admitClient
+    /// sourceTotal/sourceRecent filter on registration_source_hash).
+    pub async fn count_mcp_oauth_clients_for_source(&self, source_hash: &str) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mcp_oauth_clients c \
+             WHERE c.registration_source_hash = ? \
+             AND NOT EXISTS (SELECT 1 FROM mcp_oauth_grants g WHERE g.client_id = c.id)",
+        )
+        .bind(source_hash)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    pub async fn count_recent_mcp_oauth_clients_for_source(
+        &self,
+        source_hash: &str,
+        since_rfc3339: &str,
+    ) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mcp_oauth_clients c \
+             WHERE c.registration_source_hash = ? AND c.created_at > ? \
+             AND NOT EXISTS (SELECT 1 FROM mcp_oauth_grants g WHERE g.client_id = c.id)",
+        )
+        .bind(source_hash)
+        .bind(since_rfc3339)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    /// Grantless-registration quota base (TS admitClient total<10000
+    /// counts clients with no grants).
+    pub async fn count_grantless_mcp_oauth_clients(&self) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mcp_oauth_clients c \
+             WHERE NOT EXISTS (SELECT 1 FROM mcp_oauth_grants g WHERE g.client_id = c.id) \
+             AND NOT EXISTS (SELECT 1 FROM mcp_oauth_requests r WHERE r.client_id = c.id) \
+             AND NOT EXISTS (SELECT 1 FROM mcp_oauth_device_requests d WHERE d.client_id = c.id)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    pub async fn insert_mcp_oauth_grant(
+        &self,
+        new: &NewMcpOAuthGrant,
+    ) -> StoreResult<McpOAuthGrantRow> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO mcp_oauth_grants (id, company_id, user_id, client_id, resource, \
+             purpose, agent_id, scopes, revoked_at, revocation_revision, \
+             revocation_index_receipt, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(&new.user_id)
+        .bind(&new.client_id)
+        .bind(&new.resource)
+        .bind(&new.purpose)
+        .bind(new.agent_id.map(|id| id.to_string()))
+        .bind(&new.scopes)
+        .bind(&new.created_at)
+        .execute(&self.pool)
+        .await?;
+        self.get_mcp_oauth_grant(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("mcp oauth grant just inserted".to_owned()))
+    }
+
+    pub async fn get_mcp_oauth_grant(
+        &self,
+        grant_id: Uuid,
+    ) -> StoreResult<Option<McpOAuthGrantRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MCP_OAUTH_GRANT_COLUMNS} FROM mcp_oauth_grants WHERE id = ?"
+        )))
+        .bind(grant_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(mcp_oauth_grant_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// All grants of one user including revoked (TS listConnections).
+    pub async fn list_mcp_oauth_grants_for_user(
+        &self,
+        user_id: &str,
+    ) -> StoreResult<Vec<McpOAuthGrantRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MCP_OAUTH_GRANT_COLUMNS} FROM mcp_oauth_grants \
+             WHERE user_id = ? ORDER BY created_at DESC, id ASC"
+        )))
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(mcp_oauth_grant_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Soft-revoke a grant (revoked_at stamp once); false when
+    /// absent or already revoked.
+    pub async fn revoke_mcp_oauth_grant(
+        &self,
+        grant_id: Uuid,
+        at_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE mcp_oauth_grants SET revoked_at = ? \
+             WHERE id = ? AND revoked_at IS NULL",
+        )
+        .bind(at_rfc3339)
+        .bind(grant_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Bump revocation_revision (TS issueTokens pre-mint bump);
+    /// returns the new revision, None when absent.
+    pub async fn bump_mcp_oauth_grant_revocation(
+        &self,
+        grant_id: Uuid,
+    ) -> StoreResult<Option<i64>> {
+        let result = sqlx::query(
+            "UPDATE mcp_oauth_grants SET revocation_revision = revocation_revision + 1 \
+             WHERE id = ?",
+        )
+        .bind(grant_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .get_mcp_oauth_grant(grant_id)
+            .await?
+            .map(|grant| grant.revocation_revision))
+    }
+
+    pub async fn insert_mcp_oauth_request(
+        &self,
+        new: &NewMcpOAuthRequest,
+    ) -> StoreResult<McpOAuthRequestRow> {
+        sqlx::query(
+            "INSERT INTO mcp_oauth_requests (id, client_id, redirect_uri, resource, scopes, \
+             state, challenge, requested_company_id, grant_id, code_hash, decided_at, \
+             consumed_at, expires_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)",
+        )
+        .bind(&new.id)
+        .bind(&new.client_id)
+        .bind(&new.redirect_uri)
+        .bind(&new.resource)
+        .bind(&new.scopes)
+        .bind(&new.state)
+        .bind(&new.challenge)
+        .bind(new.requested_company_id.map(|id| id.to_string()))
+        .bind(&new.expires_at)
+        .bind(&new.created_at)
+        .execute(&self.pool)
+        .await?;
+        self.get_mcp_oauth_request(&new.id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("mcp oauth request just inserted".to_owned()))
+    }
+
+    pub async fn get_mcp_oauth_request(
+        &self,
+        request_id: &str,
+    ) -> StoreResult<Option<McpOAuthRequestRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MCP_OAUTH_REQUEST_COLUMNS} FROM mcp_oauth_requests WHERE id = ?"
+        )))
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(mcp_oauth_request_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_mcp_oauth_request_by_code_hash(
+        &self,
+        code_hash: &str,
+    ) -> StoreResult<Option<McpOAuthRequestRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MCP_OAUTH_REQUEST_COLUMNS} FROM mcp_oauth_requests WHERE code_hash = ?"
+        )))
+        .bind(code_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(mcp_oauth_request_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Record a consent decision + issued code (single transition
+    /// out of pending; expiry shortened by caller for codes).
+    /// False when absent or already decided/consumed.
+    pub async fn decide_mcp_oauth_request(
+        &self,
+        request_id: &str,
+        grant_id: Option<Uuid>,
+        code_hash: Option<&str>,
+        decided_at: &str,
+        expires_at: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE mcp_oauth_requests \
+             SET grant_id = ?, code_hash = ?, decided_at = ?, expires_at = ? \
+             WHERE id = ? AND decided_at IS NULL AND consumed_at IS NULL",
+        )
+        .bind(grant_id.map(|id| id.to_string()))
+        .bind(code_hash)
+        .bind(decided_at)
+        .bind(expires_at)
+        .bind(request_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Single-use code consumption stamp; false when absent,
+    /// undecided, or already consumed.
+    pub async fn consume_mcp_oauth_request(
+        &self,
+        request_id: &str,
+        at_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE mcp_oauth_requests SET consumed_at = ? \
+             WHERE id = ? AND decided_at IS NOT NULL AND code_hash IS NOT NULL \
+             AND consumed_at IS NULL",
+        )
+        .bind(at_rfc3339)
+        .bind(request_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn count_pending_mcp_oauth_requests_for_client(
+        &self,
+        client_id: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mcp_oauth_requests \
+             WHERE client_id = ? AND decided_at IS NULL AND expires_at > ?",
+        )
+        .bind(client_id)
+        .bind(now_rfc3339)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    pub async fn count_pending_mcp_oauth_requests(&self, now_rfc3339: &str) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mcp_oauth_requests \
+             WHERE decided_at IS NULL AND expires_at > ?",
+        )
+        .bind(now_rfc3339)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    pub async fn prune_expired_mcp_oauth_requests(&self, now_rfc3339: &str) -> StoreResult<u64> {
+        let result = sqlx::query(
+            "DELETE FROM mcp_oauth_requests WHERE expires_at <= ? AND consumed_at IS NULL",
+        )
+        .bind(now_rfc3339)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn insert_mcp_oauth_token(
+        &self,
+        new: &NewMcpOAuthToken,
+    ) -> StoreResult<McpOAuthTokenRow> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO mcp_oauth_tokens (id, grant_id, token_hash, kind, used_at, \
+             revocation_revision, expires_at, created_at) \
+             VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.grant_id.to_string())
+        .bind(&new.token_hash)
+        .bind(&new.kind)
+        .bind(new.revocation_revision)
+        .bind(&new.expires_at)
+        .bind(&new.created_at)
+        .execute(&self.pool)
+        .await?;
+        self.get_mcp_oauth_token_by_hash(&new.token_hash)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("mcp oauth token just inserted".to_owned()))
+    }
+
+    pub async fn get_mcp_oauth_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> StoreResult<Option<McpOAuthTokenRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MCP_OAUTH_TOKEN_COLUMNS} FROM mcp_oauth_tokens WHERE token_hash = ?"
+        )))
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(mcp_oauth_token_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Mark a refresh token used (rotation); false when absent or
+    /// already used (usedAt replay detection reads the row first).
+    pub async fn mark_mcp_oauth_token_used(
+        &self,
+        token_id: Uuid,
+        at_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE mcp_oauth_tokens SET used_at = ? \
+             WHERE id = ? AND used_at IS NULL",
+        )
+        .bind(at_rfc3339)
+        .bind(token_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn insert_mcp_oauth_device_request(
+        &self,
+        new: &NewMcpOAuthDeviceRequest,
+    ) -> StoreResult<McpOAuthDeviceRequestRow> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO mcp_oauth_device_requests (id, client_id, ingress_owner, \
+             device_code_hash, user_code_hash, resource, scopes, requested_company_id, \
+             source_hash, status, grant_id, interval_seconds, next_poll_at, expires_at, \
+             created_at) VALUES (?, ?, 'tenant', ?, ?, ?, ?, ?, ?, 'pending', NULL, 5, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(&new.client_id)
+        .bind(&new.device_code_hash)
+        .bind(&new.user_code_hash)
+        .bind(&new.resource)
+        .bind(&new.scopes)
+        .bind(new.requested_company_id.map(|id| id.to_string()))
+        .bind(&new.source_hash)
+        .bind(&new.next_poll_at)
+        .bind(&new.expires_at)
+        .bind(&new.created_at)
+        .execute(&self.pool)
+        .await?;
+        self.get_mcp_oauth_device_request_by_device_code_hash(&new.device_code_hash)
+            .await?
+            .ok_or_else(|| {
+                StoreError::NotFound("mcp oauth device request just inserted".to_owned())
+            })
+    }
+
+    pub async fn get_mcp_oauth_device_request_by_device_code_hash(
+        &self,
+        device_code_hash: &str,
+    ) -> StoreResult<Option<McpOAuthDeviceRequestRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MCP_OAUTH_DEVICE_REQUEST_COLUMNS} FROM mcp_oauth_device_requests \
+             WHERE device_code_hash = ?"
+        )))
+        .bind(device_code_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(mcp_oauth_device_request_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_mcp_oauth_device_request_by_user_code_hash(
+        &self,
+        user_code_hash: &str,
+    ) -> StoreResult<Option<McpOAuthDeviceRequestRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MCP_OAUTH_DEVICE_REQUEST_COLUMNS} FROM mcp_oauth_device_requests \
+             WHERE user_code_hash = ?"
+        )))
+        .bind(user_code_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(mcp_oauth_device_request_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Transition a pending device request to approved (with grant)
+    /// or denied; false when absent or not pending.
+    pub async fn decide_mcp_oauth_device_request(
+        &self,
+        device_request_id: Uuid,
+        approved: bool,
+        grant_id: Option<Uuid>,
+    ) -> StoreResult<bool> {
+        let status = if approved { "approved" } else { "denied" };
+        let result = sqlx::query(
+            "UPDATE mcp_oauth_device_requests SET status = ?, grant_id = ? \
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(status)
+        .bind(grant_id.map(|id| id.to_string()))
+        .bind(device_request_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Single-use device consumption (approved → consumed).
+    pub async fn consume_mcp_oauth_device_request(
+        &self,
+        device_request_id: Uuid,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE mcp_oauth_device_requests SET status = 'consumed' \
+             WHERE id = ? AND status = 'approved'",
+        )
+        .bind(device_request_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Persist polling backoff (interval + next_poll_at) on a
+    /// pending device request.
+    pub async fn bump_mcp_oauth_device_poll(
+        &self,
+        device_request_id: Uuid,
+        interval_seconds: i64,
+        next_poll_at: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE mcp_oauth_device_requests \
+             SET interval_seconds = ?, next_poll_at = ? \
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(interval_seconds)
+        .bind(next_poll_at)
+        .bind(device_request_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn count_pending_mcp_oauth_device_requests(
+        &self,
+        now_rfc3339: &str,
+    ) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mcp_oauth_device_requests \
+             WHERE status = 'pending' AND expires_at > ?",
+        )
+        .bind(now_rfc3339)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    pub async fn count_pending_mcp_oauth_device_requests_for_source(
+        &self,
+        source_hash: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mcp_oauth_device_requests \
+             WHERE source_hash = ? AND status = 'pending' AND expires_at > ?",
+        )
+        .bind(source_hash)
+        .bind(now_rfc3339)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    pub async fn prune_expired_mcp_oauth_device_requests(
+        &self,
+        now_rfc3339: &str,
+    ) -> StoreResult<u64> {
+        let result = sqlx::query(
+            "DELETE FROM mcp_oauth_device_requests \
+             WHERE expires_at <= ? AND status IN ('pending', 'denied')",
+        )
+        .bind(now_rfc3339)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// Run row slice for loadRunContext (company-fenced;
     /// absent/cross-company ⇒ None).
     pub async fn get_run_context(
@@ -52745,6 +53338,267 @@ fn workspace_runtime_service_value(row: &sqlx::any::AnyRow) -> StoreResult<Value
         "createdAt": text(row, "created_at")?,
         "updatedAt": text(row, "updated_at")?,
     }))
+}
+
+/// One `mcp_oauth_clients` row (W3-28, migration 0099).
+/// redirect_uris/grant_types stay JSON text verbatim.
+#[derive(Debug, Clone)]
+pub struct McpOAuthClientRow {
+    pub id: String,
+    pub name: String,
+    pub registration_source_hash: Option<String>,
+    pub redirect_uris: String,
+    pub grant_types: String,
+    pub created_at: String,
+}
+
+/// Insert params for `insert_mcp_oauth_client` (DCR registration;
+/// id is the generated `pcmcp_client_…` secret).
+#[derive(Debug, Clone)]
+pub struct NewMcpOAuthClient {
+    pub id: String,
+    pub name: String,
+    pub registration_source_hash: Option<String>,
+    pub redirect_uris: String,
+    pub grant_types: String,
+    pub created_at: String,
+}
+
+const MCP_OAUTH_CLIENT_COLUMNS: &str =
+    "id, name, registration_source_hash, redirect_uris, grant_types, created_at";
+
+fn mcp_oauth_client_from(row: &sqlx::any::AnyRow) -> StoreResult<McpOAuthClientRow> {
+    Ok(McpOAuthClientRow {
+        id: text(row, "id")?,
+        name: text(row, "name")?,
+        registration_source_hash: opt_text(row, "registration_source_hash")?,
+        redirect_uris: text(row, "redirect_uris")?,
+        grant_types: text(row, "grant_types")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One `mcp_oauth_grants` row (W3-28). scopes/receipt stay JSON
+/// text verbatim.
+#[derive(Debug, Clone)]
+pub struct McpOAuthGrantRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub user_id: String,
+    pub client_id: String,
+    pub resource: String,
+    pub purpose: String,
+    pub agent_id: Option<Uuid>,
+    pub scopes: String,
+    pub revoked_at: Option<String>,
+    pub revocation_revision: i64,
+    pub revocation_index_receipt: Option<String>,
+    pub created_at: String,
+}
+
+/// Insert params for `insert_mcp_oauth_grant` (id/revision/receipt
+/// assigned by the op).
+#[derive(Debug, Clone)]
+pub struct NewMcpOAuthGrant {
+    pub company_id: Uuid,
+    pub user_id: String,
+    pub client_id: String,
+    pub resource: String,
+    pub purpose: String,
+    pub agent_id: Option<Uuid>,
+    pub scopes: String,
+    pub created_at: String,
+}
+
+const MCP_OAUTH_GRANT_COLUMNS: &str = "id, company_id, user_id, client_id, resource, \
+    purpose, agent_id, scopes, revoked_at, revocation_revision, \
+    revocation_index_receipt, created_at";
+
+fn mcp_oauth_grant_from(row: &sqlx::any::AnyRow) -> StoreResult<McpOAuthGrantRow> {
+    Ok(McpOAuthGrantRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        user_id: text(row, "user_id")?,
+        client_id: text(row, "client_id")?,
+        resource: text(row, "resource")?,
+        purpose: text(row, "purpose")?,
+        agent_id: opt_uuid(row, "agent_id")?,
+        scopes: text(row, "scopes")?,
+        revoked_at: opt_text(row, "revoked_at")?,
+        revocation_revision: row
+            .try_get::<i64, _>("revocation_revision")
+            .map_err(|err| {
+                StoreError::InvalidData("revocation_revision".into(), err.to_string())
+            })?,
+        revocation_index_receipt: opt_text(row, "revocation_index_receipt")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One `mcp_oauth_requests` row (W3-28). scopes stays JSON text.
+#[derive(Debug, Clone)]
+pub struct McpOAuthRequestRow {
+    pub id: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub resource: String,
+    pub scopes: String,
+    pub state: Option<String>,
+    pub challenge: String,
+    pub requested_company_id: Option<Uuid>,
+    pub grant_id: Option<Uuid>,
+    pub code_hash: Option<String>,
+    pub decided_at: Option<String>,
+    pub consumed_at: Option<String>,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+/// Insert params for `insert_mcp_oauth_request` (id is the
+/// generated `pcmcp_request_…` secret).
+#[derive(Debug, Clone)]
+pub struct NewMcpOAuthRequest {
+    pub id: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub resource: String,
+    pub scopes: String,
+    pub state: Option<String>,
+    pub challenge: String,
+    pub requested_company_id: Option<Uuid>,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+const MCP_OAUTH_REQUEST_COLUMNS: &str = "id, client_id, redirect_uri, resource, scopes, \
+    state, challenge, requested_company_id, grant_id, code_hash, decided_at, \
+    consumed_at, expires_at, created_at";
+
+fn mcp_oauth_request_from(row: &sqlx::any::AnyRow) -> StoreResult<McpOAuthRequestRow> {
+    Ok(McpOAuthRequestRow {
+        id: text(row, "id")?,
+        client_id: text(row, "client_id")?,
+        redirect_uri: text(row, "redirect_uri")?,
+        resource: text(row, "resource")?,
+        scopes: text(row, "scopes")?,
+        state: opt_text(row, "state")?,
+        challenge: text(row, "challenge")?,
+        requested_company_id: opt_uuid(row, "requested_company_id")?,
+        grant_id: opt_uuid(row, "grant_id")?,
+        code_hash: opt_text(row, "code_hash")?,
+        decided_at: opt_text(row, "decided_at")?,
+        consumed_at: opt_text(row, "consumed_at")?,
+        expires_at: text(row, "expires_at")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One `mcp_oauth_tokens` row (W3-28); token_hash is the only
+/// stored form of the secret.
+#[derive(Debug, Clone)]
+pub struct McpOAuthTokenRow {
+    pub id: Uuid,
+    pub grant_id: Uuid,
+    pub token_hash: String,
+    pub kind: String,
+    pub used_at: Option<String>,
+    pub revocation_revision: i64,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+}
+
+/// Insert params for `insert_mcp_oauth_token` (id assigned by op).
+#[derive(Debug, Clone)]
+pub struct NewMcpOAuthToken {
+    pub grant_id: Uuid,
+    pub token_hash: String,
+    pub kind: String,
+    pub revocation_revision: i64,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+}
+
+const MCP_OAUTH_TOKEN_COLUMNS: &str = "id, grant_id, token_hash, kind, used_at, \
+    revocation_revision, expires_at, created_at";
+
+fn mcp_oauth_token_from(row: &sqlx::any::AnyRow) -> StoreResult<McpOAuthTokenRow> {
+    Ok(McpOAuthTokenRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        grant_id: parse_uuid("grant_id", &text(row, "grant_id")?)?,
+        token_hash: text(row, "token_hash")?,
+        kind: text(row, "kind")?,
+        used_at: opt_text(row, "used_at")?,
+        revocation_revision: row
+            .try_get::<i64, _>("revocation_revision")
+            .map_err(|err| {
+                StoreError::InvalidData("revocation_revision".into(), err.to_string())
+            })?,
+        expires_at: opt_text(row, "expires_at")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One `mcp_oauth_device_requests` row (W3-28); only hashes of
+/// the device/user codes are stored.
+#[derive(Debug, Clone)]
+pub struct McpOAuthDeviceRequestRow {
+    pub id: Uuid,
+    pub client_id: String,
+    pub ingress_owner: String,
+    pub device_code_hash: String,
+    pub user_code_hash: String,
+    pub resource: String,
+    pub scopes: String,
+    pub requested_company_id: Option<Uuid>,
+    pub source_hash: String,
+    pub status: String,
+    pub grant_id: Option<Uuid>,
+    pub interval_seconds: i64,
+    pub next_poll_at: String,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+/// Insert params for `insert_mcp_oauth_device_request`.
+#[derive(Debug, Clone)]
+pub struct NewMcpOAuthDeviceRequest {
+    pub client_id: String,
+    pub device_code_hash: String,
+    pub user_code_hash: String,
+    pub resource: String,
+    pub scopes: String,
+    pub requested_company_id: Option<Uuid>,
+    pub source_hash: String,
+    pub next_poll_at: String,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+const MCP_OAUTH_DEVICE_REQUEST_COLUMNS: &str = "id, client_id, ingress_owner, \
+    device_code_hash, user_code_hash, resource, scopes, requested_company_id, \
+    source_hash, status, grant_id, interval_seconds, next_poll_at, expires_at, \
+    created_at";
+
+fn mcp_oauth_device_request_from(row: &sqlx::any::AnyRow) -> StoreResult<McpOAuthDeviceRequestRow> {
+    Ok(McpOAuthDeviceRequestRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        client_id: text(row, "client_id")?,
+        ingress_owner: text(row, "ingress_owner")?,
+        device_code_hash: text(row, "device_code_hash")?,
+        user_code_hash: text(row, "user_code_hash")?,
+        resource: text(row, "resource")?,
+        scopes: text(row, "scopes")?,
+        requested_company_id: opt_uuid(row, "requested_company_id")?,
+        source_hash: text(row, "source_hash")?,
+        status: text(row, "status")?,
+        grant_id: opt_uuid(row, "grant_id")?,
+        interval_seconds: row
+            .try_get::<i64, _>("interval_seconds")
+            .map_err(|err| StoreError::InvalidData("interval_seconds".into(), err.to_string()))?,
+        next_poll_at: text(row, "next_poll_at")?,
+        expires_at: text(row, "expires_at")?,
+        created_at: text(row, "created_at")?,
+    })
 }
 
 /// One `connection_intent_deliveries` row (W3-27,

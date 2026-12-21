@@ -149,6 +149,18 @@ pub struct Config {
     /// (W2-14): read-time operator default for the feedback sharing
     /// preference; never persisted.
     pub general_feedback_default: Option<String>,
+    /// W3-28 Public MCP OAuth origin inputs (raw env values,
+    /// validated by `services::public_mcp_oauth`): the first
+    /// non-blank of PAPERCLIP_PUBLIC_URL /
+    /// PAPERCLIP_AUTH_PUBLIC_BASE_URL / BETTER_AUTH_URL /
+    /// BETTER_AUTH_BASE_URL / PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL.
+    pub public_mcp_origin: Option<String>,
+    /// `PAPERCLIP_MCP_AUTHORIZATION_ORIGIN` (W3-28): optional
+    /// distinct browser consent origin.
+    pub public_mcp_authorization_origin: Option<String>,
+    /// `PAPERCLIP_CLOUD_API_ORIGIN` (W3-28): describe-request
+    /// setupUrl base (https only, enforced at read time).
+    pub cloud_api_origin: Option<String>,
 }
 
 /// Manual `Debug` (latent-leak guard): the three secret
@@ -479,6 +491,23 @@ impl Config {
             github_web_base_url_set,
             general_hidden_fields,
             general_feedback_default,
+            public_mcp_origin: [
+                "PAPERCLIP_PUBLIC_URL",
+                "PAPERCLIP_AUTH_PUBLIC_BASE_URL",
+                "BETTER_AUTH_URL",
+                "BETTER_AUTH_BASE_URL",
+                "PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL",
+            ]
+            .iter()
+            .find_map(|key| get(key))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+            public_mcp_authorization_origin: get("PAPERCLIP_MCP_AUTHORIZATION_ORIGIN")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            cloud_api_origin: get("PAPERCLIP_CLOUD_API_ORIGIN")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
         })
     }
 
