@@ -968,6 +968,8 @@ async fn create_tool_connection(
         created_by_user_id: Some(board_user_id(&actor)),
     };
     let row = state.store.create_tool_connection(company_id, &new).await?;
+    // W3-26: TS create ensures a runtime slot for local_stdio.
+    crate::routes_tool_runtime_slots::ensure_slot_for_connection(&state, &row).await?;
     log_connection_activity(&state, &actor, company_id, "tool_connection.created", &row).await;
     Ok((StatusCode::CREATED, Json(connection_json(&row))))
 }
@@ -1048,6 +1050,8 @@ async fn update_tool_connection(
         &row,
     )
     .await;
+    // W3-26: TS update ensures a runtime slot for local_stdio.
+    crate::routes_tool_runtime_slots::ensure_slot_for_connection(&state, &row).await?;
     ok(connection_json(&row))
 }
 

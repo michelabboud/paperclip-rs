@@ -96,6 +96,7 @@ pub mod routes_tool_gateways;
 pub mod routes_tool_machine_signin;
 pub mod routes_tool_onboarding;
 pub mod routes_tool_profiles;
+pub mod routes_tool_runtime_slots;
 pub mod routes_tool_stdio_templates;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
@@ -161,6 +162,14 @@ pub struct AppState {
     pub composio_http: std::sync::Arc<dyn routes_tool_composio::ComposioMcpHttp>,
     /// W3-20b remote-tool probe slot (fake in tests).
     pub tool_probe_http: std::sync::Arc<dyn routes_tool_onboarding::ToolProbeHttp>,
+    /// W3-26 supervisor host identity (TS `hostId`):
+    /// trusted-host env ?? HOSTNAME ?? "local-host";
+    /// empty env values count as unset (pinned).
+    pub runtime_host_id: String,
+    /// W3-26 trusted local-stdio runtime host env
+    /// (PAPERCLIP_TRUSTED_MCP_RUNTIME_HOST ??
+    /// PAPERCLIP_TOOL_RUNTIME_TRUSTED_HOST), if set.
+    pub trusted_runtime_host: Option<String>,
     ready: watch::Sender<bool>,
 }
 
@@ -204,6 +213,14 @@ impl AppState {
         let server_metrics = config
             .server_metrics_enabled
             .then(routes_instance_server_metrics::ServerMetrics::new);
+        let trusted_runtime_host = std::env::var("PAPERCLIP_TRUSTED_MCP_RUNTIME_HOST")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                std::env::var("PAPERCLIP_TOOL_RUNTIME_TRUSTED_HOST")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            });
         let arcade_allow_private = crate::ssrf::allow_private_for(&config);
         let composio_http: std::sync::Arc<dyn routes_tool_composio::ComposioMcpHttp> =
             std::sync::Arc::new(routes_tool_composio::SsrfComposioMcpHttp::new(
@@ -227,6 +244,15 @@ impl AppState {
             tool_probe_http: std::sync::Arc::new(routes_tool_onboarding::SsrfToolProbeHttp::new(
                 arcade_allow_private,
             )),
+            runtime_host_id: trusted_runtime_host
+                .clone()
+                .or_else(|| {
+                    std::env::var("HOSTNAME")
+                        .ok()
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .unwrap_or_else(|| "local-host".to_owned()),
+            trusted_runtime_host,
             ready: tx,
         }
     }
@@ -362,6 +388,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_composio::routes())
         .merge(routes_tool_onboarding::routes())
         .merge(routes_tool_stdio_templates::routes())
+        .merge(routes_tool_runtime_slots::routes())
         .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
@@ -988,6 +1015,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/tools/stdio-templates/{templateId}/disable",
         &["post"],
         "Disable a stdio command template",
+    ),
+    (
+        "/api/companies/{companyId}/tools/runtime-slots",
+        &["get"],
+        "List tool runtime slots",
+    ),
+    (
+        "/api/companies/{companyId}/tools/runtime-slots/{slotId}/stop",
+        &["post"],
+        "Stop a tool runtime slot",
+    ),
+    (
+        "/api/companies/{companyId}/tools/runtime-slots/{slotId}/restart",
+        &["post"],
+        "Restart a tool runtime slot",
+    ),
+    (
+        "/api/companies/{companyId}/tools/runtime-health",
+        &["get"],
+        "Tool runtime health summary",
     ),
     ("/api/agents/{id}/pause", &["post"], "Pause an agent"),
     ("/api/agents/{id}/resume", &["post"], "Resume an agent"),
@@ -2598,6 +2645,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-gateway/gateways/{gatewayId}/mcp",
         &["get", "post"],
         "MCP protocol for a named gateway by id (bearer-authorized)",
+    ),
+    (
+        "/api/tool-gateway/runtime-slots",
+        &["get"],
+        "List active tool runtime slots",
+    ),
+    (
+        "/api/tool-gateway/runtime-slots/{slotId}/stop",
+        &["post"],
+        "Stop a tool runtime slot (gateway)",
+    ),
+    (
+        "/api/tool-gateway/runtime-slots/{slotId}/restart",
+        &["post"],
+        "Restart a tool runtime slot (gateway)",
     ),
     (
         "/api/tool-gateway/sessions",

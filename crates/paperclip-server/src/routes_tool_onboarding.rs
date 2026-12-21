@@ -2640,6 +2640,26 @@ async fn remove_connection(
             .await?;
     }
 
+    // W3-26 slot stop leg (TS removal.ts): stop every
+    // non-stopped slot of this connection; per-slot failures
+    // are swallowed (TS warn-logs and continues).
+    let mut runtime_slots_stopped = 0u64;
+    for slot in state.store.list_runtime_slots(company_id).await? {
+        if slot.connection_id == Some(connection.id)
+            && slot.status != "stopped"
+            && crate::routes_tool_runtime_slots::stop_slot(
+                state,
+                company_id,
+                slot.id,
+                "connection_removed",
+            )
+            .await
+            .is_ok()
+        {
+            runtime_slots_stopped += 1;
+        }
+    }
+
     let details = json!({
         "secretsRevoked": secrets_revoked,
         "secretsRetainedShared": secrets_retained,
@@ -2653,7 +2673,7 @@ async fn remove_connection(
         "catalogEntriesMarkedRemoved": catalog_removed,
         "oauthStatesDiscarded": oauth_states_discarded,
         "tokenIssuanceHashesCleared": token_hashes_cleared,
-        "runtimeSlotsStopped": 0,
+        "runtimeSlotsStopped": runtime_slots_stopped,
         "gatewayTokensRevoked": gateway_tokens_revoked,
         "gatewaySessionsRevoked": gateway_sessions_revoked,
         "applicationArchived": application_archived,
@@ -3226,6 +3246,7 @@ fn health_failure_error(
     code: &str,
     raw_message: &str,
     connection: &ToolConnectionRow,
+    runtime_slot: Value,
     include_connection: bool,
 ) -> ApiError {
     let status = crate::routes_tool_catalog::failure_http_status(code);
@@ -3234,7 +3255,7 @@ fn health_failure_error(
     details.insert("code".to_owned(), json!(code));
     if include_connection {
         details.insert("connection".to_owned(), connection_json(connection));
-        details.insert("runtimeSlot".to_owned(), Value::Null);
+        details.insert("runtimeSlot".to_owned(), runtime_slot);
     }
     let (setup_url, reconnect_url) = connection_setup_urls(connection);
     if let Some(setup_url) = setup_url {
@@ -3455,6 +3476,18 @@ async fn check_health(
                 json!({ "transport": connection.transport }),
             )
             .await?;
+            // W3-26 slot legs (TS order): mirror health onto a
+            // pre-existing slot, then ensure (first creation
+            // stays "unchecked" until a later check/publication).
+            crate::routes_tool_runtime_slots::mirror_slot_health(
+                state,
+                connection,
+                "ok",
+                Some(message),
+                &now,
+            )
+            .await?;
+            crate::routes_tool_runtime_slots::ensure_slot_for_connection(state, connection).await?;
             Ok(HealthOutcome::Probed(updated, tools))
         }
         Err(failure) => {
@@ -3484,10 +3517,22 @@ async fn check_health(
                 json!({ "status": "error", "transport": connection.transport }),
             )
             .await?;
+            crate::routes_tool_runtime_slots::mirror_slot_health(
+                state,
+                connection,
+                "error",
+                Some(&message),
+                &now,
+            )
+            .await?;
+            crate::routes_tool_runtime_slots::ensure_slot_for_connection(state, connection).await?;
+            let runtime_slot =
+                crate::routes_tool_runtime_slots::slot_projection(state, connection).await?;
             Err(health_failure_error(
                 &failure.code,
                 &failure.message,
                 &updated,
+                runtime_slot,
                 true,
             ))
         }
@@ -3526,6 +3571,15 @@ async fn refresh_catalog_for(
                         &now,
                     )
                     .await;
+                // TS publication-failure leg: mirror only, no ensure.
+                let _ = crate::routes_tool_runtime_slots::mirror_slot_health(
+                    state,
+                    connection,
+                    "error",
+                    Some(&message),
+                    &now,
+                )
+                .await;
                 audit_tool_event(
                     state,
                     connection.company_id,
@@ -3541,6 +3595,7 @@ async fn refresh_catalog_for(
                     &failure.code,
                     &failure.message,
                     connection,
+                    Value::Null,
                     false,
                 ));
             }
@@ -3909,9 +3964,10 @@ async fn reconnect_connection(
         HealthOutcome::Probed(row, tools) => (row, Some(tools)),
     };
     let refreshed = refresh_catalog_for(state, &health_row, probed_tools, true, actor_user).await?;
+    let runtime_slot = crate::routes_tool_runtime_slots::slot_projection(state, &refreshed).await?;
     Ok(json!({
         "connection": connection_json(&refreshed),
-        "runtimeSlot": Value::Null,
+        "runtimeSlot": runtime_slot,
     }))
 }
 
@@ -7638,5 +7694,145 @@ mod onboarding_tests {
             .expect("row")
             .expect("row present");
         assert_eq!(row.health_status, "error");
+    }
+
+    #[tokio::test]
+    async fn reconnect_stdio_returns_runtime_slot_object() {
+        let state = state_with_probe(None).await;
+        let cid = seed_company(&state, "R12").await;
+        let user = member_with_role(&state, cid, "admin", "R12User").await;
+        state
+            .store
+            .create_stdio_command_template(
+                cid,
+                &paperclip_db::NewToolStdioCommandTemplate {
+                    template_key: "local.echo-admin".to_owned(),
+                    name: "Echo Admin".to_owned(),
+                    description: None,
+                    command: "node".to_owned(),
+                    args: "[\"server.js\"]".to_owned(),
+                    env_keys: "[]".to_owned(),
+                    tools: "[{\"name\":\"echo\",\"description\":\"Echo.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}}]"
+                        .to_owned(),
+                    created_by_agent_id: None,
+                    created_by_user_id: Some(user.to_string()),
+                },
+            )
+            .await
+            .expect("admin template");
+        let seed = seed_connection(
+            &state,
+            cid,
+            "active",
+            "none",
+            "shared",
+            "paperclip_vault",
+            "{\"templateId\":\"local.echo-admin\"}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        sqlx::query("UPDATE tool_connections SET transport = 'local_stdio' WHERE id = ?")
+            .bind(seed.conn_id.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("transport");
+        let (status, body) = call_reconnect(
+            &state,
+            session_board(user, vec![cid]),
+            seed.conn_id,
+            json!({ "credentialValues": { "credentials.authorization": "tok" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let slot = &body["runtimeSlot"];
+        assert_eq!(slot["runtimeKind"], "local_stdio", "{body}");
+        assert_eq!(slot["slotKey"], format!("mcp:{cid}:{}", seed.conn_id));
+        assert_eq!(slot["status"], "stopped");
+        assert_eq!(slot["healthStatus"], "ok");
+        assert_eq!(slot["healthMessage"], "Approved stdio template is ready.");
+        assert_eq!(slot["commandTemplateKey"], "local.echo-admin");
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_running_runtime_slot() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "C9").await;
+        let user = member_with_role(&state, cid, "admin", "C9User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        seed_personal_grant(&state, &seed, &user.to_string(), "[]").await;
+        sqlx::query(
+            "INSERT INTO tool_oauth_states (state_hash, company_id, connection_id, code_verifier_enc, client_id, redirect_uri, credential_policy, created_by_user_id, session_id, expires_at, created_at) VALUES ('h-w326', ?, ?, 'enc', 'cid', 'https://x/cb', 'per_user', ?, 's-w326', ?, ?)",
+        )
+        .bind(cid.to_string())
+        .bind(seed.conn_id.to_string())
+        .bind(user.to_string())
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("oauth state");
+        let slot = state
+            .store
+            .create_runtime_slot(
+                cid,
+                &paperclip_db::NewToolRuntimeSlot {
+                    application_id: Some(seed.app_id),
+                    connection_id: Some(seed.conn_id),
+                    project_workspace_id: None,
+                    execution_workspace_id: None,
+                    issue_id: None,
+                    owner_scope_type: "connection".to_owned(),
+                    owner_scope_id: Some(seed.conn_id.to_string()),
+                    runtime_kind: "local_stdio".to_owned(),
+                    slot_key: format!("mcp:{cid}:{}", seed.conn_id),
+                    status: "running".to_owned(),
+                    reuse_key: None,
+                    workspace_scope: None,
+                    credential_scope_hash: None,
+                    provider: Some("paperclip".to_owned()),
+                    provider_ref: Some("template:local.echo".to_owned()),
+                    process_id: None,
+                    command_template_key: Some("local.echo".to_owned()),
+                    health_status: "ok".to_owned(),
+                    health_message: None,
+                    last_health_check_at: None,
+                    last_started_at: None,
+                    started_at: None,
+                    stopped_at: None,
+                    last_used_at: None,
+                    idle_expires_at: None,
+                    idle_deadline_at: None,
+                    last_error: None,
+                    metadata: "{}".to_owned(),
+                },
+            )
+            .await
+            .expect("seed running slot");
+        let (status, body) =
+            call_cancel(&state, session_board(user, vec![cid]), seed.conn_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stopped = state
+            .store
+            .get_runtime_slot(cid, slot.id)
+            .await
+            .expect("get slot")
+            .expect("slot present");
+        assert_eq!(stopped.status, "stopped");
+        let metadata: Value = serde_json::from_str(&stopped.metadata).expect("metadata json");
+        assert_eq!(metadata["stoppedReason"], "connection_removed");
     }
 }

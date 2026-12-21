@@ -414,6 +414,9 @@ pub(crate) async fn publish_catalog(
     for chunk in prepared.chunks(CATALOG_CHUNK) {
         state.store.apply_catalog_chunk(chunk).await?;
     }
+    // W3-26 publication slot leg: ensure-then-stamp ok.
+    crate::routes_tool_runtime_slots::stamp_slot_on_publication(state, connection, refreshed_at)
+        .await?;
     Ok((discovered_count, quarantined_count))
 }
 
@@ -500,6 +503,18 @@ async fn health_failure(
         failure_details,
     )
     .await;
+    // W3-26 slot legs (TS order): mirror, then ensure, then
+    // project into details (key was omitted pre-W3-26).
+    crate::routes_tool_runtime_slots::mirror_slot_health(
+        state,
+        connection,
+        "error",
+        Some(&message),
+        &at,
+    )
+    .await?;
+    crate::routes_tool_runtime_slots::ensure_slot_for_connection(state, connection).await?;
+    let runtime_slot = crate::routes_tool_runtime_slots::slot_projection(state, connection).await?;
     let status = StatusCode::from_u16(failure_http_status(code)).unwrap_or(StatusCode::BAD_GATEWAY);
     Ok(json_response(
         status,
@@ -509,6 +524,7 @@ async fn health_failure(
             "details": {
                 "code": code,
                 "connection": saved.as_ref().map(connection_json),
+                "runtimeSlot": runtime_slot,
             },
         }),
     ))
@@ -653,18 +669,46 @@ async fn health_check(
             StatusCode::OK,
             json!({
                 "connection": connection_json(&connection),
-                "runtimeSlot": Value::Null,
+                "runtimeSlot": crate::routes_tool_runtime_slots::slot_projection(
+                    &state,
+                    &connection,
+                )
+                .await?,
             }),
         ));
     }
     match probe_connection(&connection) {
-        Ok(()) => Ok(json_response(
-            StatusCode::OK,
-            json!({
-                "connection": connection_json(&connection),
-                "runtimeSlot": Value::Null,
-            }),
-        )),
+        Ok(()) => {
+            // W3-26 slot legs (seam is dead today; kept correct
+            // for the W3-22b probe landing).
+            let at = stamp_now();
+            let message = if connection.transport == "local_stdio" {
+                "Approved stdio template is ready."
+            } else {
+                "Remote MCP server responded to tools/list."
+            };
+            crate::routes_tool_runtime_slots::mirror_slot_health(
+                &state,
+                &connection,
+                "ok",
+                Some(message),
+                &at,
+            )
+            .await?;
+            crate::routes_tool_runtime_slots::ensure_slot_for_connection(&state, &connection)
+                .await?;
+            Ok(json_response(
+                StatusCode::OK,
+                json!({
+                    "connection": connection_json(&connection),
+                    "runtimeSlot": crate::routes_tool_runtime_slots::slot_projection(
+                        &state,
+                        &connection,
+                    )
+                    .await?,
+                }),
+            ))
+        }
         Err((code, raw)) => {
             health_failure(
                 &state,

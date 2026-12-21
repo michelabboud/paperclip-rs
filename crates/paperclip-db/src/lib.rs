@@ -446,6 +446,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0096_tool_stdio_command_templates",
         include_str!("../migrations/0096_tool_stdio_command_templates.sql"),
     ),
+    (
+        "0097_tool_runtime_slots",
+        include_str!("../migrations/0097_tool_runtime_slots.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -14936,6 +14940,126 @@ pub struct NewToolStdioCommandTemplate {
     pub created_by_user_id: Option<String>,
 }
 
+/// One `tool_runtime_slots` row (W3-26, migration 0097).
+/// Timestamps and metadata stay verbatim TEXT (route owns
+/// parsing/merging, house style).
+#[derive(Debug, Clone)]
+pub struct ToolRuntimeSlotRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub application_id: Option<Uuid>,
+    pub connection_id: Option<Uuid>,
+    pub project_workspace_id: Option<Uuid>,
+    pub execution_workspace_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub owner_scope_type: String,
+    pub owner_scope_id: Option<String>,
+    pub runtime_kind: String,
+    pub slot_key: String,
+    pub status: String,
+    pub reuse_key: Option<String>,
+    pub workspace_scope: Option<String>,
+    pub credential_scope_hash: Option<String>,
+    pub provider: Option<String>,
+    pub provider_ref: Option<String>,
+    pub process_id: Option<i64>,
+    pub command_template_key: Option<String>,
+    pub health_status: String,
+    pub health_message: Option<String>,
+    pub last_health_check_at: Option<String>,
+    pub last_started_at: Option<String>,
+    pub started_at: Option<String>,
+    pub stopped_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub idle_expires_at: Option<String>,
+    pub idle_deadline_at: Option<String>,
+    pub last_error: Option<String>,
+    pub metadata: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const TOOL_RUNTIME_SLOT_COLUMNS: &str = "id, company_id, application_id, \
+    connection_id, project_workspace_id, execution_workspace_id, issue_id, \
+    owner_scope_type, owner_scope_id, runtime_kind, slot_key, status, \
+    reuse_key, workspace_scope, credential_scope_hash, provider, \
+    provider_ref, process_id, command_template_key, health_status, \
+    health_message, last_health_check_at, last_started_at, started_at, \
+    stopped_at, last_used_at, idle_expires_at, idle_deadline_at, last_error, \
+    metadata, created_at, updated_at";
+
+fn tool_runtime_slot_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolRuntimeSlotRow> {
+    Ok(ToolRuntimeSlotRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        application_id: opt_uuid(row, "application_id")?,
+        connection_id: opt_uuid(row, "connection_id")?,
+        project_workspace_id: opt_uuid(row, "project_workspace_id")?,
+        execution_workspace_id: opt_uuid(row, "execution_workspace_id")?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        owner_scope_type: text(row, "owner_scope_type")?,
+        owner_scope_id: opt_text(row, "owner_scope_id")?,
+        runtime_kind: text(row, "runtime_kind")?,
+        slot_key: text(row, "slot_key")?,
+        status: text(row, "status")?,
+        reuse_key: opt_text(row, "reuse_key")?,
+        workspace_scope: opt_text(row, "workspace_scope")?,
+        credential_scope_hash: opt_text(row, "credential_scope_hash")?,
+        provider: opt_text(row, "provider")?,
+        provider_ref: opt_text(row, "provider_ref")?,
+        process_id: opt_int(row, "process_id")?,
+        command_template_key: opt_text(row, "command_template_key")?,
+        health_status: text(row, "health_status")?,
+        health_message: opt_text(row, "health_message")?,
+        last_health_check_at: opt_text(row, "last_health_check_at")?,
+        last_started_at: opt_text(row, "last_started_at")?,
+        started_at: opt_text(row, "started_at")?,
+        stopped_at: opt_text(row, "stopped_at")?,
+        last_used_at: opt_text(row, "last_used_at")?,
+        idle_expires_at: opt_text(row, "idle_expires_at")?,
+        idle_deadline_at: opt_text(row, "idle_deadline_at")?,
+        last_error: opt_text(row, "last_error")?,
+        metadata: text(row, "metadata")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// Insert parameters for `create_runtime_slot` /
+/// `ensure_runtime_slot` (status/health/event fields are
+/// caller-set verbatim; id/company/timestamps are generated).
+#[derive(Debug, Clone)]
+pub struct NewToolRuntimeSlot {
+    pub application_id: Option<Uuid>,
+    pub connection_id: Option<Uuid>,
+    pub project_workspace_id: Option<Uuid>,
+    pub execution_workspace_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub owner_scope_type: String,
+    pub owner_scope_id: Option<String>,
+    pub runtime_kind: String,
+    pub slot_key: String,
+    pub status: String,
+    pub reuse_key: Option<String>,
+    pub workspace_scope: Option<String>,
+    pub credential_scope_hash: Option<String>,
+    pub provider: Option<String>,
+    pub provider_ref: Option<String>,
+    pub process_id: Option<i64>,
+    pub command_template_key: Option<String>,
+    pub health_status: String,
+    pub health_message: Option<String>,
+    pub last_health_check_at: Option<String>,
+    pub last_started_at: Option<String>,
+    pub started_at: Option<String>,
+    pub stopped_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub idle_expires_at: Option<String>,
+    pub idle_deadline_at: Option<String>,
+    pub last_error: Option<String>,
+    pub metadata: String,
+}
+
 /// One `tool_connections` row over the 0054 widened
 /// substrate (Phase 36 CW, contract E36-2; widens the
 /// Phase 33 6-field 0052 row in place). The JSON-text
@@ -25241,6 +25365,346 @@ impl Store {
         .await?;
         self.get_stdio_command_template(company_id, template_key)
             .await
+    }
+
+    /// Every runtime slot of one company, newest first
+    /// (W3-26 company list leg; no status filter).
+    pub async fn list_runtime_slots(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ToolRuntimeSlotRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_RUNTIME_SLOT_COLUMNS} FROM tool_runtime_slots \
+             WHERE company_id = ? ORDER BY updated_at DESC, id DESC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tool_runtime_slot_from).collect()
+    }
+
+    /// One runtime slot by id, company-fenced;
+    /// absent/cross-company ⇒ None.
+    pub async fn get_runtime_slot(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<ToolRuntimeSlotRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_RUNTIME_SLOT_COLUMNS} FROM tool_runtime_slots \
+             WHERE company_id = ? AND id = ? LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_runtime_slot_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// One runtime slot by (company, slot_key); the unique
+    /// index makes this at most one row. Absent ⇒ None.
+    pub async fn get_runtime_slot_by_key(
+        &self,
+        company_id: Uuid,
+        slot_key: &str,
+    ) -> StoreResult<Option<ToolRuntimeSlotRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_RUNTIME_SLOT_COLUMNS} FROM tool_runtime_slots \
+             WHERE company_id = ? AND slot_key = ? LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(slot_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_runtime_slot_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Insert one runtime slot verbatim; the unique
+    /// (company, slot_key) index surfaces duplicates as a
+    /// database StoreError.
+    pub async fn create_runtime_slot(
+        &self,
+        company_id: Uuid,
+        new: &NewToolRuntimeSlot,
+    ) -> StoreResult<ToolRuntimeSlotRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_runtime_slots \
+             (id, company_id, application_id, connection_id, \
+              project_workspace_id, execution_workspace_id, issue_id, \
+              owner_scope_type, owner_scope_id, runtime_kind, slot_key, \
+              status, reuse_key, workspace_scope, credential_scope_hash, \
+              provider, provider_ref, process_id, command_template_key, \
+              health_status, health_message, last_health_check_at, \
+              last_started_at, started_at, stopped_at, last_used_at, \
+              idle_expires_at, idle_deadline_at, last_error, metadata, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(new.application_id.map(|v| v.to_string()))
+        .bind(new.connection_id.map(|v| v.to_string()))
+        .bind(new.project_workspace_id.map(|v| v.to_string()))
+        .bind(new.execution_workspace_id.map(|v| v.to_string()))
+        .bind(new.issue_id.map(|v| v.to_string()))
+        .bind(&new.owner_scope_type)
+        .bind(new.owner_scope_id.as_deref())
+        .bind(&new.runtime_kind)
+        .bind(&new.slot_key)
+        .bind(&new.status)
+        .bind(new.reuse_key.as_deref())
+        .bind(new.workspace_scope.as_deref())
+        .bind(new.credential_scope_hash.as_deref())
+        .bind(new.provider.as_deref())
+        .bind(new.provider_ref.as_deref())
+        .bind(new.process_id)
+        .bind(new.command_template_key.as_deref())
+        .bind(&new.health_status)
+        .bind(new.health_message.as_deref())
+        .bind(new.last_health_check_at.as_deref())
+        .bind(new.last_started_at.as_deref())
+        .bind(new.started_at.as_deref())
+        .bind(new.stopped_at.as_deref())
+        .bind(new.last_used_at.as_deref())
+        .bind(new.idle_expires_at.as_deref())
+        .bind(new.idle_deadline_at.as_deref())
+        .bind(new.last_error.as_deref())
+        .bind(&new.metadata)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_runtime_slot(company_id, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("tool runtime slot".to_owned()))
+    }
+
+    /// TS `ensureRuntimeSlot` store leg: an existing slot for
+    /// (company, slot_key) returns UNCHANGED; otherwise the
+    /// new row inserts.
+    pub async fn ensure_runtime_slot(
+        &self,
+        company_id: Uuid,
+        new: &NewToolRuntimeSlot,
+    ) -> StoreResult<ToolRuntimeSlotRow> {
+        if let Some(existing) = self
+            .get_runtime_slot_by_key(company_id, &new.slot_key)
+            .await?
+        {
+            return Ok(existing);
+        }
+        self.create_runtime_slot(company_id, new).await
+    }
+
+    /// Full-row update of one slot (route mutates a fetched
+    /// row and stamps `updated_at` itself). Returns the
+    /// re-read row; absent/cross-company ⇒ database error
+    /// surfaces via the defensive NotFound.
+    pub async fn update_runtime_slot(
+        &self,
+        company_id: Uuid,
+        row: &ToolRuntimeSlotRow,
+    ) -> StoreResult<ToolRuntimeSlotRow> {
+        sqlx::query(
+            "UPDATE tool_runtime_slots SET \
+             application_id = ?, connection_id = ?, \
+             project_workspace_id = ?, execution_workspace_id = ?, \
+             issue_id = ?, owner_scope_type = ?, owner_scope_id = ?, \
+             runtime_kind = ?, slot_key = ?, status = ?, reuse_key = ?, \
+             workspace_scope = ?, credential_scope_hash = ?, provider = ?, \
+             provider_ref = ?, process_id = ?, command_template_key = ?, \
+             health_status = ?, health_message = ?, \
+             last_health_check_at = ?, last_started_at = ?, started_at = ?, \
+             stopped_at = ?, last_used_at = ?, idle_expires_at = ?, \
+             idle_deadline_at = ?, last_error = ?, metadata = ?, \
+             updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(row.application_id.map(|v| v.to_string()))
+        .bind(row.connection_id.map(|v| v.to_string()))
+        .bind(row.project_workspace_id.map(|v| v.to_string()))
+        .bind(row.execution_workspace_id.map(|v| v.to_string()))
+        .bind(row.issue_id.map(|v| v.to_string()))
+        .bind(&row.owner_scope_type)
+        .bind(row.owner_scope_id.as_deref())
+        .bind(&row.runtime_kind)
+        .bind(&row.slot_key)
+        .bind(&row.status)
+        .bind(row.reuse_key.as_deref())
+        .bind(row.workspace_scope.as_deref())
+        .bind(row.credential_scope_hash.as_deref())
+        .bind(row.provider.as_deref())
+        .bind(row.provider_ref.as_deref())
+        .bind(row.process_id)
+        .bind(row.command_template_key.as_deref())
+        .bind(&row.health_status)
+        .bind(row.health_message.as_deref())
+        .bind(row.last_health_check_at.as_deref())
+        .bind(row.last_started_at.as_deref())
+        .bind(row.started_at.as_deref())
+        .bind(row.stopped_at.as_deref())
+        .bind(row.last_used_at.as_deref())
+        .bind(row.idle_expires_at.as_deref())
+        .bind(row.idle_deadline_at.as_deref())
+        .bind(row.last_error.as_deref())
+        .bind(&row.metadata)
+        .bind(&row.updated_at)
+        .bind(company_id.to_string())
+        .bind(row.id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_runtime_slot(company_id, row.id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("tool runtime slot".to_owned()))
+    }
+
+    /// TS health mirror (health.ts updateConnectionHealth):
+    /// stamp health on every slot row of one connection;
+    /// `status` is never touched. Zero rows when no slot
+    /// exists yet (the ensure ordering quirk lives in the
+    /// route, not here).
+    pub async fn update_runtime_slot_health_by_connection(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        health_status: &str,
+        health_message: Option<&str>,
+        at_rfc3339: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE tool_runtime_slots SET health_status = ?, \
+             health_message = ?, last_health_check_at = ?, updated_at = ? \
+             WHERE company_id = ? AND connection_id = ?",
+        )
+        .bind(health_status)
+        .bind(health_message)
+        .bind(at_rfc3339)
+        .bind(at_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Active slots whose idle deadline/expires has passed
+    /// (W3-26 gateway lazy reap input, TS
+    /// stopExpiredIdleSlots). RFC3339 stamps compare
+    /// lexicographically in canonical house format.
+    pub async fn list_runtime_slots_expiring(
+        &self,
+        company_id: Uuid,
+        now_rfc3339: &str,
+    ) -> StoreResult<Vec<ToolRuntimeSlotRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_RUNTIME_SLOT_COLUMNS} FROM tool_runtime_slots \
+             WHERE company_id = ? AND status IN ('running', 'idle') \
+             AND COALESCE(idle_deadline_at, idle_expires_at) IS NOT NULL \
+             AND COALESCE(idle_deadline_at, idle_expires_at) <= ? \
+             ORDER BY updated_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .bind(now_rfc3339)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tool_runtime_slot_from).collect()
+    }
+
+    /// Increment one runtime metric counter bucket (W3-26,
+    /// TS incrementToolRuntimeMetricCounter).
+    pub async fn increment_runtime_metric(
+        &self,
+        company_id: Uuid,
+        metric: &str,
+        bucket_start_at: &str,
+        at_rfc3339: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO tool_runtime_metric_counters \
+             (id, company_id, metric, bucket_start_at, count, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 1, ?, ?) \
+             ON CONFLICT(company_id, metric, bucket_start_at) \
+             DO UPDATE SET count = count + 1, \
+                           updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(metric)
+        .bind(bucket_start_at)
+        .bind(at_rfc3339)
+        .bind(at_rfc3339)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Sum one metric over buckets starting at/after
+    /// `since_rfc3339` (0 when no rows).
+    pub async fn sum_runtime_metric(
+        &self,
+        company_id: Uuid,
+        metric: &str,
+        since_rfc3339: &str,
+    ) -> StoreResult<i64> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(count), 0) FROM tool_runtime_metric_counters \
+             WHERE company_id = ? AND metric = ? AND bucket_start_at >= ?",
+        )
+        .bind(company_id.to_string())
+        .bind(metric)
+        .bind(since_rfc3339)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total)
+    }
+
+    /// Audit events of one company at/after a stamp,
+    /// oldest first (W3-26 runtime-health window input).
+    pub async fn list_tool_access_audit_events_since(
+        &self,
+        company_id: Uuid,
+        since_rfc3339: &str,
+    ) -> StoreResult<Vec<ToolAccessAuditEventRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_ACCESS_AUDIT_EVENT_COLUMNS} \
+             FROM tool_access_audit_events \
+             WHERE company_id = ? AND created_at >= ? \
+             ORDER BY created_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .bind(since_rfc3339)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tool_access_audit_event_from).collect()
+    }
+
+    /// Call events of one company at/after a stamp, oldest
+    /// first (W3-26 runtime-health window input).
+    pub async fn list_tool_call_events_since(
+        &self,
+        company_id: Uuid,
+        since_rfc3339: &str,
+    ) -> StoreResult<Vec<ToolCallEventRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CALL_EVENT_COLUMNS} FROM tool_call_events \
+             WHERE company_id = ? AND created_at >= ? \
+             ORDER BY created_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .bind(since_rfc3339)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tool_call_event_from).collect()
     }
 
     pub async fn get_tool_application(
