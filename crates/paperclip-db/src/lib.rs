@@ -26677,6 +26677,127 @@ impl Store {
         Ok(res.rows_affected() == 1)
     }
 
+    /// Bounded error stamp (TS sync whole-batch catch): error_at=now
+    /// only on snapshots for the credential key checked at or before
+    /// `cutoff`; accounts/status preserved.
+    pub async fn stamp_app_snapshot_errors_bounded(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        user_id: &str,
+        credential_key: &str,
+        now: &str,
+        cutoff: &str,
+    ) -> StoreResult<i64> {
+        let res = sqlx::query(
+            "UPDATE tool_connection_app_snapshots SET error_at = ? \
+             WHERE company_id = ? AND connection_id = ? AND user_id = ? \
+               AND credential_key = ? AND checked_at <= ?",
+        )
+        .bind(now)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(user_id)
+        .bind(credential_key)
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() as i64)
+    }
+
+    /// Single-toolkit error stamp (TS per-toolkit tolerate path):
+    /// error_at=now on the existing snapshot row only
+    /// (checked_at untouched, accounts preserved). No row -> no-op.
+    pub async fn stamp_app_snapshot_error(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        user_id: &str,
+        credential_key: &str,
+        toolkit: &str,
+        now: &str,
+        cutoff: &str,
+    ) -> StoreResult<i64> {
+        let res = sqlx::query(
+            "UPDATE tool_connection_app_snapshots SET error_at = ? \
+             WHERE company_id = ? AND connection_id = ? AND user_id = ? \
+               AND credential_key = ? AND toolkit = ? AND checked_at <= ?",
+        )
+        .bind(now)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(user_id)
+        .bind(credential_key)
+        .bind(toolkit)
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() as i64)
+    }
+
+    /// Recent `tool_connection.upstream_app_setup` audit toolkits
+    /// for one actor on one connection (TS refresh union history):
+    /// newest first, deduped, capped at `limit` events scanned.
+    pub async fn list_app_setup_audit_toolkits(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        actor_user_id: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT details FROM tool_access_audit_events \
+             WHERE company_id = ? AND connection_id = ? AND actor_id = ? \
+               AND action = 'tool_connection.upstream_app_setup' \
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(actor_user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<String> = Vec::new();
+        for row in &rows {
+            let details = text(row, "details")?;
+            if let Ok(parsed) = serde_json::from_str::<Value>(&details)
+                && let Some(toolkit) = parsed.get("toolkit").and_then(Value::as_str)
+                && !out.iter().any(|t| t == toolkit)
+            {
+                out.push(toolkit.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lease-guarded progress touch (TS updateLease in the sync
+    /// job): refreshes counters + updated_at while the row still
+    /// carries `lease_id` in syncing state.
+    pub async fn update_app_sync_progress(
+        &self,
+        sync_id: Uuid,
+        lease_id: Uuid,
+        checked: i64,
+        total: i64,
+        failed: i64,
+        now: &str,
+    ) -> StoreResult<bool> {
+        let res = sqlx::query(
+            "UPDATE tool_connection_app_syncs \
+             SET checked = ?, total = ?, failed = ?, updated_at = ? \
+             WHERE id = ? AND lease_id = ? AND status = 'syncing'",
+        )
+        .bind(checked)
+        .bind(total)
+        .bind(failed)
+        .bind(now)
+        .bind(sync_id.to_string())
+        .bind(lease_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
     pub async fn count_tool_connections(&self, company_id: Uuid) -> StoreResult<i64> {
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tool_connections WHERE company_id = ?")
