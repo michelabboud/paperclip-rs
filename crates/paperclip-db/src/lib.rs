@@ -28,7 +28,8 @@ use paperclip_domain::{
     HeartbeatRun, HeartbeatRunStatus, Issue, IssuePriority, IssueStatus, Project, ProjectStatus,
     format_issue_identifier, new_id, now,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use sqlx::AnyPool;
 use sqlx::{Executor, Row};
 use time::OffsetDateTime;
@@ -15578,6 +15579,337 @@ pub struct StoredContentCounts {
     pub runs_in_progress: i64,
 }
 
+/// One scrub batch outcome (W3-14 Phase B per-phase ops).
+#[derive(Debug, Clone)]
+pub struct ScrubBatch {
+    pub cleared: i64,
+    pub cleared_secondary: i64,
+    pub skipped: i64,
+    pub last_cursor: Option<(String, String)>,
+    pub done: bool,
+}
+
+/// contentDeletedAt marker inside a summary JSON text, if present.
+pub(crate) fn summary_marker(raw: &Option<String>) -> Option<String> {
+    let text = raw.as_deref()?;
+    let value: Value = serde_json::from_str(text).ok()?;
+    value
+        .get("contentDeletedAt")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// TS clearedSummary: `col || {summary:'', contentDeletedAt}` with
+/// NULL preserved and sibling keys (sizeBytes/sha256) kept.
+pub(crate) fn cleared_summary_json(raw: Option<&str>, deleted_at: &str) -> Option<String> {
+    let text = raw?;
+    let mut value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    if !value.is_object() {
+        value = Value::Object(Default::default());
+    }
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("summary".into(), Value::String(String::new()));
+        obj.insert(
+            "contentDeletedAt".into(),
+            Value::String(deleted_at.to_string()),
+        );
+    }
+    Some(value.to_string())
+}
+
+/// deliveredResults batch outcome (W3-14 Phase B).
+#[derive(Debug, Clone)]
+pub struct DeliveredBatch {
+    pub skipped: i64,
+    pub last_cursor: Option<String>,
+    pub done: bool,
+}
+
+/// Runs discovery batch outcome (W3-14 Phase B).
+#[derive(Debug, Clone)]
+pub struct DiscoverBatch {
+    pub pending_ids: Vec<String>,
+    pub run_cursor: Option<String>,
+    pub done: bool,
+}
+
+/// One run-events page outcome (W3-14 Phase B).
+#[derive(Debug, Clone)]
+pub struct EventsPage {
+    pub cleared: i64,
+    pub next_after_id: String,
+    pub done: bool,
+}
+
+const RESULT_TEXT_KEYS: [&str; 7] = [
+    "summary", "result", "message", "text", "output", "content", "body",
+];
+pub(crate) const DELETED_TEXT: &str = "Removed because the connection data was deleted.";
+
+/// TS withoutActionResults: blank resultSummary on nodes whose
+/// actionRequestId is in scope.
+pub(crate) fn without_action_results(
+    value: &Value,
+    ids: &std::collections::HashSet<String>,
+) -> (Value, bool) {
+    fn walk(node: &Value, ids: &std::collections::HashSet<String>, changed: &mut bool) -> Value {
+        match node {
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| walk(v, ids, changed)).collect())
+            }
+            Value::Object(map) => {
+                let mut next: Map<String, Value> = map
+                    .iter()
+                    .map(|(k, v)| (k.clone(), walk(v, ids, changed)))
+                    .collect();
+                let hit = map
+                    .get("actionRequestId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| ids.contains(id))
+                    && map
+                        .get("resultSummary")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.is_empty());
+                if hit {
+                    next.insert("resultSummary".into(), Value::String(String::new()));
+                    *changed = true;
+                }
+                Value::Object(next)
+            }
+            other => other.clone(),
+        }
+    }
+    let mut changed = false;
+    let out = walk(value, ids, &mut changed);
+    (if changed { out } else { value.clone() }, changed)
+}
+
+/// TS withoutResultText: drop top-level / blank nested RESULT_TEXT_KEYS
+/// string values; run_result.v1 subtrees untouched.
+pub(crate) fn without_result_text(value: &Value) -> (Value, bool) {
+    fn walk(node: &Value, top_level: bool, changed: &mut bool) -> Value {
+        match node {
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| walk(v, false, changed)).collect())
+            }
+            Value::Object(map) => {
+                if map.get("schema").and_then(Value::as_str) == Some("paperclip.run_result.v1") {
+                    return node.clone();
+                }
+                let mut next: Map<String, Value> = Map::new();
+                for (key, entry) in map {
+                    if RESULT_TEXT_KEYS.contains(&key.as_str())
+                        && let Some(text) = entry.as_str()
+                    {
+                        if !text.is_empty() {
+                            *changed = true;
+                        }
+                        if !top_level {
+                            next.insert(key.clone(), Value::String(String::new()));
+                        } else if text.is_empty() {
+                            next.insert(key.clone(), entry.clone());
+                        }
+                        continue;
+                    }
+                    next.insert(key.clone(), walk(entry, false, changed));
+                }
+                Value::Object(next)
+            }
+            other => other.clone(),
+        }
+    }
+    if !value.is_object() && !value.is_array() {
+        return (value.clone(), false);
+    }
+    let mut changed = false;
+    let out = walk(value, true, &mut changed);
+    (if changed { out } else { value.clone() }, changed)
+}
+
+fn hashed_fingerprint_text(value: &str) -> String {
+    let is_hash = value.len() == 71
+        && value.starts_with("sha256:")
+        && value[7..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    if is_hash {
+        value.to_string()
+    } else {
+        let digest = Sha256::digest(value.as_bytes());
+        format!(
+            "sha256:{}",
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
+}
+
+fn without_run_result_text(value: &Value, path: &str) -> Value {
+    const KEPT: [&str; 10] = [
+        "schema",
+        "reportedWorkDisposition",
+        "completionClaim.contractRevision",
+        "completionClaim.criteria.status",
+        "verification.status",
+        "verification.reasonCode",
+        "blocker.owner.kind",
+        "blocker.scope",
+        "attentionRequests.ownerClass",
+        "continuation.kind",
+    ];
+    const HASHED: [&str; 4] = [
+        "completionClaim.criteria.criterionId",
+        "attentionRequests.targetAgentId",
+        "continuation.idempotencyKey",
+        "continuation.handoffId",
+    ];
+    match value {
+        Value::String(text) => {
+            if KEPT.contains(&path) {
+                Value::String(text.clone())
+            } else if HASHED.contains(&path) {
+                Value::String(hashed_fingerprint_text(text))
+            } else if text.is_empty() {
+                Value::String(String::new())
+            } else {
+                Value::String(DELETED_TEXT.to_string())
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| without_run_result_text(v, path))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let child_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    (k.clone(), without_run_result_text(v, &child_path))
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn canonical_json_string(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonical_json_string(&map[*k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(canonical_json_string).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// TS withoutRunAnswers: run_result.v1 subtrees get the kept-paths
+/// scrub; everything else passes through. Changed detected via
+/// canonical JSON comparison.
+pub(crate) fn without_run_answers(value: &Value) -> (Value, bool) {
+    fn walk(node: &Value) -> Value {
+        match node {
+            Value::Array(items) => Value::Array(items.iter().map(walk).collect()),
+            Value::Object(map) => {
+                if map.get("schema").and_then(Value::as_str) == Some("paperclip.run_result.v1") {
+                    return without_run_result_text(node, "");
+                }
+                Value::Object(map.iter().map(|(k, v)| (k.clone(), walk(v))).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    if !value.is_object() {
+        return (value.clone(), false);
+    }
+    let out = walk(value);
+    let changed = canonical_json_string(&out) != canonical_json_string(value);
+    (if changed { out } else { value.clone() }, changed)
+}
+
+/// One run linked to a connection that still carries stored
+/// content (W3-14 Phase B inventory/discovery unit).
+#[derive(Debug, Clone)]
+pub struct LinkedRun {
+    pub id: String,
+    pub settled: bool,
+}
+
+/// TS settledRunSql minus the native_run_finalizations leg (OD-3).
+pub(crate) fn run_is_settled(status: &str, finished: bool, cost_pending: i64) -> bool {
+    matches!(
+        status,
+        "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted"
+    ) && finished
+        && cost_pending == 0
+}
+
+/// Recursive RESULT_TEXT_KEYS presence (TS jsonb_path_exists predicate):
+/// any string value under a text key, non-empty and not the deleted
+/// marker text.
+pub(crate) fn result_json_has_text(raw: Option<&str>) -> bool {
+    const TEXT_KEYS: [&str; 7] = [
+        "summary", "result", "message", "text", "output", "content", "body",
+    ];
+    const DELETED_TEXT: &str = "Removed because the connection data was deleted.";
+    fn walk(value: &Value, keys: &[&str; 7]) -> bool {
+        match value {
+            Value::Object(map) => map.iter().any(|(k, v)| {
+                (keys.contains(&k.as_str())
+                    && v.as_str()
+                        .is_some_and(|t| !t.is_empty() && t != DELETED_TEXT))
+                    || walk(v, keys)
+            }),
+            Value::Array(items) => items.iter().any(|v| walk(v, keys)),
+            _ => false,
+        }
+    }
+    raw.and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .is_some_and(|v| walk(&v, &TEXT_KEYS))
+}
+
+/// TS answerCopiesRemain (run_result.v1 leg): a
+/// `paperclip.run_result.v1` object without answerCopiesDeletedAt.
+pub(crate) fn result_json_answers_remain(raw: Option<&str>) -> bool {
+    fn walk(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                let is_run_result = map
+                    .get("schema")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("paperclip.run_result.v1"));
+                (is_run_result && !map.contains_key("answerCopiesDeletedAt"))
+                    || map.values().any(walk)
+            }
+            Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    raw.and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .is_some_and(|v| walk(&v))
+}
+
 const TOOL_PROFILE_COLUMNS: &str = "id, company_id, profile_key, name, \
     description, status, default_action, new_tools_reviewed_at, metadata, \
     created_at, updated_at";
@@ -24614,13 +24946,16 @@ impl Store {
         id: Uuid,
         expected_updated_at: &str,
         progress_json: &str,
+        not_before: Option<&str>,
         at: &str,
     ) -> StoreResult<bool> {
         let res = sqlx::query(
-            "UPDATE tool_connection_content_deletions SET progress = ?, updated_at = ? \
+            "UPDATE tool_connection_content_deletions SET progress = ?, \
+                 not_before = ?, updated_at = ? \
              WHERE id = ? AND status = 'pending' AND updated_at = ?",
         )
         .bind(progress_json)
+        .bind(not_before)
         .bind(at)
         .bind(id.to_string())
         .bind(expected_updated_at)
@@ -24640,7 +24975,9 @@ impl Store {
             "UPDATE tool_connection_content_deletions \
              SET status = 'completed', completed_at = ?, last_error = NULL, \
                  updated_at = ? \
-             WHERE id = ? AND status = 'pending' AND updated_at = ?",
+             WHERE id = ? AND status = 'pending' AND updated_at = ? \
+               AND json_extract(progress, '$.phase') = 'done' \
+               AND COALESCE(json_extract(progress, '$.waiting'), 0) <> 1",
         )
         .bind(at)
         .bind(at)
@@ -24651,8 +24988,9 @@ impl Store {
         Ok(res.rows_affected() == 1)
     }
 
-    /// Failure write (W3-14): attempts++, truncated error,
-    /// 30s retry gate (TS queue retryMs parity), CAS-guarded.
+    /// Failure write (W3-14 Phase B): attempts++, truncated error
+    /// (TS :744-749 — no not_before backoff, immediately re-eligible),
+    /// CAS-guarded on updated_at (house divergence D-E).
     pub async fn fail_content_deletion(
         &self,
         id: Uuid,
@@ -24661,15 +24999,13 @@ impl Store {
         at: &str,
     ) -> StoreResult<bool> {
         let truncated: String = error.chars().take(500).collect();
-        let not_before = fmt_time(parse_time("at", at)? + time::Duration::seconds(30));
         let res = sqlx::query(
             "UPDATE tool_connection_content_deletions \
-             SET attempts = attempts + 1, last_error = ?, not_before = ?, \
+             SET attempts = attempts + 1, last_error = ?, \
                  updated_at = ? \
              WHERE id = ? AND status = 'pending' AND updated_at = ?",
         )
         .bind(truncated)
-        .bind(not_before)
         .bind(at)
         .bind(id.to_string())
         .bind(expected_updated_at)
@@ -24678,16 +25014,1310 @@ impl Store {
         Ok(res.rows_affected() == 1)
     }
 
-    /// Stored-content inventory (W3-14): honest zeros until
-    /// the invocation-family substrate lands (Phase B).
+    /// Stored-content inventory (W3-14 Phase B): real counts over
+    /// the invocation-family substrate with TS predicates
+    /// (content-deletion.ts storedContent). appViews stays 0 (OD-1,
+    /// table lands with W3-30).
     pub async fn connection_stored_content_counts(
         &self,
-        _company_id: Uuid,
-        _connection_id: Uuid,
+        company_id: Uuid,
+        connection_id: Uuid,
     ) -> StoreResult<StoredContentCounts> {
-        Ok(StoredContentCounts::default())
+        let cutoff = fmt_time(now());
+        let tool_calls: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_invocations \
+             WHERE company_id = ? AND connection_id = ? AND created_at <= ? \
+               AND (arguments_summary IS NOT NULL OR result_summary IS NOT NULL) \
+               AND COALESCE(json_extract(result_summary, '$.contentDeletedAt'), \
+                            json_extract(arguments_summary, '$.contentDeletedAt')) IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(&cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        let approvals: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_action_requests req \
+             JOIN tool_invocations inv ON inv.id = req.invocation_id \
+             WHERE req.company_id = ? AND inv.company_id = ? \
+               AND inv.connection_id = ? AND inv.created_at <= ? \
+               AND (json_extract(req.canonical_arguments_summary, '$.contentDeletedAt') IS NULL \
+                    OR req.preview_markdown IS NOT NULL)",
+        )
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(&cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        let runs = self
+            .linked_runs_with_content(company_id, connection_id, &cutoff)
+            .await?;
+        let runs_in_progress = runs.iter().filter(|r| !r.settled).count() as i64;
+        Ok(StoredContentCounts {
+            tool_calls,
+            approvals,
+            app_views: 0,
+            runs: runs.len() as i64,
+            runs_in_progress,
+        })
     }
 
+    /// Runs linked to a connection (invocations / call events /
+    /// wake-bridge) that still carry stored content (TS
+    /// runsWithStoredContentSql). Shared by inventory counts and
+    /// the runs-phase discovery (Phase B).
+    pub(crate) async fn linked_runs_with_content(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        cutoff: &str,
+    ) -> StoreResult<Vec<LinkedRun>> {
+        let (runs, _, _) = self
+            .linked_runs_page(company_id, connection_id, cutoff, None, -1)
+            .await?;
+        Ok(runs)
+    }
+
+    async fn linked_runs_page(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        cutoff: &str,
+        after_id: Option<&str>,
+        limit: i64,
+    ) -> StoreResult<(Vec<LinkedRun>, Option<String>, i64)> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(
+            "SELECT hr.id, hr.status, hr.finished_at, hr.cost_accounting_pending, \
+
+             hr.error, hr.stdout_excerpt, hr.stderr_excerpt, hr.result_json, \
+             hr.issue_id, hr.context_snapshot, \
+             CASE WHEN EXISTS (SELECT 1 FROM heartbeat_run_events e \
+               WHERE e.company_id = hr.company_id AND e.run_id = hr.id \
+                 AND e.event_type NOT IN ('lifecycle','run.terminal','run.presentation.resolved','adapter.invoke','usage.reported','context.compacted','session.started','session.resumed','turn.started','turn.accepted','harness.ready') \
+                 AND e.event_type NOT LIKE 'native.%' \
+                 AND NOT (e.event_type = 'item.completed' AND json_extract(e.payload, '$.prpEvent.payload.kind') = 'usage') \
+                 AND (e.message IS NOT NULL OR e.payload IS NOT NULL)) THEN 1 ELSE 0 END AS has_content_event \
+             FROM heartbeat_runs hr WHERE hr.company_id = ? AND (\
+               hr.id IN (SELECT run_id FROM tool_invocations \
+                         WHERE company_id = ? AND connection_id = ? \
+                           AND created_at <= ? AND run_id IS NOT NULL) \
+               OR hr.id IN (SELECT run_id FROM tool_call_events \
+                         WHERE company_id = ? AND connection_id = ? \
+                           AND created_at <= ? AND run_id IS NOT NULL) \
+               OR (hr.issue_id IN (SELECT req.issue_id FROM tool_action_requests req \
+                         JOIN tool_invocations inv ON inv.id = req.invocation_id \
+                         WHERE inv.company_id = ? AND inv.connection_id = ? \
+                           AND inv.created_at <= ? AND req.issue_id IS NOT NULL) \
+                   AND EXISTS (SELECT 1 FROM json_each(json_extract(hr.context_snapshot, '$.toolActionRequestIds')) je \
+                         WHERE je.value IN (SELECT req.id FROM tool_action_requests req \
+                         JOIN tool_invocations inv ON inv.id = req.invocation_id \
+                         WHERE inv.company_id = ? AND inv.connection_id = ? \
+                           AND inv.created_at <= ?)))) \
+             AND (? IS NULL OR hr.id > ?) \
+             ORDER BY hr.id ASC LIMIT ?"
+        ))
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(after_id.map(|_| 1i64))
+        .bind(after_id.map(|s| s.to_string()))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let fetched = rows.len() as i64;
+        let last_fetched_id = rows.last().and_then(|r| text(r, "id").ok());
+        let mut out = Vec::new();
+        for row in &rows {
+            let id = text(row, "id")?;
+            let status = text(row, "status")?;
+            let finished_at = opt_text(row, "finished_at")?;
+            let cost_pending =
+                sqlx::Row::try_get::<i64, _>(row, "cost_accounting_pending").unwrap_or(0);
+            let result_json = opt_text(row, "result_json")?;
+            let has_content = opt_text(row, "error")?.is_some()
+                || opt_text(row, "stdout_excerpt")?.is_some()
+                || opt_text(row, "stderr_excerpt")?.is_some()
+                || result_json_has_text(result_json.as_deref())
+                || result_json_answers_remain(result_json.as_deref());
+            let has_content_event =
+                sqlx::Row::try_get::<i64, _>(row, "has_content_event").unwrap_or(0) == 1;
+            let documents_remain = self.run_has_continuation_document(company_id, &id).await?;
+            if has_content || documents_remain || has_content_event {
+                out.push(LinkedRun {
+                    id,
+                    settled: run_is_settled(&status, finished_at.is_some(), cost_pending),
+                });
+            }
+        }
+        Ok((out, last_fetched_id, fetched))
+    }
+
+    async fn run_has_continuation_document(
+        &self,
+        company_id: Uuid,
+        run_id: &str,
+    ) -> StoreResult<bool> {
+        // TS runCopiesRemainSql documents leg: revisions this run
+        // created under the continuation-summary key with body.
+        let exists: Option<String> = sqlx::query_scalar(
+            "SELECT dr.id FROM document_revisions dr \
+             JOIN issue_documents idoc ON idoc.id = dr.document_id \
+             WHERE dr.company_id = ? AND dr.created_by_run_id = ? \
+               AND idoc.key = 'continuation-summary' \
+               AND dr.body <> '' LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(exists.is_some())
+    }
+
+    /// Settled-run membership for a batch of run ids (TS
+    /// settledRunIds; OD-3 finalizations leg omitted).
+    pub async fn settled_run_id_set(
+        &self,
+        run_ids: &[String],
+    ) -> StoreResult<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        if run_ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = run_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT id FROM heartbeat_runs WHERE id IN ({placeholders}) \
+               AND status IN ('succeeded','failed','cancelled','timed_out','interrupted') \
+               AND finished_at IS NOT NULL AND cost_accounting_pending = 0"
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for id in run_ids {
+            query = query.bind(id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        for row in &rows {
+            out.insert(text(row, "id")?);
+        }
+        Ok(out)
+    }
+
+    /// One invocations-phase batch (TS invocationsStep). Masks
+    /// summaries (never deletes invocation rows), cancels abandoned
+    /// unsettled invocations, scrubs settled action requests and
+    /// their thread interactions.
+    pub async fn scrub_invocations_batch(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        cutoff: &str,
+        deleted_at: &str,
+        cursor: Option<&(String, String)>,
+    ) -> StoreResult<ScrubBatch> {
+        let page = {
+            let q = sqlx::query(sqlx::AssertSqlSafe(
+                "SELECT id, created_at, status, run_id, execution_run_id, updated_at, \
+                        arguments_summary, result_summary, progress, error_message \
+                 FROM tool_invocations \
+                 WHERE company_id = ? AND connection_id = ? AND created_at <= ? \
+                   AND (? IS NULL OR (created_at, id) > (?, ?)) \
+                 ORDER BY created_at ASC, id ASC LIMIT 200"
+                    .to_string(),
+            ))
+            .bind(company_id.to_string())
+            .bind(connection_id.to_string())
+            .bind(cutoff)
+            .bind(cursor.map(|_| 1i64))
+            .bind(cursor.map(|c| c.0.clone()))
+            .bind(cursor.map(|c| c.1.clone()));
+            q.fetch_all(&self.pool).await?
+        };
+        if page.is_empty() {
+            return Ok(ScrubBatch {
+                cleared: 0,
+                cleared_secondary: 0,
+                skipped: 0,
+                last_cursor: None,
+                done: true,
+            });
+        }
+        let mut run_ids: Vec<String> = Vec::new();
+        for row in &page {
+            if let Some(r) = opt_text(row, "run_id")? {
+                run_ids.push(r);
+            }
+            if let Some(r) = opt_text(row, "execution_run_id")? {
+                run_ids.push(r);
+            }
+        }
+        let settled_runs = self.settled_run_id_set(&run_ids).await?;
+        let mut eligible_ids: Vec<String> = Vec::new();
+        let mut abandoned_ids: Vec<String> = Vec::new();
+        for row in &page {
+            let id = text(row, "id")?;
+            let run_id = opt_text(row, "run_id")?;
+            let run_ok = run_id
+                .as_ref()
+                .map(|r| settled_runs.contains(r))
+                .unwrap_or(true);
+            if !run_ok {
+                continue;
+            }
+            let status = text(row, "status")?;
+            let exec_run = opt_text(row, "execution_run_id")?;
+            let updated_at = text(row, "updated_at")?;
+            let has_unsettled_request = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM tool_action_requests \
+                 WHERE company_id = ? AND invocation_id = ? \
+                   AND status IN ('pending','approved','executing')",
+            )
+            .bind(company_id.to_string())
+            .bind(&id)
+            .fetch_one(&self.pool)
+            .await?
+                > 0;
+            let open = {
+                let mut live = false;
+                if let Some(run) = &run_id {
+                    live = !settled_runs.contains(run);
+                }
+                if !live
+                    && run_id.is_none()
+                    && exec_run.is_none()
+                    && let Ok(updated) = parse_time("updated_at", &updated_at)
+                {
+                    live = updated > now() - time::Duration::seconds(600);
+                }
+                if !live && let Some(exec) = &exec_run {
+                    let exists: Option<String> = sqlx::query_scalar(
+                        "SELECT id FROM heartbeat_runs WHERE id = ? AND company_id = ? LIMIT 1",
+                    )
+                    .bind(exec)
+                    .bind(company_id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?;
+                    live = exists.is_some() && !settled_runs.contains(exec);
+                }
+                live || has_unsettled_request
+            } && matches!(
+                status.as_str(),
+                "pending" | "authorized" | "awaiting_approval" | "executing"
+            );
+            if open {
+                continue;
+            }
+            eligible_ids.push(id.clone());
+            if matches!(
+                status.as_str(),
+                "pending" | "authorized" | "awaiting_approval" | "executing"
+            ) {
+                abandoned_ids.push(id);
+            }
+        }
+        let skipped = (page.len() as i64) - (eligible_ids.len() as i64);
+        let mut cleared = 0i64;
+        let stamp = fmt_time(now());
+        for row in &page {
+            let id = text(row, "id")?;
+            if !eligible_ids.contains(&id) {
+                continue;
+            }
+            let args = opt_text(row, "arguments_summary")?;
+            let result = opt_text(row, "result_summary")?;
+            let has_marker = summary_marker(&result).is_some() || summary_marker(&args).is_some();
+            if has_marker {
+                continue;
+            }
+            if args.is_none() && result.is_none() && opt_text(row, "progress")?.is_none() {
+                continue;
+            }
+            let res = sqlx::query(
+                "UPDATE tool_invocations SET arguments_summary = ?, result_summary = ?, \
+                     progress = NULL \
+                 WHERE company_id = ? AND id = ? \
+                   AND COALESCE(json_extract(result_summary, '$.contentDeletedAt'), \
+                                json_extract(arguments_summary, '$.contentDeletedAt')) IS NULL",
+            )
+            .bind(cleared_summary_json(args.as_deref(), deleted_at))
+            .bind(cleared_summary_json(result.as_deref(), deleted_at))
+            .bind(company_id.to_string())
+            .bind(&id)
+            .execute(&self.pool)
+            .await?;
+            cleared += res.rows_affected() as i64;
+        }
+        for id in &abandoned_ids {
+            sqlx::query(
+                "UPDATE tool_invocations SET status = 'cancelled', \
+                     error_code = 'content_deleted', completed_at = ?, updated_at = ? \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(company_id.to_string())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        }
+        for row in &page {
+            let id = text(row, "id")?;
+            if eligible_ids.contains(&id) && opt_text(row, "error_message")?.is_some() {
+                sqlx::query(
+                    "UPDATE tool_invocations SET error_message = NULL \
+                     WHERE company_id = ? AND id = ? AND error_message IS NOT NULL",
+                )
+                .bind(company_id.to_string())
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        // Action requests + interactions for eligible invocations.
+        let mut approvals = 0i64;
+        let mut request_skipped = 0i64;
+        if !eligible_ids.is_empty() {
+            let placeholders = eligible_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, interaction_id, status, canonical_arguments_summary, \
+                        preview_markdown, signed_arguments \
+                 FROM tool_action_requests WHERE company_id = ? \
+                   AND invocation_id IN ({placeholders})"
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+            for id in &eligible_ids {
+                q = q.bind(id);
+            }
+            let requests = q.fetch_all(&self.pool).await?;
+            let mut interaction_ids: Vec<String> = Vec::new();
+            for row in &requests {
+                let status = text(row, "status")?;
+                if matches!(status.as_str(), "pending" | "approved" | "executing") {
+                    request_skipped += 1;
+                    continue;
+                }
+                let rid = text(row, "id")?;
+                let canonical = opt_text(row, "canonical_arguments_summary")?;
+                let has_marker = summary_marker(&canonical).is_some();
+                let has_preview = opt_text(row, "preview_markdown")?.is_some();
+                let has_signed = opt_text(row, "signed_arguments")?.is_some();
+                if has_marker && !has_preview && !has_signed {
+                    continue;
+                }
+                let res = sqlx::query(
+                    "UPDATE tool_action_requests SET canonical_arguments_summary = ?, \
+                         preview_markdown = NULL, signed_arguments = NULL \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(cleared_summary_json(canonical.as_deref(), deleted_at))
+                .bind(company_id.to_string())
+                .bind(&rid)
+                .execute(&self.pool)
+                .await?;
+                approvals += res.rows_affected() as i64;
+                if let Some(iid) = opt_text(row, "interaction_id")? {
+                    interaction_ids.push(iid);
+                }
+            }
+            for iid in &interaction_ids {
+                self.scrub_interaction(company_id, iid).await?;
+            }
+        }
+        let last = page.last().expect("non-empty page");
+        let last_cursor = Some((text(last, "created_at")?, text(last, "id")?));
+        Ok(ScrubBatch {
+            cleared,
+            cleared_secondary: approvals,
+            skipped: skipped + request_skipped,
+            last_cursor,
+            done: page.len() < 200,
+        })
+    }
+
+    /// Interaction payload/result scrub (TS invocationsStep tail).
+    async fn scrub_interaction(&self, company_id: Uuid, interaction_id: &str) -> StoreResult<()> {
+        let row = sqlx::query(
+            "SELECT payload, result FROM issue_thread_interactions \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(interaction_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(()) };
+        let payload_raw = text(&row, "payload")?;
+        let result_raw = opt_text(&row, "result")?;
+        let mut payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+        let mut result: Value = result_raw
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .unwrap_or(Value::Null);
+        let guard = payload.get("detailsMarkdown").is_some()
+            || payload
+                .pointer("/toolAction/previewMarkdown")
+                .is_some_and(|v| !v.is_null())
+            || payload
+                .pointer("/toolAction/argumentsSummaryJson")
+                .is_some_and(|v| !v.is_null())
+            || result
+                .pointer("/toolAction/resultSummary")
+                .is_some_and(|v| !v.is_null())
+            || result
+                .pointer("/toolAction/errorMessage")
+                .is_some_and(|v| !v.is_null());
+        if !guard {
+            return Ok(());
+        }
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("detailsMarkdown");
+            if let Some(ta) = obj.get_mut("toolAction").and_then(Value::as_object_mut) {
+                ta.insert("previewMarkdown".into(), Value::Null);
+                ta.insert("argumentsSummaryJson".into(), Value::Null);
+            }
+        }
+        if let Some(obj) = result.as_object_mut()
+            && let Some(ta) = obj.get_mut("toolAction").and_then(Value::as_object_mut)
+        {
+            ta.insert("resultSummary".into(), Value::Null);
+            ta.insert("errorMessage".into(), Value::Null);
+        }
+        sqlx::query(
+            "UPDATE issue_thread_interactions SET payload = ?, result = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(payload.to_string())
+        .bind(result_raw.is_some().then(|| result.to_string()))
+        .bind(company_id.to_string())
+        .bind(interaction_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// One events-phase batch (TS eventsStep).
+    pub async fn scrub_call_events_batch(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        cutoff: &str,
+        deleted_at: &str,
+        cursor: Option<&(String, String)>,
+    ) -> StoreResult<ScrubBatch> {
+        let page = sqlx::query(sqlx::AssertSqlSafe(
+            "SELECT id, created_at, run_id, arguments_summary, request_summary, \
+                    result_summary, error_message \
+             FROM tool_call_events \
+             WHERE company_id = ? AND connection_id = ? \
+               AND (created_at <= ? OR invocation_id IN \
+                    (SELECT id FROM tool_invocations \
+                     WHERE company_id = ? AND connection_id = ? AND created_at <= ?)) \
+               AND (? IS NULL OR (created_at, id) > (?, ?)) \
+             ORDER BY created_at ASC, id ASC LIMIT 200"
+                .to_string(),
+        ))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(cursor.map(|_| 1i64))
+        .bind(cursor.map(|c| c.0.clone()))
+        .bind(cursor.map(|c| c.1.clone()))
+        .fetch_all(&self.pool)
+        .await?;
+        if page.is_empty() {
+            return Ok(ScrubBatch {
+                cleared: 0,
+                cleared_secondary: 0,
+                skipped: 0,
+                last_cursor: None,
+                done: true,
+            });
+        }
+        let run_ids: Vec<String> = page
+            .iter()
+            .filter_map(|r| opt_text(r, "run_id").ok().flatten())
+            .collect();
+        let settled_runs = self.settled_run_id_set(&run_ids).await?;
+        let mut cleared = 0i64;
+        let mut skipped = 0i64;
+        for row in &page {
+            let id = text(row, "id")?;
+            let run_id = opt_text(row, "run_id")?;
+            if run_id.as_ref().is_some_and(|r| !settled_runs.contains(r)) {
+                skipped += 1;
+                continue;
+            }
+            let args = opt_text(row, "arguments_summary")?;
+            let req = opt_text(row, "request_summary")?;
+            let result = opt_text(row, "result_summary")?;
+            let has_marker = summary_marker(&result).is_some()
+                || summary_marker(&req).is_some()
+                || summary_marker(&args).is_some();
+            if !has_marker && (args.is_some() || req.is_some() || result.is_some()) {
+                let res = sqlx::query(
+                    "UPDATE tool_call_events SET arguments_summary = ?, \
+                         request_summary = ?, result_summary = ? \
+                     WHERE company_id = ? AND id = ? \
+                       AND COALESCE(json_extract(result_summary, '$.contentDeletedAt'), \
+                                    json_extract(request_summary, '$.contentDeletedAt'), \
+                                    json_extract(arguments_summary, '$.contentDeletedAt')) IS NULL",
+                )
+                .bind(cleared_summary_json(args.as_deref(), deleted_at))
+                .bind(cleared_summary_json(req.as_deref(), deleted_at))
+                .bind(cleared_summary_json(result.as_deref(), deleted_at))
+                .bind(company_id.to_string())
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+                cleared += res.rows_affected() as i64;
+            }
+            if opt_text(row, "error_message")?.is_some() {
+                sqlx::query(
+                    "UPDATE tool_call_events SET error_message = NULL \
+                     WHERE company_id = ? AND id = ? AND error_message IS NOT NULL",
+                )
+                .bind(company_id.to_string())
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        let last = page.last().expect("non-empty page");
+        Ok(ScrubBatch {
+            cleared,
+            cleared_secondary: 0,
+            skipped,
+            last_cursor: Some((text(last, "created_at")?, text(last, "id")?)),
+            done: page.len() < 200,
+        })
+    }
+
+    /// One auditEvents-phase batch (TS auditEventsStep).
+    pub async fn scrub_audit_events_batch(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        cutoff: &str,
+        deleted_at: &str,
+        cursor: Option<&(String, String)>,
+    ) -> StoreResult<ScrubBatch> {
+        let page = sqlx::query(sqlx::AssertSqlSafe(
+            "SELECT id, created_at, details \
+             FROM tool_access_audit_events \
+             WHERE company_id = ? AND connection_id = ? \
+               AND (created_at <= ? OR json_extract(details, '$.invocationId') IN \
+                    (SELECT id FROM tool_invocations \
+                     WHERE company_id = ? AND connection_id = ? AND created_at <= ?)) \
+               AND (? IS NULL OR (created_at, id) > (?, ?)) \
+             ORDER BY created_at ASC, id ASC LIMIT 200"
+                .to_string(),
+        ))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(cursor.map(|_| 1i64))
+        .bind(cursor.map(|c| c.0.clone()))
+        .bind(cursor.map(|c| c.1.clone()))
+        .fetch_all(&self.pool)
+        .await?;
+        if page.is_empty() {
+            return Ok(ScrubBatch {
+                cleared: 0,
+                cleared_secondary: 0,
+                skipped: 0,
+                last_cursor: None,
+                done: true,
+            });
+        }
+        let is_uuid = |s: &str| {
+            s.len() == 36
+                && s.chars().enumerate().all(|(i, c)| {
+                    c.is_ascii_hexdigit() || matches!(i, 8 | 13 | 18 | 23) && c == '-'
+                })
+        };
+        let run_ids: Vec<String> = page
+            .iter()
+            .filter_map(|r| {
+                let details = opt_text(r, "details").ok().flatten()?;
+                let v: Value = serde_json::from_str(&details).ok()?;
+                let run_id = v.get("runId").and_then(Value::as_str)?;
+                is_uuid(run_id).then(|| run_id.to_string())
+            })
+            .collect();
+        let settled_runs = self.settled_run_id_set(&run_ids).await?;
+        let mut cleared = 0i64;
+        let mut skipped = 0i64;
+        for row in &page {
+            let id = text(row, "id")?;
+            let details_raw = text(row, "details")?;
+            let mut details: Value = serde_json::from_str(&details_raw).unwrap_or(Value::Null);
+            let run_id = details
+                .get("runId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if run_id
+                .as_ref()
+                .is_some_and(|r| is_uuid(r) && !settled_runs.contains(r))
+            {
+                skipped += 1;
+                continue;
+            }
+            let Some(args_obj) = details.get("argumentsSummary").and_then(Value::as_object) else {
+                continue;
+            };
+            if args_obj.contains_key("contentDeletedAt") {
+                continue;
+            }
+            let mut merged = args_obj.clone();
+            merged.insert("summary".into(), Value::String(String::new()));
+            merged.insert(
+                "contentDeletedAt".into(),
+                Value::String(deleted_at.to_string()),
+            );
+            if let Some(obj) = details.as_object_mut() {
+                obj.insert("argumentsSummary".into(), Value::Object(merged));
+            }
+            let res = sqlx::query(
+                "UPDATE tool_access_audit_events SET details = ? \
+                 WHERE company_id = ? AND id = ? \
+                   AND json_extract(details, '$.argumentsSummary.contentDeletedAt') IS NULL",
+            )
+            .bind(details.to_string())
+            .bind(company_id.to_string())
+            .bind(&id)
+            .execute(&self.pool)
+            .await?;
+            cleared += res.rows_affected() as i64;
+        }
+        let last = page.last().expect("non-empty page");
+        Ok(ScrubBatch {
+            cleared,
+            cleared_secondary: 0,
+            skipped,
+            last_cursor: Some((text(last, "created_at")?, text(last, "id")?)),
+            done: page.len() < 200,
+        })
+    }
+
+    /// One deliveredResults-phase batch (TS deliveredResultsStep +
+    /// clearDeliveredResults): page action requests (50), mask
+    /// resultSummary inside linked run snapshots + wake payloads.
+    pub async fn clear_delivered_results_batch(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        cutoff: &str,
+        cursor_id: Option<&str>,
+    ) -> StoreResult<DeliveredBatch> {
+        let requests = sqlx::query(sqlx::AssertSqlSafe(
+            "SELECT req.id, req.issue_id FROM tool_action_requests req \
+             JOIN tool_invocations inv ON inv.id = req.invocation_id \
+             WHERE req.company_id = ? AND inv.company_id = ? \
+               AND inv.connection_id = ? AND inv.created_at <= ? \
+               AND (? IS NULL OR req.id > ?) \
+             ORDER BY req.id ASC LIMIT 50"
+                .to_string(),
+        ))
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(cursor_id.map(|_| 1i64))
+        .bind(cursor_id.map(|s| s.to_string()))
+        .fetch_all(&self.pool)
+        .await?;
+        if requests.is_empty() {
+            return Ok(DeliveredBatch {
+                skipped: 0,
+                last_cursor: None,
+                done: true,
+            });
+        }
+        let request_ids: Vec<String> = requests
+            .iter()
+            .map(|r| text(r, "id"))
+            .collect::<StoreResult<Vec<_>>>()?;
+        let mut issue_ids: Vec<String> = Vec::new();
+        for r in &requests {
+            if let Some(issue) = opt_text(r, "issue_id")?
+                && !issue_ids.contains(&issue)
+            {
+                issue_ids.push(issue);
+            }
+        }
+        let last_cursor = Some(request_ids.last().expect("non-empty").clone());
+        let done = requests.len() < 50;
+        if issue_ids.is_empty() {
+            return Ok(DeliveredBatch {
+                skipped: 0,
+                last_cursor,
+                done,
+            });
+        }
+        let id_set: std::collections::HashSet<String> = request_ids.iter().cloned().collect();
+        let placeholders = issue_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        // Runs carrying these request ids in their snapshot.
+        let runs_sql = format!(
+            "SELECT id, context_snapshot FROM heartbeat_runs \
+             WHERE company_id = ? AND issue_id IN ({placeholders})"
+        );
+        let mut rq = sqlx::query(sqlx::AssertSqlSafe(runs_sql)).bind(company_id.to_string());
+        for issue in &issue_ids {
+            rq = rq.bind(issue);
+        }
+        let runs = rq.fetch_all(&self.pool).await?;
+        let run_ids: Vec<String> = runs
+            .iter()
+            .map(|r| text(r, "id"))
+            .collect::<StoreResult<Vec<_>>>()?;
+        let settled = self.settled_run_id_set(&run_ids).await?;
+        let mut skipped = 0i64;
+        for row in &runs {
+            let run_id = text(row, "id")?;
+            let snapshot_raw = opt_text(row, "context_snapshot")?;
+            let Some(snapshot_raw) = snapshot_raw else {
+                continue;
+            };
+            let snapshot: Value = serde_json::from_str(&snapshot_raw).unwrap_or(Value::Null);
+            let carries = snapshot
+                .get("toolActionRequestIds")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .any(|v| id_set.contains(v))
+                })
+                .unwrap_or(false);
+            if !carries {
+                continue;
+            }
+            if !settled.contains(&run_id) {
+                skipped += 1;
+                continue;
+            }
+            let (cleaned, changed) = without_action_results(&snapshot, &id_set);
+            if changed {
+                sqlx::query(
+                    "UPDATE heartbeat_runs SET context_snapshot = ? \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(cleaned.to_string())
+                .bind(company_id.to_string())
+                .bind(&run_id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        // Wakes carrying results for these issues.
+        let wakes_sql = format!(
+            "SELECT id, status, payload FROM agent_wakeup_requests \
+             WHERE company_id = ? AND json_extract(payload, '$.issueId') IN ({placeholders})"
+        );
+        let mut wq = sqlx::query(sqlx::AssertSqlSafe(wakes_sql)).bind(company_id.to_string());
+        for issue in &issue_ids {
+            wq = wq.bind(issue);
+        }
+        let wakes = wq.fetch_all(&self.pool).await?;
+        for row in &wakes {
+            let payload_raw = text(row, "payload")?;
+            let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+            let carries = payload
+                .get("toolActionRequestIds")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .any(|v| id_set.contains(v))
+                })
+                .unwrap_or(false)
+                || payload
+                    .pointer("/_paperclipWakeContext/toolActionRequestIds")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .any(|v| id_set.contains(v))
+                    })
+                    .unwrap_or(false);
+            if !carries {
+                continue;
+            }
+            let (cleaned, changed) = without_action_results(&payload, &id_set);
+            if !changed {
+                continue;
+            }
+            let status = text(row, "status")?;
+            if matches!(
+                status.as_str(),
+                "queued" | "deferred_issue_execution" | "claimed"
+            ) {
+                skipped += 1;
+                continue;
+            }
+            sqlx::query(
+                "UPDATE agent_wakeup_requests SET payload = ? \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(cleaned.to_string())
+            .bind(company_id.to_string())
+            .bind(text(row, "id")?)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(DeliveredBatch {
+            skipped,
+            last_cursor,
+            done,
+        })
+    }
+
+    /// Runs-phase discovery batch (TS runsStep head): next 50
+    /// content-carrying linked runs after the cursor. `done` when
+    /// a short window returns no content runs (TS
+    /// `rows.length === 0` completes the phase).
+    pub async fn discover_runs_batch(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        cutoff: &str,
+        run_cursor: Option<&str>,
+    ) -> StoreResult<DiscoverBatch> {
+        let (page, last_fetched_id, fetched) = self
+            .linked_runs_page(company_id, connection_id, cutoff, run_cursor, 50)
+            .await?;
+        Ok(DiscoverBatch {
+            pending_ids: page.iter().map(|r| r.id.clone()).collect(),
+            run_cursor: last_fetched_id,
+            done: fetched < 50 && page.is_empty(),
+        })
+    }
+
+    /// One run-events page (TS runEventPage): mask message/payload
+    /// on content events (rows retained).
+    pub async fn scrub_run_events_page(
+        &self,
+        company_id: Uuid,
+        run_id: &str,
+        after_id: &str,
+    ) -> StoreResult<EventsPage> {
+        let page = sqlx::query(
+            "SELECT id, event_type, message, payload FROM heartbeat_run_events \
+             WHERE company_id = ? AND run_id = ? AND id > ? \
+             ORDER BY id ASC LIMIT 1000",
+        )
+        .bind(company_id.to_string())
+        .bind(run_id)
+        .bind(after_id)
+        .fetch_all(&self.pool)
+        .await?;
+        if page.is_empty() {
+            return Ok(EventsPage {
+                cleared: 0,
+                next_after_id: after_id.to_string(),
+                done: true,
+            });
+        }
+        const STRUCTURAL: [&str; 11] = [
+            "lifecycle",
+            "run.terminal",
+            "run.presentation.resolved",
+            "adapter.invoke",
+            "usage.reported",
+            "context.compacted",
+            "session.started",
+            "session.resumed",
+            "turn.started",
+            "turn.accepted",
+            "harness.ready",
+        ];
+        let mut cleared = 0i64;
+        for row in &page {
+            let event_type = text(row, "event_type")?;
+            let is_usage_item = event_type == "item.completed"
+                && opt_text(row, "payload")?
+                    .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+                    .and_then(|v| {
+                        v.pointer("/prpEvent/payload/kind")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .as_deref()
+                    == Some("usage");
+            let is_content = !STRUCTURAL.contains(&event_type.as_str())
+                && !event_type.starts_with("native.")
+                && !is_usage_item
+                && (opt_text(row, "message")?.is_some() || opt_text(row, "payload")?.is_some());
+            if is_content {
+                let res = sqlx::query(
+                    "UPDATE heartbeat_run_events SET message = NULL, payload = NULL \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(text(row, "id")?)
+                .execute(&self.pool)
+                .await?;
+                cleared += res.rows_affected() as i64;
+            }
+        }
+        let last_id = text(page.last().expect("non-empty page"), "id")?;
+        Ok(EventsPage {
+            cleared,
+            next_after_id: last_id,
+            done: page.len() < 1000,
+        })
+    }
+
+    /// finishRun equivalent (TS finishRun + forgetRunCopies documents
+    /// leg + forgetRunSessions resumable leg; OD-2 absent-table legs
+    /// and the runner-profile checkpoint leg — no
+    /// `runner_profile_json` column — are skipped). Returns the TS
+    /// `changed` flag: excerpts/error present, text/answer cleaning
+    /// changed, or the sessions resumable leg touched a row.
+    /// Documents/handoff writes do not set it (TS ignores the
+    /// forgetRunCopies return).
+    pub async fn finish_run_scrub(
+        &self,
+        company_id: Uuid,
+        run_id: &str,
+        now_iso: &str,
+    ) -> StoreResult<bool> {
+        let row = sqlx::query(
+            "SELECT agent_id, issue_id, created_at, error, session_id_before, \
+                    session_id_after, stdout_excerpt, stderr_excerpt, result_json \
+             FROM heartbeat_runs WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(false) };
+        let agent_id = text(&row, "agent_id")?;
+        let result_raw = opt_text(&row, "result_json")?;
+        let session_before = opt_text(&row, "session_id_before")?;
+        let session_after = opt_text(&row, "session_id_after")?;
+        let mut session_ids: Vec<String> = Vec::new();
+        let mut push_session = |candidate: &str| {
+            if !candidate.is_empty() && !session_ids.contains(&candidate.to_string()) {
+                session_ids.push(candidate.to_string());
+            }
+        };
+        if let Some(v) = &session_before {
+            push_session(v);
+        }
+        if let Some(v) = &session_after {
+            push_session(v);
+        }
+        if let Some(parsed) = result_raw
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            && let Some(record) = parsed.as_object()
+        {
+            for key in ["sessionId", "session_id"] {
+                if let Some(v) = record.get(key).and_then(Value::as_str) {
+                    push_session(v);
+                }
+            }
+        }
+        let mut result: Value = result_raw
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .unwrap_or(Value::Null);
+        let (after_text, text_changed) = without_result_text(&result);
+        let (after_answers, answers_changed) = without_run_answers(&after_text);
+        result = after_answers;
+        let mut changed = opt_text(&row, "stdout_excerpt")?.is_some()
+            || opt_text(&row, "stderr_excerpt")?.is_some()
+            || opt_text(&row, "error")?.is_some()
+            || text_changed
+            || answers_changed;
+        // TS: resultJson = {...(object value or {}), markers}.
+        let mut result_obj: Map<String, Value> = match result {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        result_obj.insert(
+            "contentDeletedAt".into(),
+            Value::String(now_iso.to_string()),
+        );
+        result_obj.insert(
+            "answerCopiesDeletedAt".into(),
+            Value::String(now_iso.to_string()),
+        );
+        sqlx::query(
+            "UPDATE heartbeat_runs SET stdout_excerpt = NULL, stderr_excerpt = NULL, \
+                 error = NULL, result_json = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(Value::Object(result_obj).to_string())
+        .bind(company_id.to_string())
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        // Sessions resumable leg (run-session-reset.ts): same-agent
+        // runs referencing any of this run's session ids get the
+        // matching columns nulled and result session keys stripped.
+        if !session_ids.is_empty() {
+            let placeholders = session_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, session_id_before, session_id_after, result_json \
+                 FROM heartbeat_runs \
+                 WHERE company_id = ? AND agent_id = ? AND (\
+                   session_id_before IN ({placeholders}) \
+                   OR session_id_after IN ({placeholders}) \
+                   OR json_extract(result_json, '$.sessionId') IN ({placeholders}) \
+                   OR json_extract(result_json, '$.session_id') IN ({placeholders}))"
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(company_id.to_string())
+                .bind(&agent_id);
+            for _ in 0..4 {
+                for sid in &session_ids {
+                    q = q.bind(sid);
+                }
+            }
+            let candidates = q.fetch_all(&self.pool).await?;
+            for cand in &candidates {
+                let cid = text(cand, "id")?;
+                let before = opt_text(cand, "session_id_before")?;
+                let after = opt_text(cand, "session_id_after")?;
+                let cand_result_raw = opt_text(cand, "result_json")?;
+                let mut cand_result: Value = cand_result_raw
+                    .as_deref()
+                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                    .unwrap_or(Value::Null);
+                let mut touched = false;
+                let new_before = match &before {
+                    Some(v) if session_ids.contains(v) => {
+                        touched = true;
+                        None
+                    }
+                    other => other.clone(),
+                };
+                let new_after = match &after {
+                    Some(v) if session_ids.contains(v) => {
+                        touched = true;
+                        None
+                    }
+                    other => other.clone(),
+                };
+                if let Some(obj) = cand_result.as_object_mut() {
+                    for key in ["sessionId", "session_id"] {
+                        if let Some(v) = obj.get(key).and_then(Value::as_str)
+                            && session_ids.iter().any(|s| s == v)
+                        {
+                            obj.remove(key);
+                            touched = true;
+                        }
+                    }
+                }
+                if touched {
+                    changed = true;
+                    sqlx::query(
+                        "UPDATE heartbeat_runs SET session_id_before = ?, \
+                             session_id_after = ?, result_json = ? \
+                         WHERE company_id = ? AND id = ?",
+                    )
+                    .bind(new_before)
+                    .bind(new_after)
+                    .bind(cand_result.to_string())
+                    .bind(company_id.to_string())
+                    .bind(&cid)
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
+        }
+        // Documents leg (forgetRunCopies): revisions created by this
+        // run under continuation-summary; clear latestBody when the
+        // cleared revision is the latest.
+        let summaries = sqlx::query(
+            "SELECT dr.id AS rid, dr.document_id AS doc_id FROM document_revisions dr \
+             JOIN issue_documents idoc ON idoc.id = dr.document_id \
+             WHERE dr.company_id = ? AND dr.created_by_run_id = ? \
+               AND dr.body <> '' AND idoc.key = 'continuation-summary'",
+        )
+        .bind(company_id.to_string())
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        if !summaries.is_empty() {
+            sqlx::query(
+                "UPDATE document_revisions SET body = '' \
+                 WHERE company_id = ? AND created_by_run_id = ? AND body <> '' \
+                   AND document_id IN (SELECT document_id FROM issue_documents \
+                                       WHERE company_id = ? AND key = 'continuation-summary')",
+            )
+            .bind(company_id.to_string())
+            .bind(run_id)
+            .bind(company_id.to_string())
+            .execute(&self.pool)
+            .await?;
+            for srow in &summaries {
+                let doc_id = text(srow, "doc_id")?;
+                let rid = text(srow, "rid")?;
+                sqlx::query(
+                    "UPDATE documents SET latest_body = '' \
+                     WHERE company_id = ? AND id = ? AND latest_revision_id = ?",
+                )
+                .bind(company_id.to_string())
+                .bind(&doc_id)
+                .bind(&rid)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        // Handoff leg: strip the handoff markdown from later settled
+        // same-issue runs.
+        if let Some(issue_id) = opt_text(&row, "issue_id")? {
+            let created_at = text(&row, "created_at")?;
+            let later = sqlx::query(sqlx::AssertSqlSafe(
+                "SELECT id, context_snapshot FROM heartbeat_runs \
+                 WHERE company_id = ? AND issue_id = ? AND created_at > ? \
+                   AND json_extract(context_snapshot, '$.paperclipSessionHandoffMarkdown') IS NOT NULL".to_string(),
+            ))
+            .bind(company_id.to_string())
+            .bind(&issue_id)
+            .bind(&created_at)
+            .fetch_all(&self.pool)
+            .await?;
+            let later_ids: Vec<String> = later
+                .iter()
+                .map(|r| text(r, "id"))
+                .collect::<StoreResult<Vec<_>>>()?;
+            let settled = self.settled_run_id_set(&later_ids).await?;
+            for lrow in &later {
+                let lid = text(lrow, "id")?;
+                if !settled.contains(&lid) {
+                    continue;
+                }
+                let snapshot_raw = opt_text(lrow, "context_snapshot")?;
+                if let Some(raw) = snapshot_raw
+                    && let Ok(mut snapshot) = serde_json::from_str::<Value>(&raw)
+                    && let Some(obj) = snapshot.as_object_mut()
+                    && obj.remove("paperclipSessionHandoffMarkdown").is_some()
+                {
+                    sqlx::query(
+                        "UPDATE heartbeat_runs SET context_snapshot = ? \
+                         WHERE company_id = ? AND id = ?",
+                    )
+                    .bind(snapshot.to_string())
+                    .bind(company_id.to_string())
+                    .bind(&lid)
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Open-work count for waiting decisions (TS countOpenWork,
+    /// connection scope): unsettled linked runs + open invocations
+    /// + unsettled action requests + unsettled result-carrying wakes.
+    pub async fn count_open_work(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        cutoff: &str,
+    ) -> StoreResult<i64> {
+        let unsettled_runs: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            "SELECT COUNT(*) FROM heartbeat_runs hr \
+             WHERE hr.company_id = ? AND (\
+               hr.id IN (SELECT run_id FROM tool_invocations \
+                         WHERE company_id = ? AND connection_id = ? \
+                           AND created_at <= ? AND run_id IS NOT NULL) \
+               OR hr.id IN (SELECT run_id FROM tool_call_events \
+                         WHERE company_id = ? AND connection_id = ? \
+                           AND created_at <= ? AND run_id IS NOT NULL) \
+               OR (hr.issue_id IN (SELECT req.issue_id FROM tool_action_requests req \
+                         JOIN tool_invocations inv ON inv.id = req.invocation_id \
+                         WHERE inv.company_id = ? AND inv.connection_id = ? \
+                           AND inv.created_at <= ? AND req.issue_id IS NOT NULL) \
+                   AND EXISTS (SELECT 1 FROM json_each(json_extract(hr.context_snapshot, '$.toolActionRequestIds')) je \
+                         WHERE je.value IN (SELECT req.id FROM tool_action_requests req \
+                         JOIN tool_invocations inv ON inv.id = req.invocation_id \
+                         WHERE inv.company_id = ? AND inv.connection_id = ? \
+                           AND inv.created_at <= ?)))) \
+               AND NOT (hr.status IN ('succeeded','failed','cancelled','timed_out','interrupted') \
+                        AND hr.finished_at IS NOT NULL AND hr.cost_accounting_pending = 0)".to_string(),
+        ))
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        let open_invocations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_invocations \
+             WHERE company_id = ? AND connection_id = ? AND created_at <= ? \
+               AND status IN ('pending','authorized','awaiting_approval','executing')",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        let unsettled_requests: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_action_requests req \
+             JOIN tool_invocations inv ON inv.id = req.invocation_id \
+             WHERE req.company_id = ? AND inv.company_id = ? \
+               AND inv.connection_id = ? AND inv.created_at <= ? \
+               AND req.status IN ('pending','approved','executing')",
+        )
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        let unsettled_wakes: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            "SELECT COUNT(*) FROM agent_wakeup_requests w \
+             WHERE w.company_id = ? \
+               AND w.status IN ('queued','deferred_issue_execution','claimed') \
+               AND EXISTS (SELECT 1 FROM json_each(json_extract(w.payload, '$.toolActionRequestIds')) je \
+                     WHERE je.value IN (SELECT req.id FROM tool_action_requests req \
+                     JOIN tool_invocations inv ON inv.id = req.invocation_id \
+                     WHERE inv.company_id = ? AND inv.connection_id = ? \
+                       AND inv.created_at <= ?))".to_string(),
+        ))
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(unsettled_runs + open_invocations + unsettled_requests + unsettled_wakes)
+    }
     /// Row count of one company's `tool_connections`
     /// (Phase 33 C store reads, contract E33-10); the
     /// route layer computes `hiddenCount` from it

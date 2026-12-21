@@ -506,4 +506,272 @@ mod tests {
         let err = result.expect_err("foreign board masked");
         assert_eq!(err.status(), StatusCode::NOT_FOUND);
     }
+
+    // ---- Phase B worker tests (S6) ----
+
+    fn now_stamp() -> String {
+        let fmt = time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        );
+        time::OffsetDateTime::now_utc()
+            .to_offset(time::UtcOffset::UTC)
+            .format(&fmt)
+            .expect("stamp")
+    }
+
+    async fn seed_agent_issue(state: &AppState, cid: Uuid) -> (Uuid, Uuid) {
+        let agent = state
+            .store
+            .create_agent(
+                cid,
+                "Worker",
+                paperclip_domain::AgentRole::Engineer,
+                &paperclip_domain::AdapterType::new("process").expect("adapter"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("agent")
+            .id;
+        let issue = state
+            .store
+            .create_issue(
+                cid,
+                paperclip_db::NewIssue {
+                    project_id: None,
+                    goal_id: None,
+                    parent_id: None,
+                    title: "Issue".to_owned(),
+                    description: None,
+                    priority: paperclip_domain::IssuePriority::Medium,
+                    assignee_agent_id: Some(agent),
+                    assignee_user_id: None,
+                    blocked_by_issue_ids: vec![],
+                },
+            )
+            .await
+            .expect("issue")
+            .id;
+        (agent, issue)
+    }
+
+    async fn seed_run_row(
+        state: &AppState,
+        cid: Uuid,
+        agent: Uuid,
+        issue: Uuid,
+        status: &str,
+        finished: bool,
+    ) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, \
+             status, finished_at, result_json, created_at, updated_at) \
+             VALUES (?, ?, ?, 'issue', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(cid.to_string())
+        .bind(agent.to_string())
+        .bind(issue.to_string())
+        .bind(status)
+        .bind(finished.then_some(AT))
+        .bind(r#"{"summary":"SECRET"}"#)
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed run");
+        id
+    }
+
+    async fn seed_invocation_row(
+        state: &AppState,
+        cid: Uuid,
+        conn: Uuid,
+        run: Uuid,
+        issue: Uuid,
+        status: &str,
+    ) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_invocations (id, company_id, connection_id, run_id, issue_id, \
+             tool_name, status, arguments_summary, result_summary, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'tool_a', ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(cid.to_string())
+        .bind(conn.to_string())
+        .bind(run.to_string())
+        .bind(issue.to_string())
+        .bind(status)
+        .bind(r#"{"summary":"SECRET"}"#)
+        .bind(r#"{"summary":"SECRET"}"#)
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed invocation");
+        id
+    }
+
+    #[tokio::test]
+    async fn worker_end_to_end_requested_never_waits() {
+        let (router, state) = local_router().await;
+        let cid = create_company(&router, "NF").await;
+        let conn = seed_connection(&state, cid).await;
+        let (agent, issue) = seed_agent_issue(&state, cid).await;
+        let settled = seed_run_row(&state, cid, agent, issue, "succeeded", true).await;
+        let running = seed_run_row(&state, cid, agent, issue, "running", false).await;
+        let inv_done = seed_invocation_row(&state, cid, conn, settled, issue, "succeeded").await;
+        let _inv_live = seed_invocation_row(&state, cid, conn, running, issue, "executing").await;
+        let event = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_call_events (id, company_id, event_type, connection_id, run_id, \
+             invocation_id, result_summary, created_at) VALUES (?, ?, 'tool_call', ?, ?, ?, ?, ?)",
+        )
+        .bind(event.to_string())
+        .bind(cid.to_string())
+        .bind(conn.to_string())
+        .bind(settled.to_string())
+        .bind(inv_done.to_string())
+        .bind(r#"{"summary":"SECRET"}"#)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed event");
+        sqlx::query(
+            "INSERT INTO tool_access_audit_events (id, company_id, connection_id, action, outcome, \
+             details, created_at) VALUES (?, ?, ?, 'tool.call', 'succeeded', ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(cid.to_string())
+        .bind(conn.to_string())
+        .bind(
+            json!({ "argumentsSummary": { "summary": "SECRET" }, "runId": settled.to_string() })
+                .to_string(),
+        )
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed audit");
+
+        let (status, _) = send(
+            router.clone(),
+            board_request(Method::POST, &deletion_uri(conn)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        process_pending_content_deletions(&state.store)
+            .await
+            .expect("drain");
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, &deletion_uri(conn)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let deletion = &body["deletion"];
+        assert_eq!(deletion["status"], "completed", "{deletion}");
+        assert_eq!(deletion["counts"]["toolCalls"], 1);
+        assert_eq!(deletion["counts"]["auditEvents"], 2, "event + audit shared");
+        assert_eq!(deletion["counts"]["runs"], 1);
+        assert_eq!(
+            deletion["counts"]["runsInProgress"], 1,
+            "requested completes despite the unsettled run"
+        );
+        let summary: Option<String> =
+            sqlx::query_scalar("SELECT result_summary FROM tool_invocations WHERE id = ?")
+                .bind(inv_done.to_string())
+                .fetch_one(state.store.pool())
+                .await
+                .expect("invocation");
+        assert!(
+            summary.expect("summary").contains("contentDeletedAt"),
+            "invocation masked"
+        );
+    }
+
+    #[tokio::test]
+    async fn system_reason_job_waits_then_rewinds_and_completes() {
+        let (router, state) = local_router().await;
+        let cid = create_company(&router, "NG").await;
+        let conn = seed_connection(&state, cid).await;
+        let (agent, issue) = seed_agent_issue(&state, cid).await;
+        let running = seed_run_row(&state, cid, agent, issue, "running", false).await;
+        let inv = seed_invocation_row(&state, cid, conn, running, issue, "executing").await;
+        let (job, _) = state
+            .store
+            .request_connection_content_deletion(
+                cid,
+                conn,
+                "system",
+                None,
+                "connection_removed",
+                &now_stamp(),
+            )
+            .await
+            .expect("request system job");
+
+        process_pending_content_deletions(&state.store)
+            .await
+            .expect("first drain");
+
+        let parked = state
+            .store
+            .latest_connection_content_deletion(cid, conn)
+            .await
+            .expect("latest")
+            .expect("job");
+        assert_eq!(parked.status, "pending");
+        let progress: Value = serde_json::from_str(&parked.progress).expect("progress");
+        assert_eq!(progress["waiting"], true, "{progress}");
+        assert_eq!(progress["phase"], "done");
+        let not_before = parked.not_before.expect("not_before set");
+        assert!(not_before > now_stamp(), "future recheck: {not_before}");
+
+        // Settle the work, then make the recheck due.
+        sqlx::query("UPDATE heartbeat_runs SET status = 'succeeded', finished_at = ? WHERE id = ?")
+            .bind(AT)
+            .bind(running.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("settle run");
+        sqlx::query("UPDATE tool_invocations SET status = 'succeeded' WHERE id = ?")
+            .bind(inv.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("settle invocation");
+        sqlx::query("UPDATE tool_connection_content_deletions SET not_before = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+            .bind(job.id.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("force due");
+
+        process_pending_content_deletions(&state.store)
+            .await
+            .expect("second drain");
+
+        let done = state
+            .store
+            .latest_connection_content_deletion(cid, conn)
+            .await
+            .expect("latest")
+            .expect("job");
+        assert_eq!(done.status, "completed");
+        let progress: Value = serde_json::from_str(&done.progress).expect("progress");
+        assert_eq!(progress["counts"]["toolCalls"], 1, "{progress}");
+        let summary: Option<String> =
+            sqlx::query_scalar("SELECT result_summary FROM tool_invocations WHERE id = ?")
+                .bind(inv.to_string())
+                .fetch_one(state.store.pool())
+                .await
+                .expect("invocation");
+        assert!(
+            summary.expect("summary").contains("contentDeletedAt"),
+            "rewind pass masked the invocation"
+        );
+    }
 }
