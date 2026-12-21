@@ -96,6 +96,7 @@ pub mod routes_tool_gateways;
 pub mod routes_tool_machine_signin;
 pub mod routes_tool_onboarding;
 pub mod routes_tool_profiles;
+pub mod routes_tool_stdio_templates;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
 pub mod routes_work_products;
@@ -360,6 +361,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_arcade::routes())
         .merge(routes_tool_composio::routes())
         .merge(routes_tool_onboarding::routes())
+        .merge(routes_tool_stdio_templates::routes())
         .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
@@ -976,6 +978,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/tools/mcp/import-json",
         &["post"],
         "Preview an MCP server JSON import",
+    ),
+    (
+        "/api/companies/{companyId}/tools/stdio-templates",
+        &["get", "post"],
+        "List or create stdio command templates",
+    ),
+    (
+        "/api/companies/{companyId}/tools/stdio-templates/{templateId}/disable",
+        &["post"],
+        "Disable a stdio command template",
     ),
     ("/api/agents/{id}/pause", &["post"], "Pause an agent"),
     ("/api/agents/{id}/resume", &["post"], "Resume an agent"),

@@ -3316,8 +3316,22 @@ async fn probe_connection_tools(
             .get("templateId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if template == SYNTHETIC_TEMPLATE_ID {
-            return Ok(synthetic_tool_values());
+        if !template.trim().is_empty() {
+            return match crate::routes_tool_stdio_templates::resolve_stdio_template(
+                state,
+                connection.company_id,
+                template,
+            )
+            .await
+            {
+                Ok(resolved) => Ok(resolved.tools),
+                Err(_) => Err(ProbeFailure {
+                    code: "local_stdio_template_invalid".to_owned(),
+                    message: "Local stdio MCP connections must use an approved templateId"
+                        .to_owned(),
+                    status: None,
+                }),
+            };
         }
     }
     Err(ProbeFailure {
@@ -7507,5 +7521,122 @@ mod onboarding_tests {
             body["error"],
             "Example smoke requires at least one read tool and one denied write/destructive tool"
         );
+    }
+    #[tokio::test]
+    async fn reconnect_admin_stdio_template_probe_publishes() {
+        let state = state_with_probe(None).await;
+        let cid = seed_company(&state, "R10").await;
+        let user = member_with_role(&state, cid, "admin", "R10User").await;
+        state
+            .store
+            .create_stdio_command_template(
+                cid,
+                &paperclip_db::NewToolStdioCommandTemplate {
+                    template_key: "local.echo-admin".to_owned(),
+                    name: "Echo Admin".to_owned(),
+                    description: None,
+                    command: "node".to_owned(),
+                    args: "[\"server.js\"]".to_owned(),
+                    env_keys: "[]".to_owned(),
+                    tools: "[{\"name\":\"echo\",\"description\":\"Echo.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}}]"
+                        .to_owned(),
+                    created_by_agent_id: None,
+                    created_by_user_id: Some(user.to_string()),
+                },
+            )
+            .await
+            .expect("admin template");
+        let seed = seed_connection(
+            &state,
+            cid,
+            "active",
+            "none",
+            "shared",
+            "paperclip_vault",
+            "{\"templateId\":\"local.echo-admin\"}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        sqlx::query("UPDATE tool_connections SET transport = 'local_stdio' WHERE id = ?")
+            .bind(seed.conn_id.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("transport");
+        let (status, body) = call_reconnect(
+            &state,
+            session_board(user, vec![cid]),
+            seed.conn_id,
+            json!({ "credentialValues": { "credentials.authorization": "tok" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["connection"]["healthStatus"], "ok");
+        // TS reconnect: health check records "Approved stdio template is
+        // ready.", then catalog refresh overwrites the connection message.
+        assert_eq!(
+            body["connection"]["healthMessage"],
+            "Tool catalog refreshed."
+        );
+        let entries = state
+            .store
+            .list_tool_catalog_entries(cid, seed.conn_id)
+            .await
+            .expect("entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tool_name, "echo");
+        assert_eq!(entries[0].status, "active");
+    }
+
+    #[tokio::test]
+    async fn reconnect_unknown_stdio_template_health_fails() {
+        let state = state_with_probe(None).await;
+        let cid = seed_company(&state, "R11").await;
+        let user = member_with_role(&state, cid, "admin", "R11User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "active",
+            "none",
+            "shared",
+            "paperclip_vault",
+            "{\"templateId\":\"missing.template\"}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        sqlx::query("UPDATE tool_connections SET transport = 'local_stdio' WHERE id = ?")
+            .bind(seed.conn_id.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("transport");
+        let (status, body) = call_reconnect(
+            &state,
+            session_board(user, vec![cid]),
+            seed.conn_id,
+            json!({ "credentialValues": { "credentials.authorization": "tok" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["code"], "local_stdio_template_invalid");
+        assert_eq!(
+            body["error"],
+            "Local stdio MCP connections must use an approved templateId"
+        );
+        let entries = state
+            .store
+            .list_tool_catalog_entries(cid, seed.conn_id)
+            .await
+            .expect("entries");
+        assert!(entries.is_empty());
+        let row = state
+            .store
+            .get_tool_connection_in_company(cid, seed.conn_id)
+            .await
+            .expect("row")
+            .expect("row present");
+        assert_eq!(row.health_status, "error");
     }
 }

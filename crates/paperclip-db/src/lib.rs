@@ -442,6 +442,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0095_aggregator_app_snapshots",
         include_str!("../migrations/0095_aggregator_app_snapshots.sql"),
     ),
+    (
+        "0096_tool_stdio_command_templates",
+        include_str!("../migrations/0096_tool_stdio_command_templates.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -14870,6 +14874,68 @@ fn tool_application_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolApplication
     })
 }
 
+/// One `tool_stdio_command_templates` row (W3-25, migration
+/// 0096). JSON columns stay verbatim TEXT (route owns parsing,
+/// house style).
+#[derive(Debug, Clone)]
+pub struct ToolStdioCommandTemplateRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub template_key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub command: String,
+    pub args: String,
+    pub env_keys: String,
+    pub tools: String,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+    pub disabled_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const TOOL_STDIO_TEMPLATE_COLUMNS: &str = "id, company_id, template_key, name, \
+    description, status, command, args, env_keys, tools, created_by_agent_id, \
+    created_by_user_id, disabled_at, created_at, updated_at";
+
+fn tool_stdio_template_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolStdioCommandTemplateRow> {
+    Ok(ToolStdioCommandTemplateRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        template_key: text(row, "template_key")?,
+        name: text(row, "name")?,
+        description: opt_text(row, "description")?,
+        status: text(row, "status")?,
+        command: text(row, "command")?,
+        args: text(row, "args")?,
+        env_keys: text(row, "env_keys")?,
+        tools: text(row, "tools")?,
+        created_by_agent_id: opt_text(row, "created_by_agent_id")?
+            .map(|raw| parse_uuid("created_by_agent_id", &raw))
+            .transpose()?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        disabled_at: opt_text(row, "disabled_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// Insert parameters for `create_stdio_command_template`.
+#[derive(Debug, Clone)]
+pub struct NewToolStdioCommandTemplate {
+    pub template_key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub command: String,
+    pub args: String,
+    pub env_keys: String,
+    pub tools: String,
+    pub created_by_agent_id: Option<Uuid>,
+    pub created_by_user_id: Option<String>,
+}
+
 /// One `tool_connections` row over the 0054 widened
 /// substrate (Phase 36 CW, contract E36-2; widens the
 /// Phase 33 6-field 0052 row in place). The JSON-text
@@ -25079,6 +25145,104 @@ impl Store {
     /// One `tool_applications` row, company-scoped
     /// (Phase 36 CW, contract E36-2); absent or
     /// cross-company ⇒ `None`.
+    /// Every admin stdio template of one company (any status),
+    /// by template_key ascending (W3-25 list leg).
+    pub async fn list_stdio_command_templates(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ToolStdioCommandTemplateRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_STDIO_TEMPLATE_COLUMNS} FROM tool_stdio_command_templates \
+             WHERE company_id = ? ORDER BY template_key ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tool_stdio_template_from).collect()
+    }
+
+    /// One admin template by (company, template_key), any
+    /// status; absent/cross-company ⇒ None.
+    pub async fn get_stdio_command_template(
+        &self,
+        company_id: Uuid,
+        template_key: &str,
+    ) -> StoreResult<Option<ToolStdioCommandTemplateRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_STDIO_TEMPLATE_COLUMNS} FROM tool_stdio_command_templates \
+             WHERE company_id = ? AND template_key = ? LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(template_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_stdio_template_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Insert one active admin template; the unique
+    /// (company, template_key) index surfaces duplicates as a
+    /// database StoreError (route pre-checks for the pinned 409).
+    pub async fn create_stdio_command_template(
+        &self,
+        company_id: Uuid,
+        new: &NewToolStdioCommandTemplate,
+    ) -> StoreResult<ToolStdioCommandTemplateRow> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO tool_stdio_command_templates \
+             (id, company_id, template_key, name, description, status, command, \
+              args, env_keys, tools, created_by_agent_id, created_by_user_id, \
+              disabled_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(&new.template_key)
+        .bind(&new.name)
+        .bind(new.description.as_deref())
+        .bind(&new.command)
+        .bind(&new.args)
+        .bind(&new.env_keys)
+        .bind(&new.tools)
+        .bind(new.created_by_agent_id.map(|v| v.to_string()))
+        .bind(new.created_by_user_id.as_deref())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_stdio_command_template(company_id, &new.template_key)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("tool stdio command template".to_owned()))
+    }
+
+    /// Stamp one admin template disabled (idempotent: an
+    /// already-disabled row returns unchanged). Returns the row;
+    /// absent/cross-company ⇒ None.
+    pub async fn disable_stdio_command_template(
+        &self,
+        company_id: Uuid,
+        template_key: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<Option<ToolStdioCommandTemplateRow>> {
+        sqlx::query(
+            "UPDATE tool_stdio_command_templates \
+             SET status = 'disabled', disabled_at = ?, updated_at = ? \
+             WHERE company_id = ? AND template_key = ? AND status <> 'disabled'",
+        )
+        .bind(now_rfc3339)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(template_key)
+        .execute(&self.pool)
+        .await?;
+        self.get_stdio_command_template(company_id, template_key)
+            .await
+    }
+
     pub async fn get_tool_application(
         &self,
         company_id: Uuid,
