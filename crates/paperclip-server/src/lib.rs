@@ -5,6 +5,7 @@
 //! auth extractor, health/liveness/ready routes, and `GET /api/auth/me`.
 
 pub mod auth;
+pub mod cloud_crypto;
 pub mod config;
 pub mod document_anchors;
 pub mod error;
@@ -81,6 +82,7 @@ pub mod routes_tool_access_handoff;
 pub mod routes_tool_applications;
 pub mod routes_tool_applications_list;
 pub mod routes_tool_catalog;
+pub mod routes_tool_cloud_connector;
 pub mod routes_tool_connection_read_views;
 pub mod routes_tool_connection_views;
 pub mod routes_tool_connections;
@@ -330,6 +332,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
+        .merge(routes_tool_cloud_connector::routes())
         .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())

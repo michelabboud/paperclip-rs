@@ -822,6 +822,7 @@ fn connection_grant_row_debug_redacts_json_columns() {
         refresh_lease_expires_at: None,
         created_at: STAMP.to_owned(),
         updated_at: STAMP.to_owned(),
+        external_credential: None,
     };
     let rendered = format!("{row:?}");
     assert!(!rendered.contains("CANARY-TENANT-SECRET"), "{rendered}");

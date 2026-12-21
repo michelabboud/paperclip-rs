@@ -433,6 +433,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0093_connection_token_issuances_broker",
         include_str!("../migrations/0093_connection_token_issuances_broker.sql"),
     ),
+    (
+        "0094_vercel_connect_credential",
+        include_str!("../migrations/0094_vercel_connect_credential.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -14908,6 +14912,9 @@ pub struct ToolConnectionRow {
     pub last_health_at: Option<String>,
     pub last_catalog_refresh_at: Option<String>,
     pub last_error: Option<String>,
+    /// W3-12 (migration 0094): `paperclip_vault` | `vercel_connect`.
+    pub credential_source: String,
+    pub external_credential: Option<String>,
 }
 
 /// Explicit-column list for `tool_connections` reads
@@ -14918,7 +14925,8 @@ const TOOL_CONNECTION_COLUMNS: &str = "id, company_id, application_id, name, uid
     transport_config, credential_refs, credential_secret_refs, \
     created_by_agent_id, created_by_user_id, created_at, updated_at, \
     health_status, health_message, health_checked_at, last_health_at, \
-    last_catalog_refresh_at, last_error";
+    last_catalog_refresh_at, last_error, \
+    credential_source, external_credential";
 
 const TOOL_CONNECTION_READ_TARGET_COLUMNS: &str =
     "id, company_id, uid, status, credential_policy, created_by_user_id";
@@ -14966,6 +14974,8 @@ fn tool_connection_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolConnectionRo
         last_health_at: opt_text(row, "last_health_at")?,
         last_catalog_refresh_at: opt_text(row, "last_catalog_refresh_at")?,
         last_error: opt_text(row, "last_error")?,
+        credential_source: text(row, "credential_source")?,
+        external_credential: opt_text(row, "external_credential")?,
     })
 }
 
@@ -16290,6 +16300,8 @@ pub struct ConnectionGrantRow {
     pub refresh_lease_expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// W3-12 (migration 0094): Vercel Connect grant reference JSON.
+    pub external_credential: Option<String>,
 }
 
 impl std::fmt::Debug for ConnectionGrantRow {
@@ -16329,7 +16341,8 @@ const CONNECTION_GRANT_COLUMNS: &str = "id, company_id, connection_id, kind, \
     status, is_default, created_by_agent_id, created_by_user_id, revoked_at, \
     revoked_by_agent_id, revoked_by_user_id, last_used_at, \
     access_token_expires_at, refresh_token_expires_at, refreshed_at, \
-    refresh_lease_id, refresh_lease_expires_at, created_at, updated_at";
+    refresh_lease_id, refresh_lease_expires_at, created_at, updated_at, \
+    external_credential";
 
 fn connection_grant_from(row: &sqlx::any::AnyRow) -> StoreResult<ConnectionGrantRow> {
     Ok(ConnectionGrantRow {
@@ -16356,6 +16369,7 @@ fn connection_grant_from(row: &sqlx::any::AnyRow) -> StoreResult<ConnectionGrant
         refresh_lease_expires_at: opt_text(row, "refresh_lease_expires_at")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
+        external_credential: opt_text(row, "external_credential")?,
     })
 }
 
@@ -22613,6 +22627,64 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Atomic existing-grant completion write (W3-12 cloud/vercel
+    /// callbacks): provider_tenant + credential refs +
+    /// external_credential + status='active' with revoked_* cleared,
+    /// in one UPDATE. `external_json` None writes SQL NULL.
+    /// Company-fenced; `false` when no row matched.
+    pub async fn complete_connection_grant(
+        &self,
+        company_id: Uuid,
+        grant_id: &str,
+        provider_tenant_json: &str,
+        refs_json: &str,
+        external_json: Option<&str>,
+        now_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE connection_grants SET provider_tenant = ?, \
+             credential_secret_refs = ?, external_credential = ?, \
+             status = 'active', revoked_at = NULL, \
+             revoked_by_agent_id = NULL, revoked_by_user_id = NULL, \
+             updated_at = ? WHERE company_id = ? AND id = ?",
+        )
+        .bind(provider_tenant_json)
+        .bind(refs_json)
+        .bind(external_json)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Set a connection's credential_source + external_credential
+    /// (W3-12 Vercel Connect; route layer enforces the empty-refs
+    /// gate before calling). Company-fenced; `false` unmatched.
+    pub async fn set_tool_connection_credential(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        credential_source: &str,
+        external_json: Option<&str>,
+        now_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE tool_connections SET credential_source = ?, \
+             external_credential = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(credential_source)
+        .bind(external_json)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// The grant of [`Self::get_tool_connection_grant_in_company`]
     /// plus the user ids of its audience, read by ONE
     /// statement. An empty audience means "open to every
@@ -23195,6 +23267,7 @@ impl Store {
                 refresh_lease_expires_at: None,
                 created_at: stamp.clone(),
                 updated_at: stamp,
+                external_credential: None,
             },
         )))
     }
@@ -23435,6 +23508,7 @@ impl Store {
             refresh_lease_expires_at: None,
             created_at: stamp.clone(),
             updated_at: stamp,
+            external_credential: None,
         })
     }
 

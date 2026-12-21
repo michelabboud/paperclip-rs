@@ -59,7 +59,7 @@ const CONFIGURE_DENIAL: &str = "Only the connection creator or a connection mana
 // ---------------------------------------------------------------------------
 
 /// CSPRNG bytes from `/dev/urandom` (std-only).
-fn urandom_bytes(n: usize) -> Result<Vec<u8>, ApiError> {
+pub(crate) fn urandom_bytes(n: usize) -> Result<Vec<u8>, ApiError> {
     let mut buf = vec![0u8; n];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))
@@ -532,7 +532,7 @@ fn secret_name(connection_id: Uuid, config_path: &str) -> String {
     format!("{connection_id}:{config_path}")
 }
 
-async fn vault_write(
+pub(crate) async fn vault_write(
     state: &AppState,
     company_id: Uuid,
     connection_id: Uuid,
@@ -633,7 +633,12 @@ async fn vault_read_by_path(
     vault_read(state, company_id, sid).await
 }
 
-fn make_ref(secret_id: Uuid, config_path: &str, required: bool, label: Option<&str>) -> Value {
+pub(crate) fn make_ref(
+    secret_id: Uuid,
+    config_path: &str,
+    required: bool,
+    label: Option<&str>,
+) -> Value {
     let mut r = json!({
         "secretId": secret_id.to_string(),
         "versionSelector": "latest",
@@ -646,7 +651,7 @@ fn make_ref(secret_id: Uuid, config_path: &str, required: bool, label: Option<&s
     r
 }
 
-fn upsert_ref(refs: &mut Vec<Value>, new_ref: Value) {
+pub(crate) fn upsert_ref(refs: &mut Vec<Value>, new_ref: Value) {
     let path = new_ref
         .get("configPath")
         .and_then(Value::as_str)
@@ -655,7 +660,7 @@ fn upsert_ref(refs: &mut Vec<Value>, new_ref: Value) {
     refs.push(new_ref);
 }
 
-fn drop_refs(refs: &mut Vec<Value>, paths: &[&str]) {
+pub(crate) fn drop_refs(refs: &mut Vec<Value>, paths: &[&str]) {
     refs.retain(|r| {
         !paths.contains(
             &r.get("configPath")
@@ -769,7 +774,7 @@ async fn board_actor_for(
     Ok(membership)
 }
 
-async fn assert_configure_access(
+pub(crate) async fn assert_configure_access(
     state: &AppState,
     actor: &Actor,
     membership: &Membership,
@@ -1214,7 +1219,7 @@ async fn request_token(
 }
 
 /// Live tools/list probe with a Bearer token (OD-3 probe step).
-async fn probe_with_token(
+pub(crate) async fn probe_with_token(
     server_url: &str,
     access_token: &str,
     allow_private: bool,
