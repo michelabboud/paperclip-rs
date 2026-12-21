@@ -49,6 +49,22 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/tool-connections/{connection_id}/grants/{grant_id}",
             axum::routing::delete(delete_grant_handler),
         )
+        .route(
+            "/api/tool-connections/{connection_id}/grants/installations",
+            post(create_installation_handler),
+        )
+        .route(
+            "/api/tool-connections/{connection_id}/grants/{grant_id}/delegations",
+            post(create_delegation_handler),
+        )
+        .route(
+            "/api/tool-connections/{connection_id}/grants/{grant_id}/delegations/{delegation_id}",
+            axum::routing::delete(delete_delegation_handler),
+        )
+        .route(
+            "/api/tool-connections/{connection_id}/grants/{grant_id}/shared-agents",
+            put(put_shared_agents_handler),
+        )
 }
 
 pub(crate) const BODY_CAP: usize = 1024 * 1024;
@@ -1228,6 +1244,7 @@ fn grant_projection(
         "status": grant.status,
         "accessTokenExpiresAt": grant.access_token_expires_at,
         "refreshTokenExpiresAt": grant.refresh_token_expires_at,
+        "subjectAgentId": grant.subject_agent_id,
         "createdByUserId": grant.created_by_user_id,
         "isDefault": grant.is_default,
         "updatedAt": grant.updated_at,
@@ -1274,6 +1291,11 @@ async fn list_grants_handler(
         .list_tool_connection_grants(company_id, row.id)
         .await?;
     let viewer_text = viewer.to_string();
+    let all_grant_ids: Vec<String> = grants.iter().map(|grant| grant.id.clone()).collect();
+    let all_delegations = state
+        .store
+        .list_connection_grant_delegations(company_id, &all_grant_ids)
+        .await?;
     let visible: Vec<Value> = grants
         .iter()
         .filter(|grant| match grant.kind.as_str() {
@@ -1281,8 +1303,45 @@ async fn list_grants_handler(
             "user" => admin || grant.subject_user_id.as_deref() == Some(viewer_text.as_str()),
             _ => admin,
         })
-        .map(|grant| grant_projection(grant, &viewer_text, admin))
+        .map(|grant| {
+            let mut projection = grant_projection(grant, &viewer_text, admin);
+            let own: Vec<Value> = all_delegations
+                .iter()
+                .filter(|d| d.grant_id == grant.id)
+                .map(delegation_json)
+                .collect();
+            projection["delegations"] = Value::Array(own);
+            projection
+        })
         .collect();
+    // W3-02 S8: dedicated identities on per_agent connections,
+    // computed from the unfiltered grant list (TS parity).
+    let (dedicated_ids, can_share_dedicated) = if row.credential_policy == "per_agent" {
+        let mut ids: Vec<String> = Vec::new();
+        let mut can_share = false;
+        for grant in grants
+            .iter()
+            .filter(|g| g.kind == "agent" && g.status == "active")
+        {
+            if let Some(subject) = &grant.subject_agent_id
+                && !ids.contains(subject)
+            {
+                ids.push(subject.clone());
+            }
+            for delegation in all_delegations.iter().filter(|d| d.grant_id == grant.id) {
+                if !ids.contains(&delegation.agent_id) {
+                    ids.push(delegation.agent_id.clone());
+                }
+            }
+            let creator = grant.created_by_user_id.as_deref() == Some(viewer_text.as_str());
+            if admin || (is_active(membership.as_ref()) && creator) {
+                can_share = true;
+            }
+        }
+        (ids, can_share)
+    } else {
+        (Vec::new(), false)
+    };
     let members: Vec<String> = if admin {
         match grants
             .iter()
@@ -1307,8 +1366,446 @@ async fn list_grants_handler(
         "canConfigure": admin,
         "canViewOtherPersonalIdentities": admin,
         "members": members,
+        "dedicatedAgentIds": dedicated_ids,
+        "canShareDedicatedIdentity": can_share_dedicated,
     }))
     .into_response())
+}
+
+fn delegation_json(row: &paperclip_db::ConnectionGrantDelegationRow) -> Value {
+    json!({
+        "id": row.id,
+        "companyId": row.company_id,
+        "grantId": row.grant_id,
+        "agentId": row.agent_id,
+        "createdByUserId": row.created_by_user_id,
+        "createdAt": row.created_at,
+    })
+}
+
+/// `tools:manage_connections` holder for the session viewer
+/// (W3-02 OD-3): instance admin, role-derived grant
+/// (`grantsForHumanRole` substrate), or an explicit
+/// company-scoped principal permission grant.
+async fn is_tool_connection_manager(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    viewer_text: &str,
+    membership: Option<&MembershipInfo>,
+) -> Result<bool, ApiError> {
+    if matches!(
+        actor,
+        Actor::Board {
+            instance_admin: true,
+            ..
+        }
+    ) {
+        return Ok(true);
+    }
+    if let Some(role) = membership.and_then(|m| m.role.as_deref())
+        && crate::routes_access::grants_for_human_role(role).contains(&"tools:manage_connections")
+    {
+        return Ok(true);
+    }
+    let grants = state
+        .store
+        .list_principal_grants(company_id, "user", viewer_text)
+        .await?;
+    Ok(grants.iter().any(|grant| {
+        grant.get("permissionKey").and_then(Value::as_str) == Some("tools:manage_connections")
+            && match grant.get("scope") {
+                None | Some(Value::Null) => true,
+                Some(scope) => match scope.get("companyId").and_then(Value::as_str) {
+                    None => true,
+                    Some(scoped) => scoped == company_id.to_string(),
+                },
+            }
+    }))
+}
+
+async fn route_activity(
+    state: &AppState,
+    company_id: Uuid,
+    viewer_text: &str,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    details: Value,
+) -> Result<(), ApiError> {
+    state
+        .store
+        .log_activity(
+            company_id,
+            "user",
+            viewer_text,
+            action,
+            entity_type,
+            entity_id,
+            None,
+            None,
+            &details,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Route F: `POST /api/tool-connections/{id}/grants/installations`
+/// (W3-02 R1). Creates a new organization grant row (never a
+/// `tool_connection_installs` row — plan D7); no idempotency.
+async fn create_installation_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(connection_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    let viewer = session_actor_user(&actor)?;
+    let viewer_text = viewer.to_string();
+    let (row, _app) = load_connection(&state, &actor, &connection_id).await?;
+    let company_id = row.company_id;
+    let membership = membership_info(&state, company_id, &viewer_text).await?;
+    if !is_active(membership.as_ref()) || is_viewer(membership.as_ref()) {
+        return Err(ApiError::forbidden(
+            "An active company membership is required",
+        ));
+    }
+    let creator = row.created_by_user_id.as_deref() == Some(viewer_text.as_str());
+    let manager = is_tool_connection_manager(
+        &state,
+        &actor,
+        company_id,
+        &viewer_text,
+        membership.as_ref(),
+    )
+    .await?;
+    if !creator && !manager {
+        return Err(ApiError::forbidden(
+            "Only the connection creator or a connection manager can configure, reconnect, or delete this connection",
+        ));
+    }
+    let empty = json!({});
+    let body = body
+        .map(|Json(value)| value)
+        .unwrap_or_else(|| empty.clone());
+    let body = if body.is_object() { &body } else { &empty };
+    let tenant_value = body
+        .get("providerTenant")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let refs_value: Vec<Value> = body
+        .get("credentialSecretRefs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // Class-3 allowlist fence (TS credential-validation.ts):
+    // only the two tool_connection triples pass.
+    for reference in &refs_value {
+        if reference.get("projectionClass").and_then(Value::as_str) == Some("class_3_static_lease")
+        {
+            let key = reference
+                .get("projectionAllowlistKey")
+                .and_then(Value::as_str);
+            let config_path = reference.get("configPath").and_then(Value::as_str);
+            let allowed = matches!(
+                (key, config_path),
+                (Some("slack.bot_token"), Some("credentials.bot_token"))
+                    | (Some("discord.bot_token"), Some("credentials.bot_token"))
+            );
+            if !allowed {
+                let message = if key.is_none() || config_path.is_none() {
+                    "class_3_static_lease_allowlist_required"
+                } else {
+                    "class_3_static_lease_not_allowed"
+                };
+                return Err(ApiError::validation(message));
+            }
+        }
+    }
+    let secret_ids: Vec<String> = refs_value
+        .iter()
+        .filter_map(|reference| {
+            reference
+                .get("secretId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    let is_default = body.get("isDefault") == Some(&Value::Bool(true));
+    let outcome = state
+        .store
+        .add_connection_installation(
+            company_id,
+            row.id,
+            &tenant_value.to_string(),
+            &Value::Array(refs_value).to_string(),
+            &secret_ids,
+            is_default,
+            Some(viewer_text.as_str()),
+            &viewer_text,
+            &rfc3339_now(),
+        )
+        .await?;
+    match outcome {
+        paperclip_db::AddInstallationOutcome::ForeignSecret => Err(ApiError::validation(
+            "Tool connection credential secrets must belong to the same company",
+        )),
+        paperclip_db::AddInstallationOutcome::Created(grant) => {
+            route_activity(
+                &state,
+                company_id,
+                &viewer_text,
+                "tool_connection.grant_added",
+                "connection_grant",
+                &grant.id,
+                json!({"connectionId": row.id.to_string(), "kind": grant.kind}),
+            )
+            .await?;
+            let admin = is_admin(&actor, membership.as_ref());
+            Ok((
+                axum::http::StatusCode::CREATED,
+                Json(grant_projection(&grant, &viewer_text, admin)),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Route G: `POST /api/tool-connections/{id}/grants/{grantId}/delegations`
+/// (W3-02 R2). Owner-only, idempotent create.
+async fn create_delegation_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((connection_id, grant_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    let viewer = session_actor_user(&actor)?;
+    let viewer_text = viewer.to_string();
+    let (row, _app) = load_connection(&state, &actor, &connection_id).await?;
+    let agent_id = body
+        .as_ref()
+        .and_then(|Json(value)| value.get("agentId"))
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .ok_or_else(|| ApiError::bad_request("Validation error"))?;
+    if row.connection_purpose == "ai" {
+        return Err(ApiError::bad_request(
+            "AI credentials use the connection's human access settings, not agent delegation",
+        ));
+    }
+    let company_id = row.company_id;
+    let outcome = state
+        .store
+        .create_connection_grant_delegation(
+            company_id,
+            row.id,
+            &grant_id,
+            agent_id,
+            &viewer_text,
+            &rfc3339_now(),
+        )
+        .await?;
+    match outcome {
+        paperclip_db::CreateGrantDelegationOutcome::NotActiveMember => Err(ApiError::forbidden(
+            "Only an active company member can delegate their personal grant",
+        )),
+        paperclip_db::CreateGrantDelegationOutcome::NotOwner => Err(ApiError::forbidden(
+            "Only the active personal grant owner can create a delegation",
+        )),
+        paperclip_db::CreateGrantDelegationOutcome::AgentNotFound => {
+            Err(ApiError::not_found("Agent not found"))
+        }
+        paperclip_db::CreateGrantDelegationOutcome::Row(delegation) => {
+            route_activity(
+                &state,
+                company_id,
+                &viewer_text,
+                "tool_connection.grant_delegated",
+                "connection_grant",
+                &grant_id,
+                json!({
+                    "connectionId": row.id.to_string(),
+                    "delegationId": delegation.id,
+                    "agentId": delegation.agent_id,
+                }),
+            )
+            .await?;
+            Ok((
+                axum::http::StatusCode::CREATED,
+                Json(delegation_json(&delegation)),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Route H: `DELETE .../grants/{grantId}/delegations/{delegationId}`
+/// (W3-02 R3). Owner or connection manager; zero secret cleanup.
+async fn delete_delegation_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((connection_id, grant_id, delegation_id)): Path<(String, String, String)>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    let viewer = session_actor_user(&actor)?;
+    let viewer_text = viewer.to_string();
+    let (row, _app) = load_connection(&state, &actor, &connection_id).await?;
+    let company_id = row.company_id;
+    let grant = load_grant(&state, company_id, row.id, &grant_id).await?;
+    let membership = membership_info(&state, company_id, &viewer_text).await?;
+    let owner = grant.subject_user_id.as_deref() == Some(viewer_text.as_str());
+    let manager = is_tool_connection_manager(
+        &state,
+        &actor,
+        company_id,
+        &viewer_text,
+        membership.as_ref(),
+    )
+    .await?;
+    if !owner && !manager {
+        return Err(ApiError::forbidden(
+            "Only the personal grant owner or a connection manager can revoke a delegation",
+        ));
+    }
+    let deleted = state
+        .store
+        .delete_connection_grant_delegation(
+            company_id,
+            row.id,
+            &grant_id,
+            &delegation_id,
+            &viewer_text,
+        )
+        .await?;
+    let Some(delegation) = deleted else {
+        return Err(ApiError::not_found("Connection grant delegation not found"));
+    };
+    route_activity(
+        &state,
+        company_id,
+        &viewer_text,
+        "tool_connection.grant_delegation_revoked",
+        "connection_grant",
+        &grant_id,
+        json!({
+            "connectionId": row.id.to_string(),
+            "delegationId": delegation.id,
+            "agentId": delegation.agent_id,
+        }),
+    )
+    .await?;
+    Ok(Json(delegation_json(&delegation)).into_response())
+}
+
+/// Route I: `PUT .../grants/{grantId}/shared-agents` (W3-02 R4).
+/// Strict body first (TS validate order), then masked loads and
+/// the creator-or-role-admin share predicate (rechecked on the
+/// locked row inside the store tx).
+#[allow(clippy::too_many_arguments)]
+async fn put_shared_agents_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((connection_id, grant_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    let viewer = session_actor_user(&actor)?;
+    let viewer_text = viewer.to_string();
+    let agent_ids = parse_shared_agents_body(body.as_ref())?;
+    let (row, _app) = load_connection(&state, &actor, &connection_id).await?;
+    let company_id = row.company_id;
+    let grants = state
+        .store
+        .list_tool_connection_grants(company_id, row.id)
+        .await?;
+    let grant = grants
+        .iter()
+        .find(|grant| grant.id == grant_id && grant.kind == "agent")
+        .ok_or_else(|| ApiError::not_found("Dedicated account not found"))?;
+    let membership = membership_info(&state, company_id, &viewer_text).await?;
+    let admin = is_admin(&actor, membership.as_ref());
+    let creator = grant.created_by_user_id.as_deref() == Some(viewer_text.as_str());
+    let can_share = admin || (is_active(membership.as_ref()) && creator);
+    if !can_share {
+        return Err(ApiError::forbidden(
+            "Only the person who connected this account or a company admin can share it with other agents",
+        ));
+    }
+    let outcome = state
+        .store
+        .replace_shared_agents(
+            company_id,
+            row.id,
+            &grant_id,
+            &agent_ids,
+            &viewer_text,
+            admin,
+            &rfc3339_now(),
+        )
+        .await?;
+    match outcome {
+        paperclip_db::ReplaceSharedAgentsOutcome::GrantNotFound => {
+            Err(ApiError::not_found("Dedicated account not found"))
+        }
+        paperclip_db::ReplaceSharedAgentsOutcome::CannotShare => Err(ApiError::forbidden(
+            "Only the person who connected this account or a company admin can share it with other agents",
+        )),
+        paperclip_db::ReplaceSharedAgentsOutcome::Inactive => Err(ApiError::conflict(
+            "Reconnect this dedicated account before you share it",
+        )),
+        paperclip_db::ReplaceSharedAgentsOutcome::InvalidAgents => Err(ApiError::validation(
+            "Share a dedicated account only with active agents in this company",
+        )),
+        paperclip_db::ReplaceSharedAgentsOutcome::Replaced(remaining) => {
+            route_activity(
+                &state,
+                company_id,
+                &viewer_text,
+                "tool_connection.dedicated_account_shared",
+                "connection_grant",
+                &grant_id,
+                json!({
+                    "connectionId": row.id.to_string(),
+                    "agentIds": remaining,
+                }),
+            )
+            .await?;
+            Ok(Json(json!({"grantId": grant_id, "agentIds": remaining})).into_response())
+        }
+    }
+}
+
+/// Strict shared-agents body (TS `replaceDedicatedAccountAgentsSchema`):
+/// `{agentIds: guid[]}` max 1000 raw entries, no extra keys;
+/// `[]` clears all shares.
+fn parse_shared_agents_body(body: Option<&Json<Value>>) -> Result<Vec<String>, ApiError> {
+    let invalid = || ApiError::bad_request("Validation error");
+    let Some(Json(value)) = body else {
+        return Err(invalid());
+    };
+    let object = value.as_object().ok_or_else(invalid)?;
+    if object.keys().any(|key| key != "agentIds") {
+        return Err(invalid());
+    }
+    let raw_ids = object
+        .get("agentIds")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    if raw_ids.len() > 1000 {
+        return Err(invalid());
+    }
+    let mut agent_ids = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let text = raw.as_str().ok_or_else(invalid)?;
+        if Uuid::parse_str(text).is_err() {
+            return Err(invalid());
+        }
+        agent_ids.push(text.to_owned());
+    }
+    Ok(agent_ids)
 }
 
 /// Route E: `PUT /api/tool-connections/{id}/grants/{grantId}/members`.
@@ -3533,5 +4030,635 @@ mod tests {
                 .expect("client secret read")
                 .is_none()
         );
+    }
+    // ---- W3-02: delegations / installations / shared agents ----
+
+    async fn respond(
+        result: Result<axum::response::Response, ApiError>,
+    ) -> (axum::http::StatusCode, Value) {
+        use axum::response::IntoResponse as _;
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        };
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_grant_full(
+        state: &AppState,
+        cid: Uuid,
+        conn: Uuid,
+        kind: &str,
+        subject_user: Option<Uuid>,
+        subject_agent: Option<Uuid>,
+        status: &str,
+        created_by_user: Option<Uuid>,
+        is_default: bool,
+    ) -> String {
+        let id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
+             subject_user_id, subject_agent_id, provider_tenant, credential_secret_refs, \
+             status, is_default, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, '{}', '[]', ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(cid.to_string())
+        .bind(conn.to_string())
+        .bind(kind)
+        .bind(subject_user.map(|u| u.to_string()))
+        .bind(subject_agent.map(|a| a.to_string()))
+        .bind(status)
+        .bind(i64::from(is_default))
+        .bind(created_by_user.map(|u| u.to_string()))
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("grant seed");
+        id
+    }
+
+    async fn seed_agent_in(state: &AppState, cid: Uuid, name: &str) -> Uuid {
+        state
+            .store
+            .create_agent(
+                cid,
+                name,
+                paperclip_domain::AgentRole::Engineer,
+                &paperclip_domain::AdapterType::new("process").expect("adapter"),
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .expect("agent seed")
+            .id
+    }
+
+    async fn call_create_installation(
+        state: &AppState,
+        actor: Actor,
+        conn: Uuid,
+        body: Value,
+    ) -> (axum::http::StatusCode, Value) {
+        respond(
+            create_installation_handler(
+                State(state.clone()),
+                actor,
+                Path(conn.to_string()),
+                Some(Json(body)),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn call_create_delegation(
+        state: &AppState,
+        actor: Actor,
+        conn: Uuid,
+        grant_id: &str,
+        body: Value,
+    ) -> (axum::http::StatusCode, Value) {
+        respond(
+            create_delegation_handler(
+                State(state.clone()),
+                actor,
+                Path((conn.to_string(), grant_id.to_owned())),
+                Some(Json(body)),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn call_delete_delegation(
+        state: &AppState,
+        actor: Actor,
+        conn: Uuid,
+        grant_id: &str,
+        delegation_id: &str,
+    ) -> (axum::http::StatusCode, Value) {
+        respond(
+            delete_delegation_handler(
+                State(state.clone()),
+                actor,
+                Path((
+                    conn.to_string(),
+                    grant_id.to_owned(),
+                    delegation_id.to_owned(),
+                )),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn call_put_shared_agents(
+        state: &AppState,
+        actor: Actor,
+        conn: Uuid,
+        grant_id: &str,
+        body: Value,
+    ) -> (axum::http::StatusCode, Value) {
+        respond(
+            put_shared_agents_handler(
+                State(state.clone()),
+                actor,
+                Path((conn.to_string(), grant_id.to_owned())),
+                Some(Json(body)),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn call_list_grants_w302(
+        state: &AppState,
+        actor: Actor,
+        conn: Uuid,
+    ) -> (axum::http::StatusCode, Value) {
+        respond(list_grants_handler(State(state.clone()), actor, Path(conn.to_string())).await)
+            .await
+    }
+
+    #[tokio::test]
+    async fn installations_creator_fence_and_default() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "W302A").await;
+        let owner = member_with_role(&state, cid, "owner", "OwnerW302").await;
+        let mallory = member_with_role(&state, cid, "member", "MalloryW302").await;
+        let conn = seed_github_connection(&state, cid, Some("github"), "oauth", "{}").await;
+        sqlx::query("UPDATE tool_connections SET created_by_user_id = ? WHERE id = ?")
+            .bind(owner.to_string())
+            .bind(conn.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("creator stamp");
+
+        // Creator creates the installation (201, organization kind).
+        let (status, body) = call_create_installation(
+            &state,
+            session_board(owner, vec![cid]),
+            conn,
+            json!({"providerTenant": {"name": "Acme"}, "credentialSecretRefs": [], "isDefault": true}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        assert_eq!(body["kind"], "organization");
+        assert_eq!(body["isDefault"], true);
+        assert_eq!(body["status"], "active");
+
+        // Plain member: neither creator nor manager → 403 verbatim.
+        let (status, body) = call_create_installation(
+            &state,
+            session_board(mallory, vec![cid]),
+            conn,
+            json!({"providerTenant": {"name": "Evil"}}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            "Only the connection creator or a connection manager can configure, reconnect, or delete this connection"
+        );
+
+        // Foreign secret reference → 422 same-company fence.
+        let (status, body) = call_create_installation(
+            &state,
+            session_board(owner, vec![cid]),
+            conn,
+            json!({"credentialSecretRefs": [{"secretId": Uuid::now_v7().to_string()}]}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error")
+                .contains("same company"),
+            "{body}"
+        );
+
+        // Class-3 ref without allowlisted key → 422.
+        let (status, body) = call_create_installation(
+            &state,
+            session_board(owner, vec![cid]),
+            conn,
+            json!({"credentialSecretRefs": [{"secretId": Uuid::now_v7().to_string(), "projectionClass": "class_3_static_lease", "configPath": "credentials.bot_token"}]}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+
+        // Cross-company actor → masked 404.
+        let cid_b = seed_company(&state, "W302B").await;
+        let outsider = member_with_role(&state, cid_b, "owner", "OutsiderW302").await;
+        let (status, body) = call_create_installation(
+            &state,
+            session_board(outsider, vec![cid_b]),
+            conn,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+    }
+
+    #[tokio::test]
+    async fn delegations_owner_idempotent_and_errors() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "W302C").await;
+        let owner = member_with_role(&state, cid, "member", "OwnerW302C").await;
+        let mallory = member_with_role(&state, cid, "member", "MalloryW302C").await;
+        let conn = seed_github_connection(&state, cid, Some("github"), "oauth", "{}").await;
+        let target = seed_agent_in(&state, cid, "Delegatee").await;
+        let grant_id = seed_grant_full(
+            &state,
+            cid,
+            conn,
+            "user",
+            Some(owner),
+            None,
+            "active",
+            Some(owner),
+            false,
+        )
+        .await;
+
+        let (status, body) = call_create_delegation(
+            &state,
+            session_board(owner, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentId": target.to_string()}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        assert_eq!(body["grantId"], grant_id);
+        assert_eq!(body["agentId"], target.to_string());
+        let first_id = body["id"].as_str().expect("id").to_owned();
+
+        // Idempotent repeat: same row, still 201.
+        let (status, body) = call_create_delegation(
+            &state,
+            session_board(owner, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentId": target.to_string()}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        assert_eq!(body["id"], first_id);
+
+        // Non-owner → 403 verbatim.
+        let (status, body) = call_create_delegation(
+            &state,
+            session_board(mallory, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentId": target.to_string()}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            "Only the active personal grant owner can create a delegation"
+        );
+
+        // Bad guid → 400; unknown agent → 404.
+        let (status, body) = call_create_delegation(
+            &state,
+            session_board(owner, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentId": "not-a-guid"}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = call_create_delegation(
+            &state,
+            session_board(owner, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentId": Uuid::now_v7().to_string()}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "Agent not found");
+
+        // AI-purpose connection → 400.
+        sqlx::query("UPDATE tool_connections SET connection_purpose = 'ai' WHERE id = ?")
+            .bind(conn.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("ai purpose");
+        let (status, body) = call_create_delegation(
+            &state,
+            session_board(owner, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentId": target.to_string()}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error")
+                .contains("human access settings"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_delegation_owner_manager_and_404s() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "W302D").await;
+        let owner = member_with_role(&state, cid, "member", "OwnerW302D").await;
+        let mallory = member_with_role(&state, cid, "member", "MalloryW302D").await;
+        let operator = member_with_role(&state, cid, "operator", "OperatorW302D").await;
+        let conn = seed_github_connection(&state, cid, Some("github"), "oauth", "{}").await;
+        let target = seed_agent_in(&state, cid, "DelegateeD").await;
+        let grant_id = seed_grant_full(
+            &state,
+            cid,
+            conn,
+            "user",
+            Some(owner),
+            None,
+            "active",
+            Some(owner),
+            false,
+        )
+        .await;
+        let mk = |state: &AppState, target: Uuid, grant_id: String| {
+            let state = state.clone();
+            async move {
+                match state
+                    .store
+                    .create_connection_grant_delegation(
+                        cid,
+                        conn,
+                        &grant_id,
+                        target,
+                        &owner.to_string(),
+                        AT,
+                    )
+                    .await
+                    .expect("seed delegation")
+                {
+                    paperclip_db::CreateGrantDelegationOutcome::Row(row) => row,
+                    other => panic!("seed delegation outcome {other:?}"),
+                }
+            }
+        };
+        let first = mk(&state, target, grant_id.clone()).await;
+
+        // Unrelated member → 403 verbatim.
+        let (status, body) = call_delete_delegation(
+            &state,
+            session_board(mallory, vec![cid]),
+            conn,
+            &grant_id,
+            &first.id,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            "Only the personal grant owner or a connection manager can revoke a delegation"
+        );
+
+        // Operator (tools:manage_connections via role) revokes → 200.
+        let (status, body) = call_delete_delegation(
+            &state,
+            session_board(operator, vec![cid]),
+            conn,
+            &grant_id,
+            &first.id,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["id"], first.id);
+
+        // Double delete → 404 verbatim.
+        let (status, body) = call_delete_delegation(
+            &state,
+            session_board(operator, vec![cid]),
+            conn,
+            &grant_id,
+            &first.id,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "Connection grant delegation not found");
+
+        // Owner self-revoke → 200.
+        let second_target = seed_agent_in(&state, cid, "DelegateeD2").await;
+        let second = mk(&state, second_target, grant_id.clone()).await;
+        let (status, body) = call_delete_delegation(
+            &state,
+            session_board(owner, vec![cid]),
+            conn,
+            &grant_id,
+            &second.id,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn shared_agents_creator_admin_and_limits() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "W302E").await;
+        let connector = member_with_role(&state, cid, "member", "ConnectorW302").await;
+        let operator = member_with_role(&state, cid, "operator", "OperatorW302").await;
+        let admin = member_with_role(&state, cid, "admin", "AdminW302").await;
+        let conn =
+            seed_github_connection_p(&state, cid, Some("github"), "oauth", "per_agent", "{}").await;
+        let subject = seed_agent_in(&state, cid, "Subject").await;
+        let shared = seed_agent_in(&state, cid, "Shared").await;
+        let grant_id = seed_grant_full(
+            &state,
+            cid,
+            conn,
+            "agent",
+            None,
+            Some(subject),
+            "active",
+            Some(connector),
+            false,
+        )
+        .await;
+
+        // Operator holds tools:manage_connections but is neither
+        // grant creator nor owner/admin → 403 verbatim.
+        let (status, body) = call_put_shared_agents(
+            &state,
+            session_board(operator, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentIds": [shared.to_string()]}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            "Only the person who connected this account or a company admin can share it with other agents"
+        );
+
+        // Creator shares → 200 exact shape.
+        let (status, body) = call_put_shared_agents(
+            &state,
+            session_board(connector, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentIds": [shared.to_string()]}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"grantId": grant_id, "agentIds": [shared.to_string()]})
+        );
+
+        // Admin clears → 200 empty.
+        let (status, body) = call_put_shared_agents(
+            &state,
+            session_board(admin, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentIds": []}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["agentIds"], json!([]));
+
+        // Over-limit body → 400.
+        let many: Vec<Value> = (0..1001)
+            .map(|_| json!(Uuid::now_v7().to_string()))
+            .collect();
+        let (status, body) = call_put_shared_agents(
+            &state,
+            session_board(connector, vec![cid]),
+            conn,
+            &grant_id,
+            json!({"agentIds": many}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+
+        // Non-agent grant → 404 Dedicated account not found.
+        let user_grant = seed_grant_full(
+            &state,
+            cid,
+            conn,
+            "user",
+            Some(connector),
+            None,
+            "active",
+            Some(connector),
+            false,
+        )
+        .await;
+        let (status, body) = call_put_shared_agents(
+            &state,
+            session_board(connector, vec![cid]),
+            conn,
+            &user_grant,
+            json!({"agentIds": []}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "Dedicated account not found");
+    }
+
+    #[tokio::test]
+    async fn grants_list_delegations_and_dedicated_ids() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "W302F").await;
+        let connector = member_with_role(&state, cid, "member", "ConnectorW302F").await;
+        let operator = member_with_role(&state, cid, "operator", "OperatorW302F").await;
+        let conn =
+            seed_github_connection_p(&state, cid, Some("github"), "oauth", "per_agent", "{}").await;
+        let subject = seed_agent_in(&state, cid, "SubjectF").await;
+        let shared = seed_agent_in(&state, cid, "SharedF").await;
+        let grant_id = seed_grant_full(
+            &state,
+            cid,
+            conn,
+            "agent",
+            None,
+            Some(subject),
+            "active",
+            Some(connector),
+            false,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO connection_grant_delegations \
+             (id, company_id, grant_id, agent_id, created_by_user_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(cid.to_string())
+        .bind(&grant_id)
+        .bind(shared.to_string())
+        .bind(connector.to_string())
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("delegation seed");
+
+        // Creator (admin-visible agent grant): dedicated sets.
+        let (status, body) =
+            call_list_grants_w302(&state, session_board(connector, vec![cid]), conn).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let mut dedicated: Vec<&str> = body["dedicatedAgentIds"]
+            .as_array()
+            .expect("dedicated array")
+            .iter()
+            .map(|v| v.as_str().expect("id"))
+            .collect();
+        dedicated.sort_unstable();
+        let mut want = [subject.to_string(), shared.to_string()];
+        want.sort();
+        assert_eq!(
+            dedicated,
+            want.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(body["canShareDedicatedIdentity"], true);
+
+        // Operator member: agent grants are admin-visible only,
+        // but dedicated ids are computed from the unfiltered list
+        // (TS parity); the share flag stays false for him.
+        let (status, body) =
+            call_list_grants_w302(&state, session_board(operator, vec![cid]), conn).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let mut op_ids: Vec<&str> = body["dedicatedAgentIds"]
+            .as_array()
+            .expect("dedicated array")
+            .iter()
+            .map(|v| v.as_str().expect("id"))
+            .collect();
+        op_ids.sort_unstable();
+        assert_eq!(op_ids, want.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(body["canShareDedicatedIdentity"], false);
     }
 }

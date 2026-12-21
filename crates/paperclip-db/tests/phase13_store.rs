@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 90);
+        assert_eq!(versions.len(), 91);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -336,6 +336,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[87], "0088_tool_gateway_execution");
         assert_eq!(versions[88], "0089_connection_token_issuances");
         assert_eq!(versions[89], "0090_tool_oauth_states");
+        assert_eq!(versions[90], "0091_connection_grant_delegations");
     });
 }
 

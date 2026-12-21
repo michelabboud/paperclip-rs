@@ -421,6 +421,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0090_tool_oauth_states",
         include_str!("../migrations/0090_tool_oauth_states.sql"),
     ),
+    (
+        "0091_connection_grant_delegations",
+        include_str!("../migrations/0091_connection_grant_delegations.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -16365,6 +16369,66 @@ pub struct ConnectionGrantMemberRow {
 const CONNECTION_GRANT_MEMBER_COLUMNS: &str =
     "id, company_id, grant_id, subject_type, subject_id, created_at";
 
+/// Row of `connection_grant_delegations` (W3-02, migration 0091):
+/// a standing delegation of a personal grant to one agent, or a
+/// dedicated-account share. Subject is implicit via the parent
+/// grant; there is no status/expiry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionGrantDelegationRow {
+    pub id: String,
+    pub company_id: String,
+    pub grant_id: String,
+    pub agent_id: String,
+    pub created_by_user_id: String,
+    pub created_at: String,
+}
+
+/// Outcome of `create_connection_grant_delegation` (W3-02): the
+/// row (created or pre-existing), or the first fence that failed,
+/// in TS check order (membership, grant ownership, agent).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CreateGrantDelegationOutcome {
+    Row(ConnectionGrantDelegationRow),
+    NotActiveMember,
+    NotOwner,
+    AgentNotFound,
+}
+
+/// Outcome of `replace_shared_agents` (W3-02), in TS check
+/// order: grant, locked share authority, active status, agents.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplaceSharedAgentsOutcome {
+    Replaced(Vec<String>),
+    GrantNotFound,
+    CannotShare,
+    Inactive,
+    InvalidAgents,
+}
+
+/// Outcome of `add_connection_installation` (W3-02).
+#[derive(Debug)]
+pub enum AddInstallationOutcome {
+    Created(Box<ConnectionGrantRow>),
+    ForeignSecret,
+}
+
+/// Explicit-column list for `connection_grant_delegations` reads.
+const CONNECTION_GRANT_DELEGATION_COLUMNS: &str =
+    "id, company_id, grant_id, agent_id, created_by_user_id, created_at";
+
+fn connection_grant_delegation_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<ConnectionGrantDelegationRow> {
+    Ok(ConnectionGrantDelegationRow {
+        id: text(row, "id")?,
+        company_id: text(row, "company_id")?,
+        grant_id: text(row, "grant_id")?,
+        agent_id: text(row, "agent_id")?,
+        created_by_user_id: text(row, "created_by_user_id")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
 fn connection_grant_member_from(row: &sqlx::any::AnyRow) -> StoreResult<ConnectionGrantMemberRow> {
     Ok(ConnectionGrantMemberRow {
         id: text(row, "id")?,
@@ -22498,6 +22562,494 @@ impl Store {
             }
         }
         Ok(members)
+    }
+
+    /// Batch delegation rows for a set of grants (W3-02), oldest
+    /// first. Empty input answers empty without SQL.
+    pub async fn list_connection_grant_delegations(
+        &self,
+        company_id: Uuid,
+        grant_ids: &[String],
+    ) -> StoreResult<Vec<ConnectionGrantDelegationRow>> {
+        if grant_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut delegations = Vec::new();
+        for chunk in grant_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT {CONNECTION_GRANT_DELEGATION_COLUMNS} \
+                 FROM connection_grant_delegations \
+                 WHERE company_id = ? AND grant_id IN ({placeholders}) \
+                 ORDER BY created_at ASC, agent_id ASC"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+            for grant_id in chunk {
+                query = query.bind(grant_id);
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                delegations.push(connection_grant_delegation_from(&row)?);
+            }
+        }
+        Ok(delegations)
+    }
+
+    /// Create a personal-grant delegation (W3-02, TS
+    /// `createConnectionGrantDelegation`): one write tx that
+    /// requires the delegator's ACTIVE company membership, an
+    /// active `kind='user'` grant owned by the delegator, and an
+    /// existing company agent (any status — existence only). An
+    /// exact existing (grant, agent) row is returned unchanged
+    /// (idempotent) with no new audit.
+    pub async fn create_connection_grant_delegation(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        grant_id: &str,
+        agent_id: Uuid,
+        owner_user_id: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<CreateGrantDelegationOutcome> {
+        let stamp = now_rfc3339.to_owned();
+        let mut tx = self.begin_write().await?;
+        let membership = sqlx::query(
+            "SELECT status FROM company_memberships \
+             WHERE company_id = ? AND principal_type = 'user' AND principal_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(owner_user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let active = membership
+            .as_ref()
+            .and_then(|row| text(row, "status").ok())
+            .as_deref()
+            == Some("active");
+        if !active {
+            return Ok(CreateGrantDelegationOutcome::NotActiveMember);
+        }
+        let grant_ok = sqlx::query(
+            "SELECT id FROM connection_grants \
+             WHERE id = ? AND company_id = ? AND connection_id = ? \
+               AND kind = 'user' AND subject_user_id = ? AND status = 'active'",
+        )
+        .bind(grant_id)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(owner_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        if !grant_ok {
+            return Ok(CreateGrantDelegationOutcome::NotOwner);
+        }
+        let agent_ok = sqlx::query("SELECT id FROM agents WHERE id = ? AND company_id = ?")
+            .bind(agent_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        if !agent_ok {
+            return Ok(CreateGrantDelegationOutcome::AgentNotFound);
+        }
+        if let Some(existing) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONNECTION_GRANT_DELEGATION_COLUMNS} \
+                 FROM connection_grant_delegations \
+                 WHERE company_id = ? AND grant_id = ? AND agent_id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .bind(agent_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let row = connection_grant_delegation_from(&existing)?;
+            return Ok(CreateGrantDelegationOutcome::Row(row));
+        }
+        let delegation_id = new_id().to_string();
+        sqlx::query(
+            "INSERT INTO connection_grant_delegations \
+             (id, company_id, grant_id, agent_id, created_by_user_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&delegation_id)
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .bind(agent_id.to_string())
+        .bind(owner_user_id)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            owner_user_id,
+            "connection_grant.delegated",
+            "connection_grant",
+            grant_id,
+            None,
+            None,
+            &serde_json::json!({
+                "grantId": grant_id,
+                "delegationId": delegation_id,
+                "agentId": agent_id.to_string(),
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(CreateGrantDelegationOutcome::Row(
+            ConnectionGrantDelegationRow {
+                id: delegation_id,
+                company_id: company_id.to_string(),
+                grant_id: grant_id.to_owned(),
+                agent_id: agent_id.to_string(),
+                created_by_user_id: owner_user_id.to_owned(),
+                created_at: stamp,
+            },
+        ))
+    }
+
+    /// Delete one delegation (W3-02, TS
+    /// `revokeConnectionGrantDelegation`): one write tx requiring
+    /// the grant on this company+connection and the delegation on
+    /// (company, grant); missing anything answers `None`. Pure row
+    /// deletion — no secret cleanup (delegation rows hold none).
+    pub async fn delete_connection_grant_delegation(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        grant_id: &str,
+        delegation_id: &str,
+        actor_user_id: &str,
+    ) -> StoreResult<Option<ConnectionGrantDelegationRow>> {
+        let mut tx = self.begin_write().await?;
+        let grant_ok = sqlx::query(
+            "SELECT id FROM connection_grants \
+             WHERE id = ? AND company_id = ? AND connection_id = ?",
+        )
+        .bind(grant_id)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        if !grant_ok {
+            return Ok(None);
+        }
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONNECTION_GRANT_DELEGATION_COLUMNS} \
+                 FROM connection_grant_delegations \
+                 WHERE id = ? AND company_id = ? AND grant_id = ?"
+        )))
+        .bind(delegation_id)
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        let row = connection_grant_delegation_from(&existing)?;
+        sqlx::query(
+            "DELETE FROM connection_grant_delegations \
+             WHERE id = ? AND company_id = ? AND grant_id = ?",
+        )
+        .bind(delegation_id)
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_user_id,
+            "connection_grant.delegation_revoked",
+            "connection_grant",
+            grant_id,
+            None,
+            None,
+            &serde_json::json!({
+                "grantId": grant_id,
+                "delegationId": delegation_id,
+                "agentId": row.agent_id,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(row))
+    }
+
+    /// Replace dedicated-account shares (W3-02, TS
+    /// `replaceSharedAgents`): one write tx over the locked
+    /// `kind='agent'` grant — `may_share` is re-evaluated against
+    /// the locked row (grant creator or company admin role),
+    /// inactive grants refuse even an empty replacement, the
+    /// requested set is deduped minus the subject agent, every
+    /// requested agent must exist in the company and not be
+    /// terminated, and only the delegation diff is written with
+    /// an audit row when the diff is non-empty. The grant row
+    /// itself is never modified.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_shared_agents(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        grant_id: &str,
+        requested_agent_ids: &[String],
+        actor_user_id: &str,
+        actor_is_admin: bool,
+        now_rfc3339: &str,
+    ) -> StoreResult<ReplaceSharedAgentsOutcome> {
+        let stamp = now_rfc3339.to_owned();
+        let mut tx = self.begin_write().await?;
+        let grant_row = sqlx::query(
+            "SELECT subject_agent_id, created_by_user_id, status \
+             FROM connection_grants \
+             WHERE id = ? AND company_id = ? AND connection_id = ? AND kind = 'agent'",
+        )
+        .bind(grant_id)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(grant_row) = grant_row else {
+            return Ok(ReplaceSharedAgentsOutcome::GrantNotFound);
+        };
+        let subject_agent_id = opt_text(&grant_row, "subject_agent_id")?;
+        let Some(subject_agent_id) = subject_agent_id else {
+            return Ok(ReplaceSharedAgentsOutcome::GrantNotFound);
+        };
+        let locked_creator = opt_text(&grant_row, "created_by_user_id")?;
+        let may_share = actor_is_admin || locked_creator.as_deref() == Some(actor_user_id);
+        if !may_share {
+            return Ok(ReplaceSharedAgentsOutcome::CannotShare);
+        }
+        if text(&grant_row, "status")?.as_str() != "active" {
+            return Ok(ReplaceSharedAgentsOutcome::Inactive);
+        }
+        let mut requested: Vec<String> = Vec::new();
+        for agent_id in requested_agent_ids {
+            if *agent_id != subject_agent_id && !requested.contains(agent_id) {
+                requested.push(agent_id.clone());
+            }
+        }
+        for agent_id in &requested {
+            let agent_row =
+                sqlx::query("SELECT status FROM agents WHERE id = ? AND company_id = ?")
+                    .bind(agent_id)
+                    .bind(company_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let valid = agent_row
+                .as_ref()
+                .and_then(|row| text(row, "status").ok())
+                .as_deref()
+                .is_some_and(|status| status != "terminated");
+            if !valid {
+                return Ok(ReplaceSharedAgentsOutcome::InvalidAgents);
+            }
+        }
+        let existing_rows = sqlx::query(
+            "SELECT agent_id FROM connection_grant_delegations \
+             WHERE company_id = ? AND grant_id = ? \
+             ORDER BY created_at ASC, agent_id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let existing: Vec<String> = existing_rows
+            .iter()
+            .map(|row| text(row, "agent_id"))
+            .collect::<StoreResult<Vec<_>>>()?;
+        let removed: Vec<String> = existing
+            .iter()
+            .filter(|id| !requested.contains(id))
+            .cloned()
+            .collect();
+        let added: Vec<String> = requested
+            .iter()
+            .filter(|id| !existing.contains(id))
+            .cloned()
+            .collect();
+        for agent_id in &removed {
+            sqlx::query(
+                "DELETE FROM connection_grant_delegations \
+                 WHERE company_id = ? AND grant_id = ? AND agent_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(grant_id)
+            .bind(agent_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for agent_id in &added {
+            sqlx::query(
+                "INSERT INTO connection_grant_delegations \
+                 (id, company_id, grant_id, agent_id, created_by_user_id, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(grant_id)
+            .bind(agent_id)
+            .bind(actor_user_id)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if !added.is_empty() || !removed.is_empty() {
+            self.log_activity_on(
+                &mut tx,
+                company_id,
+                "user",
+                actor_user_id,
+                "connection_grant.shared_agents_replaced",
+                "connection_grant",
+                grant_id,
+                None,
+                None,
+                &serde_json::json!({
+                    "grantId": grant_id,
+                    "subjectAgentId": subject_agent_id,
+                    "addedAgentIds": added,
+                    "removedAgentIds": removed,
+                }),
+            )
+            .await?;
+        }
+        let remaining_rows = sqlx::query(
+            "SELECT agent_id FROM connection_grant_delegations \
+             WHERE company_id = ? AND grant_id = ? \
+             ORDER BY created_at ASC, agent_id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let remaining: Vec<String> = remaining_rows
+            .iter()
+            .map(|row| text(row, "agent_id"))
+            .collect::<StoreResult<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(ReplaceSharedAgentsOutcome::Replaced(remaining))
+    }
+
+    /// Insert an organization installation grant (W3-02, TS
+    /// `addConnectionInstallation`): every referenced secret must
+    /// exist in this company (checked inside the tx, before any
+    /// write); `is_default` demotes prior organization defaults
+    /// in the same tx (house atomicity diverges from TS's
+    /// non-transactional demote — plan D3). Audits
+    /// `connection_grant.created`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_connection_installation(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        provider_tenant_json: &str,
+        credential_secret_refs_json: &str,
+        secret_ids: &[String],
+        is_default: bool,
+        created_by_user_id: Option<&str>,
+        actor_user_id: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<AddInstallationOutcome> {
+        let stamp = now_rfc3339.to_owned();
+        let mut tx = self.begin_write().await?;
+        for secret_id in secret_ids {
+            let exists =
+                sqlx::query("SELECT id FROM company_secrets WHERE id = ? AND company_id = ?")
+                    .bind(secret_id)
+                    .bind(company_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .is_some();
+            if !exists {
+                return Ok(AddInstallationOutcome::ForeignSecret);
+            }
+        }
+        if is_default {
+            sqlx::query(
+                "UPDATE connection_grants SET is_default = 0, updated_at = ? \
+                 WHERE connection_id = ? AND kind = 'organization'",
+            )
+            .bind(&stamp)
+            .bind(connection_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        let grant_id = new_id().to_string();
+        sqlx::query(
+            "INSERT INTO connection_grants \
+             (id, company_id, connection_id, kind, subject_user_id, \
+              subject_agent_id, provider_tenant, credential_secret_refs, \
+              status, is_default, created_by_agent_id, created_by_user_id, \
+              revoked_at, revoked_by_agent_id, revoked_by_user_id, last_used_at, \
+              access_token_expires_at, refresh_token_expires_at, refreshed_at, \
+              refresh_lease_id, refresh_lease_expires_at, created_at, updated_at) \
+             VALUES (?, ?, ?, 'organization', NULL, NULL, ?, ?, 'active', ?, \
+                     NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, \
+                     NULL, ?, ?)",
+        )
+        .bind(&grant_id)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(provider_tenant_json)
+        .bind(credential_secret_refs_json)
+        .bind(i64::from(is_default))
+        .bind(created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_user_id,
+            "connection_grant.created",
+            "connection_grant",
+            &grant_id,
+            None,
+            None,
+            &serde_json::json!({
+                "grantId": grant_id,
+                "kind": "organization",
+                "isDefault": is_default,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(AddInstallationOutcome::Created(Box::new(
+            ConnectionGrantRow {
+                id: grant_id,
+                company_id: company_id.to_string(),
+                connection_id: connection_id.to_string(),
+                kind: "organization".to_owned(),
+                subject_user_id: None,
+                subject_agent_id: None,
+                provider_tenant: provider_tenant_json.to_owned(),
+                credential_secret_refs: credential_secret_refs_json.to_owned(),
+                status: "active".to_owned(),
+                is_default,
+                created_by_agent_id: None,
+                created_by_user_id: created_by_user_id.map(str::to_owned),
+                revoked_at: None,
+                revoked_by_agent_id: None,
+                revoked_by_user_id: None,
+                last_used_at: None,
+                access_token_expires_at: None,
+                refresh_token_expires_at: None,
+                refreshed_at: None,
+                refresh_lease_id: None,
+                refresh_lease_expires_at: None,
+                created_at: stamp.clone(),
+                updated_at: stamp,
+            },
+        )))
     }
 
     /// One `tool_applications` row, company-scoped
