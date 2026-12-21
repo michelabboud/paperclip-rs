@@ -1,0 +1,53 @@
+# W3-08 — Tool gallery, preflight, probe, MCP import preview, connect
+
+Plan: frozen from the W3-08 research workflow (8 primaries + critic + synthesis; critic corrections adopted). TS: `server/src/routes/tool-access.ts:956/1012/1036/1140/3336` + services. No new tables except migration 0092 (oauth-state widening). Latest before: 0091.
+
+## Frozen decisions
+
+- **OD-1 import-json guard:** TS bug-for-bug — validate → board → company access (viewer 403 via house `require_company`). No `connections:configure` (finding-5 premise unmet in TS). Divergence D1.
+- **OD-2 grant op:** NEW `insert_connection_grant` (0057 CHECK mirrored in Rust validation; kind user/agent/organization, subjects, refs, tenant, isDefault org-only).
+- **OD-3 draft app:** two-step create (`create_tool_application` status `draft` + description/metadata, then `create_tool_connection`); name uniquified with ` (2)` suffixes pre-insert (TS retry semantics outcome-equivalent). Existing-app resume/reconnect arms: reuse application when `applicationId` given.
+- **OD-4 oauth state:** migration **0092** adds nullable `subject_agent_id, return_to, issue_id, interaction_id, requested_scopes` to `tool_oauth_states`; NEW atomic `consume_tool_oauth_state(hash) -> Option<row>` (select+delete in one write tx). Ledger bump phase13 to 92.
+- **OD-5 SSRF transport:** guard (parse/resolve/range-deny/link-local-always-deny, DNS 5s) + per-request reqwest client pinned via `resolve_to_addrs`, `Policy::none`, connect 10s / response 30s. No peer-addr recheck (divergence D2). Preflight follows redirects manually ≤5 re-guarded; probe never follows.
+- **OD-6 manager quiet:** local `is_manager_quiet` in module: instance_admin/local_implicit → true; inactive/viewer → false; owner/admin role → true; else `tools:manage_connections` (role-derived ∪ explicit, W3-02 lift pattern copied locally where private). Gallery/probe/preflight gates use house board bundles (`require_board` + `require_company` masked + active non-viewer membership) — `managementGuard` capability evaluator not ported (D3, standing pattern).
+- **OD-7 gallery data:** static asset generated ONCE from TS `app-definitions/*.json` (119 files) into `crates/paperclip-server/assets/gallery_apps.json` (full definitions incl. hidden); Rust consts for CONNECTABLE (explicit list + self-serve slugs from research JSON `entries[].slug` where status self_serve), HIDDEN (20), MEMORY ids (mem0/zep/supermemory/cognee/honcho). Filters: store = connectable && !hidden && feature-enabled(settings.experimental[experimentalFeatureKey]==true) && memory rule; cloud filter drops `paperclip_cloud_connector` methods when not cloud-hosted (profiles from env PAPERCLIP_CLOUD_CONNECTOR_CAPABILITIES comma list, default empty; cloudHosted = deployment authenticated+public? — TS `isCloudManagedInstance`: approximated by authenticated mode; recorded D4). Plugin apps: from `plugins` rows status `ready`, manifest `apps[]` projected `{slug, plugin:{pluginKey,appSlug}, methods}` (cloud filter applied). AI-router catalog: plugins whose manifest has `aiConnectionRouter` → entries passed through verbatim + `available` recomputed (experimental && ready) — divergence D5 if shape differs. Capabilities via quiet-manager. `oauthCallbackUrl` via house base resolution; omit key when unresolvable. Vercel status from config env getters (enabled/configured/manageUrl/reason verbatim).
+- **OD-8 probe depth:** full flow — server/discover modern negotiation → tools/list; legacy initialize → tools/list; init 400/405 → direct tools/list; 401/403 → classify via discovery fetch (PRM/well-known) → bearer/cimd/dcr/manual. Cap 256KiB. Suggested-name sanitize 2..60.
+- **OD-9 connect depth:** schema + superRefine subset (galleryKey||link; agent XOR; resume XOR reconnect; authMode only with link; vercel rules → credentialSource vercel_connect rejected 422 unsupported-divergence unless connector present); SSRF superset (config url + token-broker endpoint fields from method defaults/config) before persist for mcp_remote; secrets (credentialValues → company secrets + refs; URL userinfo + `token` query extraction — partial, D6); grants via OD-2 op; bindings via `apply_connection_credential_bindings`; saveDraft early-return; gallery-oauth → auth challenge + generic startOAuth (discovery from method defaults/metadata fetch, PKCE S256, state insert 0092, manual-client fallback codes → `manualClientRequired`); else health (mcp tools/list count for mcp_remote, GET 2xx for rest) + catalog refresh (`apply_catalog_chunk`) then 201. Google workspaceServices, aws_mcp minter, vercel_connect minting, cloud-connector credential sources: accepted-ignored or 422 unsupported where TS would mint — divergences D7.
+- **OD-10 authorize internals:** skipped (house bundles).
+- **OD-11 preflight fetch-fail:** bug-for-bug abort — transport failure throws (502 house-coded `remote_http_connect_failed`, no attempt recorded); guard failures keep TS 400 codes.
+
+Error envelope: house `{error}` only (codes not echoed — standing D-AUDERR; TS emits both top-level code and details, critic correction noted, house divergence D8).
+
+## Routes
+
+### GET /api/companies/{companyId}/tools/gallery
+Parse company (404 mask) → board-org + company access (agent actors refused — house OD-1 precedent for gallery? TS allows agent with responsible user; frozen: session-board only, divergence D3) → 200 `{oauthCallbackUrl?, pluginApps, capabilities:{canCreateOrganizationGrant, organizationGrantReason, canSetCompanyInstall, companyInstallReason}, credentialSources:{vercelConnect:{available,enabled,authentication,manageUrl,reason}}, apps:[...]}`. Reasons verbatim: org `Only a company owner, administrator, or connection manager can share this credential with the organization.`; install `Only someone who can configure this connection can choose this.`
+
+### GET /api/companies/{companyId}/tools/apps/{galleryKey}/preflight?methodKey=
+Same gate → lookup in full asset (connectable or plugin) missing/unavailable(`availability.available==false`) → 404 `App not found` → resolve method (purpose channel/ai filtered, transport chat_sdk/runtime_auth filtered; gmail alias paperclip-id-oauth→paperclip-draft) missing → 422 `This app does not have an available connection method` → experimental gate 403 codes-as-messages `connector_disabled` / memory text → transport!=mcp_remote || no defaults.serverUrl → 422 `This app method does not use a hosted remote MCP endpoint` → SSRF guard → metadata fetch (endpoint attempt; oauth queue from defaults discoveryUrl/metadataUrl + origin well-knowns, ≤16) → 200 `{galleryKey, methodKey, serverUrl, endpointReachable, oauth:{metadataFound,registrationAdvertised,clientIdMetadataDocumentSupported}|null, attempts[], checkedAt}`.
+
+### POST /api/companies/{companyId}/tools/apps/probe-mcp {link}
+Validate (400 `Validation error`) → active non-viewer board member → self-connection 422 → SSRF guard (400 codes) → probe flow → 200 GenericMcpProbeResult. Persists nothing.
+
+### POST /api/companies/{companyId}/tools/mcp/import-json {mcpJson}
+Validate → board → company (viewer 403) → pure preview (string parse 400 `mcp.json must be valid JSON`; empty 400 `mcp.json must include an mcpServers object`; remote branch sorted header keys → required fields, values dropped; stdio branch; unsupported branch) → activity `tool_connection.import_mcp_json_previewed {draftCount}` → 200 `{drafts[]}`.
+
+### POST /api/companies/{companyId}/tools/apps/connect
+Validate+superRefine → active non-viewer board → self-check on link (422) → effective grantKind (resume/reconnect config wins; per_user→user, per_agent→agent else organization; else body.grantKind??organization) → org/agent quiet-manager gate (403 verbatim org reason / agent `Only connection managers can authorize a dedicated agent identity`) → resume configure access for retained (creator||manager 403 verbatim) → method resolution (gallery method by connectionMethodKey/first available, or generic mcp_remote from link+authMode) → SSRF (mcp_remote, config+broker endpoints) → persist draft app+connection+secrets+grant+bindings → saveDraft/gallery-oauth short-circuits → health+catalog → oauth start when auth oauth → activity `tool_app.connected` (link origin+path only) → 201 connect result.
+
+## Steps
+
+- **S0** Asset generation script → `assets/gallery_apps.json`; slug consts. Check: counts (store ≥69 after filters with default settings; hidden absent; notebook absent without flag).
+- **S1** Migration 0092 + db ops (`insert_connection_grant`, `consume_tool_oauth_state`, widened `NewToolOauthState` fields optional). Check: db tests (CHECK mirrors, consume-once, widened round-trip).
+- **S2** SSRF module (`services/ssrf.rs` or in-module): parse/resolve/ranges/link-local + pinned client + manual-redirect fetch helper. Check: unit tests (127.0.0.1 denied public mode, 169.254 always denied, DNS fail code, allowPrivate matrix).
+- **S3** Gallery route. Check: 200 shape, member capabilities verbatim, hidden/memory/notebook filtering, oauthCallbackUrl present/absent cases (config-driven).
+- **S4** Preflight route. Check: 404 unknown, 422 method/transport, 403 experimental (notebook), 200 against loopback stub (local mode) with attempts + oauth flags.
+- **S5** Probe route. Check: stub MCP modern + legacy + 401-bearer + SSRF 400 + self 422(?config-dependent) + zero rows persisted.
+- **S6** Import-json route. Check: redaction pin (values absent, sorted fields), stdio branch, 400s, viewer 403.
+- **S7** Connect non-OAuth. Check: link vault-URL 201 (secret extracted, config sanitized, grant kinds), saveDraft, name dedup (2), org-manager 403, user-grant member 201, catalog entries inserted, activity redacted.
+- **S8** Connect OAuth. Check: gallery oauth method → 201 auth.startUrl with PKCE params + state row (0092 fields), pasted-link oauth_manual fallback shape.
+- **S9** Close-out: fmt/clippy, regressions (tool_connections, catalog, oauth lanes), ledger 92, CI lane `routes_tool_gallery`, commit/push/CI.
+
+## Divergences
+
+D1 import-json guard bug-for-bug · D2 no peer recheck in pinned dial · D3 managementGuard/board-org bundles replaced by house session-board gates (agents refused on gallery/preflight/probe/connect) · D4 cloud-hosted approximation · D5 AI-router entry passthrough · D6 URL credential extraction subset · D7 google-workspace/aws-minter/vercel/cloud credential sources unsupported · D8 error envelope `{error}` only (no code/details echo) · D9 connect two-step persist (non-atomic app+connection) · D10 preflight discovery queue simplified (defaults + origin well-knowns; no authServerMetadataUrls chasing beyond one level).

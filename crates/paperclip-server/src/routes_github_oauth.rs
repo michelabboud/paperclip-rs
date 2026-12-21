@@ -920,6 +920,11 @@ async fn start_oauth_handler(
             subject_user_id,
             expires_at: expires_at.clone(),
             created_at: now,
+            subject_agent_id: None,
+            return_to: None,
+            issue_id: None,
+            interaction_id: None,
+            requested_scopes: None,
         })
         .await?;
 
@@ -2968,6 +2973,11 @@ mod tests {
                     created_by_user_id: admin.to_string(),
                     session_id: "s".to_owned(),
                     subject_user_id: Some(admin.to_string()),
+                    subject_agent_id: None,
+                    return_to: None,
+                    issue_id: None,
+                    interaction_id: None,
+                    requested_scopes: None,
                     expires_at: "2999-01-01T00:00:00.000Z".to_owned(),
                     created_at: AT.to_owned(),
                 })
@@ -3946,6 +3956,11 @@ mod tests {
                 subject_user_id: Some(starter.to_string()),
                 expires_at: "2999-01-01T00:00:00.000Z".to_owned(),
                 created_at: AT.to_owned(),
+                subject_agent_id: None,
+                return_to: None,
+                issue_id: None,
+                interaction_id: None,
+                requested_scopes: None,
             })
             .await
             .expect("attempt");

@@ -425,6 +425,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0091_connection_grant_delegations",
         include_str!("../migrations/0091_connection_grant_delegations.sql"),
     ),
+    (
+        "0092_tool_oauth_states_widening",
+        include_str!("../migrations/0092_tool_oauth_states_widening.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -16464,6 +16468,11 @@ pub struct ToolOauthStateRow {
     pub created_by_user_id: String,
     pub session_id: String,
     pub subject_user_id: Option<String>,
+    pub subject_agent_id: Option<String>,
+    pub return_to: Option<String>,
+    pub issue_id: Option<String>,
+    pub interaction_id: Option<String>,
+    pub requested_scopes: Option<String>,
     pub expires_at: String,
     pub created_at: String,
 }
@@ -16481,6 +16490,11 @@ pub struct NewToolOauthState {
     pub created_by_user_id: String,
     pub session_id: String,
     pub subject_user_id: Option<String>,
+    pub subject_agent_id: Option<String>,
+    pub return_to: Option<String>,
+    pub issue_id: Option<String>,
+    pub interaction_id: Option<String>,
+    pub requested_scopes: Option<String>,
     pub expires_at: String,
     pub created_at: String,
 }
@@ -16523,7 +16537,8 @@ pub enum CompleteGithubSigninOutcome {
 
 const TOOL_OAUTH_STATE_COLUMNS: &str = "state_hash, company_id, connection_id, \
     code_verifier_enc, client_id, redirect_uri, credential_policy, \
-    created_by_user_id, session_id, subject_user_id, expires_at, created_at";
+    created_by_user_id, session_id, subject_user_id, subject_agent_id, \
+    return_to, issue_id, interaction_id, requested_scopes, expires_at, created_at";
 
 fn tool_oauth_state_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolOauthStateRow> {
     Ok(ToolOauthStateRow {
@@ -16537,6 +16552,11 @@ fn tool_oauth_state_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolOauthStateR
         created_by_user_id: text(row, "created_by_user_id")?,
         session_id: text(row, "session_id")?,
         subject_user_id: opt_text(row, "subject_user_id")?,
+        subject_agent_id: opt_text(row, "subject_agent_id")?,
+        return_to: opt_text(row, "return_to")?,
+        issue_id: opt_text(row, "issue_id")?,
+        interaction_id: opt_text(row, "interaction_id")?,
+        requested_scopes: opt_text(row, "requested_scopes")?,
         expires_at: text(row, "expires_at")?,
         created_at: text(row, "created_at")?,
     })
@@ -21100,8 +21120,9 @@ impl Store {
         sqlx::query(
             "INSERT INTO tool_oauth_states (state_hash, company_id, connection_id, \
              code_verifier_enc, client_id, redirect_uri, credential_policy, \
-             created_by_user_id, session_id, subject_user_id, expires_at, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_by_user_id, session_id, subject_user_id, subject_agent_id, \
+             return_to, issue_id, interaction_id, requested_scopes, expires_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&new.state_hash)
         .bind(new.company_id.to_string())
@@ -21113,6 +21134,11 @@ impl Store {
         .bind(&new.created_by_user_id)
         .bind(&new.session_id)
         .bind(&new.subject_user_id)
+        .bind(&new.subject_agent_id)
+        .bind(&new.return_to)
+        .bind(&new.issue_id)
+        .bind(&new.interaction_id)
+        .bind(&new.requested_scopes)
         .bind(&new.expires_at)
         .bind(&new.created_at)
         .execute(&self.pool)
@@ -23184,6 +23210,121 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(SetAgentGrantOutcome::Updated)
+    }
+
+    /// Atomically consume one OAuth state (W3-08): select + delete
+    /// in a single write tx so concurrent callbacks cannot both
+    /// redeem the same state. Returns the row (expiry judged by
+    /// the caller) or `None` when absent/already consumed.
+    pub async fn consume_tool_oauth_state(
+        &self,
+        state_hash: &str,
+    ) -> StoreResult<Option<ToolOauthStateRow>> {
+        let mut tx = self.begin_write().await?;
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_OAUTH_STATE_COLUMNS} FROM tool_oauth_states WHERE state_hash = ?"
+        )))
+        .bind(state_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        let row = tool_oauth_state_from(&existing)?;
+        sqlx::query("DELETE FROM tool_oauth_states WHERE state_hash = ?")
+            .bind(state_hash)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(row))
+    }
+
+    /// Insert one connection grant (W3-08 connect): kind/subject
+    /// shape mirrors the 0057 CHECKs in Rust before the SQL runs
+    /// (user => subject_user only, agent => subject_agent only,
+    /// organization => both NULL, is_default org-only). No secret
+    /// deletion or audit here — callers own those in their flow;
+    /// the row is returned fully formed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_connection_grant(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        kind: &str,
+        subject_user_id: Option<&str>,
+        subject_agent_id: Option<&str>,
+        provider_tenant_json: &str,
+        credential_secret_refs_json: &str,
+        is_default: bool,
+        created_by_user_id: Option<&str>,
+        created_by_agent_id: Option<&str>,
+        now_rfc3339: &str,
+    ) -> StoreResult<ConnectionGrantRow> {
+        let shape_ok = match kind {
+            "user" => subject_user_id.is_some() && subject_agent_id.is_none(),
+            "agent" => subject_user_id.is_none() && subject_agent_id.is_some(),
+            "organization" => subject_user_id.is_none() && subject_agent_id.is_none(),
+            _ => false,
+        };
+        if !shape_ok || (is_default && kind != "organization") {
+            return Err(StoreError::InvalidData(
+                "connection grant".to_owned(),
+                format!("invalid kind/subject shape for kind={kind}"),
+            ));
+        }
+        let stamp = now_rfc3339.to_owned();
+        let grant_id = new_id().to_string();
+        sqlx::query(
+            "INSERT INTO connection_grants \
+             (id, company_id, connection_id, kind, subject_user_id, \
+              subject_agent_id, provider_tenant, credential_secret_refs, \
+              status, is_default, created_by_agent_id, created_by_user_id, \
+              revoked_at, revoked_by_agent_id, revoked_by_user_id, last_used_at, \
+              access_token_expires_at, refresh_token_expires_at, refreshed_at, \
+              refresh_lease_id, refresh_lease_expires_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, \
+                     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)",
+        )
+        .bind(&grant_id)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(kind)
+        .bind(subject_user_id)
+        .bind(subject_agent_id)
+        .bind(provider_tenant_json)
+        .bind(credential_secret_refs_json)
+        .bind(i64::from(is_default))
+        .bind(created_by_agent_id)
+        .bind(created_by_user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        Ok(ConnectionGrantRow {
+            id: grant_id,
+            company_id: company_id.to_string(),
+            connection_id: connection_id.to_string(),
+            kind: kind.to_owned(),
+            subject_user_id: subject_user_id.map(str::to_owned),
+            subject_agent_id: subject_agent_id.map(str::to_owned),
+            provider_tenant: provider_tenant_json.to_owned(),
+            credential_secret_refs: credential_secret_refs_json.to_owned(),
+            status: "active".to_owned(),
+            is_default,
+            created_by_agent_id: created_by_agent_id.map(str::to_owned),
+            created_by_user_id: created_by_user_id.map(str::to_owned),
+            revoked_at: None,
+            revoked_by_agent_id: None,
+            revoked_by_user_id: None,
+            last_used_at: None,
+            access_token_expires_at: None,
+            refresh_token_expires_at: None,
+            refreshed_at: None,
+            refresh_lease_id: None,
+            refresh_lease_expires_at: None,
+            created_at: stamp.clone(),
+            updated_at: stamp,
+        })
     }
 
     /// One `tool_applications` row, company-scoped

@@ -31,6 +31,11 @@ fn state_input(
         subject_user_id: Some("user-1".to_owned()),
         expires_at: expires.to_owned(),
         created_at: STAMP.to_owned(),
+        subject_agent_id: None,
+        return_to: None,
+        issue_id: None,
+        interaction_id: None,
+        requested_scopes: None,
     }
 }
 

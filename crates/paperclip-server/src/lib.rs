@@ -84,6 +84,7 @@ pub mod routes_tool_connection_read_views;
 pub mod routes_tool_connection_views;
 pub mod routes_tool_connections;
 pub mod routes_tool_content_deletion;
+pub mod routes_tool_gallery;
 pub mod routes_tool_gateway_execution;
 pub mod routes_tool_gateways;
 pub mod routes_tool_profiles;
@@ -93,6 +94,7 @@ pub mod routes_work_products;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
 pub mod services;
+pub mod ssrf;
 
 use axum::Json;
 use axum::Router;
@@ -324,6 +326,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_interactions::routes())
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
+        .merge(routes_tool_gallery::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
         .merge(routes_skill_test_fixtures::routes())
@@ -899,6 +902,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agents/{id}/project-access",
         &["get", "post"],
         "Get or add agent project access",
+    ),
+    (
+        "/api/companies/{companyId}/tools/gallery",
+        &["get"],
+        "Tool gallery apps",
+    ),
+    (
+        "/api/companies/{companyId}/tools/apps/{galleryKey}/preflight",
+        &["get"],
+        "Gallery app metadata preflight",
+    ),
+    (
+        "/api/companies/{companyId}/tools/apps/connect",
+        &["post"],
+        "Connect a gallery app",
+    ),
+    (
+        "/api/companies/{companyId}/tools/apps/probe-mcp",
+        &["post"],
+        "Probe a remote MCP endpoint",
+    ),
+    (
+        "/api/companies/{companyId}/tools/mcp/import-json",
+        &["post"],
+        "Preview an MCP server JSON import",
     ),
     ("/api/agents/{id}/pause", &["post"], "Pause an agent"),
     ("/api/agents/{id}/resume", &["post"], "Resume an agent"),
