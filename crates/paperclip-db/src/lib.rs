@@ -14887,7 +14887,7 @@ pub struct ToolUsageGroups {
     pub invocations: Vec<(String, Option<String>, i64)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ToolConnectionRow {
     pub id: Uuid,
     pub company_id: Uuid,
@@ -16679,6 +16679,15 @@ fn tool_catalog_entry_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolCatalogEn
 /// `credential_secret_refs` (upstream shapes carry OAuth
 /// metadata; a stray `{:?}` must never expose them), the
 /// `HttpGitHubRead` redacting-Debug house pattern.
+/// Outcome of `begin_signin_cancel` (W3-20a tx1): the row was
+/// kept (not awaiting first sign-in; OAuth-state delete rolled
+/// back) or the cancel stamp committed and removal may run.
+#[derive(Debug)]
+pub enum SigninCancelBegin {
+    Kept(Box<ToolConnectionRow>),
+    Abandoned,
+}
+
 pub struct ConnectionGrantRow {
     pub id: String,
     pub company_id: String,
@@ -23996,6 +24005,868 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         Ok(count)
+    }
+
+    // ---- W3-20a onboarding finish/cancel ops ----
+
+    /// All grants of one connection in one company (any status),
+    /// oldest first. Absent connection ⇒ empty vec.
+    pub async fn list_connection_grants(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<Vec<ConnectionGrantRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+             WHERE company_id = ? AND connection_id = ? \
+             ORDER BY created_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(connection_grant_from).collect()
+    }
+
+    /// The (single) personal grant of a connection for one user,
+    /// any status (finalize reads it before the active check).
+    pub async fn get_personal_connection_grant(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Option<ConnectionGrantRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+             WHERE company_id = ? AND connection_id = ? AND kind = 'user' \
+             AND subject_user_id = ? ORDER BY created_at ASC, id ASC LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(connection_grant_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The default organization grant of a connection, any status.
+    pub async fn get_default_org_connection_grant(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<Option<ConnectionGrantRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+             WHERE company_id = ? AND connection_id = ? AND kind = 'organization' \
+             AND is_default = 1 ORDER BY created_at ASC, id ASC LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(connection_grant_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Delete every OAuth state of one connection; rows removed.
+    pub async fn delete_oauth_states_for_connection(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<u64> {
+        let res = sqlx::query(
+            "DELETE FROM tool_oauth_states \
+             WHERE company_id = ? AND connection_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// One profile by (company, profile_key) — onboarding
+    /// `app:<connectionId>` lookup; absent/cross-company ⇒ None.
+    pub async fn find_tool_profile_by_key(
+        &self,
+        company_id: Uuid,
+        profile_key: &str,
+    ) -> StoreResult<Option<ToolProfileRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_PROFILE_COLUMNS} FROM tool_profiles \
+             WHERE company_id = ? AND profile_key = ? \
+             ORDER BY created_at ASC, id ASC LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(profile_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_profile_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Stamp one catalog entry activated+reviewed (finish tx
+    /// legs): status, reviewed stamps, quarantine cleared.
+    /// `false` when no row matched in this company.
+    pub async fn stamp_catalog_entry_activated(
+        &self,
+        company_id: Uuid,
+        entry_id: Uuid,
+        reviewed_by_user_id: Option<&str>,
+        reviewed_by_agent_id: Option<Uuid>,
+        now_rfc3339: &str,
+    ) -> StoreResult<bool> {
+        let res = sqlx::query(
+            "UPDATE tool_catalog_entries SET status = 'active', \
+             reviewed_at = ?, reviewed_by_user_id = ?, reviewed_by_agent_id = ?, \
+             quarantined_at = NULL, quarantine_reason = NULL, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(now_rfc3339)
+        .bind(reviewed_by_user_id)
+        .bind(reviewed_by_agent_id.map(|u| u.to_string()))
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(entry_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Mark every not-yet-removed catalog entry of one
+    /// connection `removed` (cancel removal leg); rows changed.
+    pub async fn mark_all_catalog_entries_removed(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        now_rfc3339: &str,
+    ) -> StoreResult<u64> {
+        let res = sqlx::query(
+            "UPDATE tool_catalog_entries SET status = 'removed', updated_at = ? \
+             WHERE company_id = ? AND connection_id = ? AND status <> 'removed'",
+        )
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// NULL every issuance `token_hash` of one connection
+    /// (history rows stay); rows changed.
+    pub async fn clear_connection_token_hashes(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<u64> {
+        let res = sqlx::query(
+            "UPDATE connection_token_issuances SET token_hash = NULL \
+             WHERE company_id = ? AND connection_id = ? AND token_hash IS NOT NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Cancel abandoned invocations of one connection (unsetled
+    /// status with no live run and no unsettled action request;
+    /// plan D9 approximates TS `abandonedInvocationSql`).
+    pub async fn cancel_abandoned_invocations_for_connection(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        now_rfc3339: &str,
+    ) -> StoreResult<u64> {
+        let res = sqlx::query(
+            "UPDATE tool_invocations SET status = 'cancelled', \
+             error_code = 'connection_removed', \
+             error_message = 'The connection was removed before this tool call finished.', \
+             completed_at = ?, updated_at = ? \
+             WHERE company_id = ? AND connection_id = ? \
+             AND status IN ('pending', 'authorized', 'awaiting_approval', 'executing') \
+             AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r \
+               WHERE r.id = tool_invocations.run_id AND r.finished_at IS NULL) \
+             AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r2 \
+               WHERE r2.id = tool_invocations.execution_run_id AND r2.finished_at IS NULL) \
+             AND NOT EXISTS (SELECT 1 FROM tool_action_requests ar \
+               WHERE ar.invocation_id = tool_invocations.id \
+               AND ar.status IN ('pending', 'approved', 'executing'))",
+        )
+        .bind(now_rfc3339)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Revoke every non-revoked grant of one connection
+    /// (cancel removal leg); rows changed.
+    pub async fn revoke_all_connection_grants(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        revoked_by_user_id: Option<&str>,
+        revoked_by_agent_id: Option<&str>,
+        now_rfc3339: &str,
+    ) -> StoreResult<u64> {
+        let res = sqlx::query(
+            "UPDATE connection_grants SET status = 'revoked', is_default = 0, \
+             revoked_at = ?, revoked_by_user_id = ?, revoked_by_agent_id = ?, \
+             updated_at = ? \
+             WHERE company_id = ? AND connection_id = ? AND status <> 'revoked'",
+        )
+        .bind(now_rfc3339)
+        .bind(revoked_by_user_id)
+        .bind(revoked_by_agent_id)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Delete the `tool_connection` secret bindings of one
+    /// connection (cancel removal leg); rows removed.
+    pub async fn delete_secret_bindings_for_connection(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<u64> {
+        let res = sqlx::query(
+            "DELETE FROM company_secret_bindings \
+             WHERE company_id = ? AND target_type = 'tool_connection' AND target_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Delete every install of one connection (cancel removal
+    /// leg); rows removed.
+    pub async fn delete_connection_installs_for_connection(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<u64> {
+        let res = sqlx::query(
+            "DELETE FROM tool_connection_installs \
+             WHERE company_id = ? AND connection_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Finalize grantKind=user branch (W3-20a): in one tx,
+    /// re-lock the connection (archived/cancelled ⇒
+    /// `InvalidData("oauth_sign_in_cancelled", …)`), then set
+    /// per_user policy + stripped refs + active/enabled.
+    /// `None` when the connection row is absent/cross-company.
+    pub async fn apply_finalize_personal_branch(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        credential_refs_json: &str,
+        credential_secret_refs_json: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        let mut tx = self.begin_write().await?;
+        let lock = sqlx::query(
+            "SELECT status, last_error FROM tool_connections \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(lock) = lock else {
+            return Ok(None);
+        };
+        let status = text(&lock, "status")?;
+        let last_error = opt_text(&lock, "last_error")?;
+        if status == "archived"
+            || (status == "disabled" && last_error.as_deref() == Some("oauth_sign_in_cancelled"))
+        {
+            return Err(StoreError::InvalidData(
+                "oauth_sign_in_cancelled".to_owned(),
+                "This sign-in was cancelled. Start the connection again.".to_owned(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE tool_connections SET credential_policy = 'per_user', \
+             credential_refs = ?, credential_secret_refs = ?, \
+             status = 'active', enabled = 1, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(credential_refs_json)
+        .bind(credential_secret_refs_json)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let updated = tool_connection_from(&row)?;
+        tx.commit().await?;
+        Ok(Some(updated))
+    }
+
+    /// Finalize organization promotion (W3-20a): one tx doing
+    /// the TS promotion writes — upsert the default org grant
+    /// with the promoted refs, delete its members, delete the
+    /// personal grant's delegations, revoke the personal grant,
+    /// and stamp the connection shared/active with the single
+    /// Bearer `oauth.access_token` credential ref. Lock-check
+    /// failure surfaces as `InvalidData("oauth_sign_in_cancelled")`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_finalize_promotion(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        personal_grant_id: &str,
+        provider_tenant_json: &str,
+        existing_org_grant_id: Option<&str>,
+        connection_secret_refs_json: &str,
+        access_secret_id: &str,
+        actor_user_id: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        let mut tx = self.begin_write().await?;
+        let lock = sqlx::query(
+            "SELECT status, last_error FROM tool_connections \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(lock) = lock else {
+            return Ok(None);
+        };
+        let status = text(&lock, "status")?;
+        let last_error = opt_text(&lock, "last_error")?;
+        if status == "archived"
+            || (status == "disabled" && last_error.as_deref() == Some("oauth_sign_in_cancelled"))
+        {
+            return Err(StoreError::InvalidData(
+                "oauth_sign_in_cancelled".to_owned(),
+                "This sign-in was cancelled. Start the connection again.".to_owned(),
+            ));
+        }
+        let org_grant_id = match existing_org_grant_id {
+            Some(existing) => {
+                sqlx::query(
+                    "UPDATE connection_grants SET provider_tenant = ?, \
+                     credential_secret_refs = ?, status = 'active', \
+                     revoked_at = NULL, revoked_by_agent_id = NULL, \
+                     revoked_by_user_id = NULL, updated_at = ? \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(provider_tenant_json)
+                .bind(connection_secret_refs_json)
+                .bind(now_rfc3339)
+                .bind(company_id.to_string())
+                .bind(existing)
+                .execute(&mut *tx)
+                .await?;
+                existing.to_owned()
+            }
+            None => {
+                let grant_id = new_id().to_string();
+                sqlx::query(
+                    "INSERT INTO connection_grants \
+                     (id, company_id, connection_id, kind, subject_user_id, \
+                      subject_agent_id, provider_tenant, credential_secret_refs, \
+                      status, is_default, created_by_agent_id, created_by_user_id, \
+                      revoked_at, revoked_by_agent_id, revoked_by_user_id, \
+                      last_used_at, access_token_expires_at, refresh_token_expires_at, \
+                      refreshed_at, refresh_lease_id, refresh_lease_expires_at, \
+                      created_at, updated_at, external_credential) \
+                     VALUES (?, ?, ?, 'organization', NULL, NULL, ?, ?, 'active', 1, \
+                      NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)",
+                )
+                .bind(&grant_id)
+                .bind(company_id.to_string())
+                .bind(connection_id.to_string())
+                .bind(provider_tenant_json)
+                .bind(connection_secret_refs_json)
+                .bind(actor_user_id)
+                .bind(now_rfc3339)
+                .bind(now_rfc3339)
+                .execute(&mut *tx)
+                .await?;
+                grant_id
+            }
+        };
+        sqlx::query(
+            "DELETE FROM connection_grant_members \
+             WHERE company_id = ? AND grant_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(&org_grant_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM connection_grant_delegations \
+             WHERE company_id = ? AND grant_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(personal_grant_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE connection_grants SET credential_secret_refs = '[]', \
+             status = 'revoked', revoked_at = ?, revoked_by_user_id = ?, \
+             revoked_by_agent_id = NULL, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(now_rfc3339)
+        .bind(actor_user_id)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(personal_grant_id)
+        .execute(&mut *tx)
+        .await?;
+        let credential_refs = Value::Array(vec![serde_json::json!({
+            "name": "oauth.access_token",
+            "secretId": access_secret_id,
+            "version": "latest",
+            "placement": "header",
+            "key": "Authorization",
+            "prefix": "Bearer ",
+        })])
+        .to_string();
+        sqlx::query(
+            "UPDATE tool_connections SET credential_policy = 'shared', \
+             credential_secret_refs = ?, credential_refs = ?, \
+             status = 'active', enabled = 1, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(connection_secret_refs_json)
+        .bind(&credential_refs)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let updated = tool_connection_from(&row)?;
+        tx.commit().await?;
+        Ok(Some(updated))
+    }
+
+    /// Cancel tx1 (W3-20a): when `awaiting` is false the tx is
+    /// dropped uncommitted (the OAuth-state delete rolls back)
+    /// and the untouched row comes back as `Kept`; otherwise
+    /// states are deleted and the connection is stamped
+    /// disabled/`oauth_sign_in_cancelled` in the same tx.
+    /// Missing/cross-company ⇒ `NotFound("Tool connection not found")`.
+    pub async fn begin_signin_cancel(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        awaiting: bool,
+        now_rfc3339: &str,
+    ) -> StoreResult<SigninCancelBegin> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound("Tool connection not found".to_owned()));
+        };
+        let current = tool_connection_from(&row)?;
+        if !awaiting {
+            return Ok(SigninCancelBegin::Kept(Box::new(current)));
+        }
+        sqlx::query(
+            "DELETE FROM tool_oauth_states \
+             WHERE company_id = ? AND connection_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tool_connections SET status = 'disabled', enabled = 0, \
+             last_error = 'oauth_sign_in_cancelled', updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(SigninCancelBegin::Abandoned)
+    }
+
+    /// Archive one connection and, when no non-archived sibling
+    /// remains on its application, archive the application too
+    /// (cancel removal archive tx). Returns the archived row
+    /// and whether the application archived; `None` when the
+    /// connection is absent/cross-company.
+    pub async fn archive_connection_and_maybe_application(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        now_rfc3339: &str,
+    ) -> StoreResult<Option<(ToolConnectionRow, bool)>> {
+        let mut tx = self.begin_write().await?;
+        let existing = sqlx::query(
+            "SELECT application_id FROM tool_connections \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        let application_id = text(&existing, "application_id")?;
+        sqlx::query(
+            "UPDATE tool_connections SET status = 'archived', enabled = 0, \
+             updated_at = ? WHERE company_id = ? AND id = ?",
+        )
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let sibling: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_connections \
+             WHERE company_id = ? AND application_id = ? AND status <> 'archived'",
+        )
+        .bind(company_id.to_string())
+        .bind(&application_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut application_archived = false;
+        if sibling == 0 {
+            let application_pk = parse_uuid("application_id", &application_id)?;
+            let res = sqlx::query(
+                "UPDATE tool_applications SET status = 'archived', \
+                 archived_at = ?, updated_at = ? \
+                 WHERE company_id = ? AND id = ? AND status <> 'archived'",
+            )
+            .bind(now_rfc3339)
+            .bind(now_rfc3339)
+            .bind(company_id.to_string())
+            .bind(application_pk.to_string())
+            .execute(&mut *tx)
+            .await?;
+            application_archived = res.rows_affected() > 0;
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let updated = tool_connection_from(&row)?;
+        tx.commit().await?;
+        Ok(Some((updated, application_archived)))
+    }
+
+    /// Clear a connection's credential refs and inline OAuth
+    /// config fields (cancel removal final leg).
+    pub async fn clear_connection_credentials(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        config_json: &str,
+        transport_config_json: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<Option<ToolConnectionRow>> {
+        sqlx::query(
+            "UPDATE tool_connections SET credential_refs = '[]', \
+             credential_secret_refs = '[]', config = ?, transport_config = ?, \
+             updated_at = ? WHERE company_id = ? AND id = ?",
+        )
+        .bind(config_json)
+        .bind(transport_config_json)
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        self.get_tool_connection_in_company(company_id, connection_id)
+            .await
+    }
+
+    /// Empty the credential refs of every revoked grant of one
+    /// connection (cancel removal final leg); rows changed.
+    pub async fn clear_revoked_connection_grant_refs(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        now_rfc3339: &str,
+    ) -> StoreResult<u64> {
+        let res = sqlx::query(
+            "UPDATE connection_grants SET credential_secret_refs = '[]', \
+             updated_at = ? \
+             WHERE company_id = ? AND connection_id = ? AND status = 'revoked'",
+        )
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Insert one install, doing nothing on the unique-target
+    /// conflict (finalize step 7).
+    pub async fn insert_connection_install_ignore(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        target_type: &str,
+        target_id: &str,
+        created_by_user_id: Option<&str>,
+        created_by_agent_id: Option<Uuid>,
+        now_rfc3339: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO tool_connection_installs \
+             (id, company_id, connection_id, target_type, target_id, \
+              created_by_agent_id, created_by_user_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(target_type)
+        .bind(target_id)
+        .bind(created_by_agent_id.map(|u| u.to_string()))
+        .bind(created_by_user_id)
+        .bind(now_rfc3339)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Revoke live gateway tokens of the given gateways and the
+    /// sessions minted from them (cancel removal gateway leg).
+    /// Returns (tokens revoked, sessions revoked).
+    pub async fn revoke_gateway_credentials_for_gateways(
+        &self,
+        company_id: Uuid,
+        gateway_ids: &[Uuid],
+        now_rfc3339: &str,
+    ) -> StoreResult<(u64, u64)> {
+        let mut tokens_revoked = 0u64;
+        let mut sessions_revoked = 0u64;
+        for gateway_id in gateway_ids {
+            let token_rows = sqlx::query(
+                "SELECT id FROM tool_mcp_gateway_tokens \
+                 WHERE company_id = ? AND gateway_id = ? AND revoked_at IS NULL",
+            )
+            .bind(company_id.to_string())
+            .bind(gateway_id.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+            let mut token_ids: Vec<String> = Vec::with_capacity(token_rows.len());
+            for row in &token_rows {
+                token_ids.push(text(row, "id")?);
+            }
+            if token_ids.is_empty() {
+                continue;
+            }
+            for token_id in &token_ids {
+                let res = sqlx::query(
+                    "UPDATE tool_mcp_gateway_tokens SET revoked_at = ?, updated_at = ? \
+                     WHERE company_id = ? AND id = ? AND revoked_at IS NULL",
+                )
+                .bind(now_rfc3339)
+                .bind(now_rfc3339)
+                .bind(company_id.to_string())
+                .bind(token_id)
+                .execute(&self.pool)
+                .await?;
+                tokens_revoked += res.rows_affected();
+                let session_res = sqlx::query(
+                    "UPDATE tool_gateway_sessions SET revoked_at = ?, updated_at = ? \
+                     WHERE company_id = ? AND gateway_token_id = ? AND revoked_at IS NULL",
+                )
+                .bind(now_rfc3339)
+                .bind(now_rfc3339)
+                .bind(company_id.to_string())
+                .bind(token_id)
+                .execute(&self.pool)
+                .await?;
+                sessions_revoked += session_res.rows_affected();
+            }
+        }
+        Ok((tokens_revoked, sessions_revoked))
+    }
+
+    /// Live secrets of one company by id (cancel classify leg);
+    /// cross-company/deleted/absent ids simply do not resolve.
+    pub async fn list_secrets_by_ids(
+        &self,
+        company_id: Uuid,
+        secret_ids: &[String],
+    ) -> StoreResult<Vec<SecretRow>> {
+        let mut out = Vec::with_capacity(secret_ids.len());
+        for secret_id in secret_ids {
+            let parsed = Uuid::parse_str(secret_id).ok();
+            let Some(parsed) = parsed else {
+                continue;
+            };
+            if let Some(secret) = self.get_secret(parsed).await?
+                && secret.company_id == company_id
+                && secret.deleted_at.is_none()
+            {
+                out.push(secret);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Secret ids still referenced outside one connection
+    /// (cancel classify exclusivity leg): secret bindings from
+    /// other targets, other connections' / other connections'
+    /// grants' credential refs, routine triggers, and secret
+    /// proposals. A refs JSON that fails to parse marks every
+    /// candidate referenced (fail retained). Rust has no
+    /// `managed_agent_profiles` table, so that TS consumer is
+    /// not consulted.
+    pub async fn secret_ids_referenced_elsewhere(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        secret_ids: &[String],
+    ) -> StoreResult<std::collections::HashSet<String>> {
+        let candidates: std::collections::HashSet<&str> =
+            secret_ids.iter().map(String::as_str).collect();
+        let mut referenced: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if candidates.is_empty() {
+            return Ok(referenced);
+        }
+        for secret_id in secret_ids {
+            let rows = sqlx::query(
+                "SELECT target_type, target_id FROM company_secret_bindings \
+                 WHERE company_id = ? AND secret_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(secret_id)
+            .fetch_all(&self.pool)
+            .await?;
+            for row in &rows {
+                let target_type = text(row, "target_type")?;
+                let target_id = text(row, "target_id")?;
+                if !(target_type == "tool_connection" && target_id == connection_id.to_string()) {
+                    referenced.insert(secret_id.clone());
+                }
+            }
+            let trigger = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM routine_triggers \
+                 WHERE company_id = ? AND secret_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(secret_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            if trigger.unwrap_or(0) > 0 {
+                referenced.insert(secret_id.clone());
+            }
+            let proposals = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM company_secret_proposals \
+                 WHERE company_id = ? AND (secret_id = ? OR created_secret_id = ?)",
+            )
+            .bind(company_id.to_string())
+            .bind(secret_id)
+            .bind(secret_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            if proposals.unwrap_or(0) > 0 {
+                referenced.insert(secret_id.clone());
+            }
+        }
+        let collect_refs =
+            |raw: &str, sink: &mut std::collections::HashSet<String>| match serde_json::from_str::<
+                Value,
+            >(raw)
+            {
+                Ok(Value::Array(items)) => {
+                    for item in items {
+                        if let Some(id) = item.get("secretId").and_then(Value::as_str)
+                            && candidates.contains(id)
+                        {
+                            sink.insert(id.to_owned());
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    for candidate in &candidates {
+                        sink.insert((*candidate).to_owned());
+                    }
+                }
+            };
+        let conn_rows = sqlx::query(
+            "SELECT credential_secret_refs FROM tool_connections \
+             WHERE company_id = ? AND id <> ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &conn_rows {
+            collect_refs(&text(row, "credential_secret_refs")?, &mut referenced);
+        }
+        let grant_rows = sqlx::query(
+            "SELECT credential_secret_refs FROM connection_grants \
+             WHERE company_id = ? AND connection_id <> ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        for row in &grant_rows {
+            collect_refs(&text(row, "credential_secret_refs")?, &mut referenced);
+        }
+        Ok(referenced)
     }
 
     /// Stamp the OAuth client binding onto a connection (W3-10

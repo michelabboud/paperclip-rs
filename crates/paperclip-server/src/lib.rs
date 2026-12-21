@@ -94,6 +94,7 @@ pub mod routes_tool_gallery;
 pub mod routes_tool_gateway_execution;
 pub mod routes_tool_gateways;
 pub mod routes_tool_machine_signin;
+pub mod routes_tool_onboarding;
 pub mod routes_tool_profiles;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
@@ -353,6 +354,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_cloud_connector::routes())
         .merge(routes_tool_arcade::routes())
         .merge(routes_tool_composio::routes())
+        .merge(routes_tool_onboarding::routes())
         .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
@@ -2454,6 +2456,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-connections/{connectionId}/composio/apps/{toolkit}/setup",
         &["post"],
         "Set up a Composio app connection",
+    ),
+    (
+        "/api/companies/{companyId}/tools/apps/{connectionId}/finalize-oauth-access",
+        &["post"],
+        "Finalize OAuth access for a tool connection",
+    ),
+    (
+        "/api/companies/{companyId}/tools/apps/{connectionId}/finish",
+        &["post"],
+        "Finish tool app connection setup",
+    ),
+    (
+        "/api/tool-connections/{connectionId}/sign-in/cancel",
+        &["post"],
+        "Cancel a tool connection first sign-in",
     ),
     (
         "/api/companies/{cid}/tools/profiles",

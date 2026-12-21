@@ -1,0 +1,4540 @@
+//! Connection onboarding finish + first-sign-in cancel
+//! (W3-20a; plan `docs/plans/parity/w3-20a-onboarding-finish-cancel.md`).
+//! Deferred loud: telemetry/notify/pg_notify signals (D2), cancel
+//! provider externals + runtime-slot stop (D3, W3-20c), finish legs
+//! run as sequential store ops rather than one tx (D10).
+
+use std::collections::{HashMap, HashSet};
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use paperclip_db::{
+    ConnectionGrantRow, NewSecret, NewToolAccessAuditEvent, NewToolPolicy, NewToolProfile,
+    NewToolProfileEntry, SecretRef, SigninCancelBegin, ToolCatalogEntryRow, ToolConnectionPatch,
+    ToolConnectionRow, ToolPolicyPatch, ToolProfilePatch, UserSecretDeclarationRef,
+};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::Actor;
+use crate::error::ApiError;
+use crate::routes_github_oauth::rfc3339_now;
+use crate::routes_tool_connections::connection_json;
+use crate::routes_tool_gallery::{
+    board_membership, find_gallery_app, is_manager_quiet, parse_company, require_active_non_viewer,
+};
+use crate::routes_tool_profiles::{binding_json, entry_json, policy_json, profile_json};
+
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route(
+            "/api/companies/{company_id}/tools/apps/{connection_id}/finalize-oauth-access",
+            post(finalize_handler),
+        )
+        .route(
+            "/api/companies/{company_id}/tools/apps/{connection_id}/finish",
+            post(finish_handler),
+        )
+        .route(
+            "/api/tool-connections/{connection_id}/sign-in/cancel",
+            post(cancel_handler),
+        )
+}
+
+const CONFIGURE_DENIED: &str = "Only the connection creator or a connection manager can configure, reconnect, or delete this connection";
+const NOT_FOUND_TEXT: &str = "Tool connection not found";
+const MEMORY_CONNECTOR_IDS: [&str; 5] = ["mem0", "zep", "supermemory", "cognee", "honcho"];
+
+// ----------------------------------------------------------------
+// Shared helpers
+// ----------------------------------------------------------------
+
+fn validation_error() -> ApiError {
+    ApiError::bad_request("Validation error")
+}
+
+fn parse_connection_id(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::not_found(NOT_FOUND_TEXT))
+}
+
+fn actor_user_id(actor: &Actor) -> Option<String> {
+    match actor {
+        Actor::Board { user_id, .. } if !user_id.is_nil() => Some(user_id.to_string()),
+        _ => None,
+    }
+}
+
+async fn load_connection(
+    state: &AppState,
+    company_id: Uuid,
+    connection_id: Uuid,
+) -> Result<ToolConnectionRow, ApiError> {
+    state
+        .store
+        .get_tool_connection_in_company(company_id, connection_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(NOT_FOUND_TEXT))
+}
+
+/// House configure-access bundle (plan OD-2): active membership,
+/// non-viewer, then creator-or-manager. Returns the user id the
+/// membership resolved to (grant/secret stamps use it).
+async fn require_configure_access(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    connection: &ToolConnectionRow,
+) -> Result<String, ApiError> {
+    let membership = board_membership(state, actor, company_id).await?;
+    require_active_non_viewer(&membership, actor)?;
+    let creator = connection
+        .created_by_user_id
+        .as_deref()
+        .is_some_and(|creator| creator == membership.user_id);
+    if creator || is_manager_quiet(state, actor, company_id, &membership).await? {
+        return Ok(membership.user_id);
+    }
+    Err(ApiError::forbidden(CONFIGURE_DENIED))
+}
+
+fn parse_refs(raw: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|value| match value {
+            Value::Array(items) => Some(items),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn refs_json(refs: &[Value]) -> String {
+    Value::Array(refs.to_vec()).to_string()
+}
+
+fn config_object(raw: &str) -> Map<String, Value> {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|value| match value {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn ref_secret_id(reference: &Value) -> Option<String> {
+    reference
+        .get("secretId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn ref_config_path(reference: &Value) -> Option<String> {
+    reference
+        .get("configPath")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+// ----------------------------------------------------------------
+// Body parsing (TS validators, plan Contracts)
+// ----------------------------------------------------------------
+
+fn parse_finalize_body(body: &Value) -> Result<String, ApiError> {
+    let object = body.as_object().ok_or_else(validation_error)?;
+    if object.len() != 1 {
+        return Err(validation_error());
+    }
+    match object.get("grantKind").and_then(Value::as_str) {
+        Some(kind @ ("organization" | "user" | "agent")) => Ok(kind.to_owned()),
+        _ => Err(validation_error()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum FinishAccess {
+    AllAgents,
+    Agents(Vec<Uuid>),
+}
+
+#[derive(Debug, Clone)]
+struct FinishInput {
+    /// `None` = absent (tri-state), `Some(None)` = explicit null.
+    agent_instructions: Option<Option<Value>>,
+    preserve_existing_access: bool,
+    enabled_ids: Vec<Uuid>,
+    ask_first_ids: Vec<Uuid>,
+    reviewed_ids: Vec<Uuid>,
+    access: FinishAccess,
+}
+
+fn parse_guid_array(
+    object: &Map<String, Value>,
+    key: &str,
+    max: usize,
+    required_default: bool,
+) -> Result<Vec<Uuid>, ApiError> {
+    let Some(raw) = object.get(key) else {
+        if required_default {
+            return Ok(Vec::new());
+        }
+        return Ok(Vec::new());
+    };
+    let items = raw.as_array().ok_or_else(validation_error)?;
+    if items.len() > max {
+        return Err(validation_error());
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let text = item.as_str().ok_or_else(validation_error)?;
+        out.push(Uuid::parse_str(text).map_err(|_| validation_error())?);
+    }
+    Ok(out)
+}
+
+fn validate_agent_instructions(raw: &Value) -> Result<Value, ApiError> {
+    if raw.is_null() {
+        return Ok(Value::Null);
+    }
+    let object = raw.as_object().ok_or_else(validation_error)?;
+    let enabled = object
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(validation_error)?;
+    let text = object
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(validation_error)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 2000 {
+        return Err(validation_error());
+    }
+    let mut out = json!({ "enabled": enabled, "text": trimmed });
+    if let Some(template) = object.get("template") {
+        if template.is_null() {
+            out["template"] = Value::Null;
+        } else {
+            let template = template.as_object().ok_or_else(validation_error)?;
+            let id = template
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.chars().count() <= 160)
+                .ok_or_else(validation_error)?;
+            let version = template
+                .get("version")
+                .and_then(Value::as_i64)
+                .filter(|version| *version > 0)
+                .ok_or_else(validation_error)?;
+            out["template"] = json!({ "id": id, "version": version });
+        }
+    }
+    Ok(out)
+}
+
+fn parse_finish_body(body: &Value) -> Result<FinishInput, ApiError> {
+    let object = body.as_object().ok_or_else(validation_error)?;
+    let agent_instructions = match object.get("agentInstructions") {
+        None => None,
+        Some(raw) => Some(Some(validate_agent_instructions(raw)?)),
+    };
+    let preserve_existing_access = match object.get("preserveExistingAccess") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(validation_error()),
+    };
+    let enabled_ids = parse_guid_array(object, "enabledCatalogEntryIds", 500, true)?;
+    let ask_first_ids = parse_guid_array(object, "askFirstCatalogEntryIds", 500, true)?;
+    let reviewed_ids = parse_guid_array(object, "reviewedCatalogEntryIds", 500, false)?;
+    let access_raw = object.get("access").ok_or_else(validation_error)?;
+    let access = if access_raw.as_str() == Some("all_agents") {
+        FinishAccess::AllAgents
+    } else if let Some(access_object) = access_raw.as_object() {
+        let agent_ids = parse_guid_array(access_object, "agentIds", 250, true)?;
+        FinishAccess::Agents(agent_ids)
+    } else {
+        return Err(validation_error());
+    };
+    Ok(FinishInput {
+        agent_instructions,
+        preserve_existing_access,
+        enabled_ids,
+        ask_first_ids,
+        reviewed_ids,
+        access,
+    })
+}
+
+// ----------------------------------------------------------------
+// Setup policy + catalog helpers
+// ----------------------------------------------------------------
+
+async fn experimental_setting(state: &AppState, key: &str) -> bool {
+    let Ok(settings) = state.store.get_instance_settings().await else {
+        return false;
+    };
+    let source = settings
+        .get("experimental")
+        .filter(|value| value.is_object())
+        .unwrap_or(&settings);
+    source.get(key).and_then(Value::as_bool) == Some(true)
+}
+
+/// TS `assertConnectorConnectionSetupEnabled` (setup-policy.ts):
+/// experimental-feature gate + memory-connector gate over the
+/// embedded gallery definitions.
+async fn assert_setup_enabled(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+) -> Result<(), ApiError> {
+    let config = config_object(&connection.config);
+    let marker = config
+        .get("sourceTemplateKey")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            config_object(&connection.transport_config)
+                .get("sourceTemplateKey")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let application = state
+        .store
+        .get_tool_application(connection.company_id, connection.application_id)
+        .await?;
+    let app = application
+        .as_ref()
+        .and_then(|row| row.application_key.as_deref())
+        .and_then(|key| find_gallery_app(key).or_else(|| find_by_application_key(key)))
+        .or_else(|| marker.as_deref().and_then(find_gallery_app));
+    let Some(app) = app else {
+        return Ok(());
+    };
+    let slug = app.get("slug").and_then(Value::as_str).unwrap_or_default();
+    let existing = connection.status != "draft";
+    if let Some(feature) = app
+        .get("experimentalFeatureKey")
+        .and_then(Value::as_str)
+        .filter(|feature| !feature.is_empty())
+    {
+        if !experimental_setting(state, feature).await {
+            let name = app.get("name").and_then(Value::as_str).unwrap_or(slug);
+            return Err(ApiError::forbidden(format!(
+                "{name} is unavailable on this instance"
+            )));
+        }
+        return Ok(());
+    }
+    if !existing
+        && MEMORY_CONNECTOR_IDS.contains(&slug)
+        && !experimental_setting(state, "enableMemoryConnectors").await
+    {
+        return Err(ApiError::forbidden(
+            "Enable memory connectors in Settings \u{2192} Experimental to set up this connection",
+        ));
+    }
+    Ok(())
+}
+
+fn find_by_application_key(key: &str) -> Option<Value> {
+    find_gallery_app(key)
+}
+
+fn entry_offered(entry: &ToolCatalogEntryRow) -> bool {
+    matches!(entry.status.as_str(), "active" | "quarantined")
+}
+
+fn entry_removed_by_provider(entry: &ToolCatalogEntryRow) -> bool {
+    entry.status == "removed"
+        || (entry.status == "disabled"
+            && entry.quarantine_reason.as_deref() == Some("mcp_tool_removed"))
+}
+
+fn entry_blocked(entry: &ToolCatalogEntryRow) -> bool {
+    !entry_offered(entry) && !entry_removed_by_provider(entry)
+}
+
+async fn assert_catalog_entries_for_connection(
+    state: &AppState,
+    company_id: Uuid,
+    connection_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<ToolCatalogEntryRow>, ApiError> {
+    let unique: Vec<Uuid> = {
+        let mut seen = HashSet::new();
+        ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+    };
+    if unique.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = state
+        .store
+        .list_tool_catalog_entries(company_id, connection_id)
+        .await?;
+    let by_id: HashMap<Uuid, &ToolCatalogEntryRow> = rows.iter().map(|row| (row.id, row)).collect();
+    if unique.iter().any(|id| !by_id.contains_key(id)) {
+        return Err(ApiError::validation(
+            "All selected catalog entries must belong to this app connection",
+        ));
+    }
+    Ok(unique.iter().map(|id| by_id[id].clone()).collect())
+}
+
+async fn assert_agents_in_company(
+    state: &AppState,
+    company_id: Uuid,
+    agent_ids: &[Uuid],
+) -> Result<(), ApiError> {
+    let unique: HashSet<Uuid> = agent_ids.iter().copied().collect();
+    if unique.is_empty() {
+        return Ok(());
+    }
+    let agents = state.store.list_agents(company_id).await?;
+    let present: HashSet<Uuid> = agents.iter().map(|agent| agent.id).collect();
+    if unique.iter().any(|id| !present.contains(id)) {
+        return Err(ApiError::validation(
+            "All app access agent ids must belong to the same company",
+        ));
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------
+// Ask-first policies (TS upsertAskFirstPolicies, D12 note)
+// ----------------------------------------------------------------
+
+fn policy_name_for_app(connection_id: Uuid, tool_name: &str) -> String {
+    let base = format!("Ask first {} {tool_name}", &connection_id.to_string()[..8]);
+    base.chars().take(160).collect()
+}
+
+fn entry_matches_catalog(
+    entry: &paperclip_db::ToolProfileEntryRow,
+    row: &ToolCatalogEntryRow,
+) -> bool {
+    match entry.selector_type.as_str() {
+        "application" => entry.application_id == row.application_id,
+        "connection" => entry.connection_id == Some(row.connection_id),
+        "catalog_entry" => entry.catalog_entry_id == Some(row.id),
+        "tool_name" => entry.tool_name.as_deref() == Some(row.tool_name.as_str()),
+        "risk_level" => entry.risk_level.as_deref() == Some(row.risk_level.as_str()),
+        _ => false,
+    }
+}
+
+/// Port of `intentProfileMayPermitCatalogEntry`
+/// (connection-intent-policies.ts) over stored rows.
+async fn intent_profile_may_permit(
+    state: &AppState,
+    profile: &paperclip_db::ToolProfileRow,
+    entry: &ToolCatalogEntryRow,
+) -> Result<bool, ApiError> {
+    let entries = state.store.list_profile_entries(profile.id).await?;
+    let matching: Vec<&paperclip_db::ToolProfileEntryRow> = entries
+        .iter()
+        .filter(|candidate| entry_matches_catalog(candidate, entry))
+        .collect();
+    let has_unconditional_exclude = matching.iter().any(|candidate| {
+        candidate.effect == "exclude"
+            && candidate
+                .conditions
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .is_none_or(|conditions| {
+                    conditions
+                        .as_object()
+                        .is_none_or(|object| object.is_empty())
+                })
+    });
+    if has_unconditional_exclude {
+        return Ok(false);
+    }
+    Ok(profile.default_action == "allow"
+        || matching
+            .iter()
+            .any(|candidate| candidate.effect == "include"))
+}
+
+/// TS `upsertAskFirstPolicies` minus the in-tx wrapping (plan
+/// D10): upsert require_approval policies for offered askFirst
+/// entries, disable stale managed ones when requested, sweep
+/// orphaned connection-intent policies (D12 approximation).
+/// Returns the saved policies in askFirst entry order.
+async fn upsert_ask_first_policies(
+    state: &AppState,
+    company_id: Uuid,
+    connection: &ToolConnectionRow,
+    ask_first_entries: &[ToolCatalogEntryRow],
+    disable_stale: bool,
+    actor_user_id: Option<&str>,
+) -> Result<Vec<Value>, ApiError> {
+    let all_policies = state.store.list_policies(company_id).await?;
+    let managed: Vec<&paperclip_db::ToolPolicyRow> = all_policies
+        .iter()
+        .filter(|policy| {
+            policy.policy_type == "require_approval"
+                && policy
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.get("source"))
+                    .and_then(Value::as_str)
+                    == Some("app_gallery_finish")
+                && policy
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.get("connectionId"))
+                    .and_then(Value::as_str)
+                    == Some(connection.id.to_string().as_str())
+        })
+        .collect();
+    let intent_policies: Vec<&paperclip_db::ToolPolicyRow> = all_policies
+        .iter()
+        .filter(|policy| {
+            policy.policy_type == "require_approval"
+                && policy
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.get("source"))
+                    .and_then(Value::as_str)
+                    == Some("connection_intent")
+                && policy
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.get("connectionId"))
+                    .and_then(Value::as_str)
+                    == Some(connection.id.to_string().as_str())
+        })
+        .collect();
+    let mut by_entry: HashMap<Uuid, paperclip_db::ToolPolicyRow> = HashMap::new();
+    for policy in &managed {
+        if let Some(entry_id) = policy
+            .config
+            .as_ref()
+            .and_then(|config| config.get("catalogEntryId"))
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+        {
+            by_entry.insert(entry_id, (*policy).clone());
+        }
+    }
+    for entry in ask_first_entries {
+        let name = policy_name_for_app(connection.id, &entry.tool_name);
+        let description = format!("Ask first before running {}.", entry.tool_name);
+        let selectors = json!({ "catalogEntryId": entry.id.to_string() });
+        let config = json!({
+            "source": "app_gallery_finish",
+            "connectionId": connection.id.to_string(),
+            "catalogEntryId": entry.id.to_string(),
+        });
+        let existing = by_entry.get(&entry.id);
+        let unchanged = existing.is_some_and(|policy| {
+            policy.enabled
+                && policy.name == name
+                && policy.description.as_deref() == Some(description.as_str())
+                && policy.selectors == selectors
+                && policy.config.as_ref() == Some(&config)
+        });
+        if unchanged {
+            continue;
+        }
+        let saved = match existing {
+            Some(policy) => {
+                state
+                    .store
+                    .update_policy(
+                        policy.id,
+                        &ToolPolicyPatch {
+                            name: Some(name),
+                            description: Some(Some(description)),
+                            enabled: Some(true),
+                            selectors: Some(selectors),
+                            config: Some(Some(config)),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+            }
+            None => {
+                state
+                    .store
+                    .create_policy_no_dedup(
+                        company_id,
+                        &NewToolPolicy {
+                            name,
+                            description: Some(description),
+                            policy_type: "require_approval".to_owned(),
+                            priority: 50,
+                            enabled: true,
+                            selectors,
+                            conditions: None,
+                            config: Some(config),
+                            created_by_agent_id: None,
+                            created_by_user_id: actor_user_id.map(str::to_owned),
+                        },
+                    )
+                    .await?
+            }
+        };
+        by_entry.insert(entry.id, saved);
+    }
+    if disable_stale {
+        let keep: HashSet<Uuid> = ask_first_entries.iter().map(|entry| entry.id).collect();
+        for policy in &managed {
+            let stale = policy.enabled
+                && policy
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.get("catalogEntryId"))
+                    .and_then(Value::as_str)
+                    .and_then(|raw| Uuid::parse_str(raw).ok())
+                    .is_some_and(|entry_id| !keep.contains(&entry_id));
+            if stale {
+                state
+                    .store
+                    .update_policy(
+                        policy.id,
+                        &ToolPolicyPatch {
+                            enabled: Some(false),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            }
+        }
+        // Orphaned connection-intent sweep (D12 approximation).
+        if !intent_policies.is_empty() {
+            let catalog = state
+                .store
+                .list_tool_catalog_entries(company_id, connection.id)
+                .await?;
+            let profiles = state.store.list_tool_profiles(company_id).await?;
+            let intent_profiles: Vec<&paperclip_db::ToolProfileRow> = profiles
+                .iter()
+                .filter(|profile| {
+                    profile.status == "active"
+                        && profile.metadata.get("source").and_then(Value::as_str)
+                            == Some("connection_intent")
+                        && profile.metadata.get("connectionId").and_then(Value::as_str)
+                            == Some(connection.id.to_string().as_str())
+                })
+                .collect();
+            for policy in &intent_policies {
+                let entry_id = policy
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.get("catalogEntryId"))
+                    .and_then(Value::as_str)
+                    .and_then(|raw| Uuid::parse_str(raw).ok());
+                let permitted =
+                    match entry_id.and_then(|id| catalog.iter().find(|entry| entry.id == id)) {
+                        Some(entry) => {
+                            let mut any = false;
+                            for profile in &intent_profiles {
+                                if intent_profile_may_permit(state, profile, entry).await? {
+                                    any = true;
+                                    break;
+                                }
+                            }
+                            any
+                        }
+                        None => false,
+                    };
+                if !permitted {
+                    state.store.delete_policy(policy.id).await?;
+                }
+            }
+        }
+    }
+    // Return in askFirst entry order with fresh rows.
+    let mut out = Vec::with_capacity(ask_first_entries.len());
+    for entry in ask_first_entries {
+        if let Some(policy) = by_entry.get(&entry.id) {
+            out.push(policy_json(policy));
+        }
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------------------
+// Finish service (TS finishGalleryAppConnection)
+// ----------------------------------------------------------------
+
+fn is_remote_mcp_connector_method(provider: Option<&str>, method: Option<&str>) -> bool {
+    matches!(
+        (provider, method),
+        (Some("zapier"), Some("generated-url"))
+            | (Some("arcade" | "composio" | "executor"), Some("mcp"))
+    )
+}
+
+fn next_available_name(requested: &str, taken: &HashSet<String>) -> String {
+    let base_trimmed = requested.trim();
+    let base = if base_trimmed.is_empty() {
+        "Custom app"
+    } else {
+        base_trimmed
+    };
+    let used: HashSet<String> = taken
+        .iter()
+        .map(|candidate| candidate.trim().to_lowercase())
+        .collect();
+    let unsuffixed: String = base.chars().take(160).collect();
+    if !used.contains(&unsuffixed.to_lowercase()) {
+        return unsuffixed;
+    }
+    for index in 2..10_000u32 {
+        let suffix = format!(" ({index})");
+        let head_len = 160usize.saturating_sub(suffix.len());
+        let head: String = base.chars().take(head_len).collect();
+        let candidate = format!("{}{suffix}", head.trim_end());
+        if !used.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    let head: String = base.chars().take(151).collect();
+    format!("{} ({})", head.trim_end(), &Uuid::new_v4().to_string()[..6])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EntryKey {
+    selector_type: String,
+    effect: String,
+    application_id: Option<Uuid>,
+    connection_id: Option<Uuid>,
+    catalog_entry_id: Option<Uuid>,
+    tool_name: Option<String>,
+    risk_level: Option<String>,
+    conditions: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn entry_key(
+    selector_type: &str,
+    effect: &str,
+    application_id: Option<Uuid>,
+    connection_id: Option<Uuid>,
+    catalog_entry_id: Option<Uuid>,
+    tool_name: Option<String>,
+    risk_level: Option<String>,
+    conditions: Option<String>,
+) -> EntryKey {
+    EntryKey {
+        selector_type: selector_type.to_owned(),
+        effect: effect.to_owned(),
+        application_id,
+        connection_id,
+        catalog_entry_id,
+        tool_name,
+        risk_level,
+        conditions,
+    }
+}
+
+fn row_entry_key(row: &paperclip_db::ToolProfileEntryRow) -> EntryKey {
+    entry_key(
+        &row.selector_type,
+        &row.effect,
+        row.application_id,
+        row.connection_id,
+        row.catalog_entry_id,
+        row.tool_name.clone(),
+        row.risk_level.clone(),
+        row.conditions.clone(),
+    )
+}
+
+struct BindingInput {
+    target_type: String,
+    target_id: String,
+    priority: i64,
+    metadata: Value,
+}
+
+/// Finish envelope + activity details (route logs the activity).
+struct FinishOutcome {
+    envelope: Value,
+    profile_id: Uuid,
+    profile_entry_count: usize,
+    profile_binding_count: usize,
+    ask_first_policy_count: usize,
+    reviewed_count: usize,
+}
+
+fn instructions_patch(input: &FinishInput) -> Option<Option<String>> {
+    match &input.agent_instructions {
+        None => None,
+        Some(Some(value)) => Some(Some(value.to_string())),
+        Some(None) => Some(None),
+    }
+}
+
+async fn finish_profile_details(
+    state: &AppState,
+    profile_id: Uuid,
+) -> Result<(Vec<Value>, Vec<Value>), ApiError> {
+    let entries = state.store.list_profile_entries(profile_id).await?;
+    let bindings = state.store.list_profile_bindings(profile_id).await?;
+    Ok((
+        entries.iter().map(entry_json).collect(),
+        bindings.iter().map(binding_json).collect(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_connection(
+    state: &AppState,
+    company_id: Uuid,
+    connection: &ToolConnectionRow,
+    input: &FinishInput,
+    actor_user_id: Option<&str>,
+) -> Result<FinishOutcome, ApiError> {
+    assert_setup_enabled(state, connection).await?;
+    if connection.status == "archived" {
+        return Err(ApiError::conflict(
+            "Archived app connections cannot be finished",
+        ));
+    }
+    let config = config_object(&connection.config);
+    let source_template_key = config
+        .get("sourceTemplateKey")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let preserves_custom = connection.transport == "mcp_remote" && source_template_key.is_none();
+    let mcp_preserve = config.get("mcpPreserveAccess") == Some(&Value::Bool(true));
+    let profile_key = format!("app:{}", connection.id);
+    if mcp_preserve
+        && (is_remote_mcp_connector_method(
+            source_template_key.as_deref(),
+            config.get("connectionMethodKey").and_then(Value::as_str),
+        ) || preserves_custom)
+    {
+        let profile = state
+            .store
+            .find_tool_profile_by_key(company_id, &profile_key)
+            .await?;
+        if profile.is_some() || !preserves_custom {
+            let Some(profile) = profile else {
+                return Err(ApiError::conflict(
+                    "The saved connection permissions could not be found",
+                ));
+            };
+            let mut next_config = config.clone();
+            next_config.remove("mcpPreserveAccess");
+            let updated = state
+                .store
+                .update_tool_connection(
+                    company_id,
+                    connection.id,
+                    &ToolConnectionPatch {
+                        status: Some("active".to_owned()),
+                        enabled: Some(true),
+                        agent_instructions: instructions_patch(input),
+                        config: Some(Value::Object(next_config.clone()).to_string()),
+                        transport_config: Some(Value::Object(next_config).to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .ok_or_else(|| ApiError::not_found(NOT_FOUND_TEXT))?;
+            state
+                .store
+                .update_tool_application(
+                    company_id,
+                    connection.application_id,
+                    &paperclip_db::ToolApplicationPatch {
+                        status: Some("active".to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let (entries, bindings) = finish_profile_details(state, profile.id).await?;
+            let policies = state.store.list_policies(company_id).await?;
+            let policies: Vec<Value> = policies
+                .iter()
+                .filter(|policy| {
+                    policy
+                        .config
+                        .as_ref()
+                        .and_then(|config| config.get("connectionId"))
+                        .and_then(Value::as_str)
+                        == Some(connection.id.to_string().as_str())
+                })
+                .map(policy_json)
+                .collect();
+            let counts = (entries.len(), bindings.len(), policies.len());
+            let envelope = json!({
+                "connection": connection_json(&updated),
+                "profile": profile_json(&profile),
+                "profileEntries": entries,
+                "profileBindings": bindings,
+                "policies": policies,
+            });
+            return Ok(FinishOutcome {
+                envelope,
+                profile_id: profile.id,
+                profile_entry_count: counts.0,
+                profile_binding_count: counts.1,
+                ask_first_policy_count: counts.2,
+                reviewed_count: input.reviewed_ids.len(),
+            });
+        }
+    }
+
+    let mut enabled_union: Vec<Uuid> = input.enabled_ids.clone();
+    for id in &input.ask_first_ids {
+        if !enabled_union.contains(id) {
+            enabled_union.push(*id);
+        }
+    }
+    let mut reviewed_unique: Vec<Uuid> = Vec::new();
+    for id in &input.reviewed_ids {
+        if reviewed_unique.contains(id) {
+            return Err(ApiError::bad_request(
+                "Action review decisions must not contain duplicate catalogEntryId values",
+            ));
+        }
+        reviewed_unique.push(*id);
+    }
+    let enabled_rows =
+        assert_catalog_entries_for_connection(state, company_id, connection.id, &enabled_union)
+            .await?;
+    let ask_first_rows = assert_catalog_entries_for_connection(
+        state,
+        company_id,
+        connection.id,
+        &input.ask_first_ids,
+    )
+    .await?;
+    if enabled_rows.iter().any(entry_blocked) {
+        return Err(ApiError::bad_request("Disabled actions cannot be enabled"));
+    }
+    if !reviewed_unique.is_empty() {
+        let reviewed_rows = assert_catalog_entries_for_connection(
+            state,
+            company_id,
+            connection.id,
+            &reviewed_unique,
+        )
+        .await?;
+        let catalog = state
+            .store
+            .list_tool_catalog_entries(company_id, connection.id)
+            .await?;
+        let quarantined: HashSet<Uuid> = catalog
+            .iter()
+            .filter(|entry| entry.status == "quarantined")
+            .map(|entry| entry.id)
+            .collect();
+        let reviewed_set: HashSet<Uuid> = reviewed_rows
+            .iter()
+            .filter(|entry| !entry_removed_by_provider(entry))
+            .map(|entry| entry.id)
+            .collect();
+        if quarantined.len() != reviewed_set.len()
+            || quarantined.iter().any(|id| !reviewed_set.contains(id))
+        {
+            return Err(ApiError::bad_request(
+                "Action review decisions must cover every currently quarantined action exactly once",
+            ));
+        }
+    }
+    if let FinishAccess::Agents(agent_ids) = &input.access {
+        assert_agents_in_company(state, company_id, agent_ids).await?;
+    }
+
+    // Desired profile entries from offered enabled rows.
+    let mut desired_entries: Vec<EntryKey> = enabled_rows
+        .iter()
+        .filter(|entry| entry_offered(entry))
+        .map(|entry| {
+            entry_key(
+                "catalog_entry",
+                "include",
+                Some(connection.application_id),
+                Some(connection.id),
+                Some(entry.id),
+                None,
+                None,
+                None,
+            )
+        })
+        .collect();
+
+    let binding_inputs: Vec<BindingInput> = match &input.access {
+        FinishAccess::AllAgents => vec![BindingInput {
+            target_type: "company".to_owned(),
+            target_id: company_id.to_string(),
+            priority: 100,
+            metadata: json!({ "source": "app_gallery_finish" }),
+        }],
+        FinishAccess::Agents(agent_ids) => {
+            let mut seen = HashSet::new();
+            agent_ids
+                .iter()
+                .filter(|id| seen.insert(**id))
+                .map(|id| BindingInput {
+                    target_type: "agent".to_owned(),
+                    target_id: id.to_string(),
+                    priority: 100,
+                    metadata: json!({ "source": "app_gallery_finish" }),
+                })
+                .collect()
+        }
+    };
+
+    let existing_profile = state
+        .store
+        .find_tool_profile_by_key(company_id, &profile_key)
+        .await?;
+    let prior_entries: Vec<paperclip_db::ToolProfileEntryRow> = match &existing_profile {
+        Some(profile) => state.store.list_profile_entries(profile.id).await?,
+        None => Vec::new(),
+    };
+    let prior_bindings: Vec<paperclip_db::ToolProfileBindingRow> = match &existing_profile {
+        Some(profile) => state.store.list_profile_bindings(profile.id).await?,
+        None => Vec::new(),
+    };
+    let mut desired_bindings: Vec<BindingInput> = Vec::new();
+    if input.preserve_existing_access && existing_profile.is_some() {
+        for prior in &prior_bindings {
+            if !binding_inputs.iter().any(|binding| {
+                binding.target_type == prior.target_type && binding.target_id == prior.target_id
+            }) {
+                desired_bindings.push(BindingInput {
+                    target_type: prior.target_type.clone(),
+                    target_id: prior.target_id.clone(),
+                    priority: prior.priority,
+                    metadata: prior.metadata.clone(),
+                });
+            }
+        }
+        let prior_entry_ids: Vec<Uuid> = prior_entries
+            .iter()
+            .filter_map(|entry| entry.catalog_entry_id)
+            .collect();
+        let removed_prior: HashSet<Uuid> = if prior_entry_ids.is_empty() {
+            HashSet::new()
+        } else {
+            let catalog = state
+                .store
+                .list_tool_catalog_entries(company_id, connection.id)
+                .await?;
+            catalog
+                .iter()
+                .filter(|entry| {
+                    prior_entry_ids.contains(&entry.id) && entry_removed_by_provider(entry)
+                })
+                .map(|entry| entry.id)
+                .collect()
+        };
+        for prior in &prior_entries {
+            let prior_key = row_entry_key(prior);
+            let drop_prior = prior.effect == "include"
+                && prior
+                    .catalog_entry_id
+                    .is_some_and(|id| removed_prior.contains(&id));
+            if !drop_prior && !desired_entries.contains(&prior_key) {
+                desired_entries.push(prior_key);
+            }
+        }
+    }
+    desired_bindings.extend(binding_inputs.into_iter().map(|binding| BindingInput {
+        target_type: binding.target_type,
+        target_id: binding.target_id,
+        priority: binding.priority,
+        metadata: binding.metadata,
+    }));
+
+    let other_names: HashSet<String> = state
+        .store
+        .list_tool_profiles(company_id)
+        .await?
+        .iter()
+        .filter(|profile| profile.profile_key != profile_key)
+        .map(|profile| profile.name.clone())
+        .collect();
+    let profile_name = next_available_name(&connection.name, &other_names);
+    let metadata = json!({
+        "source": "app_gallery_finish",
+        "connectionId": connection.id.to_string(),
+    });
+    let profile = match &existing_profile {
+        Some(existing) => {
+            state
+                .store
+                .update_tool_profile(
+                    existing.id,
+                    &ToolProfilePatch {
+                        name: Some(profile_name),
+                        description: Some(format!("Access profile for {}.", connection.name)),
+                        status: Some("active".to_owned()),
+                        default_action: Some("deny".to_owned()),
+                        metadata: Some(metadata),
+                        entries: None,
+                        profile_key: None,
+                    },
+                )
+                .await?
+        }
+        None => {
+            state
+                .store
+                .create_tool_profile(
+                    company_id,
+                    &NewToolProfile {
+                        profile_key: profile_key.clone(),
+                        name: profile_name,
+                        description: Some(format!("Access profile for {}.", connection.name)),
+                        status: "active".to_owned(),
+                        default_action: "deny".to_owned(),
+                        metadata,
+                        entries: Vec::new(),
+                    },
+                )
+                .await?
+        }
+    };
+
+    // Entry diff by value key (TS stableHash over entry values).
+    let mut prior_by_key: HashMap<EntryKey, Vec<paperclip_db::ToolProfileEntryRow>> =
+        HashMap::new();
+    for row in &prior_entries {
+        prior_by_key
+            .entry(row_entry_key(row))
+            .or_default()
+            .push(row.clone());
+    }
+    for key in &desired_entries {
+        if let Some(bucket) = prior_by_key.get_mut(key)
+            && !bucket.is_empty()
+        {
+            bucket.remove(0);
+        }
+    }
+    let removed_rows: Vec<&paperclip_db::ToolProfileEntryRow> = prior_by_key
+        .values()
+        .flat_map(|bucket| bucket.iter())
+        .collect();
+    for row in &removed_rows {
+        state.store.delete_profile_entry(row.id).await?;
+    }
+    let desired_set: HashSet<&EntryKey> = desired_entries.iter().collect();
+    let mut prior_counts: HashMap<EntryKey, usize> = HashMap::new();
+    for row in &prior_entries {
+        *prior_counts.entry(row_entry_key(row)).or_default() += 1;
+    }
+    for key in &desired_entries {
+        let available = prior_counts.get_mut(key).is_some_and(|count| {
+            if *count > 0 {
+                *count -= 1;
+                true
+            } else {
+                false
+            }
+        });
+        if available {
+            continue;
+        }
+        state
+            .store
+            .add_profile_entry(
+                profile.id,
+                &NewToolProfileEntry {
+                    selector_type: key.selector_type.clone(),
+                    effect: key.effect.clone(),
+                    application_id: key.application_id,
+                    connection_id: key.connection_id,
+                    catalog_entry_id: key.catalog_entry_id,
+                    tool_name: key.tool_name.clone(),
+                    risk_level: key.risk_level.clone(),
+                    conditions: key
+                        .conditions
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str(raw).ok()),
+                },
+            )
+            .await?;
+    }
+    let _ = desired_set;
+
+    // Installs (purpose tool only) + audit on change.
+    if connection.connection_purpose == "tool" {
+        let existing_installs = state
+            .store
+            .list_connection_installs(company_id, connection.id)
+            .await?;
+        let mut final_targets: Vec<(String, String)> = desired_bindings
+            .iter()
+            .filter(|binding| binding.target_type == "company" || binding.target_type == "agent")
+            .map(|binding| (binding.target_type.clone(), binding.target_id.clone()))
+            .collect();
+        if input.preserve_existing_access {
+            for install in &existing_installs {
+                let pair = (install.target_type.clone(), install.target_id.clone());
+                if !final_targets.contains(&pair) {
+                    final_targets.push(pair);
+                }
+            }
+        }
+        let before: HashSet<(String, String)> = existing_installs
+            .iter()
+            .map(|install| (install.target_type.clone(), install.target_id.clone()))
+            .collect();
+        let after: HashSet<(String, String)> = final_targets.iter().cloned().collect();
+        let added: Vec<&(String, String)> = after.difference(&before).collect();
+        let removed: Vec<&(String, String)> = before.difference(&after).collect();
+        state
+            .store
+            .replace_connection_installs(
+                company_id,
+                connection.id,
+                &final_targets,
+                None,
+                actor_user_id,
+            )
+            .await?;
+        if !added.is_empty() || !removed.is_empty() {
+            let to_details = |pairs: &[&(String, String)]| {
+                Value::Array(
+                    pairs
+                        .iter()
+                        .map(|(target_type, target_id)| {
+                            json!({ "targetType": target_type, "targetId": target_id })
+                        })
+                        .collect(),
+                )
+            };
+            state
+                .store
+                .insert_audit_event(
+                    company_id,
+                    &NewToolAccessAuditEvent {
+                        gateway_id: None,
+                        gateway_token_id: None,
+                        gateway_public_id: None,
+                        client_name: None,
+                        correlation_id: None,
+                        connection_id: Some(connection.id),
+                        catalog_entry_id: None,
+                        actor_type: "user".to_owned(),
+                        actor_id: actor_user_id.map(str::to_owned),
+                        action: "connection_installs.changed".to_owned(),
+                        outcome: "success".to_owned(),
+                        reason_code: Some("installs_changed".to_owned()),
+                        details: json!({
+                            "added": to_details(&added),
+                            "removed": to_details(&removed),
+                        }),
+                    },
+                )
+                .await?;
+        }
+    }
+
+    // Binding diff: delete+recreate rows whose (target, priority,
+    // metadata) tuple changed (TS retained-row semantics).
+    let mut retained: HashSet<(String, String)> = HashSet::new();
+    for binding in &desired_bindings {
+        let existing = prior_bindings.iter().find(|prior| {
+            prior.target_type == binding.target_type
+                && prior.target_id == binding.target_id
+                && prior.priority == binding.priority
+                && prior.metadata == binding.metadata
+        });
+        if existing.is_some() {
+            retained.insert((binding.target_type.clone(), binding.target_id.clone()));
+        }
+    }
+    for prior in &prior_bindings {
+        if !retained.contains(&(prior.target_type.clone(), prior.target_id.clone())) {
+            state
+                .store
+                .delete_profile_bindings(
+                    company_id,
+                    profile.id,
+                    &prior.target_type,
+                    &prior.target_id,
+                )
+                .await?;
+        }
+    }
+    for binding in &desired_bindings {
+        let key = (binding.target_type.clone(), binding.target_id.clone());
+        if retained.contains(&key) {
+            continue;
+        }
+        state
+            .store
+            .create_profile_binding(
+                company_id,
+                profile.id,
+                &binding.target_type,
+                &binding.target_id,
+                binding.priority,
+                &binding.metadata,
+                None,
+                actor_user_id,
+            )
+            .await?;
+        retained.insert(key);
+    }
+    let binding_count = desired_bindings.len();
+
+    // Catalog review stamps.
+    let stamp = rfc3339_now();
+    for entry in &reviewed_unique {
+        state
+            .store
+            .stamp_catalog_entry_activated(company_id, *entry, actor_user_id, None, &stamp)
+            .await?;
+    }
+    for entry in &enabled_rows {
+        if entry.status != "quarantined" && entry.status != "disabled" && entry.status != "removed"
+        {
+            state
+                .store
+                .stamp_catalog_entry_activated(company_id, entry.id, actor_user_id, None, &stamp)
+                .await?;
+        }
+    }
+
+    let ask_first_offered: Vec<ToolCatalogEntryRow> = ask_first_rows
+        .iter()
+        .filter(|entry| entry_offered(entry))
+        .cloned()
+        .collect();
+    let policies = upsert_ask_first_policies(
+        state,
+        company_id,
+        connection,
+        &ask_first_offered,
+        !input.preserve_existing_access,
+        actor_user_id,
+    )
+    .await?;
+    let policy_count = policies.len();
+
+    // Connection + application activation (config markers).
+    let mut patch = ToolConnectionPatch {
+        status: Some("active".to_owned()),
+        enabled: Some(true),
+        agent_instructions: instructions_patch(input),
+        ..Default::default()
+    };
+    if connection.connection_purpose == "tool" {
+        let mut next_config = config_object(&connection.config);
+        next_config.remove("mcpPreserveAccess");
+        next_config.insert("agentAccessConfigured".to_owned(), Value::Bool(true));
+        if connection.transport == "mcp_remote" {
+            next_config.insert("mcpAgentAccessConfigured".to_owned(), Value::Bool(true));
+        }
+        let mut next_transport = config_object(&connection.transport_config);
+        next_transport.remove("mcpPreserveAccess");
+        next_transport.insert("agentAccessConfigured".to_owned(), Value::Bool(true));
+        if connection.transport == "mcp_remote" {
+            next_transport.insert("mcpAgentAccessConfigured".to_owned(), Value::Bool(true));
+        }
+        patch.config = Some(Value::Object(next_config).to_string());
+        patch.transport_config = Some(Value::Object(next_transport).to_string());
+    }
+    let updated = state
+        .store
+        .update_tool_connection(company_id, connection.id, &patch)
+        .await?
+        .ok_or_else(|| ApiError::not_found(NOT_FOUND_TEXT))?;
+    state
+        .store
+        .update_tool_application(
+            company_id,
+            connection.application_id,
+            &paperclip_db::ToolApplicationPatch {
+                status: Some("active".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let (entries, bindings) = finish_profile_details(state, profile.id).await?;
+    let outcome = FinishOutcome {
+        envelope: json!({
+            "connection": connection_json(&updated),
+            "profile": profile_json(&profile),
+            "profileEntries": entries,
+            "profileBindings": bindings,
+            "policies": policies,
+        }),
+        profile_id: profile.id,
+        profile_entry_count: desired_entries.len(),
+        profile_binding_count: binding_count,
+        ask_first_policy_count: policy_count,
+        reviewed_count: reviewed_unique.len(),
+    };
+    Ok(outcome)
+}
+
+// ----------------------------------------------------------------
+// Credential bindings sync (TS syncConnectionCredentialBindings)
+// ----------------------------------------------------------------
+
+fn credential_ref_config_path(reference: &Value) -> Option<String> {
+    let name = reference.get("name").and_then(Value::as_str)?;
+    if ["credentials.", "headers.", "oauth.", "remote."]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        Some(name.to_owned())
+    } else {
+        Some(format!("credentials.{name}"))
+    }
+}
+
+/// Replace a connection's secret bindings + user declarations
+/// from its current refs (connection row + active grants +
+/// `extra_refs`), mirroring TS: user-scope secrets become
+/// declarations, company-scope become bindings.
+async fn sync_connection_bindings(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    extra_refs: &[Value],
+) -> Result<(), ApiError> {
+    #[derive(Debug, Clone)]
+    struct RawBinding {
+        secret_id: String,
+        config_path: String,
+        required: bool,
+        label: Option<String>,
+    }
+    let mut raw: Vec<RawBinding> = Vec::new();
+    for reference in parse_refs(&connection.credential_refs) {
+        if let (Some(secret_id), Some(config_path)) = (
+            ref_secret_id(&reference),
+            credential_ref_config_path(&reference),
+        ) {
+            raw.push(RawBinding {
+                secret_id,
+                config_path,
+                required: true,
+                label: None,
+            });
+        }
+    }
+    let grants = state
+        .store
+        .list_connection_grants(connection.company_id, connection.id)
+        .await?;
+    let mut grant_ref_values: Vec<Value> = Vec::new();
+    for grant in &grants {
+        if grant.status == "active" {
+            grant_ref_values.extend(parse_refs(&grant.credential_secret_refs));
+        }
+    }
+    let secret_ref_values: Vec<Value> = parse_refs(&connection.credential_secret_refs)
+        .into_iter()
+        .chain(extra_refs.iter().cloned())
+        .chain(grant_ref_values)
+        .collect();
+    for reference in &secret_ref_values {
+        if let (Some(secret_id), Some(config_path)) =
+            (ref_secret_id(reference), ref_config_path(reference))
+        {
+            raw.push(RawBinding {
+                secret_id,
+                config_path,
+                required: reference
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                label: reference
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            });
+        }
+    }
+    // Dedup by secret+path, later wins (TS Map semantics).
+    let mut by_key: HashMap<(String, String), RawBinding> = HashMap::new();
+    let mut order: Vec<(String, String)> = Vec::new();
+    for binding in raw {
+        let key = (binding.secret_id.clone(), binding.config_path.clone());
+        if !by_key.contains_key(&key) {
+            order.push(key.clone());
+        }
+        by_key.insert(key, binding);
+    }
+    let bindings: Vec<&RawBinding> = order.iter().filter_map(|key| by_key.get(key)).collect();
+    let secret_ids: Vec<String> = bindings
+        .iter()
+        .map(|binding| binding.secret_id.clone())
+        .collect();
+    let secrets = state
+        .store
+        .list_secrets_by_ids(connection.company_id, &secret_ids)
+        .await?;
+    let secret_by_id: HashMap<String, &paperclip_db::SecretRow> = secrets
+        .iter()
+        .map(|secret| (secret.id.to_string(), secret))
+        .collect();
+
+    // User-scope declarations (replace-all).
+    let mut declarations: Vec<UserSecretDeclarationRef> = Vec::new();
+    let mut seen_declarations: HashSet<(String, String)> = HashSet::new();
+    for binding in &bindings {
+        let Some(secret) = secret_by_id.get(&binding.secret_id) else {
+            continue;
+        };
+        if secret.scope != "user" {
+            continue;
+        }
+        let Some(definition_id_raw) = secret.user_secret_definition_id.as_deref() else {
+            continue;
+        };
+        let Ok(definition_id) = Uuid::parse_str(definition_id_raw) else {
+            continue;
+        };
+        let Some(definition) = state
+            .store
+            .get_user_secret_definition(connection.company_id, definition_id)
+            .await?
+        else {
+            continue;
+        };
+        let key = (definition.key.clone(), binding.config_path.clone());
+        if !seen_declarations.insert(key) {
+            continue;
+        }
+        declarations.push(UserSecretDeclarationRef {
+            definition_id,
+            config_path: binding.config_path.clone(),
+            env_key: binding.config_path.clone(),
+            version_selector: Some("latest".to_owned()),
+            required: Some(binding.required),
+            allow_missing_override: None,
+            label: binding.label.clone(),
+        });
+    }
+    state
+        .store
+        .sync_user_secret_declarations_for_target(
+            connection.company_id,
+            "tool_connection",
+            &connection.id.to_string(),
+            &declarations,
+            true,
+            None,
+        )
+        .await?;
+
+    // Company bindings (replace-all; missing rows count company
+    // scope like TS, so the store assert surfaces the defect).
+    let company_refs: Vec<SecretRef> = bindings
+        .iter()
+        .filter(|binding| {
+            secret_by_id
+                .get(&binding.secret_id)
+                .is_none_or(|secret| secret.scope != "user")
+        })
+        .filter_map(|binding| {
+            Uuid::parse_str(&binding.secret_id)
+                .ok()
+                .map(|secret_id| SecretRef {
+                    secret_id,
+                    config_path: binding.config_path.clone(),
+                    version_selector: Some("latest".to_owned()),
+                    required: Some(binding.required),
+                    label: binding.label.clone(),
+                    projection_class: None,
+                    projection_allowlist_key: None,
+                })
+        })
+        .collect();
+    state
+        .store
+        .sync_secret_refs_for_target(
+            connection.company_id,
+            "tool_connection",
+            &connection.id.to_string(),
+            &company_refs,
+            true,
+        )
+        .await?;
+    Ok(())
+}
+
+// ----------------------------------------------------------------
+// Finalize service (TS finalizeOAuthAccess, HTTP-route shape)
+// ----------------------------------------------------------------
+
+fn signin_cancelled_conflict(err: paperclip_db::StoreError) -> ApiError {
+    match err {
+        paperclip_db::StoreError::InvalidData(ref field, _)
+            if field == "oauth_sign_in_cancelled" =>
+        {
+            ApiError::conflict("This sign-in was cancelled. Start the connection again.")
+        }
+        other => ApiError::from(other),
+    }
+}
+
+fn recommended_ask_first_risks(source_template_key: Option<&str>) -> HashSet<String> {
+    let empty = HashSet::new();
+    let Some(key) = source_template_key else {
+        return empty;
+    };
+    let Some(app) = find_gallery_app(key) else {
+        return empty;
+    };
+    let slug = app.get("slug").and_then(Value::as_str).unwrap_or_default();
+    let mut risks = HashSet::new();
+    let flagged = match slug {
+        "enterpret" | "spreadjam" | "okara" | "kitful" => true,
+        "gmail" => app
+            .get("methods")
+            .and_then(Value::as_array)
+            .is_some_and(|methods| {
+                methods.iter().any(|method| {
+                    method
+                        .get("capabilityProfile")
+                        .and_then(|profile| profile.get("key"))
+                        .and_then(Value::as_str)
+                        == Some("archive")
+                })
+            }),
+        _ => false,
+    };
+    if flagged {
+        risks.insert("write".to_owned());
+        risks.insert("destructive".to_owned());
+    }
+    risks
+}
+
+async fn create_promoted_company_secret(
+    state: &AppState,
+    company_id: Uuid,
+    connection: &ToolConnectionRow,
+    config_path: &str,
+    label: &str,
+    plaintext: &str,
+    actor_user_id: &str,
+) -> Result<Uuid, ApiError> {
+    let provider = crate::services::secrets::global_provider(&state.config)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let ciphertext = provider
+        .encrypt(&company_id.to_string(), plaintext)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let sanitized: String = config_path
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let secret = state
+        .store
+        .create_secret_wide(NewSecret {
+            company_id,
+            name: format!(
+                "{} {label} {}",
+                connection.name,
+                &Uuid::new_v4().to_string()[..8]
+            ),
+            key: Some(format!("tool_app.{}.{sanitized}", Uuid::new_v4())),
+            scope: "company".to_owned(),
+            ciphertext: ciphertext.clone(),
+            created_by_user_id: Some(actor_user_id.to_owned()),
+            provider: Some("local_encrypted".to_owned()),
+            description: Some(format!(
+                "Credential for {} ({config_path}).",
+                connection.name
+            )),
+            external_ref: None,
+            provider_config_id: None,
+            owner_user_id: None,
+            user_secret_definition_id: None,
+            owner_agent_id: None,
+            owner_project_id: None,
+            owner_plugin_id: None,
+            value_sha256: crate::auth::sha256_hex(plaintext),
+            fingerprint_sha256: crate::auth::sha256_hex(&ciphertext),
+        })
+        .await?;
+    Ok(secret.id)
+}
+
+async fn finalize_connection(
+    state: &AppState,
+    company_id: Uuid,
+    connection: ToolConnectionRow,
+    grant_kind: &str,
+    actor_user: Option<&str>,
+) -> Result<FinishOutcome, ApiError> {
+    if connection.auth_kind != "oauth" {
+        return Err(ApiError::bad_request(
+            "This connection does not use browser sign-in",
+        ));
+    }
+    let cancelled = connection.status == "disabled"
+        && connection.last_error.as_deref() == Some("oauth_sign_in_cancelled");
+    if connection.status == "archived" || cancelled {
+        return Err(ApiError::conflict(
+            "Archived app connections cannot be finished",
+        ));
+    }
+    let Some(actor_user) = actor_user else {
+        return Err(ApiError::bad_request(
+            "Finishing browser sign-in requires a signed-in user",
+        ));
+    };
+    let personal_grant = state
+        .store
+        .get_personal_connection_grant(company_id, connection.id, actor_user)
+        .await?;
+    let personal_refs: Vec<Value> = personal_grant
+        .as_ref()
+        .map(|grant| parse_refs(&grant.credential_secret_refs))
+        .unwrap_or_default();
+    let connection_secret_refs = parse_refs(&connection.credential_secret_refs);
+    let mut current = connection.clone();
+
+    if connection.credential_source == "vercel_connect" {
+        let org_grant = state
+            .store
+            .get_default_org_connection_grant(company_id, connection.id)
+            .await?;
+        let selected = if grant_kind == "user" {
+            personal_grant.as_ref()
+        } else {
+            org_grant.as_ref()
+        };
+        let selected_ok = selected.is_some_and(|grant| {
+            grant.status == "active"
+                && grant
+                    .external_credential
+                    .as_deref()
+                    .is_some_and(|raw| !raw.trim().is_empty() && raw.trim() != "null")
+        });
+        if !selected_ok {
+            return Err(ApiError::conflict(
+                "The selected Vercel Connect identity is missing. Authorize this connection again.",
+            ));
+        }
+        let expected_policy = if grant_kind == "user" {
+            "per_user"
+        } else {
+            "shared"
+        };
+        if connection.credential_policy != expected_policy {
+            return Err(ApiError::conflict(
+                "Vercel Connect identity scope is fixed when the connector is attached. Create a new connection to change it.",
+            ));
+        }
+    } else if grant_kind == "user" {
+        let personal_ok = personal_grant
+            .as_ref()
+            .is_some_and(|grant| grant.status == "active" && !personal_refs.is_empty());
+        if !personal_ok {
+            return Err(ApiError::conflict(
+                "Your connected identity is missing. Connect this app again before choosing Just me.",
+            ));
+        }
+        if connection.credential_policy == "shared" && !connection_secret_refs.is_empty() {
+            return Err(ApiError::conflict(
+                "This connection already uses a company identity",
+            ));
+        }
+        let stripped_refs: Vec<Value> = parse_refs(&connection.credential_refs)
+            .into_iter()
+            .filter(|reference| {
+                reference.get("name").and_then(Value::as_str) != Some("oauth.access_token")
+            })
+            .collect();
+        let stripped_secret_refs: Vec<Value> = connection_secret_refs
+            .iter()
+            .filter(|reference| {
+                !matches!(
+                    ref_config_path(reference).as_deref(),
+                    Some("oauth.access_token" | "oauth.refresh_token")
+                )
+            })
+            .cloned()
+            .collect();
+        let updated = state
+            .store
+            .apply_finalize_personal_branch(
+                company_id,
+                connection.id,
+                &refs_json(&stripped_refs),
+                &refs_json(&stripped_secret_refs),
+                &rfc3339_now(),
+            )
+            .await
+            .map_err(signin_cancelled_conflict)?
+            .ok_or_else(|| ApiError::not_found(NOT_FOUND_TEXT))?;
+        sync_connection_bindings(state, &updated, &personal_refs).await?;
+        current = updated;
+    } else if !(connection.credential_policy == "shared" && !connection_secret_refs.is_empty()) {
+        // Organization promotion (grantKind organization|agent, OD-4).
+        let Some(personal) = personal_grant.as_ref() else {
+            return Err(ApiError::conflict(
+                "Your connected identity is missing. Connect this app again before sharing it.",
+            ));
+        };
+        if personal.status != "active" || personal_refs.is_empty() {
+            return Err(ApiError::conflict(
+                "Your connected identity is missing. Connect this app again before sharing it.",
+            ));
+        }
+        let personal_secret_ids: Vec<String> =
+            personal_refs.iter().filter_map(ref_secret_id).collect();
+        let secret_rows = state
+            .store
+            .list_secrets_by_ids(company_id, &personal_secret_ids)
+            .await?;
+        let secret_by_id: HashMap<String, &paperclip_db::SecretRow> = secret_rows
+            .iter()
+            .map(|secret| (secret.id.to_string(), secret))
+            .collect();
+        let provider = crate::services::secrets::global_provider(&state.config)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let mut promoted_refs: Vec<Value> = Vec::new();
+        let promotion = (async {
+            for reference in &personal_refs {
+                let secret_id = ref_secret_id(reference).unwrap_or_default();
+                let row = secret_by_id.get(&secret_id);
+                let Some(row) = row else {
+                    return Err(ApiError::forbidden(
+                        "Only your own connected identity can be shared with the company",
+                    ));
+                };
+                if row.scope != "user"
+                    || row.owner_user_id.as_deref() != Some(actor_user)
+                    || row.user_secret_definition_id.is_none()
+                {
+                    return Err(ApiError::forbidden(
+                        "Only your own connected identity can be shared with the company",
+                    ));
+                }
+                let config_path = ref_config_path(reference).unwrap_or_default();
+                if !matches!(
+                    config_path.as_str(),
+                    "oauth.access_token" | "oauth.refresh_token" | "oauth.client_secret"
+                ) {
+                    return Err(ApiError::bad_request(
+                        "The connected identity contains an unsupported OAuth credential",
+                    ));
+                }
+                let definition_id =
+                    Uuid::parse_str(row.user_secret_definition_id.as_deref().unwrap_or_default())
+                        .map_err(|_| {
+                        ApiError::validation("The connected identity could not be read")
+                    })?;
+                let user_secret = state
+                    .store
+                    .get_user_secret_value(company_id, actor_user, definition_id)
+                    .await?;
+                let Some(user_secret) = user_secret else {
+                    return Err(ApiError::validation(
+                        "The connected identity could not be read",
+                    ));
+                };
+                let plaintext = provider
+                    .decrypt(&company_id.to_string(), &user_secret.ciphertext)
+                    .map_err(|_| {
+                        ApiError::validation("The connected identity could not be read")
+                    })?;
+                let label = reference
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("OAuth credential")
+                    .to_owned();
+                // createOrRotate against already-promoted refs.
+                let existing_promoted = promoted_refs.iter().find(|existing| {
+                    ref_config_path(existing).as_deref() == Some(config_path.as_str())
+                });
+                let promoted_secret_id = match existing_promoted {
+                    Some(existing) => {
+                        let existing_uuid =
+                            Uuid::parse_str(&ref_secret_id(existing).unwrap_or_default())
+                                .map_err(|_| ApiError::internal("promoted secret id"))?;
+                        let ciphertext = provider
+                            .encrypt(&company_id.to_string(), &plaintext)
+                            .map_err(|err| ApiError::internal(err.to_string()))?;
+                        state
+                            .store
+                            .update_secret_ciphertext(existing_uuid, &ciphertext)
+                            .await?;
+                        existing_uuid
+                    }
+                    None => {
+                        create_promoted_company_secret(
+                            state,
+                            company_id,
+                            &connection,
+                            &config_path,
+                            &label,
+                            &plaintext,
+                            actor_user,
+                        )
+                        .await?
+                    }
+                };
+                let mut promoted = reference.clone();
+                if let Some(object) = promoted.as_object_mut() {
+                    object.insert("secretId".to_owned(), json!(promoted_secret_id.to_string()));
+                    object.insert("versionSelector".to_owned(), json!("latest"));
+                    object.insert("configPath".to_owned(), json!(config_path));
+                    object.insert(
+                        "required".to_owned(),
+                        Value::Bool(config_path == "oauth.access_token"),
+                    );
+                    object.insert("label".to_owned(), json!(label));
+                }
+                promoted_refs.push(promoted);
+            }
+            let access_ref = promoted_refs
+                .iter()
+                .find(|reference| {
+                    ref_config_path(reference).as_deref() == Some("oauth.access_token")
+                })
+                .cloned();
+            let Some(access_ref) = access_ref else {
+                return Err(ApiError::validation(
+                    "The connected identity is missing its OAuth access token",
+                ));
+            };
+            let mut combined: Vec<Value> = connection_secret_refs
+                .iter()
+                .filter(|reference| {
+                    !matches!(
+                        ref_config_path(reference).as_deref(),
+                        Some("oauth.access_token" | "oauth.refresh_token")
+                    )
+                })
+                .cloned()
+                .collect();
+            combined.extend(promoted_refs.iter().cloned());
+            let org_grant = state
+                .store
+                .get_default_org_connection_grant(company_id, connection.id)
+                .await?;
+            let updated = state
+                .store
+                .apply_finalize_promotion(
+                    company_id,
+                    connection.id,
+                    &personal.id,
+                    &personal.provider_tenant,
+                    org_grant.as_ref().map(|grant| grant.id.as_str()),
+                    &refs_json(&combined),
+                    &ref_secret_id(&access_ref).unwrap_or_default(),
+                    actor_user,
+                    &rfc3339_now(),
+                )
+                .await
+                .map_err(signin_cancelled_conflict)?
+                .ok_or_else(|| ApiError::not_found(NOT_FOUND_TEXT))?;
+            Ok::<ToolConnectionRow, ApiError>(updated)
+        })
+        .await;
+        let updated = match promotion {
+            Ok(updated) => updated,
+            Err(error) => {
+                // TS failure forensics: delete promoted secrets.
+                let promoted_ids: Vec<String> =
+                    promoted_refs.iter().filter_map(ref_secret_id).collect();
+                for secret_id in promoted_ids {
+                    if let Ok(parsed) = Uuid::parse_str(&secret_id) {
+                        let _ = state.store.delete_secret(parsed).await;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        current = updated;
+        sync_connection_bindings(state, &current, &[]).await?;
+        for secret_id in &personal_secret_ids {
+            if let Ok(parsed) = Uuid::parse_str(secret_id) {
+                let _ = state.store.delete_secret(parsed).await;
+            }
+        }
+    }
+
+    // Finish delegation (HTTP route: no setupAccess/requestingAgent).
+    let catalog = state
+        .store
+        .list_tool_catalog_entries(company_id, current.id)
+        .await?;
+    let active: Vec<&ToolCatalogEntryRow> = catalog
+        .iter()
+        .filter(|entry| entry.status == "active")
+        .collect();
+    let config = config_object(&current.config);
+    let risks =
+        recommended_ask_first_risks(config.get("sourceTemplateKey").and_then(Value::as_str));
+    let finish_input = FinishInput {
+        agent_instructions: None,
+        preserve_existing_access: false,
+        enabled_ids: active.iter().map(|entry| entry.id).collect(),
+        ask_first_ids: active
+            .iter()
+            .filter(|entry| risks.contains(entry.risk_level.as_str()))
+            .map(|entry| entry.id)
+            .collect(),
+        reviewed_ids: Vec::new(),
+        access: FinishAccess::AllAgents,
+    };
+    let outcome =
+        finish_connection(state, company_id, &current, &finish_input, Some(actor_user)).await?;
+    state
+        .store
+        .insert_connection_install_ignore(
+            company_id,
+            current.id,
+            "company",
+            &company_id.to_string(),
+            Some(actor_user),
+            None,
+            &rfc3339_now(),
+        )
+        .await?;
+    Ok(outcome)
+}
+
+fn json_response(status: StatusCode, value: Value) -> Response {
+    (status, Json(value)).into_response()
+}
+
+async fn log_tool_activity(
+    state: &AppState,
+    company_id: Uuid,
+    actor_user: &str,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    details: Value,
+) -> Result<(), ApiError> {
+    state
+        .store
+        .log_activity(
+            company_id,
+            "user",
+            actor_user,
+            action,
+            entity_type,
+            entity_id,
+            None,
+            None,
+            &details,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn finalize_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((raw_company, raw_connection)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Result<Response, ApiError> {
+    let body = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let grant_kind = parse_finalize_body(&body)?;
+    let company_id = parse_company(&raw_company)?;
+    let connection_id = parse_connection_id(&raw_connection)?;
+    let connection = load_connection(&state, company_id, connection_id).await?;
+    let _actor_user = require_configure_access(&state, &actor, company_id, &connection).await?;
+    let signed_in_user = actor_user_id(&actor);
+    let activity_user = signed_in_user
+        .clone()
+        .unwrap_or_else(|| actor_user_id(&actor).unwrap_or_else(|| "local-board".to_owned()));
+    let outcome = finalize_connection(
+        &state,
+        company_id,
+        connection,
+        &grant_kind,
+        signed_in_user.as_deref(),
+    )
+    .await?;
+    log_tool_activity(
+        &state,
+        company_id,
+        &activity_user,
+        "tool_app.oauth_access_finalized",
+        "tool_connection",
+        &connection_id.to_string(),
+        json!({
+            "grantKind": grant_kind,
+            "profileId": outcome.profile_id.to_string(),
+            "profileEntryCount": outcome.profile_entry_count,
+        }),
+    )
+    .await?;
+    Ok(json_response(StatusCode::OK, outcome.envelope))
+}
+
+async fn finish_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((raw_company, raw_connection)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Result<Response, ApiError> {
+    let body = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let input = parse_finish_body(&body)?;
+    let company_id = parse_company(&raw_company)?;
+    let connection_id = parse_connection_id(&raw_connection)?;
+    let connection = load_connection(&state, company_id, connection_id).await?;
+    let actor_user = require_configure_access(&state, &actor, company_id, &connection).await?;
+    let outcome =
+        finish_connection(&state, company_id, &connection, &input, Some(&actor_user)).await?;
+    log_tool_activity(
+        &state,
+        company_id,
+        &actor_user,
+        "tool_app.finished",
+        "tool_connection",
+        &connection.id.to_string(),
+        json!({
+            "profileId": outcome.profile_id.to_string(),
+            "profileEntryCount": outcome.profile_entry_count,
+            "profileBindingCount": outcome.profile_binding_count,
+            "askFirstPolicyCount": outcome.ask_first_policy_count,
+            "reviewedCatalogEntryCount": outcome.reviewed_count,
+            "access": input.access.access_summary(),
+        }),
+    )
+    .await?;
+    Ok(json_response(StatusCode::OK, outcome.envelope))
+}
+
+impl FinishAccess {
+    fn access_summary(&self) -> Value {
+        match self {
+            FinishAccess::AllAgents => json!("all_agents"),
+            FinishAccess::Agents(ids) => json!({
+                "agentIds": ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            }),
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// Cancel service (TS abandonFirstSignIn + removeConnection DB legs)
+// ----------------------------------------------------------------
+
+const SIGN_IN_CANCELLED: &str = "oauth_sign_in_cancelled";
+const INLINE_OAUTH_TOKEN_FIELDS: [&str; 6] = [
+    "access_token",
+    "refresh_token",
+    "accessToken",
+    "refreshToken",
+    "client_secret",
+    "clientSecret",
+];
+
+fn sign_in_cancelled(connection: &ToolConnectionRow) -> bool {
+    connection.status == "disabled" && connection.last_error.as_deref() == Some(SIGN_IN_CANCELLED)
+}
+
+fn oauth_config_object(connection: &ToolConnectionRow) -> Map<String, Value> {
+    let config = config_object(&connection.config);
+    match config.get("oauth") {
+        Some(Value::Object(oauth)) => oauth.clone(),
+        _ => Map::new(),
+    }
+}
+
+fn holds_inline_oauth_token(raw_config: &str) -> bool {
+    let config = config_object(raw_config);
+    match config.get("oauth") {
+        Some(Value::Object(oauth)) => INLINE_OAUTH_TOKEN_FIELDS
+            .iter()
+            .any(|field| oauth.contains_key(*field)),
+        _ => false,
+    }
+}
+
+fn connection_has_oauth_credential(
+    connection: &ToolConnectionRow,
+    grants: &[ConnectionGrantRow],
+) -> bool {
+    let oauth = oauth_config_object(connection);
+    let truthy = |key: &str| {
+        oauth
+            .get(key)
+            .is_some_and(|value| !value.is_null() && value != &Value::Bool(false))
+    };
+    if truthy("connectedAt") || truthy("reauthorizationRequiredAt") {
+        return true;
+    }
+    let oauth_paths = ["oauth.access_token", "oauth.refresh_token"];
+    if parse_refs(&connection.credential_secret_refs)
+        .iter()
+        .any(|reference| {
+            ref_config_path(reference).is_some_and(|path| oauth_paths.contains(&path.as_str()))
+        })
+    {
+        return true;
+    }
+    if parse_refs(&connection.credential_refs)
+        .iter()
+        .any(|reference| {
+            reference
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| oauth_paths.contains(&name))
+        })
+    {
+        return true;
+    }
+    if holds_inline_oauth_token(&connection.config)
+        || holds_inline_oauth_token(&connection.transport_config)
+    {
+        return true;
+    }
+    grants.iter().any(|grant| {
+        let has_external = grant
+            .external_credential
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty() && raw.trim() != "null");
+        let tenant = serde_json::from_str::<Value>(&grant.provider_tenant).unwrap_or(Value::Null);
+        let consented = tenant
+            .get("oauth")
+            .and_then(|oauth| oauth.get("consentedAt"))
+            .is_some_and(|value| !value.is_null());
+        let grant_refs = parse_refs(&grant.credential_secret_refs)
+            .iter()
+            .any(|reference| {
+                ref_config_path(reference).is_some_and(|path| oauth_paths.contains(&path.as_str()))
+            });
+        has_external || consented || grant_refs
+    })
+}
+
+fn connection_awaits_first_sign_in(
+    connection: &ToolConnectionRow,
+    grants: &[ConnectionGrantRow],
+) -> bool {
+    if sign_in_cancelled(connection) {
+        return true;
+    }
+    let oauth = oauth_config_object(connection);
+    connection.status == "draft"
+        && connection.auth_kind == "oauth"
+        && oauth.get("grantType").and_then(Value::as_str) != Some("client_credentials")
+        && connection.last_error.as_deref() != Some("connection_identity_rollback_failed")
+        && !connection_has_oauth_credential(connection, grants)
+}
+
+fn without_inline_oauth_tokens(raw_config: &str) -> String {
+    let mut config = config_object(raw_config);
+    let mut changed = false;
+    if let Some(Value::Object(oauth)) = config.get_mut("oauth") {
+        for field in INLINE_OAUTH_TOKEN_FIELDS {
+            if oauth.remove(field).is_some() {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Value::Object(config).to_string()
+    } else {
+        raw_config.to_owned()
+    }
+}
+
+struct RemovalCounters {
+    details: Value,
+    application_archived: bool,
+    connection: ToolConnectionRow,
+}
+
+async fn remove_profile_for_connection(
+    state: &AppState,
+    company_id: Uuid,
+    profile: &paperclip_db::ToolProfileRow,
+    now: &str,
+) -> Result<(String, usize, usize, u64, u64), ApiError> {
+    let entries = state.store.list_profile_entries(profile.id).await?;
+    let mut entries_removed = 0usize;
+    for entry in &entries {
+        if state.store.delete_profile_entry(entry.id).await?.is_some() {
+            entries_removed += 1;
+        }
+    }
+    let bindings = state.store.list_profile_bindings(profile.id).await?;
+    let bindings_removed = bindings.len();
+    for binding in &bindings {
+        state
+            .store
+            .delete_profile_bindings(
+                company_id,
+                profile.id,
+                &binding.target_type,
+                &binding.target_id,
+            )
+            .await?;
+    }
+    let gateways: Vec<Uuid> = state
+        .store
+        .list_named_gateways(company_id)
+        .await?
+        .iter()
+        .filter(|gateway| gateway.profile_id == profile.id)
+        .map(|gateway| gateway.id)
+        .collect();
+    if gateways.is_empty() {
+        let outcome = state
+            .store
+            .delete_tool_profile(profile.id, false, None)
+            .await?;
+        if matches!(
+            outcome,
+            paperclip_db::DeleteToolProfileOutcome::Deleted { .. }
+        ) {
+            return Ok((
+                "deleted".to_owned(),
+                entries_removed,
+                bindings_removed,
+                0,
+                0,
+            ));
+        }
+    }
+    state
+        .store
+        .update_tool_profile(
+            profile.id,
+            &ToolProfilePatch {
+                status: Some("archived".to_owned()),
+                default_action: Some("deny".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let (tokens, sessions) = state
+        .store
+        .revoke_gateway_credentials_for_gateways(company_id, &gateways, now)
+        .await?;
+    let _ = now;
+    Ok((
+        "archived".to_owned(),
+        entries_removed,
+        bindings_removed,
+        tokens,
+        sessions,
+    ))
+}
+
+/// TS `removeConnection` DB legs (provider HTTP + runtime stop
+/// deferred loud, plan D3/W3-20c).
+async fn remove_connection(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    actor_user: &str,
+) -> Result<RemovalCounters, ApiError> {
+    let company_id = connection.company_id;
+    let now = rfc3339_now();
+    let grants_before = state
+        .store
+        .list_connection_grants(company_id, connection.id)
+        .await?;
+    let grants_revoked = state
+        .store
+        .revoke_all_connection_grants(company_id, connection.id, Some(actor_user), None, &now)
+        .await?;
+    let secret_bindings_removed = state
+        .store
+        .delete_secret_bindings_for_connection(company_id, connection.id)
+        .await?;
+    let installs_removed = state
+        .store
+        .delete_connection_installs_for_connection(company_id, connection.id)
+        .await?;
+
+    let mut gateway_tokens_revoked = 0u64;
+    let mut gateway_sessions_revoked = 0u64;
+    let mut app_profile_outcome = "absent".to_owned();
+    let mut app_profile_entries_removed = 0usize;
+    let mut app_profile_bindings_removed = 0usize;
+    if let Some(profile) = state
+        .store
+        .find_tool_profile_by_key(company_id, &format!("app:{}", connection.id))
+        .await?
+    {
+        let (outcome, entries, bindings, tokens, sessions) =
+            remove_profile_for_connection(state, company_id, &profile, &now).await?;
+        app_profile_outcome = outcome;
+        app_profile_entries_removed = entries;
+        app_profile_bindings_removed = bindings;
+        gateway_tokens_revoked += tokens;
+        gateway_sessions_revoked += sessions;
+    }
+
+    // Connection-intent profiles for this connection.
+    let all_profiles = state.store.list_tool_profiles(company_id).await?;
+    for profile in &all_profiles {
+        let is_intent = profile.metadata.get("source").and_then(Value::as_str)
+            == Some("connection_intent")
+            && profile.metadata.get("connectionId").and_then(Value::as_str)
+                == Some(connection.id.to_string().as_str());
+        if !is_intent {
+            continue;
+        }
+        let (_, _, _, tokens, sessions) =
+            remove_profile_for_connection(state, company_id, profile, &now).await?;
+        gateway_tokens_revoked += tokens;
+        gateway_sessions_revoked += sessions;
+    }
+    // Connection-intent policies for this connection.
+    let policies = state.store.list_policies(company_id).await?;
+    for policy in &policies {
+        let is_intent_policy = policy.policy_type == "require_approval"
+            && policy
+                .config
+                .as_ref()
+                .and_then(|config| config.get("source"))
+                .and_then(Value::as_str)
+                == Some("connection_intent")
+            && policy
+                .config
+                .as_ref()
+                .and_then(|config| config.get("connectionId"))
+                .and_then(Value::as_str)
+                == Some(connection.id.to_string().as_str());
+        if is_intent_policy {
+            state.store.delete_policy(policy.id).await?;
+        }
+    }
+
+    let catalog_removed = state
+        .store
+        .mark_all_catalog_entries_removed(company_id, connection.id, &now)
+        .await?;
+    let oauth_states_discarded = state
+        .store
+        .delete_oauth_states_for_connection(company_id, connection.id)
+        .await?;
+    let token_hashes_cleared = state
+        .store
+        .clear_connection_token_hashes(company_id, connection.id)
+        .await?;
+    let open_tool_calls_closed = state
+        .store
+        .cancel_abandoned_invocations_for_connection(company_id, connection.id, &now)
+        .await?;
+
+    let (archived_row, application_archived) = state
+        .store
+        .archive_connection_and_maybe_application(company_id, connection.id, &now)
+        .await?
+        .ok_or_else(|| ApiError::not_found(NOT_FOUND_TEXT))?;
+
+    // Owned-secret classification (removal.ts:121-176).
+    let mut candidates: Vec<String> = Vec::new();
+    let push_candidate = |id: Option<String>, sink: &mut Vec<String>| {
+        if let Some(id) = id
+            && !id.is_empty()
+            && !sink.contains(&id)
+        {
+            sink.push(id);
+        }
+    };
+    let config = config_object(&connection.config);
+    if let Some(discovery) = config.get("aggregatorDiscovery").and_then(Value::as_object) {
+        for value in discovery.values() {
+            push_candidate(
+                value
+                    .get("secretId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                &mut candidates,
+            );
+        }
+    }
+    for reference in parse_refs(&connection.credential_refs) {
+        push_candidate(ref_secret_id(&reference), &mut candidates);
+    }
+    for reference in parse_refs(&connection.credential_secret_refs) {
+        push_candidate(ref_secret_id(&reference), &mut candidates);
+    }
+    for grant in &grants_before {
+        for reference in parse_refs(&grant.credential_secret_refs) {
+            push_candidate(ref_secret_id(&reference), &mut candidates);
+        }
+    }
+    let secret_rows = state
+        .store
+        .list_secrets_by_ids(company_id, &candidates)
+        .await?;
+    let secret_by_id: HashMap<String, &paperclip_db::SecretRow> = secret_rows
+        .iter()
+        .map(|secret| (secret.id.to_string(), secret))
+        .collect();
+    let referenced = state
+        .store
+        .secret_ids_referenced_elsewhere(company_id, connection.id, &candidates)
+        .await?;
+    let mut dedicated_definitions: HashSet<String> = HashSet::new();
+    for secret in secret_rows.iter().filter(|secret| secret.scope == "user") {
+        let Some(definition_raw) = secret.user_secret_definition_id.as_deref() else {
+            continue;
+        };
+        let Ok(definition_id) = Uuid::parse_str(definition_raw) else {
+            continue;
+        };
+        let Some(definition) = state
+            .store
+            .get_user_secret_definition(company_id, definition_id)
+            .await?
+        else {
+            continue;
+        };
+        if definition.key.starts_with("tool_app.")
+            || definition
+                .key
+                .starts_with(&format!("tool_oauth.{}.", connection.id))
+        {
+            dedicated_definitions.insert(definition.id.to_string());
+        }
+    }
+    let mut secrets_revoked = 0u64;
+    let mut secrets_retained = 0u64;
+    for secret_id in &candidates {
+        let owned = match secret_by_id.get(secret_id) {
+            None => true,
+            Some(secret) => {
+                let dedicated =
+                    if secret.scope == "user" && secret.user_secret_definition_id.is_some() {
+                        dedicated_definitions.contains(
+                            secret
+                                .user_secret_definition_id
+                                .as_deref()
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        secret.scope == "company"
+                            && secret.user_secret_definition_id.is_none()
+                            && secret.key.starts_with("tool_app.")
+                    };
+                dedicated && !referenced.contains(secret_id)
+            }
+        };
+        if owned {
+            if let Ok(parsed) = Uuid::parse_str(secret_id)
+                && state.store.delete_secret(parsed).await.is_ok()
+            {
+                secrets_revoked += 1;
+            }
+        } else {
+            secrets_retained += 1;
+        }
+    }
+
+    let credential_refs_cleared = (parse_refs(&connection.credential_refs).len()
+        + parse_refs(&connection.credential_secret_refs).len())
+        as u64;
+    let cleared = state
+        .store
+        .clear_connection_credentials(
+            company_id,
+            connection.id,
+            &without_inline_oauth_tokens(&archived_row.config),
+            &without_inline_oauth_tokens(&archived_row.transport_config),
+            &now,
+        )
+        .await?
+        .unwrap_or(archived_row);
+    if grants_before
+        .iter()
+        .any(|grant| !parse_refs(&grant.credential_secret_refs).is_empty())
+    {
+        state
+            .store
+            .clear_revoked_connection_grant_refs(company_id, connection.id, &now)
+            .await?;
+    }
+
+    let details = json!({
+        "secretsRevoked": secrets_revoked,
+        "secretsRetainedShared": secrets_retained,
+        "credentialRefsCleared": credential_refs_cleared,
+        "secretBindingsRemoved": secret_bindings_removed,
+        "grantsRevoked": grants_revoked,
+        "installsRemoved": installs_removed,
+        "appProfile": app_profile_outcome,
+        "appProfileEntriesRemoved": app_profile_entries_removed,
+        "appProfileBindingsRemoved": app_profile_bindings_removed,
+        "catalogEntriesMarkedRemoved": catalog_removed,
+        "oauthStatesDiscarded": oauth_states_discarded,
+        "tokenIssuanceHashesCleared": token_hashes_cleared,
+        "runtimeSlotsStopped": 0,
+        "gatewayTokensRevoked": gateway_tokens_revoked,
+        "gatewaySessionsRevoked": gateway_sessions_revoked,
+        "applicationArchived": application_archived,
+        "openToolCallsClosed": open_tool_calls_closed,
+        "externalCredentialCleanup": "deferred_w3_20c",
+        "providerAccess": Value::Null,
+        "signInRemoval": Value::Null,
+    });
+    Ok(RemovalCounters {
+        details,
+        application_archived,
+        connection: cleared,
+    })
+}
+
+async fn cancel_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(raw_connection): Path<String>,
+) -> Result<Response, ApiError> {
+    let connection_id = parse_connection_id(&raw_connection)?;
+    let connection = state
+        .store
+        .get_tool_connection_by_id(connection_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(NOT_FOUND_TEXT))?;
+    let company_id = connection.company_id;
+    // getAccessibleResource semantics: no company access is the
+    // same 404 as a missing connection (critic-corrected order).
+    if !actor.can_access_company(company_id) {
+        return Err(ApiError::not_found(NOT_FOUND_TEXT));
+    }
+    let actor_user = require_configure_access(&state, &actor, company_id, &connection).await?;
+    let grants = state
+        .store
+        .list_connection_grants(company_id, connection.id)
+        .await?;
+    let awaiting = connection_awaits_first_sign_in(&connection, &grants);
+    let application_before = state
+        .store
+        .get_tool_application(company_id, connection.application_id)
+        .await?;
+    let begun = state
+        .store
+        .begin_signin_cancel(company_id, connection.id, awaiting, &rfc3339_now())
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::NotFound(ref message) if message == NOT_FOUND_TEXT => {
+                ApiError::not_found(NOT_FOUND_TEXT)
+            }
+            other => ApiError::from(other),
+        })?;
+    let kept_row = match begun {
+        SigninCancelBegin::Kept(row) => *row,
+        SigninCancelBegin::Abandoned => {
+            let removal = remove_connection(&state, &connection, &actor_user).await?;
+            let mut details = removal.details.as_object().cloned().unwrap_or_default();
+            details.insert("transport".to_owned(), json!(connection.transport));
+            log_tool_activity(
+                &state,
+                company_id,
+                &actor_user,
+                "tool_connection.sign_in_cancelled",
+                "tool_connection",
+                &connection.id.to_string(),
+                Value::Object(details),
+            )
+            .await?;
+            if removal.application_archived
+                && application_before
+                    .as_ref()
+                    .is_some_and(|app| app.status != "archived")
+                && let Some(after) = state
+                    .store
+                    .get_tool_application(company_id, connection.application_id)
+                    .await?
+            {
+                log_tool_activity(
+                    &state,
+                    after.company_id,
+                    &actor_user,
+                    "tool_application.archived",
+                    "tool_application",
+                    &after.id.to_string(),
+                    json!({
+                        "type": after.type_,
+                        "name": after.name,
+                        "reason": "sign_in_cancelled",
+                    }),
+                )
+                .await?;
+            }
+            return Ok(json_response(
+                StatusCode::OK,
+                json!({
+                    "abandoned": true,
+                    "connection": connection_json(&removal.connection),
+                }),
+            ));
+        }
+    };
+    Ok(json_response(
+        StatusCode::OK,
+        json!({
+            "abandoned": false,
+            "connection": connection_json(&kept_row),
+        }),
+    ))
+}
+
+// ----------------------------------------------------------------
+// Tests (in-module; memory store, direct handler calls)
+// ----------------------------------------------------------------
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::*;
+    use crate::auth::BoardSource;
+    use paperclip_db::{NewToolApplicationFull, NewUserSecretDefinition, Store};
+
+    const AT: &str = "2026-06-01T12:00:00.000Z";
+
+    fn local_config() -> crate::config::Config {
+        let home = std::env::temp_dir().join(format!(
+            "paperclip-w320a-route-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        crate::config::Config::from_getter(|key| match key {
+            "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .expect("local config")
+    }
+
+    async fn local_state() -> AppState {
+        let store = Store::connect_memory().await.expect("memory store");
+        AppState::new(store, local_config())
+    }
+
+    async fn seed_company(state: &AppState, prefix: &str) -> Uuid {
+        state
+            .store
+            .create_company(&format!("Company {prefix}"), prefix)
+            .await
+            .expect("company")
+            .id
+    }
+
+    async fn member_with_role(state: &AppState, cid: Uuid, role: &str, tag: &str) -> Uuid {
+        let user = state
+            .store
+            .create_user(
+                tag,
+                &format!("{}-{}@x.io", tag.to_lowercase(), Uuid::new_v4()),
+                None,
+            )
+            .await
+            .expect("user");
+        state
+            .store
+            .ensure_membership(cid, "user", &user.id.to_string(), Some(role))
+            .await
+            .expect("membership");
+        user.id
+    }
+
+    fn session_board(user_id: Uuid, memberships: Vec<Uuid>) -> Actor {
+        Actor::Board {
+            user_id,
+            source: BoardSource::Session,
+            company_scope: None,
+            instance_admin: false,
+            memberships,
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        }
+    }
+
+    fn local_implicit_board() -> Actor {
+        Actor::Board {
+            user_id: Uuid::nil(),
+            source: BoardSource::LocalImplicit,
+            company_scope: None,
+            instance_admin: false,
+            memberships: vec![],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        }
+    }
+
+    async fn respond(result: Result<Response, ApiError>) -> (StatusCode, Value) {
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        };
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    struct Seed {
+        cid: Uuid,
+        app_id: Uuid,
+        conn_id: Uuid,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_connection(
+        state: &AppState,
+        cid: Uuid,
+        status: &str,
+        auth_kind: &str,
+        credential_policy: &str,
+        credential_source: &str,
+        config: &str,
+        credential_refs: &str,
+        credential_secret_refs: &str,
+        created_by: &str,
+    ) -> Seed {
+        let app = state
+            .store
+            .create_tool_application(
+                cid,
+                &NewToolApplicationFull {
+                    application_key: Some(format!("app-{}", Uuid::new_v4())),
+                    name: format!("App {}", Uuid::new_v4()),
+                    type_: "mcp_http".to_owned(),
+                    status: "draft".to_owned(),
+                    description: None,
+                    plugin_id: None,
+                    owner_agent_id: None,
+                    owner_user_id: None,
+                    metadata: "{}".to_owned(),
+                },
+            )
+            .await
+            .expect("application");
+        let conn_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_connections (id, company_id, application_id, name, uid, \
+             transport, auth_kind, credential_policy, credential_source, status, enabled, \
+             config, transport_config, credential_refs, credential_secret_refs, \
+             created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, 'Conn', ?, 'mcp_remote', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(conn_id.to_string())
+        .bind(cid.to_string())
+        .bind(app.id.to_string())
+        .bind(format!("conn/{conn_id}"))
+        .bind(auth_kind)
+        .bind(credential_policy)
+        .bind(credential_source)
+        .bind(status)
+        .bind(config)
+        .bind(config)
+        .bind(credential_refs)
+        .bind(credential_secret_refs)
+        .bind(created_by)
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed connection");
+        Seed {
+            cid,
+            app_id: app.id,
+            conn_id,
+        }
+    }
+
+    async fn seed_catalog_entry(
+        state: &AppState,
+        seed: &Seed,
+        tool_name: &str,
+        status: &str,
+        risk_level: &str,
+    ) -> Uuid {
+        let entry_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_catalog_entries (id, company_id, application_id, connection_id, \
+             entry_kind, name, tool_name, input_schema, version_hash, status, risk_level, \
+             first_seen_at, last_seen_at, quarantined_at, quarantine_reason, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'tool', ?, ?, '{}', 'h', ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(entry_id.to_string())
+        .bind(seed.cid.to_string())
+        .bind(seed.app_id.to_string())
+        .bind(seed.conn_id.to_string())
+        .bind(tool_name)
+        .bind(tool_name)
+        .bind(status)
+        .bind(risk_level)
+        .bind(AT)
+        .bind(AT)
+        .bind(if status == "quarantined" { AT } else { "" })
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed entry");
+        entry_id
+    }
+
+    async fn seed_user_secret(
+        state: &AppState,
+        cid: Uuid,
+        owner_user: &str,
+        definition_key: &str,
+        plaintext: Option<&str>,
+    ) -> (String, Uuid) {
+        let definition = state
+            .store
+            .create_user_secret_definition(NewUserSecretDefinition {
+                company_id: cid,
+                key: definition_key.to_owned(),
+                name: definition_key.to_owned(),
+                description: None,
+                status: None,
+                provider: None,
+                managed_mode: None,
+                provider_config_id: None,
+                provider_metadata: None,
+                usage_guidance: None,
+                created_by_user_id: Some(owner_user.to_owned()),
+                created_by_agent_id: None,
+            })
+            .await
+            .expect("definition");
+        if plaintext.is_none() {
+            return (String::new(), definition.id);
+        }
+        let plaintext = plaintext.expect("some");
+        let provider = crate::services::secrets::global_provider(&state.config).expect("provider");
+        let ciphertext = provider
+            .encrypt(&cid.to_string(), plaintext)
+            .expect("encrypt");
+        let secret = state
+            .store
+            .create_secret_wide(NewSecret {
+                company_id: cid,
+                name: definition_key.to_owned(),
+                key: Some(definition_key.to_owned()),
+                scope: "user".to_owned(),
+                ciphertext: ciphertext.clone(),
+                created_by_user_id: Some(owner_user.to_owned()),
+                provider: Some("local_encrypted".to_owned()),
+                description: None,
+                external_ref: None,
+                provider_config_id: None,
+                owner_user_id: Some(owner_user.to_owned()),
+                user_secret_definition_id: Some(definition.id.to_string()),
+                owner_agent_id: None,
+                owner_project_id: None,
+                owner_plugin_id: None,
+                value_sha256: crate::auth::sha256_hex(plaintext),
+                fingerprint_sha256: crate::auth::sha256_hex(&ciphertext),
+            })
+            .await
+            .expect("user secret");
+        (secret.id.to_string(), definition.id)
+    }
+
+    async fn seed_personal_grant(
+        state: &AppState,
+        seed: &Seed,
+        user_id: &str,
+        refs_json: &str,
+    ) -> String {
+        state
+            .store
+            .insert_connection_grant(
+                seed.cid,
+                seed.conn_id,
+                "user",
+                Some(user_id),
+                None,
+                "{}",
+                refs_json,
+                false,
+                Some(user_id),
+                None,
+                AT,
+            )
+            .await
+            .expect("personal grant")
+            .id
+    }
+
+    fn refs_json_for(pairs: &[(&str, &str, &str)]) -> String {
+        // (secret_id, config_path, label)
+        Value::Array(
+            pairs
+                .iter()
+                .map(|(secret_id, path, label)| {
+                    json!({
+                        "secretId": secret_id,
+                        "configPath": path,
+                        "label": label,
+                    })
+                })
+                .collect(),
+        )
+        .to_string()
+    }
+
+    async fn call_finalize(
+        state: &AppState,
+        actor: Actor,
+        cid: Uuid,
+        conn_id: Uuid,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        respond(
+            finalize_handler(
+                State(state.clone()),
+                actor,
+                Path((cid.to_string(), conn_id.to_string())),
+                Some(Json(body)),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn call_finish(
+        state: &AppState,
+        actor: Actor,
+        cid: Uuid,
+        conn_id: Uuid,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        respond(
+            finish_handler(
+                State(state.clone()),
+                actor,
+                Path((cid.to_string(), conn_id.to_string())),
+                Some(Json(body)),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn call_cancel(state: &AppState, actor: Actor, conn_id: Uuid) -> (StatusCode, Value) {
+        respond(cancel_handler(State(state.clone()), actor, Path(conn_id.to_string())).await).await
+    }
+
+    #[tokio::test]
+    async fn finalize_non_oauth_400() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F1").await;
+        let user = member_with_role(&state, cid, "admin", "F1User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "api_key",
+            "shared",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            "This connection does not use browser sign-in"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_archived_and_cancelled_409() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F2").await;
+        let user = member_with_role(&state, cid, "admin", "F2User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "archived",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "Archived app connections cannot be finished");
+        // Cancelled lock: disabled + oauth_sign_in_cancelled.
+        let seed2 = seed_connection(
+            &state,
+            cid,
+            "disabled",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE tool_connections SET last_error = 'oauth_sign_in_cancelled' WHERE id = ?",
+        )
+        .bind(seed2.conn_id.to_string())
+        .execute(state.store.pool())
+        .await
+        .expect("stamp");
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed2.conn_id,
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "Archived app connections cannot be finished");
+    }
+
+    #[tokio::test]
+    async fn finalize_no_signed_in_user_400() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F3").await;
+        let creator = Uuid::new_v4().to_string();
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &creator,
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            local_implicit_board(),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            "Finishing browser sign-in requires a signed-in user"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_vercel_missing_and_scope_409() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F4").await;
+        let user = member_with_role(&state, cid, "admin", "F4User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "vercel_connect",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "organization" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            "The selected Vercel Connect identity is missing. Authorize this connection again."
+        );
+        // Scope mismatch: org grant ok but policy per_user != shared.
+        let org = state
+            .store
+            .insert_connection_grant(
+                cid,
+                seed.conn_id,
+                "organization",
+                None,
+                None,
+                "{}",
+                "[]",
+                true,
+                Some(&user.to_string()),
+                None,
+                AT,
+            )
+            .await
+            .expect("org grant");
+        sqlx::query("UPDATE connection_grants SET external_credential = '{\"subjectType\":\"app\"}' WHERE id = ?")
+            .bind(&org.id)
+            .execute(state.store.pool())
+            .await
+            .expect("stamp external");
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "organization" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            "Vercel Connect identity scope is fixed when the connector is attached. Create a new connection to change it."
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_user_missing_and_already_shared_409() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F5").await;
+        let user = member_with_role(&state, cid, "admin", "F5User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            "Your connected identity is missing. Connect this app again before choosing Just me."
+        );
+        // Already shared: personal grant present but policy shared + refs.
+        let (secret_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.x.oauth_access_token",
+            Some("tok"),
+        )
+        .await;
+        let refs = refs_json_for(&[(&secret_id, "oauth.access_token", "OAuth credential")]);
+        seed_personal_grant(&state, &seed, &user.to_string(), &refs).await;
+        let seed2 = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "shared",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            &refs_json_for(&[(&secret_id, "oauth.access_token", "OAuth credential")]),
+            &user.to_string(),
+        )
+        .await;
+        seed_personal_grant(&state, &seed2, &user.to_string(), &refs).await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed2.conn_id,
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            "This connection already uses a company identity"
+        );
+    }
+    #[tokio::test]
+    async fn finalize_user_happy_strips_refs_and_finishes() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F6").await;
+        let user = member_with_role(&state, cid, "admin", "F6User").await;
+        let (secret_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.y.oauth_access_token",
+            Some("tok"),
+        )
+        .await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[{\"name\":\"oauth.access_token\",\"secretId\":\"conn-ref\"},{\"name\":\"credentials.api_key\",\"secretId\":\"conn-ref-2\"}]",
+            &refs_json_for(&[
+                (&secret_id, "oauth.access_token", "OAuth credential"),
+                ("conn-secret-2", "oauth.refresh_token", "OAuth refresh"),
+                ("conn-secret-3", "credentials.api_key", "API key"),
+            ]),
+            &user.to_string(),
+        )
+        .await;
+        let personal_refs =
+            refs_json_for(&[(&secret_id, "oauth.access_token", "OAuth credential")]);
+        seed_personal_grant(&state, &seed, &user.to_string(), &personal_refs).await;
+        let entry = seed_catalog_entry(&state, &seed, "read_thing", "active", "read").await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["connection"]["credentialPolicy"], "per_user");
+        assert_eq!(body["connection"]["status"], "active");
+        assert_eq!(body["connection"]["enabled"], true);
+        let secret_refs = body["connection"]["credentialSecretRefs"]
+            .as_array()
+            .expect("refs array");
+        assert!(
+            secret_refs
+                .iter()
+                .all(|r| r["configPath"] != "oauth.access_token"
+                    && r["configPath"] != "oauth.refresh_token"),
+            "{secret_refs:?}"
+        );
+        assert_eq!(
+            body["profile"]["profileKey"],
+            format!("app:{}", seed.conn_id)
+        );
+        let entry_ids: Vec<&str> = body["profileEntries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["catalogEntryId"].as_str())
+            .collect();
+        assert_eq!(entry_ids, vec![entry.to_string().as_str()]);
+        let installs = state
+            .store
+            .list_connection_installs(cid, seed.conn_id)
+            .await
+            .expect("installs");
+        assert_eq!(installs.len(), 1);
+        assert_eq!(installs[0].target_type, "company");
+        let declaration_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_secret_declarations WHERE target_type = 'tool_connection' AND target_id = ?",
+        )
+        .bind(seed.conn_id.to_string())
+        .fetch_one(state.store.pool())
+        .await
+        .expect("declarations");
+        assert_eq!(declaration_count, 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_org_happy_promotes_and_moves_secrets() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F7").await;
+        let user = member_with_role(&state, cid, "admin", "F7User").await;
+        let (access_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.z.oauth_access_token",
+            Some("access-val"),
+        )
+        .await;
+        let (refresh_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.z.oauth_refresh_token",
+            Some("refresh-val"),
+        )
+        .await;
+        let refs = refs_json_for(&[
+            (&access_id, "oauth.access_token", "OAuth credential"),
+            (&refresh_id, "oauth.refresh_token", "OAuth refresh"),
+        ]);
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        seed_personal_grant(&state, &seed, &user.to_string(), &refs).await;
+        seed_catalog_entry(&state, &seed, "read_thing", "active", "read").await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "organization" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["connection"]["credentialPolicy"], "shared");
+        let cred_refs = body["connection"]["credentialRefs"]
+            .as_array()
+            .expect("credential refs");
+        assert_eq!(cred_refs.len(), 1);
+        assert_eq!(cred_refs[0]["name"], "oauth.access_token");
+        assert_eq!(cred_refs[0]["placement"], "header");
+        assert_eq!(cred_refs[0]["key"], "Authorization");
+        assert_eq!(cred_refs[0]["prefix"], "Bearer ");
+        let promoted_secret_id = cred_refs[0]["secretId"].as_str().expect("promoted id");
+        assert_ne!(promoted_secret_id, access_id);
+        let old = state
+            .store
+            .get_secret(Uuid::parse_str(&access_id).expect("uuid"))
+            .await
+            .expect("get old access");
+        assert!(old.is_none(), "user secret must be deleted (move)");
+        let grants = state
+            .store
+            .list_connection_grants(cid, seed.conn_id)
+            .await
+            .expect("grants");
+        let personal = grants
+            .iter()
+            .find(|g| g.kind == "user")
+            .expect("personal grant");
+        assert_eq!(personal.status, "revoked");
+        assert_eq!(personal.credential_secret_refs, "[]");
+        let org = grants
+            .iter()
+            .find(|g| g.kind == "organization" && g.is_default)
+            .expect("org grant");
+        assert_eq!(org.status, "active");
+        assert!(org.credential_secret_refs.contains(promoted_secret_id));
+        let binding_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM company_secret_bindings WHERE target_type = 'tool_connection' AND target_id = ?",
+        )
+        .bind(seed.conn_id.to_string())
+        .fetch_one(state.store.pool())
+        .await
+        .expect("bindings");
+        assert!(binding_count >= 1, "bindings {binding_count}");
+    }
+
+    #[tokio::test]
+    async fn finalize_org_agent_kind_behaves_as_org() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F8").await;
+        let user = member_with_role(&state, cid, "admin", "F8User").await;
+        let (access_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.w.oauth_access_token",
+            Some("tok"),
+        )
+        .await;
+        let refs = refs_json_for(&[(&access_id, "oauth.access_token", "OAuth credential")]);
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        seed_personal_grant(&state, &seed, &user.to_string(), &refs).await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "agent" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["connection"]["credentialPolicy"], "shared");
+    }
+
+    #[tokio::test]
+    async fn finalize_org_refusals_403_400_422() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F9").await;
+        let user = member_with_role(&state, cid, "admin", "F9User").await;
+        let other = member_with_role(&state, cid, "admin", "F9Other").await;
+        let (foreign_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &other.to_string(),
+            "tool_oauth.v.oauth_access_token",
+            Some("tok"),
+        )
+        .await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        seed_personal_grant(
+            &state,
+            &seed,
+            &user.to_string(),
+            &refs_json_for(&[(&foreign_id, "oauth.access_token", "OAuth credential")]),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "organization" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            "Only your own connected identity can be shared with the company"
+        );
+        let (own_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.v.credentials_api_key",
+            Some("tok"),
+        )
+        .await;
+        let seed2 = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        seed_personal_grant(
+            &state,
+            &seed2,
+            &user.to_string(),
+            &refs_json_for(&[(&own_id, "credentials.api_key", "API key")]),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed2.conn_id,
+            json!({ "grantKind": "organization" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            "The connected identity contains an unsupported OAuth credential"
+        );
+        // Unreadable: grant points at a deleted value row.
+        let (ghost_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.v.oauth_access_token_ghost",
+            Some("tok"),
+        )
+        .await;
+        state
+            .store
+            .delete_secret(Uuid::parse_str(&ghost_id).expect("uuid"))
+            .await
+            .expect("delete ghost");
+        let seed3 = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        seed_personal_grant(
+            &state,
+            &seed3,
+            &user.to_string(),
+            &refs_json_for(&[(&ghost_id, "oauth.access_token", "OAuth credential")]),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed3.conn_id,
+            json!({ "grantKind": "organization" }),
+        )
+        .await;
+        // Secret row deleted => list_secrets_by_ids skips it => 403 own-check.
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            "Only your own connected identity can be shared with the company"
+        );
+        // Missing access token (only refresh) -> 422.
+        let (refresh_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.v.oauth_refresh_token",
+            Some("r"),
+        )
+        .await;
+        let seed4 = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        seed_personal_grant(
+            &state,
+            &seed4,
+            &user.to_string(),
+            &refs_json_for(&[(&refresh_id, "oauth.refresh_token", "OAuth refresh")]),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed4.conn_id,
+            json!({ "grantKind": "organization" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "The connected identity is missing its OAuth access token"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_org_unreadable_422() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "F9B").await;
+        let user = member_with_role(&state, cid, "admin", "F9BUser").await;
+        // Corrupt the live row's ciphertext so resolve fails 422.
+        let (live_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.u.oauth_access_token",
+            Some("tok"),
+        )
+        .await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        sqlx::query("UPDATE company_secrets SET ciphertext = 'not-encrypted' WHERE id = ?")
+            .bind(&live_id)
+            .execute(state.store.pool())
+            .await
+            .expect("corrupt");
+        seed_personal_grant(
+            &state,
+            &seed,
+            &user.to_string(),
+            &refs_json_for(&[(&live_id, "oauth.access_token", "OAuth credential")]),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "organization" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "The connected identity could not be read");
+    }
+
+    #[tokio::test]
+    async fn finalize_guards_viewer_creator_cross_company_bad_body() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "FA").await;
+        let creator = member_with_role(&state, cid, "admin", "FACreator").await;
+        let viewer = member_with_role(&state, cid, "viewer", "FAViewer").await;
+        let member = member_with_role(&state, cid, "member", "FAMember").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &creator.to_string(),
+        )
+        .await;
+        let (status, body) = call_finalize(
+            &state,
+            session_board(viewer, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "Viewer access is read-only");
+        let (status, body) = call_finalize(
+            &state,
+            session_board(member, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["error"],
+            "Only the connection creator or a connection manager can configure, reconnect, or delete this connection"
+        );
+        let (status, body) = call_finalize(
+            &state,
+            session_board(creator, vec![cid]),
+            cid,
+            Uuid::now_v7(),
+            json!({ "grantKind": "user" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "Tool connection not found");
+        let (status, body) = call_finalize(
+            &state,
+            session_board(creator, vec![cid]),
+            cid,
+            Uuid::now_v7(),
+            json!({ "grantKind": "bogus" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "Validation error");
+    }
+    async fn seed_agent(state: &AppState, cid: Uuid) -> Uuid {
+        let agent_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO agents (id, company_id, name, created_at, updated_at) VALUES (?, ?, 'Agent', ?, ?)",
+        )
+        .bind(agent_id.to_string())
+        .bind(cid.to_string())
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("seed agent");
+        agent_id
+    }
+
+    #[tokio::test]
+    async fn finish_archived_409_and_unknown_entry_422() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "G1").await;
+        let user = member_with_role(&state, cid, "admin", "G1User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "archived",
+            "oauth",
+            "shared",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({ "access": "all_agents" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "Archived app connections cannot be finished");
+        let seed2 = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "shared",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed2.conn_id,
+            json!({
+                "access": "all_agents",
+                "enabledCatalogEntryIds": [Uuid::now_v7().to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "All selected catalog entries must belong to this app connection"
+        );
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed2.conn_id,
+            json!({ "access": { "agentIds": [Uuid::now_v7().to_string()] } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            "All app access agent ids must belong to the same company"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_happy_all_agents_and_idempotent() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "G2").await;
+        let user = member_with_role(&state, cid, "admin", "G2User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "shared",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let read_entry = seed_catalog_entry(&state, &seed, "read_thing", "active", "read").await;
+        let write_entry = seed_catalog_entry(&state, &seed, "write_thing", "active", "write").await;
+        let payload = json!({
+            "access": "all_agents",
+            "enabledCatalogEntryIds": [read_entry.to_string(), write_entry.to_string()],
+            "askFirstCatalogEntryIds": [write_entry.to_string()],
+        });
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            payload.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["connection"]["status"], "active");
+        assert_eq!(body["connection"]["enabled"], true);
+        assert_eq!(body["connection"]["config"]["agentAccessConfigured"], true);
+        assert_eq!(
+            body["connection"]["config"]["mcpAgentAccessConfigured"],
+            true
+        );
+        assert_eq!(
+            body["profile"]["profileKey"],
+            format!("app:{}", seed.conn_id)
+        );
+        assert_eq!(body["profile"]["name"], "Conn");
+        assert_eq!(body["profile"]["description"], "Access profile for Conn.");
+        assert_eq!(body["profile"]["defaultAction"], "deny");
+        assert_eq!(body["profileEntries"].as_array().expect("entries").len(), 2);
+        let bindings = body["profileBindings"].as_array().expect("bindings");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0]["targetType"], "company");
+        assert_eq!(bindings[0]["targetId"], cid.to_string());
+        let policies = body["policies"].as_array().expect("policies");
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0]["policyType"], "require_approval");
+        assert_eq!(policies[0]["priority"], 50);
+        assert_eq!(policies[0]["config"]["source"], "app_gallery_finish");
+        assert_eq!(
+            policies[0]["config"]["catalogEntryId"],
+            write_entry.to_string()
+        );
+        let installs = state
+            .store
+            .list_connection_installs(cid, seed.conn_id)
+            .await
+            .expect("installs");
+        assert_eq!(installs.len(), 1);
+        assert_eq!(installs[0].target_type, "company");
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_access_audit_events WHERE connection_id = ? AND action = 'connection_installs.changed'",
+        )
+        .bind(seed.conn_id.to_string())
+        .fetch_one(state.store.pool())
+        .await
+        .expect("audit count");
+        assert_eq!(audit_count, 1);
+        // Idempotent re-finish: same profile, no duplicate entries.
+        let (status, body2) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            payload,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body2}");
+        assert_eq!(body2["profile"]["id"], body["profile"]["id"]);
+        assert_eq!(
+            body2["profileEntries"].as_array().expect("entries").len(),
+            2
+        );
+        let installs2 = state
+            .store
+            .list_connection_installs(cid, seed.conn_id)
+            .await
+            .expect("installs2");
+        assert_eq!(installs2.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn finish_agent_ids_binding_and_install() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "G3").await;
+        let user = member_with_role(&state, cid, "admin", "G3User").await;
+        let agent = seed_agent(&state, cid).await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "shared",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let entry = seed_catalog_entry(&state, &seed, "read_thing", "active", "read").await;
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({
+                "access": { "agentIds": [agent.to_string()] },
+                "enabledCatalogEntryIds": [entry.to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bindings = body["profileBindings"].as_array().expect("bindings");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0]["targetType"], "agent");
+        assert_eq!(bindings[0]["targetId"], agent.to_string());
+        let installs = state
+            .store
+            .list_connection_installs(cid, seed.conn_id)
+            .await
+            .expect("installs");
+        assert_eq!(installs.len(), 1);
+        assert_eq!(installs[0].target_type, "agent");
+        assert_eq!(installs[0].target_id, agent.to_string());
+    }
+
+    #[tokio::test]
+    async fn finish_review_rules_400s() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "G4").await;
+        let user = member_with_role(&state, cid, "admin", "G4User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "shared",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let disabled = seed_catalog_entry(&state, &seed, "off_thing", "disabled", "read").await;
+        let quarantined =
+            seed_catalog_entry(&state, &seed, "risky_thing", "quarantined", "write").await;
+        let active = seed_catalog_entry(&state, &seed, "ok_thing", "active", "read").await;
+        // Duplicate reviewed ids.
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({
+                "access": "all_agents",
+                "reviewedCatalogEntryIds": [quarantined.to_string(), quarantined.to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            "Action review decisions must not contain duplicate catalogEntryId values"
+        );
+        // Enabling a disabled entry.
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({
+                "access": "all_agents",
+                "enabledCatalogEntryIds": [disabled.to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "Disabled actions cannot be enabled");
+        // Incomplete quarantine coverage (reviewed misses quarantined).
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({
+                "access": "all_agents",
+                "reviewedCatalogEntryIds": [active.to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            "Action review decisions must cover every currently quarantined action exactly once"
+        );
+        // Full coverage activates the quarantined entry.
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({
+                "access": "all_agents",
+                "enabledCatalogEntryIds": [active.to_string(), quarantined.to_string()],
+                "reviewedCatalogEntryIds": [quarantined.to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entries = state
+            .store
+            .list_tool_catalog_entries(cid, seed.conn_id)
+            .await
+            .expect("entries");
+        let reviewed = entries.iter().find(|e| e.id == quarantined).expect("entry");
+        assert_eq!(reviewed.status, "active");
+        assert!(reviewed.quarantined_at.is_none());
+        assert_eq!(
+            reviewed.reviewed_by_user_id.as_deref(),
+            Some(user.to_string().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_fastpath_preserve_and_missing() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "G5").await;
+        let user = member_with_role(&state, cid, "admin", "G5User").await;
+        // Custom MCP preserve with existing profile -> fast path.
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "none",
+            "shared",
+            "paperclip_vault",
+            "{\"mcpPreserveAccess\":true}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let profile = state
+            .store
+            .create_tool_profile(
+                cid,
+                &NewToolProfile {
+                    profile_key: format!("app:{}", seed.conn_id),
+                    name: "Saved".to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    default_action: "deny".to_owned(),
+                    metadata: json!({ "source": "app_gallery_finish" }),
+                    entries: vec![],
+                },
+            )
+            .await
+            .expect("profile");
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({
+                "access": "all_agents",
+                "agentInstructions": { "enabled": true, "text": "Be careful" },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["profile"]["id"], profile.id.to_string());
+        assert_eq!(body["connection"]["status"], "active");
+        assert!(
+            body["connection"]["config"]
+                .get("mcpPreserveAccess")
+                .is_none()
+        );
+        assert_eq!(
+            body["connection"]["agentInstructions"]["text"],
+            "Be careful"
+        );
+        // Remote-method preserve without profile -> 409 saved permissions.
+        let seed2 = seed_connection(
+            &state, cid, "draft", "oauth", "shared", "paperclip_vault",
+            "{\"mcpPreserveAccess\":true,\"sourceTemplateKey\":\"zapier\",\"connectionMethodKey\":\"generated-url\"}",
+            "[]", "[]", &user.to_string(),
+        )
+        .await;
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed2.conn_id,
+            json!({ "access": "all_agents" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            "The saved connection permissions could not be found"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_preserve_unions_and_stale_policy_disabled() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "G6").await;
+        let user = member_with_role(&state, cid, "admin", "G6User").await;
+        let agent = seed_agent(&state, cid).await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "active",
+            "oauth",
+            "shared",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let e1 = seed_catalog_entry(&state, &seed, "one", "active", "read").await;
+        let e2 = seed_catalog_entry(&state, &seed, "two", "active", "read").await;
+        let e_stale = seed_catalog_entry(&state, &seed, "stale", "active", "write").await;
+        // First finish: agent binding, e1 entry, ask-first e_stale.
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({
+                "access": { "agentIds": [agent.to_string()] },
+                "enabledCatalogEntryIds": [e1.to_string()],
+                "askFirstCatalogEntryIds": [e_stale.to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Preserve finish: all_agents + e2; prior entry/binding kept.
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({
+                "access": "all_agents",
+                "preserveExistingAccess": true,
+                "enabledCatalogEntryIds": [e2.to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entry_ids: Vec<String> = body["profileEntries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["catalogEntryId"].as_str().map(str::to_owned))
+            .collect();
+        assert!(entry_ids.contains(&e1.to_string()), "{entry_ids:?}");
+        assert!(entry_ids.contains(&e2.to_string()), "{entry_ids:?}");
+        let binding_targets: Vec<String> = body["profileBindings"]
+            .as_array()
+            .expect("bindings")
+            .iter()
+            .map(|b| {
+                format!(
+                    "{}:{}",
+                    b["targetType"].as_str().unwrap_or_default(),
+                    b["targetId"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        assert!(
+            binding_targets.contains(&format!("company:{cid}")),
+            "{binding_targets:?}"
+        );
+        assert!(
+            binding_targets.contains(&format!("agent:{agent}")),
+            "{binding_targets:?}"
+        );
+        // Non-preserve finish with no askFirst disables stale policy.
+        let (status, body) = call_finish(
+            &state,
+            session_board(user, vec![cid]),
+            cid,
+            seed.conn_id,
+            json!({
+                "access": "all_agents",
+                "enabledCatalogEntryIds": [e2.to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let policies = state.store.list_policies(cid).await.expect("policies");
+        let stale = policies
+            .iter()
+            .find(|p| {
+                p.config
+                    .as_ref()
+                    .and_then(|c| c.get("catalogEntryId"))
+                    .and_then(Value::as_str)
+                    == Some(e_stale.to_string().as_str())
+            })
+            .expect("stale policy");
+        assert!(!stale.enabled);
+    }
+
+    #[tokio::test]
+    async fn cancel_awaiting_draft_abandons_and_tears_down() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "C1").await;
+        let user = member_with_role(&state, cid, "admin", "C1User").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        seed_personal_grant(&state, &seed, &user.to_string(), "[]").await;
+        seed_catalog_entry(&state, &seed, "read_thing", "active", "read").await;
+        sqlx::query(
+            "INSERT INTO tool_oauth_states (state_hash, company_id, connection_id, code_verifier_enc, client_id, redirect_uri, credential_policy, created_by_user_id, session_id, expires_at, created_at) VALUES ('h1', ?, ?, 'enc', 'cid', 'https://x/cb', 'per_user', ?, 's1', ?, ?)",
+        )
+        .bind(cid.to_string())
+        .bind(seed.conn_id.to_string())
+        .bind(user.to_string())
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("oauth state");
+        let (status, body) =
+            call_cancel(&state, session_board(user, vec![cid]), seed.conn_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["abandoned"], true);
+        assert_eq!(body["connection"]["status"], "archived");
+        assert_eq!(body["connection"]["enabled"], false);
+        let states: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tool_oauth_states WHERE connection_id = ?")
+                .bind(seed.conn_id.to_string())
+                .fetch_one(state.store.pool())
+                .await
+                .expect("states");
+        assert_eq!(states, 0);
+        let grants = state
+            .store
+            .list_connection_grants(cid, seed.conn_id)
+            .await
+            .expect("grants");
+        assert!(grants.iter().all(|g| g.status == "revoked"));
+        let entries = state
+            .store
+            .list_tool_catalog_entries(cid, seed.conn_id)
+            .await
+            .expect("entries");
+        assert!(entries.iter().all(|e| e.status == "removed"));
+        let app = state
+            .store
+            .get_tool_application(cid, seed.app_id)
+            .await
+            .expect("app")
+            .expect("app row");
+        assert_eq!(app.status, "archived");
+        let activity: Vec<(String, String)> = sqlx::query_as(
+            "SELECT action, entity_type FROM activity_log WHERE company_id = ? ORDER BY created_at ASC, id ASC",
+        )
+        .bind(cid.to_string())
+        .fetch_all(state.store.pool())
+        .await
+        .expect("activity");
+        assert_eq!(
+            activity,
+            vec![
+                (
+                    "tool_connection.sign_in_cancelled".to_owned(),
+                    "tool_connection".to_owned()
+                ),
+                (
+                    "tool_application.archived".to_owned(),
+                    "tool_application".to_owned()
+                ),
+            ]
+        );
+        // Repeat cancel: archived row is no longer awaiting.
+        let (status, body) =
+            call_cancel(&state, session_board(user, vec![cid]), seed.conn_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["abandoned"], false);
+        assert_eq!(body["connection"]["status"], "archived");
+    }
+
+    #[tokio::test]
+    async fn cancel_not_awaiting_keeps_everything() {
+        let state = local_state().await;
+        let cid = seed_company(&state, "C2").await;
+        let user = member_with_role(&state, cid, "admin", "C2User").await;
+        // Active connection with credential evidence.
+        let (secret_id, _) = seed_user_secret(
+            &state,
+            cid,
+            &user.to_string(),
+            "tool_oauth.c2.oauth_access_token",
+            Some("tok"),
+        )
+        .await;
+        let refs = refs_json_for(&[(&secret_id, "oauth.access_token", "OAuth credential")]);
+        let seed = seed_connection(
+            &state,
+            cid,
+            "active",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            &refs,
+            &user.to_string(),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO tool_oauth_states (state_hash, company_id, connection_id, code_verifier_enc, client_id, redirect_uri, credential_policy, created_by_user_id, session_id, expires_at, created_at) VALUES ('h1', ?, ?, 'enc', 'cid', 'https://x/cb', 'per_user', ?, 's1', ?, ?)",
+        )
+        .bind(cid.to_string())
+        .bind(seed.conn_id.to_string())
+        .bind(user.to_string())
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("oauth state");
+        let (status, body) =
+            call_cancel(&state, session_board(user, vec![cid]), seed.conn_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["abandoned"], false);
+        assert_eq!(body["connection"]["status"], "active");
+        let states: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tool_oauth_states WHERE connection_id = ?")
+                .bind(seed.conn_id.to_string())
+                .fetch_one(state.store.pool())
+                .await
+                .expect("states");
+        assert_eq!(states, 1, "kept cancel must roll back state delete");
+        let activity: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM activity_log WHERE company_id = ?")
+                .bind(cid.to_string())
+                .fetch_one(state.store.pool())
+                .await
+                .expect("activity");
+        assert_eq!(activity, 0);
+        // client_credentials draft is not awaiting.
+        let seed2 = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{\"oauth\":{\"grantType\":\"client_credentials\"}}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let (status, body) =
+            call_cancel(&state, session_board(user, vec![cid]), seed2.conn_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["abandoned"], false);
+        // Inline-token draft is not awaiting.
+        let seed3 = seed_connection(
+            &state,
+            cid,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{\"oauth\":{\"access_token\":\"legacy\"}}",
+            "[]",
+            "[]",
+            &user.to_string(),
+        )
+        .await;
+        let (status, body) =
+            call_cancel(&state, session_board(user, vec![cid]), seed3.conn_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["abandoned"], false);
+    }
+
+    #[tokio::test]
+    async fn cancel_cross_company_404_and_viewer_403() {
+        let state = local_state().await;
+        let cid_a = seed_company(&state, "C3A").await;
+        let cid_b = seed_company(&state, "C3B").await;
+        let user_a = member_with_role(&state, cid_a, "admin", "C3UserA").await;
+        let viewer_a = member_with_role(&state, cid_a, "viewer", "C3Viewer").await;
+        let seed = seed_connection(
+            &state,
+            cid_a,
+            "draft",
+            "oauth",
+            "per_user",
+            "paperclip_vault",
+            "{}",
+            "[]",
+            "[]",
+            &user_a.to_string(),
+        )
+        .await;
+        let (status, body) =
+            call_cancel(&state, session_board(user_a, vec![cid_b]), seed.conn_id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "Tool connection not found");
+        let (status, body) =
+            call_cancel(&state, session_board(viewer_a, vec![cid_a]), seed.conn_id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "Viewer access is read-only");
+    }
+}

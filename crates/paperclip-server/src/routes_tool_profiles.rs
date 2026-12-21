@@ -280,7 +280,7 @@ fn validation_response(details: Vec<String>) -> Response {
 
 // -- projections ---------------------------------------------------------------
 
-fn profile_json(row: &ToolProfileRow) -> Value {
+pub(crate) fn profile_json(row: &ToolProfileRow) -> Value {
     json!({
         "id": row.id,
         "companyId": row.company_id,
@@ -296,7 +296,7 @@ fn profile_json(row: &ToolProfileRow) -> Value {
     })
 }
 
-fn entry_json(row: &ToolProfileEntryRow) -> Value {
+pub(crate) fn entry_json(row: &ToolProfileEntryRow) -> Value {
     let conditions: Value = row
         .conditions
         .as_deref()
@@ -319,7 +319,7 @@ fn entry_json(row: &ToolProfileEntryRow) -> Value {
     })
 }
 
-fn binding_json(row: &ToolProfileBindingRow) -> Value {
+pub(crate) fn binding_json(row: &ToolProfileBindingRow) -> Value {
     json!({
         "id": row.id,
         "companyId": row.company_id,
