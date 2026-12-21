@@ -815,6 +815,11 @@ fn connection_grant_row_debug_redacts_json_columns() {
         revoked_by_agent_id: None,
         revoked_by_user_id: None,
         last_used_at: None,
+        access_token_expires_at: None,
+        refresh_token_expires_at: None,
+        refreshed_at: None,
+        refresh_lease_id: None,
+        refresh_lease_expires_at: None,
         created_at: STAMP.to_owned(),
         updated_at: STAMP.to_owned(),
     };

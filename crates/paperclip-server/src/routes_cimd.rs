@@ -30,7 +30,7 @@ type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 /// `OAUTH_CLIENT_ID_METADATA_DOCUMENT_PATH`
 /// (`client-metadata.ts:9-10`) — stable public contract.
 pub const CLIENT_METADATA_PATH: &str = "/api/tools/oauth/client-metadata";
-const CALLBACK_PATH: &str = "/api/tools/oauth/callback";
+pub(crate) const CALLBACK_PATH: &str = "/api/tools/oauth/callback";
 
 /// Env names for the configured public base, in upstream order
 /// (`tool-access.ts:392-410`, minus auth options/runtime origin).
@@ -49,7 +49,7 @@ pub fn routes() -> axum::Router<AppState> {
     )
 }
 
-fn is_loopback_hostname(hostname: &str) -> bool {
+pub(crate) fn is_loopback_hostname(hostname: &str) -> bool {
     let host = hostname.to_lowercase();
     if host == "localhost" || host.ends_with(".localhost") || host == "::1" {
         return true;
@@ -108,7 +108,7 @@ fn origin_of(raw: &str) -> Option<String> {
 /// configured env origin first (upstream `configuredPublicBaseUrl`
 /// env legs), else a loopback Host header (`http` scheme — see the
 /// module divergence note). `None` answers loud 422, never guessed.
-fn resolve_base(
+pub(crate) fn resolve_base(
     host_header: Option<&str>,
     env_value: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {

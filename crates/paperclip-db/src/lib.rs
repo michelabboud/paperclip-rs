@@ -417,6 +417,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0089_connection_token_issuances",
         include_str!("../migrations/0089_connection_token_issuances.sql"),
     ),
+    (
+        "0090_tool_oauth_states",
+        include_str!("../migrations/0090_tool_oauth_states.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -12613,7 +12617,7 @@ impl Store {
 
     /// Transaction-aware activity insert (W2-27): the shared body
     /// of [`Store::log_activity`] on a caller-owned connection.
-    async fn log_activity_on(
+    pub async fn log_activity_on(
         &self,
         conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
@@ -16267,6 +16271,11 @@ pub struct ConnectionGrantRow {
     pub revoked_by_agent_id: Option<String>,
     pub revoked_by_user_id: Option<String>,
     pub last_used_at: Option<String>,
+    pub access_token_expires_at: Option<String>,
+    pub refresh_token_expires_at: Option<String>,
+    pub refreshed_at: Option<String>,
+    pub refresh_lease_id: Option<String>,
+    pub refresh_lease_expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -16290,6 +16299,11 @@ impl std::fmt::Debug for ConnectionGrantRow {
             .field("revoked_by_agent_id", &self.revoked_by_agent_id)
             .field("revoked_by_user_id", &self.revoked_by_user_id)
             .field("last_used_at", &self.last_used_at)
+            .field("access_token_expires_at", &self.access_token_expires_at)
+            .field("refresh_token_expires_at", &self.refresh_token_expires_at)
+            .field("refreshed_at", &self.refreshed_at)
+            .field("refresh_lease_id", &self.refresh_lease_id)
+            .field("refresh_lease_expires_at", &self.refresh_lease_expires_at)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()
@@ -16301,7 +16315,9 @@ impl std::fmt::Debug for ConnectionGrantRow {
 const CONNECTION_GRANT_COLUMNS: &str = "id, company_id, connection_id, kind, \
     subject_user_id, subject_agent_id, provider_tenant, credential_secret_refs, \
     status, is_default, created_by_agent_id, created_by_user_id, revoked_at, \
-    revoked_by_agent_id, revoked_by_user_id, last_used_at, created_at, updated_at";
+    revoked_by_agent_id, revoked_by_user_id, last_used_at, \
+    access_token_expires_at, refresh_token_expires_at, refreshed_at, \
+    refresh_lease_id, refresh_lease_expires_at, created_at, updated_at";
 
 fn connection_grant_from(row: &sqlx::any::AnyRow) -> StoreResult<ConnectionGrantRow> {
     Ok(ConnectionGrantRow {
@@ -16321,6 +16337,11 @@ fn connection_grant_from(row: &sqlx::any::AnyRow) -> StoreResult<ConnectionGrant
         revoked_by_agent_id: opt_text(row, "revoked_by_agent_id")?,
         revoked_by_user_id: opt_text(row, "revoked_by_user_id")?,
         last_used_at: opt_text(row, "last_used_at")?,
+        access_token_expires_at: opt_text(row, "access_token_expires_at")?,
+        refresh_token_expires_at: opt_text(row, "refresh_token_expires_at")?,
+        refreshed_at: opt_text(row, "refreshed_at")?,
+        refresh_lease_id: opt_text(row, "refresh_lease_id")?,
+        refresh_lease_expires_at: opt_text(row, "refresh_lease_expires_at")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })
@@ -16351,6 +16372,98 @@ fn connection_grant_member_from(row: &sqlx::any::AnyRow) -> StoreResult<Connecti
         grant_id: text(row, "grant_id")?,
         subject_type: text(row, "subject_type")?,
         subject_id: text(row, "subject_id")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One OAuth sign-in attempt row (W3-01, migration 0090).
+/// `code_verifier_enc` is ciphertext; never serialized.
+#[derive(Debug, Clone)]
+pub struct ToolOauthStateRow {
+    pub state_hash: String,
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub code_verifier_enc: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub credential_policy: String,
+    pub created_by_user_id: String,
+    pub session_id: String,
+    pub subject_user_id: Option<String>,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+/// Insert input for one OAuth attempt (W3-01).
+#[derive(Debug, Clone)]
+pub struct NewToolOauthState {
+    pub state_hash: String,
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub code_verifier_enc: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub credential_policy: String,
+    pub created_by_user_id: String,
+    pub session_id: String,
+    pub subject_user_id: Option<String>,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+/// Prepared token secret for the step-6 transaction (W3-01):
+/// ciphertext + caller-computed hashes (store never sees
+/// plaintext).
+#[derive(Debug, Clone)]
+pub struct CompleteGithubSigninSecret {
+    pub ciphertext: String,
+    pub value_sha256: String,
+    pub fingerprint_sha256: String,
+}
+
+/// One-transaction sign-in completion input (W3-01 contract
+/// step 6). `expected_*` are the attempt snapshots the
+/// connection must still match inside the transaction.
+#[derive(Debug, Clone)]
+pub struct CompleteGithubSigninInput {
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub actor_user_id: String,
+    pub expected_client_id: String,
+    pub expected_policy: String,
+    pub access: CompleteGithubSigninSecret,
+    pub refresh: Option<CompleteGithubSigninSecret>,
+    pub access_expires_at: Option<String>,
+    pub refresh_expires_at: Option<String>,
+    pub github_id: String,
+    pub github_login: String,
+    pub now: String,
+}
+
+/// Step-6 outcome (W3-01).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompleteGithubSigninOutcome {
+    Connected { grant_id: String },
+    DifferentAccount,
+}
+
+const TOOL_OAUTH_STATE_COLUMNS: &str = "state_hash, company_id, connection_id, \
+    code_verifier_enc, client_id, redirect_uri, credential_policy, \
+    created_by_user_id, session_id, subject_user_id, expires_at, created_at";
+
+fn tool_oauth_state_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolOauthStateRow> {
+    Ok(ToolOauthStateRow {
+        state_hash: text(row, "state_hash")?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        connection_id: parse_uuid("connection_id", &text(row, "connection_id")?)?,
+        code_verifier_enc: text(row, "code_verifier_enc")?,
+        client_id: text(row, "client_id")?,
+        redirect_uri: text(row, "redirect_uri")?,
+        credential_policy: text(row, "credential_policy")?,
+        created_by_user_id: text(row, "created_by_user_id")?,
+        session_id: text(row, "session_id")?,
+        subject_user_id: opt_text(row, "subject_user_id")?,
+        expires_at: text(row, "expires_at")?,
         created_at: text(row, "created_at")?,
     })
 }
@@ -18582,6 +18695,10 @@ impl Store {
         .bind(&principal_id)
         .execute(&mut *tx)
         .await?;
+        // W3-01 member-removal hook (same transaction).
+        if principal_type == "user" {
+            Self::oauth_cleanup_removed_user_on(&mut tx, company_id, &principal_id, &stamp).await?;
+        }
         tx.commit().await?;
         self.get_membership(company_id, member_id)
             .await?
@@ -18624,6 +18741,10 @@ impl Store {
             .bind(user_id.to_string())
             .execute(&mut *tx)
             .await?;
+            // W3-01 removal hook (same transaction as the
+            // access switch-off).
+            Self::oauth_cleanup_removed_user_on(&mut tx, company_id, &user_id.to_string(), &stamp)
+                .await?;
         }
         tx.commit().await?;
         let after = self
@@ -20897,6 +21018,1058 @@ impl Store {
         Ok(row.is_some())
     }
 
+    /// Insert one OAuth sign-in attempt (W3-01).
+    pub async fn insert_tool_oauth_state(
+        &self,
+        new: &NewToolOauthState,
+    ) -> StoreResult<ToolOauthStateRow> {
+        sqlx::query(
+            "INSERT INTO tool_oauth_states (state_hash, company_id, connection_id, \
+             code_verifier_enc, client_id, redirect_uri, credential_policy, \
+             created_by_user_id, session_id, subject_user_id, expires_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&new.state_hash)
+        .bind(new.company_id.to_string())
+        .bind(new.connection_id.to_string())
+        .bind(&new.code_verifier_enc)
+        .bind(&new.client_id)
+        .bind(&new.redirect_uri)
+        .bind(&new.credential_policy)
+        .bind(&new.created_by_user_id)
+        .bind(&new.session_id)
+        .bind(&new.subject_user_id)
+        .bind(&new.expires_at)
+        .bind(&new.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(self
+            .get_tool_oauth_state(&new.state_hash)
+            .await?
+            .expect("row just inserted"))
+    }
+
+    /// Load one attempt by state hash, including expired rows
+    /// (W3-01; expiry judgment is the caller's).
+    pub async fn get_tool_oauth_state(
+        &self,
+        state_hash: &str,
+    ) -> StoreResult<Option<ToolOauthStateRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_OAUTH_STATE_COLUMNS} FROM tool_oauth_states WHERE state_hash = ?"
+        )))
+        .bind(state_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_oauth_state_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Delete expired attempts for one starter in one company;
+    /// returns rows deleted (W3-01 start sweep).
+    pub async fn delete_expired_tool_oauth_states(
+        &self,
+        company_id: Uuid,
+        created_by_user_id: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<u64> {
+        let result = sqlx::query(
+            "DELETE FROM tool_oauth_states \
+             WHERE company_id = ? AND created_by_user_id = ? AND expires_at <= ?",
+        )
+        .bind(company_id.to_string())
+        .bind(created_by_user_id)
+        .bind(now_rfc3339)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Count open (unexpired) attempts for one starter (W3-01).
+    pub async fn count_open_tool_oauth_states(
+        &self,
+        company_id: Uuid,
+        created_by_user_id: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<i64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_oauth_states \
+             WHERE company_id = ? AND created_by_user_id = ? AND expires_at > ?",
+        )
+        .bind(company_id.to_string())
+        .bind(created_by_user_id)
+        .bind(now_rfc3339)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// Delete one attempt and return rows affected — the
+    /// callback step-4 single-consumption gate (W3-01).
+    pub async fn delete_tool_oauth_state(&self, state_hash: &str) -> StoreResult<u64> {
+        let result = sqlx::query("DELETE FROM tool_oauth_states WHERE state_hash = ?")
+            .bind(state_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Mark every grant of one connection
+    /// `needs_reauthorization` (W3-01 client-id change).
+    /// Returns grants updated.
+    pub async fn mark_connection_grants_needing_reauthorization(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        now_rfc3339: &str,
+    ) -> StoreResult<u64> {
+        let result = sqlx::query(
+            "UPDATE connection_grants \
+             SET status = 'needs_reauthorization', updated_at = ? \
+             WHERE company_id = ? AND connection_id = ? AND status = 'active'",
+        )
+        .bind(now_rfc3339)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Insert or rotate-in-transaction one token secret and
+    /// return its id (W3-01 step 6 helper, mirrors
+    /// `create_secret_wide`/`rotate_secret` row shapes).
+    #[allow(clippy::too_many_arguments)]
+    async fn oauth_upsert_secret_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        scope: &str,
+        name: &str,
+        owner_user_id: Option<&str>,
+        definition_id: Option<&str>,
+        prepared: &CompleteGithubSigninSecret,
+        created_by: &str,
+        stamp: &str,
+    ) -> StoreResult<String> {
+        let existing = sqlx::query(
+            "SELECT id, version FROM company_secrets \
+             WHERE company_id = ? AND scope = ? AND name = ? AND deleted_at IS NULL \
+             AND (owner_user_id IS ? OR ? IS NULL) \
+             AND (user_secret_definition_id IS ? OR ? IS NULL) \
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(scope)
+        .bind(name)
+        .bind(owner_user_id)
+        .bind(owner_user_id)
+        .bind(definition_id)
+        .bind(definition_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let material = serde_json::json!({ "ciphertext": prepared.ciphertext }).to_string();
+        if let Some(row) = existing {
+            let id = text(&row, "id")?;
+            let new_version: i64 = row.try_get::<i64, _>("version")? + 1;
+            sqlx::query(
+                "UPDATE company_secret_versions SET status = 'superseded' \
+                 WHERE secret_id = ? AND status = 'current'",
+            )
+            .bind(&id)
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "INSERT INTO company_secret_versions (id, secret_id, version, material, value_sha256, \
+                 provider_version_ref, status, fingerprint_sha256, rotation_job_id, \
+                 created_by_agent_id, created_by_user_id, created_at, revoked_at) \
+                 VALUES (?, ?, ?, ?, ?, NULL, 'current', ?, NULL, NULL, ?, ?, NULL)",
+            )
+            .bind(new_id().to_string())
+            .bind(&id)
+            .bind(new_version)
+            .bind(&material)
+            .bind(&prepared.value_sha256)
+            .bind(&prepared.fingerprint_sha256)
+            .bind(created_by)
+            .bind(stamp)
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "UPDATE company_secrets SET ciphertext = ?, version = ?, \
+                 last_rotated_at = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&prepared.ciphertext)
+            .bind(new_version)
+            .bind(stamp)
+            .bind(stamp)
+            .bind(&id)
+            .execute(&mut *conn)
+            .await?;
+            return Ok(id);
+        }
+        let id = new_id().to_string();
+        sqlx::query(
+            "INSERT INTO company_secrets (id, company_id, name, scope, ciphertext, version, key, \
+             provider, status, managed_mode, external_ref, provider_config_id, description, \
+             owner_user_id, user_secret_definition_id, owner_agent_id, owner_project_id, \
+             owner_plugin_id, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 1, ?, 'local_encrypted', 'active', 'paperclip_managed', \
+             NULL, NULL, NULL, ?, ?, NULL, NULL, NULL, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(company_id.to_string())
+        .bind(name)
+        .bind(scope)
+        .bind(&prepared.ciphertext)
+        .bind(name)
+        .bind(owner_user_id)
+        .bind(definition_id)
+        .bind(created_by)
+        .bind(stamp)
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO company_secret_versions (id, secret_id, version, material, value_sha256, \
+             provider_version_ref, status, fingerprint_sha256, rotation_job_id, \
+             created_by_agent_id, created_by_user_id, created_at, revoked_at) \
+             VALUES (?, ?, 1, ?, ?, NULL, 'current', ?, NULL, NULL, ?, ?, NULL)",
+        )
+        .bind(new_id().to_string())
+        .bind(&id)
+        .bind(&material)
+        .bind(&prepared.value_sha256)
+        .bind(&prepared.fingerprint_sha256)
+        .bind(created_by)
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await?;
+        Ok(id)
+    }
+
+    /// Ensure one personal user-secret definition by key and
+    /// return its id (W3-01 step 6, in-transaction).
+    async fn oauth_ensure_definition_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        key: &str,
+        created_by: &str,
+        stamp: &str,
+    ) -> StoreResult<String> {
+        let existing = sqlx::query(
+            "SELECT id FROM user_secret_definitions \
+             WHERE company_id = ? AND key = ? AND deleted_at IS NULL LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(row) = existing {
+            return text(&row, "id");
+        }
+        let id = new_id().to_string();
+        sqlx::query(
+            "INSERT INTO user_secret_definitions (id, company_id, key, name, description, \
+             status, provider, managed_mode, provider_config_id, provider_metadata, \
+             usage_guidance, created_by_agent_id, created_by_user_id, updated_by_agent_id, \
+             updated_by_user_id, deleted_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, NULL, 'active', 'local_encrypted', 'paperclip_managed', \
+             NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, ?, ?)",
+        )
+        .bind(&id)
+        .bind(company_id.to_string())
+        .bind(key)
+        .bind(key)
+        .bind(created_by)
+        .bind(stamp)
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await?;
+        Ok(id)
+    }
+
+    /// Declare one personal definition at one config path for
+    /// the connection (W3-01 step 6, in-transaction replace).
+    #[allow(clippy::too_many_arguments)]
+    async fn oauth_declare_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        connection_id: Uuid,
+        definition_id: &str,
+        config_path: &str,
+        env_key: &str,
+        stamp: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "DELETE FROM user_secret_declarations \
+             WHERE company_id = ? AND target_type = 'tool_connection' AND target_id = ? \
+             AND config_path = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(config_path)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO user_secret_declarations (id, company_id, \
+             user_secret_definition_id, target_type, target_id, config_path, \
+             env_key, version_selector, required, allow_missing_override, \
+             label, created_at, updated_at) \
+             VALUES (?, ?, ?, 'tool_connection', ?, ?, ?, 'latest', 1, 0, NULL, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(definition_id)
+        .bind(connection_id.to_string())
+        .bind(config_path)
+        .bind(env_key)
+        .bind(stamp)
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Contract step 6 in ONE transaction (W3-01): snapshot
+    /// recheck, definition/declaration ensures, token secret
+    /// upserts, grant reuse-upsert, connection activation,
+    /// activity row. A different stored GitHub account aborts
+    /// with `DifferentAccount` before any write.
+    pub async fn complete_github_oauth_signin(
+        &self,
+        input: &CompleteGithubSigninInput,
+    ) -> StoreResult<CompleteGithubSigninOutcome> {
+        let company_id = input.company_id;
+        let connection_id = input.connection_id;
+        let stamp = &input.now;
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("github_oauth_signin:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        // Snapshot recheck (connection still matches attempt).
+        let conn_row = sqlx::query(
+            "SELECT status, enabled, credential_policy, config FROM tool_connections \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(connection_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("tool connection".to_owned()))?;
+        let current_client_id = serde_json::from_str::<Value>(&text(&conn_row, "config")?)
+            .ok()
+            .and_then(|config| {
+                config
+                    .get("oauth")
+                    .and_then(|oauth| oauth.get("clientId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        let policy_now = text(&conn_row, "credential_policy")?;
+        let enabled = conn_row.try_get::<i64, _>("enabled")? != 0;
+        if text(&conn_row, "status")? == "archived"
+            || !enabled
+            || current_client_id.as_deref() != Some(input.expected_client_id.as_str())
+            || policy_now != input.expected_policy
+        {
+            return Err(StoreError::Conflict(
+                "connection changed since sign-in started".to_owned(),
+            ));
+        }
+        let personal = input.expected_policy == "per_user";
+        let kind = if personal { "user" } else { "organization" };
+
+        // Existing grant (reuse incl. revoked rows).
+        let existing = if personal {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+                 WHERE company_id = ? AND connection_id = ? AND kind = 'user' \
+                 AND subject_user_id = ? LIMIT 1"
+            )))
+            .bind(company_id.to_string())
+            .bind(connection_id.to_string())
+            .bind(&input.actor_user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+                 WHERE company_id = ? AND connection_id = ? AND kind = 'organization' \
+                 AND is_default = 1 LIMIT 1"
+            )))
+            .bind(company_id.to_string())
+            .bind(connection_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+        let existing_grant = match &existing {
+            Some(row) => Some(connection_grant_from(row)?),
+            None => None,
+        };
+        if let Some(grant) = &existing_grant {
+            let stored_github_id = serde_json::from_str::<Value>(&grant.provider_tenant)
+                .ok()
+                .and_then(|tenant| {
+                    tenant
+                        .get("github")
+                        .and_then(|github| github.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            if let Some(stored) = stored_github_id
+                && stored != input.github_id
+            {
+                return Ok(CompleteGithubSigninOutcome::DifferentAccount);
+            }
+        }
+
+        // Token secrets (definitions + declarations personal;
+        // named company secrets org).
+        let access_name = format!("tool_oauth.{connection_id}.oauth.access_token");
+        let refresh_name = format!("tool_oauth.{connection_id}.oauth.refresh_token");
+        let (access_secret_id, refresh_secret_id) = if personal {
+            let access_def = Self::oauth_ensure_definition_on(
+                &mut tx,
+                company_id,
+                &access_name,
+                &input.actor_user_id,
+                stamp,
+            )
+            .await?;
+            let access_id = Self::oauth_upsert_secret_on(
+                &mut tx,
+                company_id,
+                "user",
+                &access_name,
+                Some(&input.actor_user_id),
+                Some(&access_def),
+                &input.access,
+                &input.actor_user_id,
+                stamp,
+            )
+            .await?;
+            Self::oauth_declare_on(
+                &mut tx,
+                company_id,
+                connection_id,
+                &access_def,
+                "oauth.access_token",
+                "oauth_access_token",
+                stamp,
+            )
+            .await?;
+            let mut refresh_id = None;
+            if let Some(refresh) = &input.refresh {
+                let refresh_def = Self::oauth_ensure_definition_on(
+                    &mut tx,
+                    company_id,
+                    &refresh_name,
+                    &input.actor_user_id,
+                    stamp,
+                )
+                .await?;
+                let id = Self::oauth_upsert_secret_on(
+                    &mut tx,
+                    company_id,
+                    "user",
+                    &refresh_name,
+                    Some(&input.actor_user_id),
+                    Some(&refresh_def),
+                    refresh,
+                    &input.actor_user_id,
+                    stamp,
+                )
+                .await?;
+                Self::oauth_declare_on(
+                    &mut tx,
+                    company_id,
+                    connection_id,
+                    &refresh_def,
+                    "oauth.refresh_token",
+                    "oauth_refresh_token",
+                    stamp,
+                )
+                .await?;
+                refresh_id = Some(id);
+            }
+            (access_id, refresh_id)
+        } else {
+            let access_id = Self::oauth_upsert_secret_on(
+                &mut tx,
+                company_id,
+                "company",
+                &format!("tool_oauth:{connection_id}:oauth.access_token"),
+                None,
+                None,
+                &input.access,
+                &input.actor_user_id,
+                stamp,
+            )
+            .await?;
+            let mut refresh_id = None;
+            if let Some(refresh) = &input.refresh {
+                refresh_id = Some(
+                    Self::oauth_upsert_secret_on(
+                        &mut tx,
+                        company_id,
+                        "company",
+                        &format!("tool_oauth:{connection_id}:oauth.refresh_token"),
+                        None,
+                        None,
+                        refresh,
+                        &input.actor_user_id,
+                        stamp,
+                    )
+                    .await?,
+                );
+            }
+            (access_id, refresh_id)
+        };
+
+        // Refresh ref falls back to the pre-existing grant ref
+        // when this round stored no refresh token.
+        let mut refresh_ref: Option<Value> = refresh_secret_id.as_ref().map(|id| {
+            serde_json::json!({
+                "secretId": id,
+                "configPath": "oauth.refresh_token",
+                "versionSelector": "latest",
+                "required": false,
+            })
+        });
+        if refresh_ref.is_none()
+            && let Some(grant) = &existing_grant
+            && let Ok(refs) = serde_json::from_str::<Value>(&grant.credential_secret_refs)
+            && let Some(array) = refs.as_array()
+        {
+            for entry in array {
+                if entry.get("configPath").and_then(Value::as_str) == Some("oauth.refresh_token")
+                    && let Some(secret_id) = entry.get("secretId").and_then(Value::as_str)
+                {
+                    let alive: Option<String> = sqlx::query_scalar(
+                        "SELECT id FROM company_secrets \
+                         WHERE id = ? AND company_id = ? AND deleted_at IS NULL",
+                    )
+                    .bind(secret_id)
+                    .bind(company_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if alive.is_some() {
+                        refresh_ref = Some(entry.clone());
+                    }
+                }
+            }
+        }
+        let mut refs = vec![serde_json::json!({
+            "secretId": access_secret_id,
+            "configPath": "oauth.access_token",
+            "versionSelector": "latest",
+            "required": true,
+        })];
+        if let Some(refresh_ref) = refresh_ref {
+            refs.push(refresh_ref);
+        }
+        let refs_text = Value::Array(refs).to_string();
+
+        // provider_tenant merge (preserve other keys).
+        let mut tenant = existing_grant
+            .as_ref()
+            .and_then(|grant| serde_json::from_str::<Value>(&grant.provider_tenant).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        tenant["github"] = serde_json::json!({
+            "id": input.github_id,
+            "login": input.github_login,
+        });
+        let tenant_text = tenant.to_string();
+
+        let grant_id = if let Some(grant) = &existing_grant {
+            sqlx::query(
+                "UPDATE connection_grants SET status = 'active', revoked_at = NULL, \
+                 revoked_by_agent_id = NULL, revoked_by_user_id = NULL, \
+                 provider_tenant = ?, credential_secret_refs = ?, \
+                 access_token_expires_at = ?, refresh_token_expires_at = ?, \
+                 refreshed_at = ?, refresh_lease_id = NULL, refresh_lease_expires_at = NULL, \
+                 updated_at = ? WHERE company_id = ? AND id = ?",
+            )
+            .bind(&tenant_text)
+            .bind(&refs_text)
+            .bind(&input.access_expires_at)
+            .bind(&input.refresh_expires_at)
+            .bind(stamp)
+            .bind(stamp)
+            .bind(company_id.to_string())
+            .bind(&grant.id)
+            .execute(&mut *tx)
+            .await?;
+            grant.id.clone()
+        } else {
+            let id = new_id().to_string();
+            sqlx::query(
+                "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
+                 subject_user_id, subject_agent_id, provider_tenant, \
+                 credential_secret_refs, status, is_default, created_by_agent_id, \
+                 created_by_user_id, access_token_expires_at, refresh_token_expires_at, \
+                 refreshed_at, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'active', ?, NULL, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(company_id.to_string())
+            .bind(connection_id.to_string())
+            .bind(kind)
+            .bind(personal.then_some(&input.actor_user_id))
+            .bind(&tenant_text)
+            .bind(&refs_text)
+            .bind(i64::from(!personal))
+            .bind(&input.actor_user_id)
+            .bind(&input.access_expires_at)
+            .bind(&input.refresh_expires_at)
+            .bind(stamp)
+            .bind(stamp)
+            .bind(stamp)
+            .execute(&mut *tx)
+            .await?;
+            id
+        };
+
+        sqlx::query(
+            "UPDATE tool_connections SET status = 'active', enabled = 1, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(stamp)
+        .bind(connection_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            &input.actor_user_id,
+            "tool_connection.oauth_connected",
+            "tool_connection",
+            &connection_id.to_string(),
+            None,
+            None,
+            &serde_json::json!({ "provider": "github", "kind": kind }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(CompleteGithubSigninOutcome::Connected { grant_id })
+    }
+
+    /// Secret ids referenced by one refs JSON array (W3-01
+    /// retain-guard parsing; lenient like the resolvers).
+    fn oauth_ref_secret_ids(refs_text: &str) -> Vec<String> {
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(refs_text) else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(secret_id) => Some(secret_id.clone()),
+                _ => item
+                    .get("secretId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+            .collect()
+    }
+
+    /// Fail-closed retain check (W3-01): a token secret may be
+    /// deleted only when no other active grant, no other
+    /// connection ref, and no other secret binding references
+    /// it inside the transaction's view.
+    async fn oauth_secret_still_referenced_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        secret_id: &str,
+        exclude_grant_id: Option<&str>,
+        exclude_connection_id: Option<Uuid>,
+    ) -> StoreResult<bool> {
+        let grant_rows = sqlx::query(
+            "SELECT id, credential_secret_refs FROM connection_grants \
+             WHERE company_id = ? AND status = 'active'",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &grant_rows {
+            if Some(text(row, "id")?.as_str()) == exclude_grant_id {
+                continue;
+            }
+            if Self::oauth_ref_secret_ids(&text(row, "credential_secret_refs")?)
+                .iter()
+                .any(|candidate| candidate == secret_id)
+            {
+                return Ok(true);
+            }
+        }
+        let conn_rows = sqlx::query(
+            "SELECT id, credential_secret_refs FROM tool_connections \
+             WHERE company_id = ?",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &conn_rows {
+            if let Some(excluded) = exclude_connection_id
+                && Uuid::parse_str(&text(row, "id")?).ok() == Some(excluded)
+            {
+                continue;
+            }
+            if Self::oauth_ref_secret_ids(&text(row, "credential_secret_refs")?)
+                .iter()
+                .any(|candidate| candidate == secret_id)
+            {
+                return Ok(true);
+            }
+        }
+        let binding = match exclude_connection_id {
+            Some(excluded) => {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM company_secret_bindings \
+                     WHERE company_id = ? AND secret_id = ? \
+                     AND NOT (target_type = 'tool_connection' AND target_id = ?) LIMIT 1",
+                )
+                .bind(company_id.to_string())
+                .bind(secret_id)
+                .bind(excluded.to_string())
+                .fetch_optional(&mut *conn)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM company_secret_bindings \
+                     WHERE company_id = ? AND secret_id = ? LIMIT 1",
+                )
+                .bind(company_id.to_string())
+                .bind(secret_id)
+                .fetch_optional(&mut *conn)
+                .await?
+            }
+        };
+        Ok(binding.is_some())
+    }
+
+    async fn oauth_delete_secret_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        secret_id: &str,
+    ) -> StoreResult<()> {
+        sqlx::query("DELETE FROM company_secrets WHERE id = ? AND company_id = ?")
+            .bind(secret_id)
+            .bind(company_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Connection-removal cleanup inside the caller's
+    /// transaction (W3-01): revoke every grant of the
+    /// connection, drop its secret bindings and OAuth attempt
+    /// rows, and delete its token/client secrets subject to
+    /// the fail-closed retain guard.
+    async fn oauth_cleanup_connection_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        connection_id: Uuid,
+        stamp: &str,
+    ) -> StoreResult<()> {
+        let grant_rows = sqlx::query(
+            "SELECT credential_secret_refs FROM connection_grants \
+             WHERE company_id = ? AND connection_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut secret_ids: Vec<String> = Vec::new();
+        for row in &grant_rows {
+            secret_ids.extend(Self::oauth_ref_secret_ids(&text(
+                row,
+                "credential_secret_refs",
+            )?));
+        }
+        let client_secret: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM company_secrets \
+             WHERE company_id = ? AND scope = 'company' AND name = ? AND deleted_at IS NULL \
+             LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(format!("tool_oauth:{connection_id}:oauth.client_secret"))
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = client_secret {
+            secret_ids.push(id);
+        }
+        sqlx::query(
+            "UPDATE connection_grants SET status = 'revoked', is_default = 0, \
+             revoked_at = ?, refresh_lease_id = NULL, refresh_lease_expires_at = NULL, \
+             credential_secret_refs = '[]', updated_at = ? \
+             WHERE company_id = ? AND connection_id = ? AND status <> 'revoked'",
+        )
+        .bind(stamp)
+        .bind(stamp)
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "DELETE FROM company_secret_bindings \
+             WHERE company_id = ? AND target_type = 'tool_connection' AND target_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("DELETE FROM tool_oauth_states WHERE company_id = ? AND connection_id = ?")
+            .bind(company_id.to_string())
+            .bind(connection_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        secret_ids.sort();
+        secret_ids.dedup();
+        for secret_id in &secret_ids {
+            if !Self::oauth_secret_still_referenced_on(
+                conn,
+                company_id,
+                secret_id,
+                None,
+                Some(connection_id),
+            )
+            .await?
+            {
+                Self::oauth_delete_secret_on(conn, company_id, secret_id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Member-removal cleanup inside the caller's transaction
+    /// (W3-01): revoke the user's own grants and their token
+    /// secrets (retain-guarded), and drop their audience rows
+    /// EXCEPT a sole-audience marker on an active organization
+    /// grant (fail-closed retention).
+    async fn oauth_cleanup_removed_user_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        user_id: &str,
+        stamp: &str,
+    ) -> StoreResult<()> {
+        let grant_rows = sqlx::query(
+            "SELECT credential_secret_refs FROM connection_grants \
+             WHERE company_id = ? AND kind = 'user' AND subject_user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut secret_ids: Vec<String> = Vec::new();
+        for row in &grant_rows {
+            secret_ids.extend(Self::oauth_ref_secret_ids(&text(
+                row,
+                "credential_secret_refs",
+            )?));
+        }
+        sqlx::query(
+            "UPDATE connection_grants SET status = 'revoked', is_default = 0, \
+             revoked_at = ?, refresh_lease_id = NULL, refresh_lease_expires_at = NULL, \
+             credential_secret_refs = '[]', updated_at = ? \
+             WHERE company_id = ? AND kind = 'user' AND subject_user_id = ? \
+             AND status <> 'revoked'",
+        )
+        .bind(stamp)
+        .bind(stamp)
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+        secret_ids.sort();
+        secret_ids.dedup();
+        for secret_id in &secret_ids {
+            if !Self::oauth_secret_still_referenced_on(conn, company_id, secret_id, None, None)
+                .await?
+            {
+                Self::oauth_delete_secret_on(conn, company_id, secret_id).await?;
+            }
+        }
+        // Audience rows: retain sole-audience markers on
+        // active organization grants.
+        let counts = sqlx::query(
+            "SELECT grant_id, COUNT(*) AS c FROM connection_grant_members \
+             WHERE company_id = ? GROUP BY grant_id",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut sole_grants: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for row in &counts {
+            if row.try_get::<i64, _>("c")? == 1 {
+                sole_grants.insert(text(row, "grant_id")?);
+            }
+        }
+        let active_org: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM connection_grants \
+             WHERE company_id = ? AND kind = 'organization' AND status = 'active'",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        let user_rows: Vec<String> = sqlx::query_scalar(
+            "SELECT grant_id FROM connection_grant_members \
+             WHERE company_id = ? AND subject_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for grant_id in &user_rows {
+            if sole_grants.contains(grant_id) && active_org.contains(grant_id) {
+                continue;
+            }
+            sqlx::query(
+                "DELETE FROM connection_grant_members \
+                 WHERE company_id = ? AND grant_id = ? AND subject_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(grant_id)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Replace one organization grant's audience in one
+    /// transaction with its audit row (W3-01 Route E).
+    pub async fn replace_connection_grant_audience(
+        &self,
+        company_id: Uuid,
+        grant_id: &str,
+        member_user_ids: &[String],
+        actor_user_id: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<()> {
+        let stamp = now_rfc3339.to_owned();
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM connection_grant_members WHERE company_id = ? AND grant_id = ?")
+            .bind(company_id.to_string())
+            .bind(grant_id)
+            .execute(&mut *tx)
+            .await?;
+        for member_id in member_user_ids {
+            sqlx::query(
+                "INSERT INTO connection_grant_members \
+                 (id, company_id, grant_id, subject_type, subject_id, created_at) \
+                 VALUES (?, ?, ?, 'user', ?, ?)",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(grant_id)
+            .bind(member_id)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_user_id,
+            "tool_connection.grant_audience_replaced",
+            "connection_grant",
+            grant_id,
+            None,
+            None,
+            &serde_json::json!({ "memberCount": member_user_ids.len() }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Revoke one grant in one transaction (W3-01 Route F):
+    /// status/lease/refs cleared, token secrets deleted under
+    /// the retain guard, activity written. The GitHub-side
+    /// revocation happens in the handler after commit.
+    pub async fn revoke_github_connection_grant(
+        &self,
+        company_id: Uuid,
+        grant_id: &str,
+        actor_user_id: &str,
+        now_rfc3339: &str,
+    ) -> StoreResult<ConnectionGrantRow> {
+        let stamp = now_rfc3339.to_owned();
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("connection grant".to_owned()))?;
+        let grant = connection_grant_from(&row)?;
+        let secret_ids = Self::oauth_ref_secret_ids(&grant.credential_secret_refs);
+        sqlx::query(
+            "UPDATE connection_grants SET status = 'revoked', is_default = 0, \
+             revoked_at = ?, revoked_by_user_id = ?, refresh_lease_id = NULL, \
+             refresh_lease_expires_at = NULL, credential_secret_refs = '[]', \
+             updated_at = ? WHERE company_id = ? AND id = ?",
+        )
+        .bind(&stamp)
+        .bind(actor_user_id)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .execute(&mut *tx)
+        .await?;
+        for secret_id in &secret_ids {
+            if !Self::oauth_secret_still_referenced_on(
+                &mut tx,
+                company_id,
+                secret_id,
+                Some(grant_id),
+                None,
+            )
+            .await?
+            {
+                Self::oauth_delete_secret_on(&mut tx, company_id, secret_id).await?;
+            }
+        }
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_user_id,
+            "tool_connection.grant_revoked",
+            "connection_grant",
+            grant_id,
+            None,
+            None,
+            &serde_json::json!({ "connectionId": grant.connection_id }),
+        )
+        .await?;
+        let updated_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONNECTION_GRANT_COLUMNS} FROM connection_grants \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("connection grant".to_owned()))?;
+        let updated = connection_grant_from(&updated_row)?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
     /// Pending signed action requests + quarantined catalog
     /// entries for one connection (W3-24b). Archived connections
     /// report (0, 0); a vanished connection is NotFound.
@@ -21824,6 +22997,10 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        // W3-01 removal hook: grants revoked, bindings and
+        // attempt rows dropped, token/client secrets deleted
+        // under the retain guard — same transaction.
+        Self::oauth_cleanup_connection_on(&mut tx, company_id, id, &stamp).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {TOOL_CONNECTION_COLUMNS} FROM tool_connections \
              WHERE company_id = ? AND id = ?"

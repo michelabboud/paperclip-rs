@@ -1069,11 +1069,68 @@ async fn delete_tool_connection(
             "Remove this connection pool through its revision-checked pool settings.",
         ));
     }
+    // W3-01 removal hook (post-commit half): collect the
+    // GitHub tokens this archive is about to delete so each
+    // can be revoked at GitHub after the transaction commits.
+    let github_revokes: Vec<String> = {
+        let mut tokens = Vec::new();
+        if crate::routes_github_oauth::is_github_connection_row(&state, &existing).await
+            && let Ok(grants) = state
+                .store
+                .list_tool_connection_grants(existing.company_id, existing.id)
+                .await
+        {
+            for grant in &grants {
+                if grant.status == "active"
+                    && let Some(token) = crate::routes_github_oauth::decrypt_grant_access_token(
+                        &state,
+                        existing.company_id,
+                        grant,
+                    )
+                    .await
+                {
+                    tokens.push(token);
+                }
+            }
+        }
+        tokens
+    };
+    // Client credentials must be read before the archive
+    // transaction deletes them.
+    let github_client: Option<(String, String, String)> = if github_revokes.is_empty() {
+        None
+    } else {
+        match (
+            crate::routes_github_oauth::oauth_client_id(&existing),
+            crate::routes_github_oauth::decrypt_client_secret(
+                &state,
+                existing.company_id,
+                existing.id,
+            )
+            .await,
+            crate::routes_github_oauth::validate_github_base(&state.config.github_web_base_url),
+        ) {
+            (Some(cid), Ok(Some(secret)), Some(web_base)) => Some((cid, secret, web_base)),
+            _ => None,
+        }
+    };
     let row = state
         .store
         .archive_tool_connection(existing.company_id, existing.id)
         .await?
         .ok_or_else(|| ApiError::not_found(NOT_FOUND))?;
+    if let Some((cid, secret, web_base)) = &github_client {
+        for token in &github_revokes {
+            crate::routes_github_oauth::revoke_github_token(
+                &state.skill_scan_shared.client,
+                web_base,
+                cid,
+                secret,
+                token,
+            )
+            .await;
+        }
+    }
     log_connection_activity(
         &state,
         &actor,

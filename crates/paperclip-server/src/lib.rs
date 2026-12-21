@@ -39,6 +39,7 @@ pub mod routes_environments;
 pub mod routes_external_objects;
 pub mod routes_feedback_reads;
 pub mod routes_folders;
+pub mod routes_github_oauth;
 pub mod routes_inbox_mine;
 pub mod routes_instance_lifecycle;
 pub mod routes_instance_server_metrics;
@@ -318,6 +319,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_gateways::routes())
         .merge(routes_tool_gateway_execution::routes())
         .merge(routes_tool_connection_views::routes())
+        .merge(routes_github_oauth::routes())
         .merge(routes_agent_interactions::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_profiles::routes())
@@ -433,6 +435,12 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             // deployment's callback identifiers, no company data.
             // Shape-exact GET only.
             if *method == Method::GET && path == routes_cimd::CLIENT_METADATA_PATH {
+                return true;
+            }
+            // GitHub sign-in callback (W3-01): the handler is the
+            // auth boundary (session re-resolved in-handler; every
+            // outcome answers the same 303, never middleware 401).
+            if *method == Method::GET && path == routes_cimd::CALLBACK_PATH {
                 return true;
             }
             // Runner spike connect (Phase 10 contract S9.2): the
@@ -658,7 +666,7 @@ fn percent_decoded_key_is_secret(key: &str) -> bool {
         i += 1;
     }
     let lowered: Vec<u8> = decoded.iter().map(|b| b.to_ascii_lowercase()).collect();
-    lowered == b"token" || lowered == b"code"
+    lowered == b"token" || lowered == b"code" || lowered == b"state"
 }
 
 fn hex_value(byte: u8) -> Option<u8> {

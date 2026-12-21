@@ -133,6 +133,13 @@ pub struct Config {
     /// Secret: never formatted or logged (the `signing_secret`
     /// precedent).
     pub github_token: Option<String>,
+    /// `PAPERCLIP_GITHUB_WEB_BASE_URL` (W3-01), default
+    /// `https://github.com`: web host for operator-App OAuth
+    /// (authorize/token/revoke). `..._set` records whether the
+    /// operator configured it (the API-host 422 rule keys off
+    /// web-unset, contract shared rules).
+    pub github_web_base_url: String,
+    pub github_web_base_url_set: bool,
     /// `PAPERCLIP_HIDDEN_SETTINGS` general suffixes (W2-14): fields
     /// of `instance.general` the hosting operator manages. Only the
     /// three recognized field-backed keys are collected; all other
@@ -169,6 +176,8 @@ impl std::fmt::Debug for Config {
             .field("secrets_strict_mode", &self.secrets_strict_mode)
             .field("cloud_managed", &self.cloud_managed)
             .field("github_token", &self.github_token.is_some())
+            .field("github_web_base_url", &self.github_web_base_url)
+            .field("github_web_base_url_set", &self.github_web_base_url_set)
             .field("general_hidden_fields", &self.general_hidden_fields)
             .field("general_feedback_default", &self.general_feedback_default)
             .finish()
@@ -378,6 +387,11 @@ impl Config {
             .map(|raw| raw.trim().to_owned())
             .unwrap_or_else(|| "https://api.github.com".to_owned());
         let github_token = get("PAPERCLIP_GITHUB_TOKEN").map(|raw| raw.trim().to_owned());
+        // W3-01: `get` treats present-but-blank as unset, so the
+        // returned Option is exactly the operator-set signal.
+        let github_web_raw = get("PAPERCLIP_GITHUB_WEB_BASE_URL").map(|raw| raw.trim().to_owned());
+        let github_web_base_url_set = github_web_raw.is_some();
+        let github_web_base_url = github_web_raw.unwrap_or_else(|| "https://github.com".to_owned());
 
         // W2-14 operator inputs for instance general settings. The
         // hidden-settings list is comma-separated and trimmed; only
@@ -461,6 +475,8 @@ impl Config {
             },
             github_api_base_url,
             github_token,
+            github_web_base_url,
+            github_web_base_url_set,
             general_hidden_fields,
             general_feedback_default,
         })
