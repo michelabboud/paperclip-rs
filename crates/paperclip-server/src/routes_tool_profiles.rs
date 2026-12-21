@@ -1646,7 +1646,16 @@ fn install_json(row: &paperclip_db::ToolConnectionInstallRow) -> Value {
 
 /// Pure resolver core (plan step 3): precedence + boundary
 /// catalog filter + per-profile exclude-first union.
-fn resolve_effective(inputs: &EffectiveInputs) -> Value {
+/// Shared boundary+access computation (W3-27 reuse):
+/// eligible catalog rows (install-boundary filtered),
+/// allowed catalog ids, allowed tool names.
+fn compute_access(
+    inputs: &EffectiveInputs,
+) -> (
+    Vec<ToolCatalogEntryRow>,
+    std::collections::HashSet<Uuid>,
+    std::collections::BTreeSet<String>,
+) {
     let installed_conn_ids: std::collections::HashSet<Uuid> = inputs
         .agent_installs
         .iter()
@@ -1753,6 +1762,19 @@ fn resolve_effective(inputs: &EffectiveInputs) -> Value {
 
     let eligible_rows: Vec<ToolCatalogEntryRow> =
         eligible.iter().map(|entry| (*entry).clone()).collect();
+    (eligible_rows, allowed_ids, allowed_names)
+}
+
+fn resolve_effective(inputs: &EffectiveInputs) -> Value {
+    let (eligible_rows, allowed_ids, allowed_names) = compute_access(inputs);
+    let eligible: Vec<&ToolCatalogEntryRow> = eligible_rows.iter().collect();
+    let entries_by_profile: std::collections::HashMap<Uuid, Vec<&ToolProfileEntryRow>> = inputs
+        .entries
+        .iter()
+        .fold(std::collections::HashMap::new(), |mut map, entry| {
+            map.entry(entry.profile_id).or_default().push(entry);
+            map
+        });
     let profiles_json: Vec<Value> = inputs
         .active_profiles
         .iter()
@@ -1801,6 +1823,131 @@ fn resolve_effective(inputs: &EffectiveInputs) -> Value {
         "allowedToolNames": allowed_names.into_iter().collect::<Vec<_>>(),
         "installedConnections": installed_connections_json(inputs),
     })
+}
+
+/// W3-27 reuse: TS `getConnectionAssignmentsForAgent` core.
+/// Returns (installed connection ids, allowed connection ids,
+/// allowed catalog ids, eligible catalog rows) for the given
+/// candidate connections.
+pub(crate) async fn connection_assignments_for_agent(
+    state: &AppState,
+    company_id: Uuid,
+    agent_id: Uuid,
+    connection_ids: &[Uuid],
+) -> Result<
+    (
+        HashSet<Uuid>,
+        HashSet<Uuid>,
+        HashSet<Uuid>,
+        Vec<ToolCatalogEntryRow>,
+    ),
+    ApiError,
+> {
+    let agent_installs = state
+        .store
+        .list_installs_for_agent_scope(company_id, agent_id)
+        .await?;
+    let installed_ids: HashSet<Uuid> = agent_installs.iter().map(|row| row.connection_id).collect();
+    if connection_ids.is_empty() {
+        return Ok((installed_ids, HashSet::new(), HashSet::new(), Vec::new()));
+    }
+    let scope_bindings = state
+        .store
+        .list_bindings_for_agent_scope(company_id, agent_id)
+        .await?;
+    let company_profiles = state.store.list_tool_profiles(company_id).await?;
+    let profiles_by_id: HashMap<Uuid, ToolProfileRow> = company_profiles
+        .iter()
+        .map(|profile| (profile.id, profile.clone()))
+        .collect();
+    let candidate_profiles: Vec<ToolProfileRow> = profile_ids_in_binding_order(&scope_bindings)
+        .iter()
+        .filter_map(|id| profiles_by_id.get(id).cloned())
+        .collect();
+    let bindings = effective_profile_bindings(&scope_bindings, &candidate_profiles);
+    let active_profiles: Vec<ToolProfileRow> = profile_ids_in_binding_order(&bindings)
+        .iter()
+        .filter_map(|id| profiles_by_id.get(id))
+        .filter(|profile| profile.status == "active")
+        .cloned()
+        .collect();
+    if active_profiles.is_empty() {
+        return Ok((installed_ids, HashSet::new(), HashSet::new(), Vec::new()));
+    }
+    let mut entries: Vec<ToolProfileEntryRow> = Vec::new();
+    for profile in &active_profiles {
+        entries.extend(state.store.list_profile_entries(profile.id).await?);
+    }
+    entries.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut catalog: Vec<ToolCatalogEntryRow> = Vec::new();
+    for conn_id in connection_ids {
+        catalog.extend(
+            state
+                .store
+                .list_tool_catalog_entries(company_id, *conn_id)
+                .await?,
+        );
+    }
+    catalog.retain(|entry| entry.status == "active");
+    let connections_by_id: HashMap<Uuid, ToolConnectionRow> = state
+        .store
+        .list_tool_connections(company_id)
+        .await?
+        .into_iter()
+        .map(|conn| (conn.id, conn))
+        .collect();
+    let mut installs_by_connection: HashMap<Uuid, Vec<ToolConnectionInstallRow>> = HashMap::new();
+    let mut catalog_conn_ids: Vec<Uuid> = Vec::new();
+    for entry in &catalog {
+        if !catalog_conn_ids.contains(&entry.connection_id) {
+            catalog_conn_ids.push(entry.connection_id);
+        }
+    }
+    for conn_id in &catalog_conn_ids {
+        let rows = state
+            .store
+            .list_connection_installs(company_id, *conn_id)
+            .await?;
+        installs_by_connection.insert(*conn_id, rows);
+    }
+    let managed_profiles = state
+        .store
+        .list_active_managed_profiles(company_id, &catalog_conn_ids)
+        .await?;
+    let managed_ids: Vec<Uuid> = managed_profiles.iter().map(|p| p.id).collect();
+    let bound_profile_ids = state
+        .store
+        .profile_ids_with_bindings(company_id, &managed_ids)
+        .await?;
+    let inputs = EffectiveInputs {
+        agent_id,
+        bindings,
+        active_profiles,
+        entries,
+        catalog,
+        agent_ids: Vec::new(),
+        agent_installs,
+        installs_by_connection,
+        connections_by_id,
+        managed_profiles,
+        bound_profile_ids,
+    };
+    let (eligible_rows, allowed_ids, _allowed_names) = compute_access(&inputs);
+    let allowed_connections: HashSet<Uuid> = eligible_rows
+        .iter()
+        .filter(|entry| allowed_ids.contains(&entry.id))
+        .map(|entry| entry.connection_id)
+        .collect();
+    Ok((
+        installed_ids,
+        allowed_connections,
+        allowed_ids,
+        eligible_rows,
+    ))
 }
 
 // -- W3-18 routes: bind/unbind, effective access, installs -----------------

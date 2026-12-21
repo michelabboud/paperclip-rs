@@ -835,7 +835,7 @@ struct BindingInput {
 }
 
 /// Finish envelope + activity details (route logs the activity).
-struct FinishOutcome {
+pub(crate) struct FinishOutcome {
     envelope: Value,
     profile_id: Uuid,
     profile_entry_count: usize,
@@ -1748,7 +1748,7 @@ async fn create_promoted_company_secret(
     Ok(secret.id)
 }
 
-async fn finalize_connection(
+pub(crate) async fn finalize_connection(
     state: &AppState,
     company_id: Uuid,
     connection: ToolConnectionRow,

@@ -311,7 +311,7 @@ fn human_role_rank(role: &str) -> i64 {
 
 /// Upstream `normalizeHumanRole`: `member` -> `operator`,
 /// unknown values fall back (default `operator`).
-fn normalize_human_role(value: &str) -> String {
+pub(crate) fn normalize_human_role(value: &str) -> String {
     match value {
         "member" => "operator".to_owned(),
         "owner" | "admin" | "operator" | "viewer" => value.to_owned(),

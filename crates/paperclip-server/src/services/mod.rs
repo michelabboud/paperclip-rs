@@ -8,6 +8,7 @@ pub mod external_object_refresh;
 pub mod heartbeat;
 pub mod routines;
 pub mod run_token;
+pub mod runtime_tools_token;
 pub mod secrets;
 pub mod skill_access;
 pub mod skill_audit;

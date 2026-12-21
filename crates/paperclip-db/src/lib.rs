@@ -450,6 +450,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0097_tool_runtime_slots",
         include_str!("../migrations/0097_tool_runtime_slots.sql"),
     ),
+    (
+        "0098_connection_intent_deliveries",
+        include_str!("../migrations/0098_connection_intent_deliveries.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -14835,7 +14839,7 @@ pub enum AddProjectAccessOutcome {
 /// parent of `tool_connections.application_id`.
 /// `metadata` stays JSON text verbatim (the store
 /// never parses it).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ToolApplicationRow {
     pub id: Uuid,
     pub company_id: Uuid,
@@ -34180,6 +34184,342 @@ impl Store {
             .await
     }
 
+    // -- connection intents (W3-27, migration 0098) -----------------------
+    //
+    // Server-authored `connection_intent` interactions on the
+    // widened issue_thread_interactions table plus the 1:1
+    // delivery outbox. Resolver policies are the fixed TS
+    // human_only/explicit/governed_action set.
+
+    /// Insert one pending connection-intent interaction and
+    /// return its projected row. Duplicate idempotency keys
+    /// surface as a database StoreError (partial-unique index).
+    pub async fn create_connection_intent(
+        &self,
+        company_id: Uuid,
+        new: &NewConnectionIntent,
+    ) -> StoreResult<Value> {
+        let stamp = fmt_time(now());
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO issue_thread_interactions \
+             (id, company_id, issue_id, kind, status, continuation_policy, \
+              requested_resolver_policy, effective_resolver_policy, \
+              resolver_policy_provenance, effective_resolver_policy_source, \
+              idempotency_key, origin_comment_ids, source_comment_id, \
+              source_run_id, title, summary, created_by_agent_id, \
+              addressee_agent_id, addressee_user_id, created_by_user_id, \
+              resolved_by_agent_id, resolved_by_run_id, resolved_by_user_id, \
+              payload, result, resolved_at, dismissed_at, \
+              dismissed_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, 'connection_intent', 'pending', \
+                     'wake_assignee', 'human_only', 'human_only', 'explicit', \
+                     'governed_action', ?, '[]', NULL, ?, ?, ?, ?, NULL, ?, \
+                     NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, \
+                     ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(new.issue_id.to_string())
+        .bind(new.idempotency_key.as_deref())
+        .bind(new.source_run_id.map(|v| v.to_string()))
+        .bind(new.title.as_deref())
+        .bind(new.summary.as_deref())
+        .bind(new.created_by_agent_id.map(|v| v.to_string()))
+        .bind(new.addressee_user_id.as_deref())
+        .bind(&new.payload_json)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        self.get_interaction(company_id, new.issue_id, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("connection intent".to_owned()))
+    }
+
+    /// One interaction by id under a company (no issue fence —
+    /// loadIntent joins the issue from the row in the route).
+    pub async fn get_interaction_by_id(
+        &self,
+        company_id: Uuid,
+        interaction_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTERACTION_SELECT_COLUMNS} FROM issue_thread_interactions \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(interaction_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(interaction_value(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// One interaction by id with no company fence (W3-27 S2
+    /// loadIntent: the board route loads first, then asserts
+    /// company access from the joined issue).
+    pub async fn get_interaction_by_id_unscoped(
+        &self,
+        interaction_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTERACTION_SELECT_COLUMNS} FROM issue_thread_interactions \
+             WHERE id = ?"
+        )))
+        .bind(interaction_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(interaction_value(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Idempotency replay lookup for connection intents.
+    pub async fn find_connection_intent_by_idempotency(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        idempotency_key: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTERACTION_SELECT_COLUMNS} FROM issue_thread_interactions \
+             WHERE company_id = ? AND issue_id = ? AND kind = 'connection_intent' \
+             AND idempotency_key = ? LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(interaction_value(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Pending connection-intent cards of one issue, oldest
+    /// first (pending-reuse + supersession inputs; the route
+    /// filters payload slug/purpose).
+    pub async fn list_pending_connection_intents(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTERACTION_SELECT_COLUMNS} FROM issue_thread_interactions \
+             WHERE company_id = ? AND issue_id = ? AND kind = 'connection_intent' \
+             AND status = 'pending' ORDER BY created_at ASC, id ASC"
+        )))
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(interaction_value).collect()
+    }
+
+    /// Supersede one pending card (newer same-slug request):
+    /// status expired + server-built result; terminal-once.
+    pub async fn supersede_connection_intent(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+        result_json: &str,
+        stamp: &str,
+    ) -> StoreResult<Option<Value>> {
+        let updated = sqlx::query(
+            "UPDATE issue_thread_interactions SET status = 'expired', \
+             result = ?, resolved_at = ?, updated_at = ? \
+             WHERE company_id = ? AND issue_id = ? AND id = ? \
+             AND kind = 'connection_intent' AND status = 'pending'",
+        )
+        .bind(result_json)
+        .bind(stamp)
+        .bind(stamp)
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_interaction(company_id, issue_id, interaction_id)
+            .await
+    }
+
+    /// Pending-only payload rewrite for the phase endpoint
+    /// (TS updateConnectionIntentPhase merge lives in the
+    /// route; the op persists the merged payload verbatim).
+    pub async fn update_connection_intent_phase(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        interaction_id: Uuid,
+        payload_json: &str,
+        stamp: &str,
+    ) -> StoreResult<Option<Value>> {
+        let updated = sqlx::query(
+            "UPDATE issue_thread_interactions SET payload = ?, updated_at = ? \
+             WHERE company_id = ? AND issue_id = ? AND id = ? \
+             AND kind = 'connection_intent' AND status = 'pending'",
+        )
+        .bind(payload_json)
+        .bind(stamp)
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(interaction_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_interaction(company_id, issue_id, interaction_id)
+            .await
+    }
+
+    /// Insert the 1:1 delivery outbox row (resolve leg).
+    pub async fn insert_connection_intent_delivery(
+        &self,
+        company_id: Uuid,
+        interaction_id: Uuid,
+        at_rfc3339: &str,
+    ) -> StoreResult<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::insert_connection_intent_delivery_tx(
+            &mut conn,
+            company_id,
+            interaction_id,
+            at_rfc3339,
+        )
+        .await
+    }
+
+    /// Executor variant for the atomic resolve+delivery tx.
+    pub async fn insert_connection_intent_delivery_tx(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        interaction_id: Uuid,
+        at_rfc3339: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO connection_intent_deliveries \
+             (interaction_id, company_id, next_attempt_at, delivered_at, \
+              created_at) VALUES (?, ?, ?, NULL, ?)",
+        )
+        .bind(interaction_id.to_string())
+        .bind(company_id.to_string())
+        .bind(at_rfc3339)
+        .bind(at_rfc3339)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// One delivery row under a company; absent ⇒ None.
+    pub async fn get_connection_intent_delivery(
+        &self,
+        company_id: Uuid,
+        interaction_id: Uuid,
+    ) -> StoreResult<Option<ConnectionIntentDeliveryRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONNECTION_INTENT_DELIVERY_COLUMNS} \
+             FROM connection_intent_deliveries \
+             WHERE company_id = ? AND interaction_id = ? LIMIT 1"
+        )))
+        .bind(company_id.to_string())
+        .bind(interaction_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(connection_intent_delivery_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Lease-claim a due delivery (TS 60s lease): bumps
+    /// next_attempt_at to `lease_until_rfc3339` only when
+    /// undelivered and due at `now_rfc3339`.
+    pub async fn claim_connection_intent_delivery(
+        &self,
+        company_id: Uuid,
+        interaction_id: Uuid,
+        now_rfc3339: &str,
+        lease_until_rfc3339: &str,
+    ) -> StoreResult<Option<ConnectionIntentDeliveryRow>> {
+        let updated = sqlx::query(
+            "UPDATE connection_intent_deliveries SET next_attempt_at = ? \
+             WHERE company_id = ? AND interaction_id = ? \
+             AND delivered_at IS NULL AND next_attempt_at <= ?",
+        )
+        .bind(lease_until_rfc3339)
+        .bind(company_id.to_string())
+        .bind(interaction_id.to_string())
+        .bind(now_rfc3339)
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_connection_intent_delivery(company_id, interaction_id)
+            .await
+    }
+
+    /// Settle a delivery (delivered_at stamp); idempotent
+    /// terminal-once.
+    pub async fn settle_connection_intent_delivery(
+        &self,
+        company_id: Uuid,
+        interaction_id: Uuid,
+        at_rfc3339: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE connection_intent_deliveries SET delivered_at = ? \
+             WHERE company_id = ? AND interaction_id = ? \
+             AND delivered_at IS NULL",
+        )
+        .bind(at_rfc3339)
+        .bind(company_id.to_string())
+        .bind(interaction_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Run row slice for loadRunContext (company-fenced;
+    /// absent/cross-company ⇒ None).
+    pub async fn get_run_context(
+        &self,
+        company_id: Uuid,
+        run_id: Uuid,
+    ) -> StoreResult<Option<RunContextRow>> {
+        let row = sqlx::query(
+            "SELECT company_id, agent_id, status, responsible_user_id, \
+             issue_id, context_snapshot FROM heartbeat_runs \
+             WHERE id = ? AND company_id = ? LIMIT 1",
+        )
+        .bind(run_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(RunContextRow {
+                company_id: parse_uuid("company_id", &text(&row, "company_id")?)?,
+                agent_id: parse_uuid("agent_id", &text(&row, "agent_id")?)?,
+                status: text(&row, "status")?,
+                responsible_user_id: opt_text(&row, "responsible_user_id")?
+                    .filter(|id| !id.trim().is_empty()),
+                issue_id: opt_uuid(&row, "issue_id")?,
+                context_snapshot: opt_text(&row, "context_snapshot")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
     // -- environments (Phase 7 contract section 6.1, migration 0009) ------
     //
     // Instance-scoped registry ops mirroring the pinned semantics the
@@ -52406,6 +52746,69 @@ fn workspace_runtime_service_value(row: &sqlx::any::AnyRow) -> StoreResult<Value
         "updatedAt": text(row, "updated_at")?,
     }))
 }
+
+/// One `connection_intent_deliveries` row (W3-27,
+/// migration 0098): content-free 1:1 outbox for resolved
+/// connection-intent interactions.
+#[derive(Debug, Clone)]
+pub struct ConnectionIntentDeliveryRow {
+    pub interaction_id: Uuid,
+    pub company_id: Uuid,
+    pub next_attempt_at: String,
+    pub delivered_at: Option<String>,
+    pub created_at: String,
+}
+
+const CONNECTION_INTENT_DELIVERY_COLUMNS: &str =
+    "interaction_id, company_id, next_attempt_at, delivered_at, created_at";
+
+fn connection_intent_delivery_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<ConnectionIntentDeliveryRow> {
+    Ok(ConnectionIntentDeliveryRow {
+        interaction_id: parse_uuid("interaction_id", &text(row, "interaction_id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        next_attempt_at: text(row, "next_attempt_at")?,
+        delivered_at: opt_text(row, "delivered_at")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// Insert params for `create_connection_intent` (server-authored
+/// connection_intent interaction; fixed TS policy set applied
+/// by the op).
+#[derive(Debug, Clone)]
+pub struct NewConnectionIntent {
+    pub issue_id: Uuid,
+    pub idempotency_key: Option<String>,
+    pub source_run_id: Option<Uuid>,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub created_by_agent_id: Option<Uuid>,
+    pub addressee_user_id: Option<String>,
+    pub payload_json: String,
+}
+
+/// Run row slice for loadRunContext (W3-27): identity binding
+/// plus issue linkage (native column + context snapshot).
+#[derive(Debug, Clone)]
+pub struct RunContextRow {
+    pub company_id: Uuid,
+    pub agent_id: Uuid,
+    pub status: String,
+    pub responsible_user_id: Option<String>,
+    pub issue_id: Option<Uuid>,
+    pub context_snapshot: Option<String>,
+}
+
+const INTERACTION_SELECT_COLUMNS: &str = "id,company_id,issue_id,kind,status,\
+    continuation_policy,requested_resolver_policy,effective_resolver_policy,\
+    resolver_policy_provenance,effective_resolver_policy_source,\
+    idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,\
+    summary,created_by_agent_id,addressee_agent_id,addressee_user_id,\
+    created_by_user_id,resolved_by_agent_id,resolved_by_run_id,\
+    resolved_by_user_id,payload,result,resolved_at,dismissed_at,\
+    dismissed_by_user_id,created_at,updated_at";
 
 fn interaction_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     Ok(serde_json::json!({

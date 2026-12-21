@@ -59,6 +59,15 @@ pub fn routes() -> axum::Router<AppState> {
 // Static gallery asset + slug sets
 // ----------------------------------------------------------------
 
+/// W3-27 reuse: cloned gallery app definitions (119 apps).
+pub(crate) fn gallery_apps() -> Vec<Value> {
+    gallery_asset()
+        .get("apps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
 fn gallery_asset() -> &'static Value {
     static ASSET: OnceLock<Value> = OnceLock::new();
     ASSET.get_or_init(|| {

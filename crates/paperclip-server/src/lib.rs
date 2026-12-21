@@ -36,6 +36,7 @@ pub mod routes_cimd;
 pub mod routes_company_artifacts_feedback;
 pub mod routes_company_overview;
 pub mod routes_company_search;
+pub mod routes_connection_intents;
 pub mod routes_core;
 pub mod routes_decisions;
 pub mod routes_environments;
@@ -170,6 +171,10 @@ pub struct AppState {
     /// (PAPERCLIP_TRUSTED_MCP_RUNTIME_HOST ??
     /// PAPERCLIP_TOOL_RUNTIME_TRUSTED_HOST), if set.
     pub trusted_runtime_host: Option<String>,
+    /// W3-27 runtime-tools token master secret (TS secret()
+    /// chain: PAPERCLIP_AGENT_JWT_SECRET → BETTER_AUTH_SECRET →
+    /// config signing secret); None disables mint/verify.
+    pub runtime_tools_secret: Option<String>,
     ready: watch::Sender<bool>,
 }
 
@@ -221,6 +226,11 @@ impl AppState {
                     .ok()
                     .filter(|value| !value.trim().is_empty())
             });
+        let runtime_tools_secret = services::runtime_tools_token::resolve_master_secret(
+            std::env::var("PAPERCLIP_AGENT_JWT_SECRET").ok(),
+            std::env::var("BETTER_AUTH_SECRET").ok(),
+            config.signing_secret.as_deref(),
+        );
         let arcade_allow_private = crate::ssrf::allow_private_for(&config);
         let composio_http: std::sync::Arc<dyn routes_tool_composio::ComposioMcpHttp> =
             std::sync::Arc::new(routes_tool_composio::SsrfComposioMcpHttp::new(
@@ -253,6 +263,7 @@ impl AppState {
                 })
                 .unwrap_or_else(|| "local-host".to_owned()),
             trusted_runtime_host,
+            runtime_tools_secret,
             ready: tx,
         }
     }
@@ -379,6 +390,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_connection_views::routes())
         .merge(routes_github_oauth::routes())
         .merge(routes_agent_interactions::routes())
+        .merge(routes_connection_intents::board_routes())
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_gallery::routes())
@@ -417,6 +429,10 @@ pub fn app(state: AppState) -> Router {
             state.clone(),
             require_auth,
         ))
+        // Runtime-tools surface (W3-27): token-authenticated, mounted
+        // outside require_auth (TS app.ts before actor middleware);
+        // host_origin_guard below still applies.
+        .merge(routes_connection_intents::runtime_routes())
         .layer(axum::middleware::from_fn_with_state(
             guard_state,
             host_origin_guard,
@@ -2465,6 +2481,46 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/tool-connections/{id}/health-check",
         &["post"],
         "Health-check a tool connection",
+    ),
+    (
+        "/runtime-tools/github/credentials",
+        &["post"],
+        "Resolve managed GitHub credentials for a run",
+    ),
+    (
+        "/runtime-tools/connections/search",
+        &["post"],
+        "Search connections (runtime token)",
+    ),
+    (
+        "/runtime-tools/connections/request",
+        &["post"],
+        "Request a connection (runtime token)",
+    ),
+    (
+        "/mcp/runtime-tools",
+        &["get", "post"],
+        "Runtime-tools MCP endpoint",
+    ),
+    (
+        "/api/connection-intents/{interactionId}/setup-options",
+        &["get"],
+        "Connection intent setup options",
+    ),
+    (
+        "/api/connection-intents/{interactionId}/phase",
+        &["post"],
+        "Update connection intent phase",
+    ),
+    (
+        "/api/connection-intents/{interactionId}/complete",
+        &["post"],
+        "Complete a connection intent",
+    ),
+    (
+        "/api/connection-intents/{interactionId}/decline",
+        &["post"],
+        "Decline a connection intent",
     ),
     (
         "/api/tool-connections/{id}/stored-content",

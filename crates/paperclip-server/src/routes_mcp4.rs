@@ -4731,6 +4731,12 @@ async fn accept_interaction(
 ) -> JsonResult {
     let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
     evaluate_resolver_audience(&actor, &row, false, None)?;
+    if row.kind == "connection_intent" {
+        return Err(ApiError::validation(
+            "Connection intents must be resolved through the connection intent endpoints"
+                .to_owned(),
+        ));
+    }
     if row.kind == "suggest_tasks" {
         return Err(validation(
             "suggest_tasks accept effects are deferred: task creation on accept is not implemented",
@@ -4783,6 +4789,12 @@ async fn reject_interaction(
 ) -> JsonResult {
     let (issue, row) = load_interaction_for_resolve(&state, &actor, &id, &interaction_id).await?;
     evaluate_resolver_audience(&actor, &row, false, None)?;
+    if row.kind == "connection_intent" {
+        return Err(ApiError::validation(
+            "Connection intents must be resolved through the connection intent endpoints"
+                .to_owned(),
+        ));
+    }
     if row.kind != "request_confirmation" && row.kind != "request_checkbox_confirmation" {
         return Err(validation(format!(
             "reject is not supported for interaction kind {}",

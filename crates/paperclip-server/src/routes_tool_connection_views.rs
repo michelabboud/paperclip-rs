@@ -308,7 +308,7 @@ pub(crate) async fn test_agent_access_inner(
 /// per connected tool, decide with agent-as-actor and empty
 /// arguments (no rate-limit consumption), bucketed
 /// allowed/ask_first/off, plus the lastChanged hint.
-async fn summarize_connection_access_for_agent(
+pub(crate) async fn summarize_connection_access_for_agent(
     state: &AppState,
     company_id: Uuid,
     connection_id: Uuid,
