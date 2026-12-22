@@ -1018,7 +1018,7 @@ fn redact_comment_values(
 
 /// D1 person filter for read-compare sites: blank,
 /// `"local-board"` and `"unknown"` are not a person.
-fn d1_person(raw: &str) -> Option<String> {
+pub(crate) fn d1_person(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty() && trimmed != "local-board" && trimmed != "unknown")
         .then(|| trimmed.to_owned())

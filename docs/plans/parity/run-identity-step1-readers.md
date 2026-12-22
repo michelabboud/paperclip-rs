@@ -133,4 +133,20 @@ rewritten to D10 AND semantics), phase44_tree_control 52
 untouched green; `--test routes_chat comment` = 0 tests
 (plan check vacuous; pre-existing routes_chat failure
 unchanged). CI lanes added: routes_phase18_substrate,
-source_trust.
+source_trust. S6 (D13–D17, D19): Gate A
+(`assert_skill_import_authorized`) loads the agent role from
+the agent row into the policy principal (mirrors Gate B,
+TS `resolveAgentPrincipal` verified); Gate B loader
+responsible aligned to the full D1 filter (both assert fns);
+worker stored-setup principal threads the already-loaded
+agent role at both authorize sites (TS-verified third gate).
+D17: `setup_identity` agent arm stamps D1-person-or-null +
+agent id at write time only (readers and the frozen board
+`local-board` stamp unchanged; binding-table copies inherit
+stored values). D19 freeze confirmed, no surface unfrozen.
+Checks observed: `--lib authorization setup_identity` 33
+(new Gate A roles-rule pin with `unknown` responsible,
+http_actor `local-board` case, 2 setup_identity pins),
+routes_skills_import 36, phase42_worker 20 green. CI lanes
+added: routes_skills_import, phase42_worker, lib
+authorization, lib setup_identity.

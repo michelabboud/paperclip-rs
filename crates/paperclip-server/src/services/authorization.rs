@@ -945,8 +945,8 @@ pub async fn assert_skill_import_authorized(
     // Principal identity shared by both stages (upstream
     // `:192-200`): board id uses the `local-board` form for
     // the nil-UUID implicit board (`routes_skill_sources`
-    // precedent); the agent role lookup stays deferred
-    // (arm unreachable behind the board gate, E39-6).
+    // precedent); the agent role loads from the agent row
+    // (run-identity D13–D16 Gate A, mirroring Gate B).
     let (principal_type, principal_id, responsible_user_id) = match actor {
         Actor::Board { user_id, .. } => {
             let id = if user_id.is_nil() {
@@ -963,8 +963,10 @@ pub async fn assert_skill_import_authorized(
         } => (
             "agent",
             agent_id.to_string(),
+            // D1 filter aligned with `http_actor` (blank /
+            // `local-board` / `unknown` = no person).
             Some(responsible_user_id.trim())
-                .filter(|id| !id.is_empty())
+                .filter(|id| !id.is_empty() && *id != "local-board" && *id != "unknown")
                 .map(ToOwned::to_owned),
         ),
         Actor::None => return Err(ApiError::unauthorized("Authentication required")),
@@ -994,7 +996,13 @@ pub async fn assert_skill_import_authorized(
     }
     let policy = store.get_skill_policy(company_id).await?;
     let principal = if principal_type == "agent" {
-        SkillPolicyPrincipal::agent(principal_id, None)
+        let agent_id = Uuid::parse_str(&principal_id).unwrap_or_else(|_| Uuid::nil());
+        let role = store
+            .get_agent(agent_id)
+            .await
+            .ok()
+            .map(|row| row.role.as_str().to_owned());
+        SkillPolicyPrincipal::agent(principal_id, role)
     } else {
         SkillPolicyPrincipal::board(principal_id)
     };
@@ -1066,6 +1074,14 @@ mod tests {
                 on_behalf_of_user_id,
                 ..
             } => assert_eq!(on_behalf_of_user_id.as_deref(), Some(RESPONSIBLE)),
+            other => panic!("expected agent, got {other:?}"),
+        }
+        // D1 also filters the local-board sentinel (S6 sweep).
+        match http_actor(&agent("local-board")) {
+            DecideActor::Agent {
+                on_behalf_of_user_id,
+                ..
+            } => assert_eq!(on_behalf_of_user_id, None),
             other => panic!("expected agent, got {other:?}"),
         }
     }
@@ -2144,5 +2160,76 @@ mod tests {
         )
         .await
         .expect("deny_missing_grant exempt");
+    }
+
+    #[tokio::test]
+    async fn import_authorized_agent_role_denies_via_roles_rule() {
+        use paperclip_domain::{AdapterType, AgentRole};
+        let store = Store::connect_memory().await.expect("memory store");
+        let company_id = authz_company(&store).await;
+        let agent = store
+            .create_agent(
+                company_id,
+                "Worker",
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("agent");
+        sqlx::query(
+            "INSERT INTO company_memberships \
+             (id, company_id, principal_type, principal_id, status, created_at, updated_at) \
+             VALUES (?, ?, 'agent', ?, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(company_id.to_string())
+        .bind(agent.id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("membership");
+        // Deny every engineer via a roles rule; the default
+        // effect allows, so only the loaded agent role can
+        // deny (run-identity D13–D16 Gate A). Responsible
+        // `"unknown"` is no person (D1): the platform stage
+        // reaches the policy stage.
+        store
+            .replace_skill_policy(
+                company_id,
+                0,
+                &json!({
+                    "schemaVersion": 1, "defaultEffect": "allow", "rules": [{
+                        "id": "deny-engineers", "priority": 0, "effect": "deny",
+                        "subject": {"type": "roles", "roles": ["engineer"]},
+                        "actions": ["skills.import"],
+                    }]
+                }),
+            )
+            .await
+            .expect("policy");
+        let actor = Actor::Agent {
+            agent_id: agent.id,
+            company_id,
+            responsible_user_id: "unknown".to_string(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        match assert_skill_import_authorized(
+            &store,
+            &actor,
+            company_id,
+            "skills.import",
+            &import_resource(),
+        )
+        .await
+        {
+            Err(ApiError::Forbidden(msg)) => {
+                assert_eq!(msg, "Skill action denied by company policy");
+            }
+            Err(other) => panic!("expected policy Forbidden, got {other:?}"),
+            Ok(()) => panic!("expected roles-rule deny, got Ok"),
+        }
     }
 }

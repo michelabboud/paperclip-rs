@@ -226,10 +226,16 @@ fn scan_stamp_message(err: &ScanError, generic: &str) -> String {
 fn skill_policy_principal(
     project: Option<Uuid>,
     refresh_agent_id: Option<&str>,
+    agent_role: Option<&str>,
     refresh_user_id: Option<&str>,
 ) -> SkillPolicyPrincipal {
     match (project, refresh_agent_id) {
-        (None, Some(agent_id)) => SkillPolicyPrincipal::agent(agent_id, None),
+        // Run-identity D13–D16: the stored setup agent's
+        // role loads into the policy principal (TS
+        // `skillSourceSetupContext` resolveAgentPrincipal).
+        (None, Some(agent_id)) => {
+            SkillPolicyPrincipal::agent(agent_id, agent_role.map(str::to_owned))
+        }
         _ => SkillPolicyPrincipal::board(refresh_user_id.unwrap_or("board")),
     }
 }
@@ -342,6 +348,7 @@ fn authorize_worker_setup(
     company_id: Uuid,
     refresh_user_id: Option<&str>,
     refresh_agent_id: Option<&str>,
+    agent_role: Option<&str>,
     refresh_local_trusted: bool,
     connection_id: Option<&str>,
     refresh_grant_id: Option<&str>,
@@ -427,7 +434,7 @@ fn authorize_worker_setup(
     {
         return Err(PLATFORM_DENY.to_owned());
     }
-    let principal = skill_policy_principal(project, refresh_agent_id, refresh_user_id);
+    let principal = skill_policy_principal(project, refresh_agent_id, agent_role, refresh_user_id);
     let resource = json!({
         "sourceType": "git",
         "sourceLocator": locator,
@@ -578,6 +585,7 @@ async fn process_binding(
         auth.company_id,
         auth.refresh_user_id.as_deref(),
         auth.refresh_agent_id.as_deref(),
+        None,
         auth.refresh_local_trusted,
         auth.connection_id.as_deref(),
         auth.refresh_grant_id.as_deref(),
@@ -755,6 +763,7 @@ async fn finish_binding_scan(
         auth.company_id,
         auth.refresh_user_id.as_deref(),
         auth.refresh_agent_id.as_deref(),
+        None,
         auth.refresh_local_trusted,
         auth.connection_id.as_deref(),
         auth.refresh_grant_id.as_deref(),
@@ -793,6 +802,7 @@ async fn finish_binding_scan(
             auth.refresh_agent_id
                 .as_deref()
                 .filter(|text| !text.is_empty()),
+            None,
             auth.refresh_user_id
                 .as_deref()
                 .filter(|text| !text.is_empty()),
@@ -1041,6 +1051,7 @@ async fn process_source(
             fail!(SETUP_USER_UNAVAILABLE, None);
         }
     }
+    let mut setup_agent_role: Option<String> = None;
     if let Some(agent_id) = setup_agent {
         let Ok(id) = Uuid::parse_str(agent_id) else {
             fail!(SETUP_AGENT_UNAVAILABLE, None);
@@ -1048,7 +1059,10 @@ async fn process_source(
         match store.get_agent(id).await {
             Ok(agent)
                 if agent.company_id == src.company_id
-                    && agent.status != AgentStatus::Terminated => {}
+                    && agent.status != AgentStatus::Terminated =>
+            {
+                setup_agent_role = Some(agent.role.as_str().to_owned());
+            }
             Ok(_) | Err(StoreError::NotFound(_)) => fail!(SETUP_AGENT_UNAVAILABLE, None),
             Err(err) => {
                 tracing::error!(error = %err, "source setup agent load failed");
@@ -1061,6 +1075,7 @@ async fn process_source(
         src.company_id,
         setup_user,
         setup_agent,
+        setup_agent_role.as_deref(),
         src.refresh_local_trusted,
         src.connection_id.as_deref(),
         src.refresh_grant_id.as_deref(),
@@ -1495,6 +1510,7 @@ async fn process_source(
         src.refresh_agent_id
             .as_deref()
             .filter(|text| !text.is_empty()),
+        setup_agent_role.as_deref(),
         src.refresh_user_id
             .as_deref()
             .filter(|text| !text.is_empty()),
@@ -3037,6 +3053,7 @@ mod tests {
                 &json!({}),
                 company_id,
                 Some("test-user"),
+                None,
                 None,
                 false,
                 None,

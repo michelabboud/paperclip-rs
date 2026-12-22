@@ -1178,8 +1178,10 @@ pub(crate) async fn assert_can_mutate_company_skills(
         } => (
             "agent",
             agent_id.to_string(),
+            // D1 filter aligned with `http_actor` (blank /
+            // `local-board` / `unknown` = no person).
             Some(responsible_user_id.trim())
-                .filter(|id| !id.is_empty())
+                .filter(|id| !id.is_empty() && *id != "local-board" && *id != "unknown")
                 .map(ToOwned::to_owned),
         ),
         Actor::None => {
@@ -2348,9 +2350,10 @@ fn setup_identity(actor: &Actor) -> (Option<String>, Option<String>, bool) {
             responsible_user_id,
             ..
         } => {
-            let trimmed = responsible_user_id.trim();
+            // Run-identity D17 interim stamp: person-or-null
+            // (D1 filter) + agent id; full capture is step 2.
             (
-                (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                crate::routes_issues::d1_person(responsible_user_id),
                 Some(agent_id.to_string()),
                 false,
             )
@@ -3084,4 +3087,60 @@ async fn delete_skill_source_disconnect(
         "deletedCount": deleted_count,
     }))
     .into_response())
+}
+
+#[cfg(test)]
+mod setup_identity_tests {
+    use super::*;
+
+    fn agent_actor(responsible: &str) -> (Actor, Uuid) {
+        let agent_id = Uuid::new_v4();
+        (
+            Actor::Agent {
+                agent_id,
+                company_id: Uuid::new_v4(),
+                responsible_user_id: responsible.to_string(),
+                run_id: None,
+                relayed_human_user_id: None,
+            },
+            agent_id,
+        )
+    }
+
+    #[test]
+    fn setup_identity_d17_person_or_null() {
+        // Run-identity D17 interim: D1-filtered person + agent id.
+        for sentinel in ["unknown", "local-board", "  ", ""] {
+            let (actor, agent_id) = agent_actor(sentinel);
+            assert_eq!(
+                setup_identity(&actor),
+                (None, Some(agent_id.to_string()), false),
+                "{sentinel:?}"
+            );
+        }
+        let person = Uuid::new_v4().to_string();
+        let (actor, agent_id) = agent_actor(&person);
+        assert_eq!(
+            setup_identity(&actor),
+            (Some(person), Some(agent_id.to_string()), false)
+        );
+    }
+
+    #[test]
+    fn setup_identity_board_pin_frozen() {
+        let actor = Actor::Board {
+            user_id: Uuid::nil(),
+            source: BoardSource::LocalImplicit,
+            company_scope: None,
+            instance_admin: false,
+            memberships: Vec::new(),
+            read_only_companies: Vec::new(),
+            read_only: false,
+            restricted_key: false,
+        };
+        assert_eq!(
+            setup_identity(&actor),
+            (Some("local-board".to_string()), None, true)
+        );
+    }
 }
