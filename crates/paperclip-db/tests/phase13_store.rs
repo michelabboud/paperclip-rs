@@ -3452,3 +3452,97 @@ fn run_identity_checkout_captures_and_replay_stays_single() {
         assert_eq!(contexts.len(), 1);
     });
 }
+
+// -- run-identity step 3 S3: frozen arms ------------------------------
+
+#[test]
+fn run_identity_projections_and_frozen_arms() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "R11").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let operator = identity_user(&store, "op3@example.com").await;
+        identity_member(
+            &store,
+            company.id,
+            operator,
+            "member",
+            "active",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        let enqueued = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "on_demand",
+                None,
+                &json!({ "manualUserWake": true }),
+                None,
+                Some("board"),
+                Some(&operator.to_string()),
+            )
+            .await
+            .expect("enqueue");
+        let claimed = store
+            .claim_next_run(agent.id)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        assert_eq!(claimed.id, enqueued.id);
+
+        // D36: domain projection carries the stamp after capture.
+        assert_eq!(
+            claimed.responsible_user_id.as_deref(),
+            Some(operator.to_string().as_str())
+        );
+        let contexts = store
+            .list_run_identity_contexts(company.id, &enqueued.id.to_string())
+            .await
+            .expect("list");
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(
+            claimed.active_identity_context_id.as_deref(),
+            Some(contexts[0].id.as_str())
+        );
+
+        // D37: github stays NULL on step-3 writers.
+        assert_eq!(contexts[0].github, None);
+
+        // D38: no continuation/origin identity columns were added.
+        let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('issues')")
+            .fetch_all(store.pool())
+            .await
+            .expect("issue columns");
+        assert!(
+            !cols.iter().any(|c| c == "continuation_identity_context_id"),
+            "continuation column absent"
+        );
+        assert!(
+            !cols.iter().any(|c| c == "origin_identity_context_id"),
+            "origin column absent"
+        );
+
+        // D36: interaction projection carries the source identity
+        // key (NULL until stamped) without breaking older rows.
+        let issue = make_issue(&store, company.id, "Stamped", Some(agent.id)).await;
+        let interaction_id = seed_interaction(
+            &store,
+            company.id,
+            issue.id,
+            "request_item_verdicts",
+            "pending",
+            &json!({ "version": 1 }),
+        )
+        .await;
+        store
+            .set_interaction_source_identity(
+                company.id,
+                &interaction_id.to_string(),
+                &contexts[0].id,
+            )
+            .await
+            .expect("stamp");
+    });
+}

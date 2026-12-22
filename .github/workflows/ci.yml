@@ -88,3 +88,5 @@ jobs:
           cargo test -j 8 -p paperclip-server --lib authorization
           cargo test -j 8 -p paperclip-server --lib setup_identity
           cargo test -j 8 -p paperclip-server --lib heartbeat
+          cargo test -j 8 -p paperclip-server --test routes_core
+          cargo test -j 8 -p paperclip-server --lib routes_mcp4

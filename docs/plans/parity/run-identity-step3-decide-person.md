@@ -179,3 +179,21 @@ record (51023197120) with S1 landing.
   assert (:2437) survives; guard_t9 explicit UPDATE preserved.
   Check: phase13_store 21 passed, `--lib heartbeat` 41 passed
   (new CI lane registered). Step-2 CI 51027205522: success.
+- S3: board manual marker injection in routes_core agent_wakeup
+  plain arm (D29); domain HeartbeatRun + run_from + both run
+  SELECT lists carry responsible/active (D36); claim/checkout
+  re-read the run after capture so returned runs carry the stamp;
+  INTERACTION_SELECT_COLUMNS (+3 inline copies) and
+  interaction_value gain sourceIdentityContextId; routes_mcp4
+  creation stamps source run's active context in-tx (D39, body
+  identity id never read). Frozen pins: captured github NULL
+  (D37), issues has no origin/continuation columns (D38).
+  New CI lanes: `--test routes_core`, `--lib routes_mcp4`.
+  Check: phase13 22, heartbeat 41, routes_core 11, routes_mcp4
+  27, routes_issues 27, routes_mcp_skills 11,
+  routes_attention_run_history 6 — all passed; clippy clean.
+  Frozen-absent carried: milestone notify (D40), connection-
+  intent stamp + github writers (D37/D39), server-side
+  interaction to_value sourceIdentityContextId (db projection
+  only, D36 scope), steering pending capture (D35), routine arm
+  (D32, step 4).

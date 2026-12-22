@@ -716,6 +716,12 @@ pub struct HeartbeatRun {
     pub usage_json: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_json: Option<serde_json::Value>,
+    /// Run-identity step 3 (D36): decided person and active
+    /// identity-context pointer, as stamped on heartbeat_runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responsible_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_identity_context_id: Option<String>,
     #[serde(with = "rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "rfc3339")]

@@ -1593,7 +1593,14 @@ async fn agent_wakeup(
         .await?;
         payload
     } else {
-        json!({ "issueId": issue_id.map(|u| u.to_string()) })
+        let mut payload = json!({ "issueId": issue_id.map(|u| u.to_string()) });
+        // Run-identity step 3 (D29): server-stamped manual-wake
+        // marker for authenticated board wakes (TS agents.ts);
+        // the store strips it for agent actors.
+        if matches!(&actor, Actor::Board { .. }) {
+            payload["manualUserWake"] = json!(true);
+        }
+        payload
     };
     let wake = state
         .store

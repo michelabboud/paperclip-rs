@@ -4089,6 +4089,33 @@ async fn create_interaction(
         }
         Err(err) => return Err(db_err(err)),
     }
+    // Run-identity step 3 (D39): stamp the source run's active
+    // identity context in the same tx; a body-supplied identity
+    // id is never read, and an unclaimed source run stamps NULL.
+    if let Some(source_run) = prepared.source_run_id {
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT active_identity_context_id FROM heartbeat_runs \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(source_run.to_string())
+        .bind(issue.company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .flatten();
+        if let Some(ctx) = active {
+            sqlx::query(
+                "UPDATE issue_thread_interactions \
+                 SET source_identity_context_id = ? WHERE id = ? AND company_id = ?",
+            )
+            .bind(ctx)
+            .bind(interaction_id.to_string())
+            .bind(issue.company_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+    }
     tx.commit().await.map_err(db_err)?;
     let created_row = fetch_interaction_by_id(&state, interaction_id).await?;
     log_activity_best_effort(

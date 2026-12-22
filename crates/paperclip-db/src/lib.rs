@@ -12033,6 +12033,7 @@ impl Store {
                 })?
         };
         Self::capture_run_identity_on(&mut tx, company_id, running.id, Some(issue_id)).await?;
+        let running = Self::get_run_on(&mut *tx, running.id).await?;
         tx.commit().await?;
         Ok((running, issue))
     }
@@ -12074,7 +12075,7 @@ impl Store {
         executor: impl Executor<'e, Database = sqlx::Any>,
         id: Uuid,
     ) -> StoreResult<HeartbeatRun> {
-        let row = sqlx::query("SELECT id,company_id,agent_id,scope_kind,issue_id,invocation_source,trigger_detail,status,responsible_user_id,started_at,finished_at,error,wakeup_request_id,exit_code,signal,cost_accounted_at,usage_json,result_json,session_id_before,session_id_after,stdout_excerpt,stderr_excerpt,error_code,external_run_id,retry_of_run_id,scheduled_retry_at,scheduled_retry_attempt,scheduled_retry_reason,context_snapshot,cost_accounting_pending,next_event_seq,created_at,updated_at,run_token_hash,run_token_expires_at FROM heartbeat_runs WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,agent_id,scope_kind,issue_id,invocation_source,trigger_detail,status,responsible_user_id,active_identity_context_id,started_at,finished_at,error,wakeup_request_id,exit_code,signal,cost_accounted_at,usage_json,result_json,session_id_before,session_id_after,stdout_excerpt,stderr_excerpt,error_code,external_run_id,retry_of_run_id,scheduled_retry_at,scheduled_retry_attempt,scheduled_retry_reason,context_snapshot,cost_accounting_pending,next_event_seq,created_at,updated_at,run_token_hash,run_token_expires_at FROM heartbeat_runs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(executor)
             .await?
@@ -12084,7 +12085,7 @@ impl Store {
 
     pub async fn list_runs(&self, company_id: Uuid, limit: i64) -> StoreResult<Vec<HeartbeatRun>> {
         let rows = sqlx::query(
-            "SELECT id,company_id,agent_id,scope_kind,issue_id,invocation_source,trigger_detail,status,responsible_user_id,started_at,finished_at,error,wakeup_request_id,exit_code,signal,cost_accounted_at,usage_json,result_json,session_id_before,session_id_after,stdout_excerpt,stderr_excerpt,error_code,external_run_id,retry_of_run_id,scheduled_retry_at,scheduled_retry_attempt,scheduled_retry_reason,context_snapshot,cost_accounting_pending,next_event_seq,created_at,updated_at,run_token_hash,run_token_expires_at FROM heartbeat_runs WHERE company_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            "SELECT id,company_id,agent_id,scope_kind,issue_id,invocation_source,trigger_detail,status,responsible_user_id,active_identity_context_id,started_at,finished_at,error,wakeup_request_id,exit_code,signal,cost_accounted_at,usage_json,result_json,session_id_before,session_id_after,stdout_excerpt,stderr_excerpt,error_code,external_run_id,retry_of_run_id,scheduled_retry_at,scheduled_retry_attempt,scheduled_retry_reason,context_snapshot,cost_accounting_pending,next_event_seq,created_at,updated_at,run_token_hash,run_token_expires_at FROM heartbeat_runs WHERE company_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
         )
         .bind(company_id.to_string())
         .bind(limit)
@@ -12232,6 +12233,11 @@ impl Store {
             {
                 claimed.issue_id = issue_id;
                 Self::capture_run_identity_on(&mut tx, company_id, claimed.id, issue_id).await?;
+                // Re-read so the returned run carries the capture
+                // stamp (D36 projection), keeping the helper-derived
+                // issue_id the claim path resolved.
+                let mut claimed = Self::get_run_on(&mut *tx, claimed.id).await?;
+                claimed.issue_id = issue_id;
                 tx.commit().await?;
                 return Ok(Some(claimed));
             }
@@ -32357,7 +32363,7 @@ impl Store {
             )));
         }
         let Some(row) = sqlx::query(
-            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
+            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,source_identity_context_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -32582,7 +32588,7 @@ impl Store {
             .execute(&mut *conn)
             .await?;
         let refreshed = sqlx::query(
-            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
+            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,source_identity_context_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -36337,7 +36343,7 @@ impl Store {
         interaction_id: Uuid,
     ) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
-            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
+            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,source_identity_context_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -36422,7 +36428,7 @@ impl Store {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
+            "SELECT id,company_id,issue_id,kind,status,continuation_policy,requested_resolver_policy,effective_resolver_policy,resolver_policy_provenance,effective_resolver_policy_source,idempotency_key,origin_comment_ids,source_comment_id,source_run_id,source_identity_context_id,title,summary,created_by_agent_id,addressee_agent_id,addressee_user_id,created_by_user_id,resolved_by_agent_id,resolved_by_run_id,resolved_by_user_id,payload,result,resolved_at,dismissed_at,dismissed_by_user_id,created_at,updated_at FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
@@ -57644,7 +57650,7 @@ pub struct RunContextRow {
 const INTERACTION_SELECT_COLUMNS: &str = "id,company_id,issue_id,kind,status,\
     continuation_policy,requested_resolver_policy,effective_resolver_policy,\
     resolver_policy_provenance,effective_resolver_policy_source,\
-    idempotency_key,origin_comment_ids,source_comment_id,source_run_id,title,\
+    idempotency_key,origin_comment_ids,source_comment_id,source_run_id,source_identity_context_id,title,\
     summary,created_by_agent_id,addressee_agent_id,addressee_user_id,\
     created_by_user_id,resolved_by_agent_id,resolved_by_run_id,\
     resolved_by_user_id,payload,result,resolved_at,dismissed_at,\
@@ -57666,6 +57672,7 @@ fn interaction_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "originCommentIds": json_text(row, "origin_comment_ids")?,
         "sourceCommentId": opt_text(row, "source_comment_id")?,
         "sourceRunId": opt_text(row, "source_run_id")?,
+        "sourceIdentityContextId": opt_text(row, "source_identity_context_id")?,
         "title": opt_text(row, "title")?,
         "summary": opt_text(row, "summary")?,
         "createdByAgentId": opt_text(row, "created_by_agent_id")?,
@@ -59128,6 +59135,8 @@ fn run_from(row: &sqlx::any::AnyRow) -> StoreResult<HeartbeatRun> {
         exit_code: opt_int(row, "exit_code")?.map(|v| v as i32),
         usage_json: opt_json(row, "usage_json")?,
         result_json: opt_json(row, "result_json")?,
+        responsible_user_id: opt_text(row, "responsible_user_id")?,
+        active_identity_context_id: opt_text(row, "active_identity_context_id")?,
         created_at: parse_time("created_at", &text(row, "created_at")?)?,
         updated_at: parse_time("updated_at", &text(row, "updated_at")?)?,
     })
