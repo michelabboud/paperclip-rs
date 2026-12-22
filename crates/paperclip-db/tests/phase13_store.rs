@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 107);
+        assert_eq!(versions.len(), 108);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -353,6 +353,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[104], "0105_agent_setup_progress");
         assert_eq!(versions[105], "0106_agent_api_key_responsible_nullable");
         assert_eq!(versions[106], "0107_run_identity_contexts");
+        assert_eq!(versions[107], "0108_ai_provider_defaults");
     });
 }
 
@@ -3958,5 +3959,206 @@ fn run_identity_routine_chain_freeze_fallbacks() {
             identity_seed(&store, enqueued3.id).await.as_deref(),
             Some(issue_resp.to_string().as_str())
         );
+    });
+}
+
+// -- W5-20 S1: ai provider defaults + ai connection rows -----------
+
+async fn identity_ai_fixture(
+    store: &Store,
+    company_id: Uuid,
+    purpose: &str,
+    subject: Option<Uuid>,
+) -> (Uuid, Uuid) {
+    let app_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tool_applications (id, company_id, application_key, name, type, status, metadata, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 'mcp_http', 'active', '{}', ?, ?)",
+    )
+    .bind(app_id.to_string())
+    .bind(company_id.to_string())
+    .bind(format!("app-gallery:identity-{}", Uuid::now_v7()))
+    .bind(format!("AI App {app_id}"))
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("insert application");
+    let connection_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tool_connections (id, company_id, application_id, name, uid, connection_purpose, transport, auth_kind, credential_policy, status, enabled, health_status, config, created_at, updated_at) \
+         VALUES (?, ?, ?, 'Acct', ?, ?, 'runtime_auth', 'api_key', 'per_user', 'active', 1, 'ok', ?, ?, ?)",
+    )
+    .bind(connection_id.to_string())
+    .bind(company_id.to_string())
+    .bind(app_id.to_string())
+    .bind(format!("ai-{connection_id}"))
+    .bind(purpose)
+    .bind(json!({ "ai": { "provider": "openai", "method": "api_key" } }).to_string())
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("insert connection");
+    let grant_id = Uuid::now_v7();
+    let (kind, subject_user) = match subject {
+        Some(user) => ("user", Some(user.to_string())),
+        None => ("organization", None),
+    };
+    sqlx::query(
+        "INSERT INTO connection_grants (id, company_id, connection_id, kind, subject_user_id, status, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+    )
+    .bind(grant_id.to_string())
+    .bind(company_id.to_string())
+    .bind(connection_id.to_string())
+    .bind(kind)
+    .bind(subject_user)
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("insert grant");
+    (connection_id, grant_id)
+}
+
+#[test]
+fn w520_ai_provider_defaults_upsert_scope_and_fk() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "R16").await;
+        let other_company = make_company(&store, "R17").await;
+        let user = identity_user(&store, "def1@example.com").await;
+        let (_c1, grant1) = identity_ai_fixture(&store, company.id, "ai", Some(user)).await;
+        let (_c2, grant2) = identity_ai_fixture(&store, company.id, "ai", Some(user)).await;
+        let (_c3, foreign_grant) =
+            identity_ai_fixture(&store, other_company.id, "ai", Some(user)).await;
+
+        // First set: no previous; upsert reports the prior grant.
+        assert_eq!(
+            store
+                .set_ai_provider_default(
+                    company.id,
+                    &user.to_string(),
+                    "openai",
+                    &grant1.to_string()
+                )
+                .await
+                .expect("set 1"),
+            None
+        );
+        assert_eq!(
+            store
+                .set_ai_provider_default(
+                    company.id,
+                    &user.to_string(),
+                    "openai",
+                    &grant2.to_string()
+                )
+                .await
+                .expect("set 2"),
+            Some(grant1.to_string())
+        );
+        assert_eq!(
+            store
+                .list_ai_provider_defaults(company.id, &user.to_string())
+                .await
+                .expect("list"),
+            vec![("openai".to_owned(), grant2.to_string())]
+        );
+
+        // save-time insert-if-absent never overwrites (D55).
+        store
+            .insert_ai_provider_default_if_absent(
+                company.id,
+                &user.to_string(),
+                "openai",
+                &grant1.to_string(),
+            )
+            .await
+            .expect("insert if absent");
+        assert_eq!(
+            store
+                .list_ai_provider_defaults(company.id, &user.to_string())
+                .await
+                .expect("list after no-op"),
+            vec![("openai".to_owned(), grant2.to_string())]
+        );
+        store
+            .insert_ai_provider_default_if_absent(
+                company.id,
+                &user.to_string(),
+                "anthropic",
+                &grant1.to_string(),
+            )
+            .await
+            .expect("insert absent provider");
+        assert_eq!(
+            store
+                .list_ai_provider_defaults(company.id, &user.to_string())
+                .await
+                .expect("list two"),
+            vec![
+                ("anthropic".to_owned(), grant1.to_string()),
+                ("openai".to_owned(), grant2.to_string()),
+            ]
+        );
+
+        // Company scope + composite FK to grants (D51): a grant
+        // from another company cannot become this company's default.
+        assert!(
+            store
+                .list_ai_provider_defaults(other_company.id, &user.to_string())
+                .await
+                .expect("other list")
+                .is_empty()
+        );
+        let foreign = store
+            .set_ai_provider_default(
+                company.id,
+                &user.to_string(),
+                "xai",
+                &foreign_grant.to_string(),
+            )
+            .await
+            .expect_err("cross-company grant rejected");
+        assert!(matches!(foreign, StoreError::Database(_)), "{foreign:?}");
+
+        // Provider CHECK mirrors TS.
+        let bad = store
+            .set_ai_provider_default(company.id, &user.to_string(), "bogus", &grant1.to_string())
+            .await
+            .expect_err("provider check");
+        assert!(matches!(bad, StoreError::Database(_)), "{bad:?}");
+    });
+}
+
+#[test]
+fn w520_ai_connection_rows_join_purpose_filter() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "R18").await;
+        let other_company = make_company(&store, "R19").await;
+        let user = identity_user(&store, "rows@example.com").await;
+        let (conn_ai, grant_ai) = identity_ai_fixture(&store, company.id, "ai", Some(user)).await;
+        identity_ai_fixture(&store, company.id, "tool", Some(user)).await;
+        identity_ai_fixture(&store, other_company.id, "ai", Some(user)).await;
+
+        let rows = store
+            .list_ai_connection_rows(company.id)
+            .await
+            .expect("rows");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.connection_id, conn_ai.to_string());
+        assert_eq!(row.grant_id, grant_ai.to_string());
+        assert_eq!(row.grant_kind, "user");
+        assert_eq!(
+            row.subject_user_id.as_deref(),
+            Some(user.to_string().as_str())
+        );
+        assert!(row.enabled);
+        assert_eq!(row.health_status, "ok");
+        assert_eq!(row.grant_status, "active");
     });
 }

@@ -490,6 +490,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0107_run_identity_contexts",
         include_str!("../migrations/0107_run_identity_contexts.sql"),
     ),
+    (
+        "0108_ai_provider_defaults",
+        include_str!("../migrations/0108_ai_provider_defaults.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -583,6 +587,45 @@ enum DecideOutcome {
 /// "local-board"); the decide fn never stamps them.
 fn identity_stampable(id: &str) -> bool {
     !(id.trim().is_empty() || id == "unknown" || id == "local-board")
+}
+
+/// One `tool_connections` (purpose='ai') + `connection_grants`
+/// pair (W5-20 service `rows()`).
+#[derive(Debug, Clone)]
+pub struct AiConnectionRow {
+    pub connection_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub status: String,
+    pub health_status: String,
+    pub config_json: String,
+    pub connection_created_by_user_id: Option<String>,
+    pub grant_id: String,
+    pub grant_kind: String,
+    pub subject_user_id: Option<String>,
+    pub grant_status: String,
+    pub provider_tenant_json: String,
+    pub credential_refs_json: String,
+    pub grant_created_by_user_id: Option<String>,
+}
+
+fn ai_connection_row_from(row: &sqlx::any::AnyRow) -> StoreResult<AiConnectionRow> {
+    Ok(AiConnectionRow {
+        connection_id: text(row, "connection_id")?,
+        name: text(row, "name")?,
+        enabled: row.try_get::<i64, _>("enabled")? != 0,
+        status: text(row, "status")?,
+        health_status: text(row, "health_status")?,
+        config_json: text(row, "config")?,
+        connection_created_by_user_id: opt_text(row, "created_by_user_id")?,
+        grant_id: text(row, "grant_id")?,
+        grant_kind: text(row, "kind")?,
+        subject_user_id: opt_text(row, "subject_user_id")?,
+        grant_status: text(row, "grant_status")?,
+        provider_tenant_json: text(row, "provider_tenant")?,
+        credential_refs_json: text(row, "credential_secret_refs")?,
+        grant_created_by_user_id: opt_text(row, "grant_created_by_user_id")?,
+    })
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -14128,6 +14171,123 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    // -- ai connections (W5-20, migration 0108) ------------------
+    //
+    // Per-user-per-provider defaults (TS ai_provider_defaults)
+    // and purpose='ai' connection+grant row reads (TS service
+    // rows()). Save composition lives in the server (secret
+    // encryption is server-side).
+
+    /// All (provider, grant_id) defaults for one user+company.
+    pub async fn list_ai_provider_defaults(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT provider, grant_id FROM ai_provider_defaults \
+             WHERE company_id = ? AND user_id = ? ORDER BY provider ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok((text(row, "provider")?, text(row, "grant_id")?)))
+            .collect()
+    }
+
+    /// Upsert a per-user-per-provider default; returns the
+    /// previous grant id (TS setDefault upsert semantics).
+    pub async fn set_ai_provider_default(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        provider: &str,
+        grant_id: &str,
+    ) -> StoreResult<Option<String>> {
+        let mut tx = self.begin_write().await?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT grant_id FROM ai_provider_defaults \
+             WHERE company_id = ? AND user_id = ? AND provider = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(provider)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO ai_provider_defaults \
+             (id, company_id, user_id, provider, grant_id, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, user_id, provider) \
+             DO UPDATE SET grant_id = excluded.grant_id, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(provider)
+        .bind(grant_id)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(previous)
+    }
+
+    /// Insert a default only when none exists (TS save-time
+    /// personal auto-default, onConflictDoNothing).
+    pub async fn insert_ai_provider_default_if_absent(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        provider: &str,
+        grant_id: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO ai_provider_defaults \
+             (id, company_id, user_id, provider, grant_id, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id, user_id, provider) DO NOTHING",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(user_id)
+        .bind(provider)
+        .bind(grant_id)
+        .bind(fmt_time(now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every purpose='ai' connection with its grants in one
+    /// company (TS service `rows()`), in no defined order —
+    /// callers filter/sort (list sorts by id, grantId).
+    pub async fn list_ai_connection_rows(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<AiConnectionRow>> {
+        let rows = sqlx::query(
+            "SELECT c.id AS connection_id, c.name, c.enabled, c.status, \
+             c.health_status, c.config, c.created_by_user_id, \
+             g.id AS grant_id, g.kind, g.subject_user_id, \
+             g.status AS grant_status, g.provider_tenant, \
+             g.credential_secret_refs, g.created_by_user_id AS grant_created_by_user_id \
+             FROM tool_connections c \
+             JOIN connection_grants g \
+               ON g.company_id = c.company_id AND g.connection_id = c.id \
+             WHERE c.company_id = ? AND c.connection_purpose = 'ai'",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(ai_connection_row_from).collect()
     }
 
     // -- run identity contexts (run-identity step 2, D20-D28) ------
