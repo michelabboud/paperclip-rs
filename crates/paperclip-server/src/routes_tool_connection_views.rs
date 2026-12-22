@@ -177,7 +177,7 @@ async fn test_route_connection(
     Ok(connection)
 }
 
-async fn assert_can_test_as_agent(
+pub(crate) async fn assert_can_test_as_agent(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,

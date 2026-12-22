@@ -54,6 +54,7 @@ pub mod routes_llms;
 pub mod routes_mcp3;
 pub mod routes_mcp4;
 pub mod routes_mcp5;
+pub mod routes_mcp_app_views;
 pub mod routes_mcp_skills;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
@@ -395,6 +396,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_connection_intents::board_routes())
         .merge(routes_public_mcp::management_routes())
         .merge(routes_mcp_skills::routes())
+        .merge(routes_mcp_app_views::routes())
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_gallery::routes())
@@ -2632,6 +2634,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agents/me/mcp-skills/{skillId}/files",
         &["get"],
         "Read an approved MCP skill file (active agent run)",
+    ),
+    (
+        "/api/issues/{issueId}/mcp-app-views",
+        &["get"],
+        "List MCP App views for a task (board)",
+    ),
+    (
+        "/api/issues/{issueId}/mcp-app-views/{viewId}",
+        &["get"],
+        "Read an MCP App view document (board)",
+    ),
+    (
+        "/api/issues/{issueId}/mcp-app-views/{viewId}/tool-calls",
+        &["post"],
+        "Call a tool from an MCP App view (board)",
+    ),
+    (
+        "/api/issues/{issueId}/mcp-app-views/{viewId}/model-context",
+        &["put"],
+        "Update an MCP App view's model context (board)",
+    ),
+    (
+        "/api/issues/{issueId}/mcp-app-views/{viewId}/messages",
+        &["post"],
+        "Attribute a comment to an MCP App view (board)",
+    ),
+    (
+        "/api/issues/{issueId}/tool-call-progress",
+        &["get"],
+        "Latest tool-call progress snapshots for a task (board)",
     ),
     (
         "/api/tool-connections/{id}/stored-content",

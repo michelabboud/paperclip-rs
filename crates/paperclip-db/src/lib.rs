@@ -462,6 +462,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0100_tool_mcp_skills",
         include_str!("../migrations/0100_tool_mcp_skills.sql"),
     ),
+    (
+        "0101_tool_mcp_app_views",
+        include_str!("../migrations/0101_tool_mcp_app_views.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -26786,10 +26790,13 @@ impl Store {
             .linked_runs_with_content(company_id, connection_id, &cutoff)
             .await?;
         let runs_in_progress = runs.iter().filter(|r| !r.settled).count() as i64;
+        let app_views = self
+            .count_tool_mcp_app_views_for_connection(connection_id)
+            .await?;
         Ok(StoredContentCounts {
             tool_calls,
             approvals,
-            app_views: 0,
+            app_views,
             runs: runs.len() as i64,
             runs_in_progress,
         })
@@ -35424,6 +35431,263 @@ impl Store {
         )
         .await?
         .ok_or_else(|| StoreError::NotFound("tool mcp skill file just inserted".to_owned()))
+    }
+
+    // -- MCP Apps views (W3-30, migration 0101) --------------------------
+
+    /// Record one completed MCP Apps view call (id assigned here).
+    pub async fn insert_tool_mcp_app_view(
+        &self,
+        new: &NewToolMcpAppView,
+    ) -> StoreResult<ToolMcpAppViewRow> {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_mcp_app_views (id, company_id, invocation_id, issue_id, \
+             run_id, agent_id, responsible_user_id, connection_id, catalog_entry_id, \
+             application_name, tool_name, upstream_tool_name, resource_uri, \
+             tool_input, tool_result, model_context, model_context_updated_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(new.invocation_id.map(|id| id.to_string()))
+        .bind(new.issue_id.map(|id| id.to_string()))
+        .bind(new.run_id.map(|id| id.to_string()))
+        .bind(new.agent_id.map(|id| id.to_string()))
+        .bind(&new.responsible_user_id)
+        .bind(new.connection_id.to_string())
+        .bind(new.catalog_entry_id.map(|id| id.to_string()))
+        .bind(&new.application_name)
+        .bind(&new.tool_name)
+        .bind(&new.upstream_tool_name)
+        .bind(&new.resource_uri)
+        .bind(&new.tool_input)
+        .bind(&new.tool_result)
+        .bind(&new.model_context)
+        .bind(&new.model_context_updated_at)
+        .bind(&new.created_at)
+        .execute(&self.pool)
+        .await?;
+        self.get_tool_mcp_app_view(new.company_id, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("tool mcp app view just inserted".to_owned()))
+    }
+
+    pub async fn get_tool_mcp_app_view(
+        &self,
+        company_id: Uuid,
+        view_id: Uuid,
+    ) -> StoreResult<Option<ToolMcpAppViewRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_APP_VIEW_COLUMNS} FROM tool_mcp_app_views \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(view_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_mcp_app_view_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Newest views for an issue, created_at DESC (TS list caps at 200
+    /// then reverses; the service owns the reversal).
+    pub async fn list_tool_mcp_app_views_for_issue(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        limit: i64,
+    ) -> StoreResult<Vec<ToolMcpAppViewRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_APP_VIEW_COLUMNS} FROM tool_mcp_app_views \
+             WHERE company_id = ? AND issue_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_mcp_app_view_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Atomic model-context replace (TS setModelContext): writes only
+    /// when the stored canonical JSON differs (IS NOT the new value);
+    /// null clears both columns. Returns whether a row changed.
+    /// Caller canonicalizes JSON (sorted keys) so text equality
+    /// matches TS jsonb equality.
+    pub async fn set_tool_mcp_app_view_model_context(
+        &self,
+        company_id: Uuid,
+        view_id: Uuid,
+        model_context: Option<&str>,
+        updated_at: Option<&str>,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE tool_mcp_app_views \
+             SET model_context = ?, model_context_updated_at = ? \
+             WHERE company_id = ? AND id = ? AND model_context IS NOT ?",
+        )
+        .bind(model_context)
+        .bind(updated_at)
+        .bind(company_id.to_string())
+        .bind(view_id.to_string())
+        .bind(model_context)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Newest model contexts for an issue (TS runContextForIssue:
+    /// modelContextUpdatedAt NOT NULL, desc, limit 3).
+    pub async fn list_tool_mcp_app_view_contexts(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        limit: i64,
+    ) -> StoreResult<Vec<ToolMcpAppViewRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_APP_VIEW_COLUMNS} FROM tool_mcp_app_views \
+             WHERE company_id = ? AND issue_id = ? \
+               AND model_context_updated_at IS NOT NULL \
+             ORDER BY model_context_updated_at DESC, id DESC LIMIT ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_mcp_app_view_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Stored-content purge support (W3-14 worker appViews phase).
+    pub async fn count_tool_mcp_app_views_for_connection(
+        &self,
+        connection_id: Uuid,
+    ) -> StoreResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM tool_mcp_app_views WHERE connection_id = ?")
+            .bind(connection_id.to_string())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(StoreError::from)
+    }
+
+    pub async fn delete_tool_mcp_app_views_for_connection(
+        &self,
+        connection_id: Uuid,
+    ) -> StoreResult<u64> {
+        let result = sqlx::query("DELETE FROM tool_mcp_app_views WHERE connection_id = ?")
+            .bind(connection_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Message attribution lookup (TS POST messages): the viewer's own
+    /// comment by clientRequestId within company+issue. Returns
+    /// (comment id, created_at) for the 10-minute window check.
+    pub async fn find_issue_comment_for_attribution(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        client_request_id: &str,
+        author_user_id: &str,
+    ) -> StoreResult<Option<(Uuid, String)>> {
+        let row = sqlx::query(
+            "SELECT id, created_at FROM issue_comments \
+             WHERE company_id = ? AND issue_id = ? AND client_request_id = ? \
+               AND author_user_id = ? \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(client_request_id)
+        .bind(author_user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some((
+                parse_uuid("id", &text(&row, "id")?)?,
+                text(&row, "created_at")?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    /// Progress save (TS saveToolCallProgress): never overwrites a
+    /// finished call. False when absent/company-mismatched/finished.
+    pub async fn save_tool_invocation_progress(
+        &self,
+        company_id: Uuid,
+        invocation_id: Uuid,
+        progress_json: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE tool_invocations SET progress = ? \
+             WHERE id = ? AND company_id = ? AND completed_at IS NULL",
+        )
+        .bind(progress_json)
+        .bind(invocation_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Reload snapshot rows (TS listToolCallProgress): running rows in
+    /// the running window plus finished rows in the finished window,
+    /// each newest-first. Caps are applied by the caller.
+    pub async fn list_tool_call_progress_rows(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        running_since: &str,
+        finished_since: &str,
+    ) -> StoreResult<(Vec<ToolCallProgressRow>, Vec<ToolCallProgressRow>)> {
+        let running = sqlx::query(
+            "SELECT id, run_id, tool_name, upstream_tool_name, started_at, \
+             completed_at, progress, created_at FROM tool_invocations \
+             WHERE company_id = ? AND issue_id = ? AND run_id IS NOT NULL \
+               AND completed_at IS NULL AND progress IS NOT NULL \
+               AND created_at >= ? \
+             ORDER BY created_at DESC LIMIT 50",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(running_since)
+        .fetch_all(&self.pool)
+        .await?;
+        let finished = sqlx::query(
+            "SELECT id, run_id, tool_name, upstream_tool_name, started_at, \
+             completed_at, progress, created_at FROM tool_invocations \
+             WHERE company_id = ? AND issue_id = ? AND run_id IS NOT NULL \
+               AND completed_at IS NOT NULL AND completed_at >= ? \
+             ORDER BY completed_at DESC LIMIT 50",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(finished_since)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut running_out = Vec::with_capacity(running.len());
+        for row in &running {
+            running_out.push(tool_call_progress_from(row)?);
+        }
+        let mut finished_out = Vec::with_capacity(finished.len());
+        for row in &finished {
+            finished_out.push(tool_call_progress_from(row)?);
+        }
+        Ok((running_out, finished_out))
     }
 
     /// Run row slice for loadRunContext (company-fenced;
@@ -54075,6 +54339,107 @@ fn tool_mcp_skill_file_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolMcpSkill
         digest: text(row, "digest")?,
         size: int(row, "size")?,
         content_base64: text(row, "content_base64")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One `tool_mcp_app_views` row (W3-30, migration 0101).
+/// tool_input/tool_result/model_context stay JSON text verbatim.
+#[derive(Debug, Clone)]
+pub struct ToolMcpAppViewRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub invocation_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub agent_id: Option<Uuid>,
+    pub responsible_user_id: Option<String>,
+    pub connection_id: Uuid,
+    pub catalog_entry_id: Option<Uuid>,
+    pub application_name: String,
+    pub tool_name: String,
+    pub upstream_tool_name: String,
+    pub resource_uri: String,
+    pub tool_input: String,
+    pub tool_result: String,
+    pub model_context: Option<String>,
+    pub model_context_updated_at: Option<String>,
+    pub created_at: String,
+}
+
+/// Insert params for `insert_tool_mcp_app_view` (id assigned by the op).
+#[derive(Debug, Clone)]
+pub struct NewToolMcpAppView {
+    pub company_id: Uuid,
+    pub invocation_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub agent_id: Option<Uuid>,
+    pub responsible_user_id: Option<String>,
+    pub connection_id: Uuid,
+    pub catalog_entry_id: Option<Uuid>,
+    pub application_name: String,
+    pub tool_name: String,
+    pub upstream_tool_name: String,
+    pub resource_uri: String,
+    pub tool_input: String,
+    pub tool_result: String,
+    pub model_context: Option<String>,
+    pub model_context_updated_at: Option<String>,
+    pub created_at: String,
+}
+
+const TOOL_MCP_APP_VIEW_COLUMNS: &str = "id, company_id, invocation_id, issue_id, \
+    run_id, agent_id, responsible_user_id, connection_id, catalog_entry_id, \
+    application_name, tool_name, upstream_tool_name, resource_uri, \
+    tool_input, tool_result, model_context, model_context_updated_at, created_at";
+
+fn tool_mcp_app_view_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolMcpAppViewRow> {
+    Ok(ToolMcpAppViewRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        invocation_id: opt_uuid(row, "invocation_id")?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        run_id: opt_uuid(row, "run_id")?,
+        agent_id: opt_uuid(row, "agent_id")?,
+        responsible_user_id: opt_text(row, "responsible_user_id")?,
+        connection_id: parse_uuid("connection_id", &text(row, "connection_id")?)?,
+        catalog_entry_id: opt_uuid(row, "catalog_entry_id")?,
+        application_name: text(row, "application_name")?,
+        tool_name: text(row, "tool_name")?,
+        upstream_tool_name: text(row, "upstream_tool_name")?,
+        resource_uri: text(row, "resource_uri")?,
+        tool_input: text(row, "tool_input")?,
+        tool_result: text(row, "tool_result")?,
+        model_context: opt_text(row, "model_context")?,
+        model_context_updated_at: opt_text(row, "model_context_updated_at")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One snapshot row for the tool-call-progress reload endpoint
+/// (W3-30): the invocation fields the TS snapshot maps from.
+#[derive(Debug, Clone)]
+pub struct ToolCallProgressRow {
+    pub id: Uuid,
+    pub run_id: Option<Uuid>,
+    pub tool_name: String,
+    pub upstream_tool_name: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub progress: Option<String>,
+    pub created_at: String,
+}
+
+fn tool_call_progress_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolCallProgressRow> {
+    Ok(ToolCallProgressRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        run_id: opt_uuid(row, "run_id")?,
+        tool_name: text(row, "tool_name")?,
+        upstream_tool_name: text(row, "upstream_tool_name")?,
+        started_at: opt_text(row, "started_at")?,
+        completed_at: opt_text(row, "completed_at")?,
+        progress: opt_text(row, "progress")?,
         created_at: text(row, "created_at")?,
     })
 }

@@ -4,8 +4,8 @@
 //! deliveredResults -> runs -> done`, one CAS progress save per
 //! step, 10s step budget per pass (TS content-deletion.ts parity).
 //! Phase B bodies mask (never delete) invocation/event/audit
-//! summaries; appViews is a no-op until W3-30 lands its table
-//! (OD-1); deliveredResults/runs bodies land in S4/S5.
+//! summaries; appViews rows are deleted outright (W3-30);
+//! deliveredResults/runs bodies land in S4/S5.
 
 use std::time::{Duration, Instant};
 
@@ -295,8 +295,11 @@ async fn run_step(
             }
             Ok(StepOutcome)
         }
-        // appViews: no-op until W3-30 lands tool_mcp_app_views (OD-1).
         "appViews" => {
+            let cleared = store
+                .delete_tool_mcp_app_views_for_connection(job.connection_id)
+                .await?;
+            bump_count(progress, "appViews", cleared as i64);
             advance_phase(progress);
             Ok(StepOutcome)
         }
