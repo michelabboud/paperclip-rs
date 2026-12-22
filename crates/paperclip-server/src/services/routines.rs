@@ -400,6 +400,12 @@ pub async fn fire_routine(
     }
     let idempotency_key = delivery.map(|d| d.idempotency_key.as_str());
 
+    // Run-identity step 4 (D44): freeze the revision this fire
+    // starts from before either insert leg (failed rows too).
+    let routine_revision_id = store
+        .latest_routine_revision_id(company_id, routine_id)
+        .await?;
+
     let Some(assignee) = routine_opt_uuid(routine, "assigneeAgentId") else {
         store
             .insert_routine_run(
@@ -410,6 +416,7 @@ pub async fn fire_routine(
                 None,
                 "failed",
                 idempotency_key,
+                routine_revision_id,
             )
             .await?;
         return Err(RoutineError::NoAssignee(routine_id));
@@ -441,6 +448,7 @@ pub async fn fire_routine(
             Some(issue.id),
             "issue_created",
             idempotency_key,
+            routine_revision_id,
         )
         .await
     {
@@ -479,7 +487,7 @@ pub async fn fire_routine(
             Some(issue.id),
             source,
             None,
-            &json!({ "routineId": routine_id.to_string() }),
+            &json!({ "routineId": routine_id.to_string(), "routineRunId": run_id.to_string() }),
             None,
             None,
             None,

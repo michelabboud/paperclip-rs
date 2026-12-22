@@ -15051,6 +15051,36 @@ impl Store {
         Ok(())
     }
 
+    /// Run-identity step 4 (D44): the routine revision a fire
+    /// starts from — the highest-numbered revision row for this
+    /// company+routine at fire time (TS caller-read latest;
+    /// fires create no revision), or None when no revision row
+    /// exists yet (the 0064 table has no Rust writers so far).
+    pub async fn latest_routine_revision_id(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+    ) -> StoreResult<Option<Uuid>> {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM routine_revisions \
+             WHERE company_id = ? AND routine_id = ? \
+             ORDER BY revision_number DESC, id DESC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(routine_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.and_then(|v| Uuid::parse_str(&v).ok())
+            .map(Ok)
+            .transpose()
+    }
+
+    /// Insert one routine run. Run-identity step 4 (D45): also
+    /// freezes `routine_revision_id` (the fire's picked revision)
+    /// and `responsible_user_id` = that revision's responsible
+    /// ?? the live routine's responsible (verbatim; membership
+    /// is validated at decide time, D42).
+    #[allow(clippy::too_many_arguments)]
     pub async fn insert_routine_run(
         &self,
         company_id: Uuid,
@@ -15060,12 +15090,38 @@ impl Store {
         linked_issue_id: Option<Uuid>,
         status: &str,
         idempotency_key: Option<&str>,
+        routine_revision_id: Option<Uuid>,
     ) -> StoreResult<Uuid> {
+        let routine_responsible: Option<String> = sqlx::query_scalar(
+            "SELECT responsible_user_id FROM routines \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(routine_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        let responsible = match routine_revision_id {
+            Some(revision_id) => {
+                let from_revision: Option<String> = sqlx::query_scalar(
+                    "SELECT responsible_user_id FROM routine_revisions \
+                     WHERE id = ? AND company_id = ? AND routine_id = ?",
+                )
+                .bind(revision_id.to_string())
+                .bind(company_id.to_string())
+                .bind(routine_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten();
+                from_revision.or(routine_responsible)
+            }
+            None => routine_responsible,
+        };
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
-            "INSERT INTO routine_runs (id, company_id, routine_id, trigger_id, source, status, triggered_at, linked_issue_id, idempotency_key, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO routine_runs (id, company_id, routine_id, trigger_id, source, status, triggered_at, linked_issue_id, idempotency_key, responsible_user_id, routine_revision_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -15076,6 +15132,8 @@ impl Store {
         .bind(&stamp)
         .bind(linked_issue_id.map(|u| u.to_string()))
         .bind(idempotency_key)
+        .bind(responsible)
+        .bind(routine_revision_id.map(|u| u.to_string()))
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)

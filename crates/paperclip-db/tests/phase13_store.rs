@@ -3546,3 +3546,151 @@ fn run_identity_projections_and_frozen_arms() {
             .expect("stamp");
     });
 }
+
+// -- run-identity step 4 S1: revision pick + routine_run capture ------
+
+async fn identity_routine(store: &Store, company_id: Uuid, title: &str) -> Uuid {
+    let value = store
+        .create_routine(company_id, title, None, None, None, IssuePriority::Medium)
+        .await
+        .expect("create routine");
+    Uuid::parse_str(value["id"].as_str().expect("routine id")).expect("uuid")
+}
+
+async fn identity_revision(
+    store: &Store,
+    company_id: Uuid,
+    routine_id: Uuid,
+    number: i64,
+    responsible: Option<Uuid>,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO routine_revisions \
+         (id, company_id, routine_id, revision_number, title, description, snapshot, responsible_user_id, created_at) \
+         VALUES (?, ?, ?, ?, 't', 'd', '{}', ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(routine_id.to_string())
+    .bind(number)
+    .bind(responsible.map(|u| u.to_string()))
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("insert revision");
+    id
+}
+
+async fn identity_routine_run_row(store: &Store, run_id: Uuid) -> (Option<String>, Option<String>) {
+    let row = sqlx::query(
+        "SELECT responsible_user_id, routine_revision_id FROM routine_runs WHERE id = ?",
+    )
+    .bind(run_id.to_string())
+    .fetch_one(store.pool())
+    .await
+    .expect("routine run row");
+    (
+        row.try_get::<Option<String>, _>("responsible_user_id")
+            .expect("responsible"),
+        row.try_get::<Option<String>, _>("routine_revision_id")
+            .expect("revision"),
+    )
+}
+
+#[test]
+fn run_identity_routine_revision_pick_and_capture() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "R12").await;
+        let other_company = make_company(&store, "R13").await;
+        let r_old = identity_user(&store, "rold@example.com").await;
+        let r_new = identity_user(&store, "rnew@example.com").await;
+        let r_live = identity_user(&store, "rlive@example.com").await;
+        let routine_id = identity_routine(&store, company.id, "Nightly").await;
+        let bare_routine = identity_routine(&store, company.id, "Bare").await;
+        sqlx::query("UPDATE routines SET responsible_user_id = ? WHERE id = ?")
+            .bind(r_live.to_string())
+            .bind(routine_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("live responsible");
+        let rev1 = identity_revision(&store, company.id, routine_id, 1, Some(r_old)).await;
+        let rev2 = identity_revision(&store, company.id, routine_id, 2, Some(r_new)).await;
+        // A revision under another routine/company must not leak.
+        identity_revision(&store, other_company.id, routine_id, 9, Some(r_old)).await;
+
+        // D44: latest pick is company+routine scoped, max number.
+        assert_eq!(
+            store
+                .latest_routine_revision_id(company.id, routine_id)
+                .await
+                .expect("latest"),
+            Some(rev2)
+        );
+        assert_eq!(
+            store
+                .latest_routine_revision_id(company.id, bare_routine)
+                .await
+                .expect("bare latest"),
+            None
+        );
+        assert_eq!(
+            store
+                .latest_routine_revision_id(other_company.id, bare_routine)
+                .await
+                .expect("cross latest"),
+            None
+        );
+
+        // D45: insert freezes revision + revision responsible.
+        let run_new = store
+            .insert_routine_run(
+                company.id,
+                routine_id,
+                None,
+                "manual",
+                None,
+                "issue_created",
+                None,
+                Some(rev2),
+            )
+            .await
+            .expect("insert rev2 run");
+        assert_eq!(
+            identity_routine_run_row(&store, run_new).await,
+            (Some(r_new.to_string()), Some(rev2.to_string()))
+        );
+
+        // An older frozen revision still wins over the live row.
+        let run_old = store
+            .insert_routine_run(
+                company.id,
+                routine_id,
+                None,
+                "manual",
+                None,
+                "issue_created",
+                None,
+                Some(rev1),
+            )
+            .await
+            .expect("insert rev1 run");
+        assert_eq!(
+            identity_routine_run_row(&store, run_old).await,
+            (Some(r_old.to_string()), Some(rev1.to_string()))
+        );
+
+        // No revision picked: live routine responsible, NULL revision.
+        let run_live = store
+            .insert_routine_run(
+                company.id, routine_id, None, "manual", None, "failed", None, None,
+            )
+            .await
+            .expect("insert live run");
+        assert_eq!(
+            identity_routine_run_row(&store, run_live).await,
+            (Some(r_live.to_string()), None)
+        );
+    });
+}

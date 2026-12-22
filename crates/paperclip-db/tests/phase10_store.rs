@@ -986,6 +986,7 @@ fn routine_delivery_dedup_and_count() {
                 Some(issue.id),
                 "received",
                 Some("delivery-1"),
+                None,
             )
             .await
             .expect("insert run");
@@ -1025,6 +1026,7 @@ fn routine_delivery_dedup_and_count() {
                 Some(issue.id),
                 "received",
                 Some("delivery-1"),
+                None,
             )
             .await
             .expect_err("duplicate delivery");
