@@ -148,7 +148,8 @@ above. /tmp/paperclip-* 145 dirs / 3.2MB total, ALL <1 day old
 size anyway). /tmp/pl23* guard markers: 0. Git worktrees: only
 main. Repo ignored debris: .remember/ (unknown — preserved),
 target/ only. Disk 28G free. Session tool-outputs = evidence,
-preserve always.
+preserve always. UPDATE after writing: target/ deleted once
+cargo went idle (11G freed; 39G free, 96%).
 
 ## Standing constraints
 
