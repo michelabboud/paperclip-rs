@@ -91,3 +91,16 @@ their own future plans, recorded in step-3/step-4 build records.
   (rev2/rev1/live). Check: phase13 routine test ok, `--lib
   routines` 22 passed; clippy db+server clean. Step-3 CI
   51036377466 (S3): success — step 3 complete.
+- S2: decide routine arm after existing-run (D46) with the
+  frozen-run ?? revision ?? live-routine chain (D49),
+  routineId/routineRunId parsed at seed (request payload) and
+  capture (wake payload); cause dispatch (D47). Tests: 2 new
+  phase13 (seed beats issue arm + capture existing-wins over
+  mutated routine_run; frozen-revision-not-latest, live
+  fallback, inactive-chain fall-through to issue arm). D32 pin
+  unchanged green. New CI lane `--lib routines`. Check:
+  phase13_store 25, `--lib routines` 22, `--lib heartbeat` 41
+  passed; clippy clean. Run-identity program (steps 1-4)
+  complete; frozen-absent: steering pending capture, issues
+  continuation stamp (needs own 0108 plan), github writers,
+  milestone notify, revision snapshot-JSON person source.

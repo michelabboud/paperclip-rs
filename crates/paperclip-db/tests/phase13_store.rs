@@ -3694,3 +3694,269 @@ fn run_identity_routine_revision_pick_and_capture() {
         );
     });
 }
+
+// -- run-identity step 4 S2: decide routine arm -----------------------
+
+#[test]
+fn run_identity_routine_arm_seed_capture_existing_wins() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "R14").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let rev_person = identity_user(&store, "revp@example.com").await;
+        let issue_resp = identity_user(&store, "iresp5@example.com").await;
+        let live_resp = identity_user(&store, "livep@example.com").await;
+        let other = identity_user(&store, "otherp@example.com").await;
+        for (user, day) in [
+            (&rev_person, "01"),
+            (&issue_resp, "02"),
+            (&live_resp, "03"),
+            (&other, "04"),
+        ] {
+            identity_member(
+                &store,
+                company.id,
+                *user,
+                "member",
+                "active",
+                &format!("2026-01-{day}T00:00:00.000Z"),
+            )
+            .await;
+        }
+        let routine_id = identity_routine(&store, company.id, "Arm").await;
+        sqlx::query("UPDATE routines SET responsible_user_id = ? WHERE id = ?")
+            .bind(live_resp.to_string())
+            .bind(routine_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("live responsible");
+        let rev2 = identity_revision(&store, company.id, routine_id, 2, Some(rev_person)).await;
+        let issue = make_issue(&store, company.id, "Routine issue", Some(agent.id)).await;
+        sqlx::query("UPDATE issues SET responsible_user_id = ? WHERE id = ?")
+            .bind(issue_resp.to_string())
+            .bind(issue.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("issue responsible");
+        let rr = store
+            .insert_routine_run(
+                company.id,
+                routine_id,
+                None,
+                "schedule",
+                Some(issue.id),
+                "issue_created",
+                None,
+                Some(rev2),
+            )
+            .await
+            .expect("routine run");
+
+        // Seed: routine arm (frozen run responsible) beats issue arm.
+        let enqueued = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(issue.id),
+                "schedule",
+                None,
+                &json!({ "routineId": routine_id.to_string(), "routineRunId": rr.to_string() }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue routine wake");
+        assert_eq!(
+            identity_seed(&store, enqueued.id).await.as_deref(),
+            Some(rev_person.to_string().as_str())
+        );
+
+        // Capture: the seed (existing arm) wins over a routine_run
+        // responsible changed after enqueue (D46/TS prep-existing).
+        sqlx::query("UPDATE routine_runs SET responsible_user_id = ? WHERE id = ?")
+            .bind(other.to_string())
+            .bind(rr.to_string())
+            .execute(store.pool())
+            .await
+            .expect("mutate routine run");
+        store
+            .claim_next_run(agent.id)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let contexts = store
+            .list_run_identity_contexts(company.id, &enqueued.id.to_string())
+            .await
+            .expect("list");
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].cause, "dispatch");
+        assert_eq!(
+            contexts[0].responsible_user_id.as_deref(),
+            Some(rev_person.to_string().as_str())
+        );
+    });
+}
+
+#[test]
+fn run_identity_routine_chain_freeze_fallbacks() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "R15").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let r_old = identity_user(&store, "fold@example.com").await;
+        let r_new = identity_user(&store, "fnew@example.com").await;
+        let r_live = identity_user(&store, "flive@example.com").await;
+        let issue_resp = identity_user(&store, "firesp@example.com").await;
+        let outsider = identity_user(&store, "fout@example.com").await;
+        let outsider2 = identity_user(&store, "fout2@example.com").await;
+        for (user, day) in [
+            (&r_old, "01"),
+            (&r_new, "02"),
+            (&r_live, "03"),
+            (&issue_resp, "04"),
+        ] {
+            identity_member(
+                &store,
+                company.id,
+                *user,
+                "member",
+                "active",
+                &format!("2026-01-{day}T00:00:00.000Z"),
+            )
+            .await;
+        }
+
+        // Frozen revision: fire picked rev1; rev2 created later
+        // must not leak into the decide (D44).
+        let routine_id = identity_routine(&store, company.id, "Frozen").await;
+        let rev1 = identity_revision(&store, company.id, routine_id, 1, Some(r_old)).await;
+        let rr = store
+            .insert_routine_run(
+                company.id,
+                routine_id,
+                None,
+                "schedule",
+                None,
+                "issue_created",
+                None,
+                Some(rev1),
+            )
+            .await
+            .expect("routine run rev1");
+        identity_revision(&store, company.id, routine_id, 2, Some(r_new)).await;
+        let issue = make_issue(&store, company.id, "Frozen issue", Some(agent.id)).await;
+        let enqueued = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(issue.id),
+                "schedule",
+                None,
+                &json!({ "routineId": routine_id.to_string(), "routineRunId": rr.to_string() }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue frozen");
+        assert_eq!(
+            identity_seed(&store, enqueued.id).await.as_deref(),
+            Some(r_old.to_string().as_str())
+        );
+
+        // Live fallback: routine_run responsible NULLed after
+        // insert; the live routine responsible decides (D49).
+        let routine2 = identity_routine(&store, company.id, "Live").await;
+        sqlx::query("UPDATE routines SET responsible_user_id = ? WHERE id = ?")
+            .bind(r_live.to_string())
+            .bind(routine2.to_string())
+            .execute(store.pool())
+            .await
+            .expect("live responsible");
+        let rr2 = store
+            .insert_routine_run(
+                company.id,
+                routine2,
+                None,
+                "schedule",
+                Some(issue.id),
+                "issue_created",
+                None,
+                None,
+            )
+            .await
+            .expect("routine run live");
+        sqlx::query("UPDATE routine_runs SET responsible_user_id = NULL WHERE id = ?")
+            .bind(rr2.to_string())
+            .execute(store.pool())
+            .await
+            .expect("null routine run responsible");
+        let enqueued2 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(issue.id),
+                "schedule",
+                None,
+                &json!({ "routineId": routine2.to_string(), "routineRunId": rr2.to_string() }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue live");
+        assert_eq!(
+            identity_seed(&store, enqueued2.id).await.as_deref(),
+            Some(r_live.to_string().as_str())
+        );
+
+        // Inactive chain falls through to the issue arm (D42/D49):
+        // revision + live persons are both non-members.
+        let routine3 = identity_routine(&store, company.id, "Outsiders").await;
+        sqlx::query("UPDATE routines SET responsible_user_id = ? WHERE id = ?")
+            .bind(outsider2.to_string())
+            .bind(routine3.to_string())
+            .execute(store.pool())
+            .await
+            .expect("outsider live");
+        let rev_out = identity_revision(&store, company.id, routine3, 1, Some(outsider)).await;
+        let rr3 = store
+            .insert_routine_run(
+                company.id,
+                routine3,
+                None,
+                "schedule",
+                Some(issue.id),
+                "issue_created",
+                None,
+                Some(rev_out),
+            )
+            .await
+            .expect("routine run outsider");
+        sqlx::query("UPDATE issues SET responsible_user_id = ? WHERE id = ?")
+            .bind(issue_resp.to_string())
+            .bind(issue.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("issue responsible");
+        let enqueued3 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(issue.id),
+                "schedule",
+                None,
+                &json!({ "routineId": routine3.to_string(), "routineRunId": rr3.to_string() }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue outsider");
+        assert_eq!(
+            identity_seed(&store, enqueued3.id).await.as_deref(),
+            Some(issue_resp.to_string().as_str())
+        );
+    });
+}

@@ -11924,6 +11924,16 @@ impl Store {
             .as_ref()
             .map(|comment| vec![comment.id])
             .unwrap_or_default();
+        // Step 4 (D48): routine linkage arrives in the
+        // server-built wake payload (fire_routine stamps both).
+        let routine_id = payload
+            .get("routineId")
+            .and_then(Value::as_str)
+            .and_then(|v| Uuid::parse_str(v).ok());
+        let routine_run_id = payload
+            .get("routineRunId")
+            .and_then(Value::as_str)
+            .and_then(|v| Uuid::parse_str(v).ok());
         let seed = match Self::decide_run_responsible_on(
             conn,
             company_id,
@@ -11933,6 +11943,8 @@ impl Store {
             actor_id,
             manual_marker,
             &seed_comment_ids,
+            routine_id,
+            routine_run_id,
         )
         .await?
         {
@@ -14181,11 +14193,79 @@ impl Store {
         opt_text(&row, "responsible_user_id")
     }
 
+    /// Run-identity step 4 routine arm (D49): person chain =
+    /// frozen routine_run responsible, then its revision's
+    /// responsible, then the live routine's — each membership-
+    /// validated by the caller via identity_valid_candidate.
+    /// Without a routine_run link only the live routine counts,
+    /// and only when the routines row exists in this company
+    /// (D50: a bare payload routineId never matches).
+    async fn identity_routine_person(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        routine_id: Option<Uuid>,
+        routine_run_id: Option<Uuid>,
+    ) -> StoreResult<Option<String>> {
+        let Some(routine_id) = routine_id else {
+            return Ok(None);
+        };
+        if let Some(run_id) = routine_run_id {
+            let row = sqlx::query(
+                "SELECT responsible_user_id, routine_revision_id FROM routine_runs \
+                 WHERE id = ? AND company_id = ? AND routine_id = ?",
+            )
+            .bind(run_id.to_string())
+            .bind(company_id.to_string())
+            .bind(routine_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(row) = row {
+                if let Some(person) = Self::identity_valid_candidate(
+                    conn,
+                    company_id,
+                    opt_text(&row, "responsible_user_id")?.as_deref(),
+                )
+                .await?
+                {
+                    return Ok(Some(person));
+                }
+                if let Some(revision_id) = opt_text(&row, "routine_revision_id")? {
+                    let rev_person: Option<String> = sqlx::query_scalar(
+                        "SELECT responsible_user_id FROM routine_revisions \
+                         WHERE id = ? AND company_id = ? AND routine_id = ?",
+                    )
+                    .bind(revision_id)
+                    .bind(company_id.to_string())
+                    .bind(routine_id.to_string())
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .flatten();
+                    if let Some(person) =
+                        Self::identity_valid_candidate(conn, company_id, rev_person.as_deref())
+                            .await?
+                    {
+                        return Ok(Some(person));
+                    }
+                }
+            }
+        }
+        let live: Option<String> = sqlx::query_scalar(
+            "SELECT responsible_user_id FROM routines WHERE id = ? AND company_id = ?",
+        )
+        .bind(routine_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+        Self::identity_valid_candidate(conn, company_id, live.as_deref()).await
+    }
+
     /// Run-identity step 3 (D41/D42): decide a run's person in
     /// upstream's order — hand starter, last wake-comment author,
-    /// retry predecessor, (routine: step 4), existing run value,
-    /// issue then parent responsible, requested actor, company
-    /// default, oldest active owner, oldest active member. Every
+    /// retry predecessor, existing run value, routine person
+    /// (step 4 arm), issue then parent responsible, requested
+    /// actor, company default, oldest active owner, oldest active
+    /// member. Every
     /// candidate must be an active member now and survive the D1
     /// no-person ids. `wake_comment_ids` are the comments that
     /// woke this run (enqueue: the verified comment being
@@ -14200,6 +14280,8 @@ impl Store {
         actor_id: Option<&str>,
         manual_marker: bool,
         wake_comment_ids: &[Uuid],
+        routine_id: Option<Uuid>,
+        routine_run_id: Option<Uuid>,
     ) -> StoreResult<DecideOutcome> {
         // Arm 1: the person who started the run by hand (D29).
         if manual_marker
@@ -14266,6 +14348,14 @@ impl Store {
             {
                 return Ok(DecideOutcome::Person(person, "dispatch"));
             }
+        }
+        // Routine arm (step 4, D46/D49): after existing-run so
+        // the enqueue seed wins at capture (TS prep semantics),
+        // before the issue arms. Cause is plain dispatch (D47).
+        if let Some(person) =
+            Self::identity_routine_person(conn, company_id, routine_id, routine_run_id).await?
+        {
+            return Ok(DecideOutcome::Person(person, "dispatch"));
         }
         // Arms 6-7: the run issue's responsible, then its parent's.
         if let Some(iid) = issue_id {
@@ -14370,7 +14460,7 @@ impl Store {
         let column_issue = opt_text(&run_row, "issue_id")?.and_then(|v| Uuid::parse_str(&v).ok());
         let issue_id = issue_id_hint.or(column_issue);
         let wake_id = opt_text(&run_row, "wakeup_request_id")?;
-        let (actor_type, actor_id, manual_marker) = match &wake_id {
+        let (actor_type, actor_id, manual_marker, routine_id, routine_run_id) = match &wake_id {
             Some(wid) => {
                 let wake = sqlx::query(
                     "SELECT requested_by_actor_type, requested_by_actor_id, payload \
@@ -14383,17 +14473,35 @@ impl Store {
                 match wake {
                     Some(wake) => {
                         let atype = opt_text(&wake, "requested_by_actor_type")?;
-                        let marker = opt_text(&wake, "payload")?
-                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        let wake_payload: Option<Value> = opt_text(&wake, "payload")?
+                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                        let marker = wake_payload
+                            .as_ref()
                             .and_then(|v| v.get("manualUserWake").and_then(Value::as_bool))
                             == Some(true)
                             && atype.as_deref() != Some("agent");
-                        (atype, opt_text(&wake, "requested_by_actor_id")?, marker)
+                        let routine_id = wake_payload
+                            .as_ref()
+                            .and_then(|v| v.get("routineId"))
+                            .and_then(Value::as_str)
+                            .and_then(|v| Uuid::parse_str(v).ok());
+                        let routine_run_id = wake_payload
+                            .as_ref()
+                            .and_then(|v| v.get("routineRunId"))
+                            .and_then(Value::as_str)
+                            .and_then(|v| Uuid::parse_str(v).ok());
+                        (
+                            atype,
+                            opt_text(&wake, "requested_by_actor_id")?,
+                            marker,
+                            routine_id,
+                            routine_run_id,
+                        )
                     }
-                    None => (None, None, false),
+                    None => (None, None, false, None, None),
                 }
             }
-            None => (None, None, false),
+            None => (None, None, false, None, None),
         };
         let comment_ids: Vec<Uuid> = match &wake_id {
             Some(wid) => {
@@ -14421,6 +14529,8 @@ impl Store {
             actor_id.as_deref(),
             manual_marker,
             &comment_ids,
+            routine_id,
+            routine_run_id,
         )
         .await?
         {
