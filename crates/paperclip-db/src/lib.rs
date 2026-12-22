@@ -10186,6 +10186,82 @@ impl Store {
         }
     }
 
+    /// Board read of one setup-progress row (W4-06): explicit
+    /// public columns only, items re-projected to exactly
+    /// `{key,title,status,detail}` (null detail explicit, unknown
+    /// fields dropped). Invalid stored items shape is an error.
+    pub async fn get_setup_progress_for_read(
+        &self,
+        id: Uuid,
+    ) -> StoreResult<Option<SetupProgressReadRow>> {
+        let row = sqlx::query(
+            "SELECT id, company_id, purpose, subject_id, status, items, summary, \
+                    expires_at, created_by_user_id, created_at, updated_at \
+             FROM agent_setup_progress WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let items_text = text(&row, "items")?;
+        let parsed: Value = serde_json::from_str(&items_text)
+            .map_err(|e| StoreError::InvalidJson("items".to_owned(), e.to_string()))?;
+        let raw_items = parsed.as_array().ok_or_else(|| {
+            StoreError::InvalidData("items".to_owned(), "not an array".to_owned())
+        })?;
+        let mut items = Vec::with_capacity(raw_items.len());
+        for raw in raw_items {
+            let obj = raw.as_object().ok_or_else(|| {
+                StoreError::InvalidData("items".to_owned(), "item is not an object".to_owned())
+            })?;
+            let field = |key: &str| -> StoreResult<Value> {
+                obj.get(key).cloned().ok_or_else(|| {
+                    StoreError::InvalidData("items".to_owned(), format!("missing {key}"))
+                })
+            };
+            let key = field("key")?;
+            let title = field("title")?;
+            let status = field("status")?;
+            if !key.is_string() || !title.is_string() || !status.is_string() {
+                return Err(StoreError::InvalidData(
+                    "items".to_owned(),
+                    "key/title/status must be strings".to_owned(),
+                ));
+            }
+            let detail = match obj.get("detail") {
+                None | Some(Value::Null) => Value::Null,
+                Some(value @ Value::String(_)) => value.clone(),
+                Some(_) => {
+                    return Err(StoreError::InvalidData(
+                        "items".to_owned(),
+                        "detail must be a string or null".to_owned(),
+                    ));
+                }
+            };
+            items.push(serde_json::json!({
+                "key": key, "title": title, "status": status, "detail": detail,
+            }));
+        }
+        Ok(Some(SetupProgressReadRow {
+            company_id: parse_uuid("company_id", &text(&row, "company_id")?)?,
+            created_by_user_id: opt_text(&row, "created_by_user_id")?,
+            progress: serde_json::json!({
+                "id": text(&row, "id")?,
+                "companyId": text(&row, "company_id")?,
+                "purpose": text(&row, "purpose")?,
+                "subjectId": opt_text(&row, "subject_id")?,
+                "status": text(&row, "status")?,
+                "items": items,
+                "summary": opt_text(&row, "summary")?,
+                "expiresAt": text(&row, "expires_at")?,
+                "createdAt": text(&row, "created_at")?,
+                "updatedAt": text(&row, "updated_at")?,
+            }),
+        }))
+    }
+
     async fn get_agent_setup_progress_on(
         conn: &mut sqlx::AnyConnection,
         id: Uuid,
@@ -16461,6 +16537,16 @@ pub struct AgentSetupProgressRow {
     pub expires_at: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Public read projection of one `agent_setup_progress` row
+/// (W4-06): company + creator for the route gate, `progress` the
+/// public JSON object (no token hash / creator / update count).
+#[derive(Debug, Clone)]
+pub struct SetupProgressReadRow {
+    pub company_id: Uuid,
+    pub created_by_user_id: Option<String>,
+    pub progress: Value,
 }
 
 /// One `plugin_company_settings` row (W3-36, 0082).

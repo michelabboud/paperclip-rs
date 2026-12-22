@@ -81,6 +81,7 @@ pub mod routes_routines;
 pub mod routes_runner;
 pub mod routes_scheduler_heartbeats;
 pub mod routes_secrets;
+pub mod routes_setup_progress_read;
 pub mod routes_skill_policy;
 pub mod routes_skill_sources;
 pub mod routes_skill_test_fixtures;
@@ -415,6 +416,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
         .merge(routes_agent_setup_progress::routes())
+        .merge(routes_setup_progress_read::routes())
         .merge(routes_onboarding_chat::routes())
         .merge(routes_onboarding_seed::routes())
         .merge(routes_prompt_injection_prevention::routes())
@@ -3039,6 +3041,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/agent-setup-progress",
         &["post"],
         "Create an agent setup progress handoff",
+    ),
+    (
+        "/api/agent-setup-progress/{id}",
+        &["get"],
+        "Read a setup checklist",
     ),
     (
         "/api/agent-setup-progress/{id}/checklist",

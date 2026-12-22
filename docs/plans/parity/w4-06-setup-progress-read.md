@@ -104,3 +104,12 @@ Check with `cargo test -j 8 -p paperclip-server --lib routes_setup_progress_read
 Source anchors for the coordinator are `server/src/routes/agent-setup-progress.ts:99–112`,
 `server/src/services/agent-setup-progress.ts:30–43,175–180`, `packages/shared/src/agent-setup-progress.ts:30–48`,
 and `server/src/__tests__/agent-setup-progress.test.ts`.
+
+## Build record
+
+Step 1: `get_setup_progress_for_read` + `SetupProgressReadRow`
+(public projection, strict item decode); `cargo check -p
+paperclip-db` green. Step 2: `routes_setup_progress_read`
+(board gate, masked 404s, owner/instance-admin rule, no-store);
+`cargo check -p paperclip-server` green. Step 3 tests + CI lane
+`routes_setup_progress_read` wired; fmt/clippy at close-out.

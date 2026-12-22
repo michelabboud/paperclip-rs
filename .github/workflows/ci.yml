@@ -66,6 +66,7 @@ jobs:
           cargo test -j 8 -p paperclip-server --lib routes_onboarding_seed
           cargo test -j 8 -p paperclip-server --lib routes_agent_setup_progress
           cargo test -j 8 -p paperclip-server --lib routes_onboarding_chat
+          cargo test -j 8 -p paperclip-server --lib routes_setup_progress_read
           cargo test -j 8 -p paperclip-server --lib routes_skill_test_runs
           cargo test -j 8 -p paperclip-server --lib routes_skill_test_reads
           cargo test -j 8 -p paperclip-server --lib routes_plugin_registry
