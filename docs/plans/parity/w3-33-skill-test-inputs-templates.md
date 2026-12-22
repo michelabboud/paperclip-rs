@@ -140,3 +140,16 @@ files beyond phase13 — ESCALATE names.
 ## Out of scope (named follow-ups)
 W3-34 runs (table, snapshots `input_snapshot`/`template_*`, execution),
 W3-35 GET lists + built-in prepend, agent-actor policy path, purge/reaper.
+
+## Verification record (2026-12-09, at bd0f879)
+
+Research found W3-33/34/35 already landed (386dab1/50f9a1b/4c008d8,
+ancestors of HEAD) over migration 0080 — no 0103. Decisions: Q1
+verify-only at HEAD (reconstruction at bffd012 would duplicate
+modules); Q2 board fence kept as the recorded decision-1 divergence
+(agents denied where TS admits under policy; pin exists in
+gate_ordering_anon_and_actor_matrix). Re-ran lanes: db phase13 (12) +
+skill_test_fixtures_store (4) + skill_test_runs_store (5) pass;
+server lib routes_skill_test_fixtures/reads/runs 21 pass; fmt clean.
+Remaining named residuals unchanged: completion bridge unwired
+(runs stay queued), agent-actor policy path, purge/reaper.
