@@ -77,3 +77,8 @@ jobs:
           cargo test -j 8 -p paperclip-server --test routes_skill_sources_discover --test routes_skill_sources_updates
           cargo test -j 8 -p paperclip-server --test routes_skill_catalog
           cargo test -j 8 -p paperclip-server --lib routes_catalog
+          cargo test -j 8 -p paperclip-server --test routes_issues
+          cargo test -j 8 -p paperclip-server --test routes_phase13_issues
+          cargo test -j 8 -p paperclip-server --test routes_chat_foundation
+          cargo test -j 8 -p paperclip-server --lib routes_chat_bootstrap
+          cargo test -j 8 -p paperclip-server --lib routes_queued_comments

@@ -167,6 +167,16 @@ async fn authorized_item(
     issue: &Issue,
     reference: &str,
 ) -> Result<Option<Value>, ApiError> {
+    // Run-identity D10: the converged `issue:read` rule gates
+    // the whole bundle conjunctively with the existing
+    // work-product exposure gate; batch omission (200 with
+    // the item left out) is preserved on deny.
+    match crate::routes_issues::issue_read_allowed(state, actor, issue).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(err) if err.status() == StatusCode::INTERNAL_SERVER_ERROR => return Err(err),
+        Err(_) => return Ok(None),
+    }
     let exposure = match work_product_read_exposure(state, actor, issue).await {
         Ok(exposure) => exposure,
         Err(err) if err.status() == StatusCode::INTERNAL_SERVER_ERROR => return Err(err),
@@ -264,6 +274,12 @@ async fn single_bootstrap(
     }
     let normalized = normalize_ref(&reference).ok_or_else(issue_not_found)?;
     let issue = resolve_ref_issue(&state, &normalized).await?;
+    // Run-identity D10: converged `issue:read` gate
+    // conjunctive with the exposure gate below; deny is the
+    // same concealed 404 as every other unauthorized read.
+    if !crate::routes_issues::issue_read_allowed(&state, &actor, &issue).await? {
+        return Err(issue_not_found());
+    }
     let exposure = work_product_read_exposure(&state, &actor, &issue)
         .await
         .map_err(|err| {

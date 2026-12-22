@@ -101,6 +101,107 @@ async fn seed_agent(store: &paperclip_db::Store, prefix: &str, raw_key: &str) ->
     (agent.id, company.id)
 }
 
+/// Seed a real user with an active company membership.
+async fn seed_member(store: &paperclip_db::Store, company_id: Uuid, email: &str) -> Uuid {
+    let user = store
+        .create_user("Member", email, None)
+        .await
+        .expect("member user");
+    store
+        .ensure_membership(company_id, "user", &user.id.to_string(), Some("member"))
+        .await
+        .expect("membership");
+    user.id
+}
+
+/// Seed an agent whose `responsible_user_id` is `responsible`.
+async fn seed_agent_for(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    raw_key: &str,
+    responsible: &str,
+) -> Uuid {
+    let agent = store
+        .create_agent(
+            company_id,
+            "Worker",
+            AgentRole::Engineer,
+            &AdapterType::new("process").expect("adapter type"),
+            &json!({}),
+            Some(responsible),
+            false,
+        )
+        .await
+        .expect("agent");
+    store
+        .insert_agent_key(
+            agent.id,
+            company_id,
+            "test",
+            &hash_agent_key(raw_key),
+            responsible,
+        )
+        .await
+        .expect("agent key");
+    agent.id
+}
+
+async fn session_token(store: &paperclip_db::Store, user_id: Uuid, raw: &str) {
+    store
+        .create_session(
+            user_id,
+            &paperclip_server::auth::sha256_hex(raw),
+            paperclip_domain::now() + time::Duration::hours(1),
+        )
+        .await
+        .expect("session");
+}
+
+async fn send_session(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "localhost")
+        .header("cookie", format!("pc_session={token}"))
+        .body(Body::empty())
+        .expect("request");
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            49152,
+        )));
+    let response = router.oneshot(request).await.expect("oneshot");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn mark_conversation(
+    store: &paperclip_db::Store,
+    issue_id: &str,
+    agent_id: Uuid,
+    user_id: &str,
+) {
+    sqlx::query(
+        "UPDATE issues SET conversation_agent_id = ?, conversation_user_id = ? WHERE id = ?",
+    )
+    .bind(agent_id.to_string())
+    .bind(user_id)
+    .bind(issue_id)
+    .execute(store.pool())
+    .await
+    .expect("mark conversation");
+}
+
 async fn create_issue_via_api(
     state: AppState,
     key: &str,
@@ -457,7 +558,13 @@ async fn agent_delete_issue_is_403_same_company_and_404_missing() {
 #[tokio::test]
 async fn get_comment_force_release_gate_and_malformed_path_404() {
     let (state, store) = setup().await;
-    let (agent_id, company_id) = seed_agent(&store, "PAP", "agent-key").await;
+    // Member-backed responsible so the D10 `issue:read`
+    // intersection passes (seed_agent's `"user-1"` fixture
+    // would now deny at the read gate).
+    let company = store.create_company("PAP", "PAP").await.expect("company");
+    let owner = seed_member(&store, company.id, "worker-owner@example.com").await;
+    let agent_id = seed_agent_for(&store, company.id, "agent-key", &owner.to_string()).await;
+    let company_id = company.id;
     let (id, _) = create_issue_via_api(state.clone(), "agent-key", company_id, agent_id).await;
 
     let (status, comment) = send(
@@ -2238,4 +2345,142 @@ async fn cost_reads_repeat_without_writes() {
     }
     let after = snapshot(&store, run).await;
     assert_eq!(before, after, "reads change no rows or accounting flags");
+}
+
+#[tokio::test]
+async fn issue_read_conversation_clause_list_get_recent() {
+    let (state, store) = setup().await;
+    let company = store.create_company("PAP", "PAP").await.expect("company");
+    let owner = seed_member(&store, company.id, "owner@example.com").await;
+    let other = seed_member(&store, company.id, "other@example.com").await;
+    let agent_a = seed_agent_for(&store, company.id, "agent-a", &owner.to_string()).await;
+    let _agent_b = seed_agent_for(&store, company.id, "agent-b", &other.to_string()).await;
+    let (id, created) = create_issue_via_api(state.clone(), "agent-a", company.id, agent_a).await;
+    let identifier = created["identifier"]
+        .as_str()
+        .expect("identifier")
+        .to_owned();
+    let (status, comment) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/comments"),
+        Some("agent-a"),
+        Some(json!({ "body": "hello conversation" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{comment}");
+    let comment_id = comment["id"].as_str().expect("comment id").to_owned();
+    mark_conversation(&store, &id, agent_a, &owner.to_string()).await;
+    session_token(&store, owner, "session-owner").await;
+    session_token(&store, other, "session-other").await;
+
+    // Owner board reads the transcript on every surface.
+    let (status, body) = send_session(
+        router(state.clone()),
+        "GET",
+        &format!("/api/issues/{id}/comments"),
+        "session-owner",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = send_session(
+        router(state.clone()),
+        "GET",
+        &format!("/api/issues/{identifier}/recent-comments"),
+        "session-owner",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Non-owner board (active member) is concealed everywhere.
+    for uri in [
+        format!("/api/issues/{id}/comments"),
+        format!("/api/issues/{id}/comments/{comment_id}"),
+        format!("/api/issues/{identifier}/recent-comments"),
+    ] {
+        let (status, body) =
+            send_session(router(state.clone()), "GET", &uri, "session-other").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+    }
+
+    // The conversation agent acting for the owner reads; a
+    // same-company colleague agent does not.
+    let (status, body) = send(
+        router(state.clone()),
+        "GET",
+        &format!("/api/issues/{id}/comments"),
+        Some("agent-a"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        router(state.clone()),
+        "GET",
+        &format!("/api/issues/{id}/comments"),
+        Some("agent-b"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn issue_read_left_responsible_denied_unknown_person_allowed() {
+    let (state, store) = setup().await;
+    let company = store.create_company("PAP", "PAP").await.expect("company");
+    let owner = seed_member(&store, company.id, "owner2@example.com").await;
+    let left = seed_member(&store, company.id, "left@example.com").await;
+    sqlx::query(
+        "UPDATE company_memberships SET status = 'former' \
+         WHERE company_id = ? AND principal_id = ?",
+    )
+    .bind(company.id.to_string())
+    .bind(left.to_string())
+    .execute(store.pool())
+    .await
+    .expect("mark left");
+    let agent_ok = seed_agent_for(&store, company.id, "agent-ok", &owner.to_string()).await;
+    let _agent_left = seed_agent_for(&store, company.id, "agent-left", &left.to_string()).await;
+    let _agent_unknown = seed_agent_for(&store, company.id, "agent-unk", "unknown").await;
+    let (id, _) = create_issue_via_api(state.clone(), "agent-ok", company.id, agent_ok).await;
+    let (status, comment) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/comments"),
+        Some("agent-ok"),
+        Some(json!({ "body": "hello" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{comment}");
+
+    // Responsible person left the company: the agent-key
+    // extractor's delegation check answers 403 before the
+    // handler gate (the D10 intersection deny covers direct
+    // actor callers the extractor does not reach).
+    let (status, body) = send(
+        router(state.clone()),
+        "GET",
+        &format!("/api/issues/{id}/comments"),
+        Some("agent-left"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"], "Responsible user is unavailable for this company",
+        "{body}"
+    );
+
+    // D1: `"unknown"` responsible is no person; the agent
+    // base stands and the plain-issue read succeeds.
+    let (status, body) = send(
+        router(state.clone()),
+        "GET",
+        &format!("/api/issues/{id}/comments"),
+        Some("agent-unk"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

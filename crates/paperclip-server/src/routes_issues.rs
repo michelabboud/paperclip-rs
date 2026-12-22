@@ -1015,6 +1015,112 @@ fn redact_comment_values(
     }
 }
 
+/// D1 person filter for read-compare sites: blank,
+/// `"local-board"` and `"unknown"` are not a person.
+fn d1_person(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed != "local-board" && trimmed != "unknown")
+        .then(|| trimmed.to_owned())
+}
+
+/// Personal-conversation owner clause (run-identity D10;
+/// TS dashboard hard deny): with a person owner, a board
+/// caller must BE that person and an agent caller must be
+/// the conversation agent acting for that person. Applies
+/// to every board shape including local-implicit/instance-
+/// admin. No person owner = non-personal conversation, the
+/// clause passes (base decide still gates).
+fn conversation_readable(actor: &Actor, issue: &Issue) -> bool {
+    let Some(owner) = issue.conversation_user_id.as_deref().and_then(d1_person) else {
+        return true;
+    };
+    match actor {
+        Actor::Board { .. } => board_user_id(actor) == owner,
+        Actor::Agent {
+            agent_id,
+            responsible_user_id,
+            ..
+        } => {
+            issue.conversation_agent_id == Some(*agent_id)
+                && d1_person(responsible_user_id).as_deref() == Some(owner.as_str())
+        }
+        Actor::None => false,
+    }
+}
+
+/// The one `issue:read` rule (run-identity step 1, D10) for
+/// comment reads: fresh-loaded `issue:read` decide (board
+/// active membership / agent same-company, both with the
+/// responsible-user intersection at use time), the
+/// `project:read` privacy decide when the issue carries a
+/// project, and the personal-conversation owner clause.
+/// Callers map `false` to their concealed 404; the trust
+/// exposure deny keeps its own shape.
+pub(crate) async fn issue_read_allowed(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<bool, ApiError> {
+    use crate::services::authorization::{DecideAction, DecideResource, decide, http_actor};
+    let company_id = issue.company_id;
+    let (principal_type, principal_id, responsible) = match actor {
+        Actor::Board { user_id, .. } => {
+            let id = if user_id.is_nil() {
+                "local-board".to_owned()
+            } else {
+                user_id.to_string()
+            };
+            ("user", id, None)
+        }
+        Actor::Agent {
+            agent_id,
+            responsible_user_id,
+            ..
+        } => (
+            "agent",
+            agent_id.to_string(),
+            d1_person(responsible_user_id),
+        ),
+        Actor::None => return Ok(false),
+    };
+    let inputs = state
+        .store
+        .load_authorization_inputs(
+            company_id,
+            principal_type,
+            &principal_id,
+            responsible.as_deref(),
+            issue.project_id,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let decide_actor = http_actor(actor);
+    let read = decide(
+        &decide_actor,
+        DecideAction::IssueRead,
+        &DecideResource::Company { company_id },
+        &inputs,
+    );
+    if !read.allowed {
+        return Ok(false);
+    }
+    if issue.project_id.is_some() {
+        let privacy = decide(
+            &decide_actor,
+            DecideAction::ProjectRead,
+            &DecideResource::Project {
+                company_id,
+                project_id: issue.project_id,
+            },
+            &inputs,
+        );
+        if !privacy.allowed {
+            return Ok(false);
+        }
+    }
+    Ok(conversation_readable(actor, issue))
+}
+
 async fn list_comments(
     State(state): State<AppState>,
     actor: Actor,
@@ -1022,6 +1128,9 @@ async fn list_comments(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
+    if !issue_read_allowed(&state, &actor, &issue).await? {
+        return Err(ApiError::not_found("issue not found"));
+    }
     let exposure = comment_exposure(&state, &actor, &issue).await?;
     let comments = state
         .store
@@ -1135,6 +1244,9 @@ async fn get_comment(
     let id = path_uuid(&id)?;
     let comment_id = path_uuid(&comment_id)?;
     let issue = load_issue(&state, &actor, id).await?;
+    if !issue_read_allowed(&state, &actor, &issue).await? {
+        return Err(ApiError::not_found("issue not found"));
+    }
     let exposure = comment_exposure(&state, &actor, &issue).await?;
     let comments = state
         .store
@@ -3850,41 +3962,13 @@ async fn recent_comments(
     Path(reference): Path<String>,
 ) -> HandlerResult {
     let issue = load_issue_by_ref(&state, &actor, &reference).await?;
-    let exposure = comment_exposure(&state, &actor, &issue).await?;
-    // Conversation branch (contract pin 5; upstream
-    // `readRecentComments`): desc 21, answer the newest 20
-    // with `oldestCommentId` + `hasMore = fetched.len() > 20`.
-    // Live code, never taken until a conversation creator
-    // lands — no writer stamps `conversation_agent_id` yet.
-    if issue.conversation_agent_id.is_some() {
-        // Participant gate (Phase 18 review MEDIUM): the
-        // conversation transcript is a user<->agent DM, so
-        // same-company alone must not disclose it. Board and
-        // the two conversation participants may read; any
-        // other actor answers 404 (no existence oracle,
-        // matching the cross-company gate in
-        // `load_issue_by_ref`).
-        let participant = match &actor {
-            Actor::Board { .. } => true,
-            Actor::Agent {
-                agent_id,
-                responsible_user_id,
-                ..
-            } => {
-                Some(*agent_id) == issue.conversation_agent_id
-                    || issue
-                        .conversation_user_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|user| !user.is_empty())
-                        .is_some_and(|user| user == responsible_user_id.trim())
-            }
-            Actor::None => false,
-        };
-        if !participant {
-            return Err(ApiError::not_found("issue not found"));
-        }
+    // Run-identity D10: the converged `issue:read` rule
+    // replaces the former recent-only participant gate
+    // (any-board pass, OR agent arm, no D1/active checks).
+    if !issue_read_allowed(&state, &actor, &issue).await? {
+        return Err(ApiError::not_found("issue not found"));
     }
+    let exposure = comment_exposure(&state, &actor, &issue).await?;
     let value = read_issue_recent_comments(&state, &issue, exposure).await?;
     Ok(json_response(StatusCode::OK, value))
 }

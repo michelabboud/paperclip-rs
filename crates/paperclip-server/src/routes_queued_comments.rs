@@ -273,6 +273,13 @@ async fn get_queued_comments_handler(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let issue = load_queued_comment_issue(&state, &actor, &id).await?;
+    // Run-identity D10: queued listing converged onto the
+    // `issue:read` rule conjunctively in this handler only —
+    // the shared external-objects loader (wake admission,
+    // queued mutations, external routes) keeps its gate.
+    if !crate::routes_issues::issue_read_allowed(&state, &actor, &issue).await? {
+        return Err(ApiError::not_found("Issue not found"));
+    }
     let writer_id = queue_writer_id(&state, &actor, issue.company_id).await?;
     let snapshot = state
         .store
@@ -1617,5 +1624,33 @@ mod tests {
             1
         );
         let _ = board_v;
+    }
+
+    #[tokio::test]
+    async fn queued_get_converged_on_issue_read_conversation_clause() {
+        let state = memory_state().await;
+        let cid = seed_company(&state, "AA").await;
+        let (user_u, board_u) = seeded_board_actor(&state, cid, "UserU").await;
+        let (_user_v, board_v) = seeded_board_actor(&state, cid, "UserV").await;
+        let agent = seed_agent(&state, cid, "worker").await;
+        let issue = seed_issue(&state, cid, "Conv queue", agent).await;
+        sql_exec(
+            &state,
+            "UPDATE issues SET conversation_agent_id = ?, \
+             conversation_user_id = ? WHERE id = ?",
+            vec![
+                Some(agent.to_string()),
+                Some(user_u.to_string()),
+                Some(issue.to_string()),
+            ],
+        )
+        .await;
+
+        // Owner board reads the queued listing; a same-company
+        // non-owner member is concealed (run-identity D10).
+        let (status, _snapshot, text) = call_get(&state, board_u.clone(), &issue.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (status, _body, _text) = call_get(&state, board_v, &issue.to_string()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

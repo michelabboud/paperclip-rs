@@ -84,4 +84,26 @@ preset outcome, fatal even when optional
 (`binding_not_allowed`); proposal fallback person passes the
 active check before the declaration join (miss = same 404).
 Checks: guard_t 12 (new t10 inactive-reads-missing, t11
-allowlist), `--lib user_secret` 1, phase17 15 green.
+allowlist), `--lib user_secret` 1, phase17 15 green. S4
+(D10): `issue:read` decide action (board active-membership /
+agent same-company bases, responsible intersection at use);
+one route-side rule = fresh-loaded decide + `project:read`
+privacy decide + personal-conversation owner clause (board
+must be the owner person, agent must be the conversation
+agent acting for that person; hard deny incl. local/admin;
+no person owner = clause passes). List/get/recent gated
+404-concealed (recent participant gate replaced); bootstrap
+single/batch conjunctive with the exposure gate (batch
+omission kept); queued GET converged conjunctively in the
+handler only (shared loaders untouched). Trust-exposure
+deny keeps its 403 shape. Checks observed: routes_issues
+23 (new conversation-clause + left/unknown pins; get-comment
+fixture member-backed), `--lib authorization` 29,
+routes_chat_bootstrap 9, routes_queued_comments 7,
+routes_phase13_issues 13, routes_chat_foundation 11 green.
+`--test routes_chat` has ONE pre-existing failure
+(full_app_webhook_exemption_and_catalog, 404 vs 401)
+verified identical on the untouched base — not S4, lane
+not registered for routes_chat. New CI lanes registered:
+routes_issues, routes_phase13_issues, routes_chat_foundation,
+lib routes_chat_bootstrap, lib routes_queued_comments.

@@ -44,12 +44,14 @@ const SKILLS_CREATE: &str = "skills:create";
 /// Suggest-changes skill permission (E34-6).
 const SKILLS_SUGGEST: &str = "skills:suggest-changes";
 
-/// The two tranche actions (E34-1). Every other upstream
-/// action is out of scope this phase.
+/// The tranche actions (E34-1) plus `issue:read`
+/// (run-identity step 1, D10). Every other upstream action
+/// is out of scope this phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecideAction {
     ProjectRead,
     SkillConfigUpdate,
+    IssueRead,
 }
 
 impl DecideAction {
@@ -57,6 +59,7 @@ impl DecideAction {
         match self {
             Self::ProjectRead => "project:read",
             Self::SkillConfigUpdate => "skill_config:update",
+            Self::IssueRead => "issue:read",
         }
     }
 }
@@ -282,7 +285,11 @@ fn decide_base(
                 );
             };
             match action {
-                DecideAction::ProjectRead => {
+                // Run-identity D10: `issue:read` board base is
+                // the same active-membership rule as
+                // `project:read` (viewer role included; the
+                // status check is role-blind).
+                DecideAction::ProjectRead | DecideAction::IssueRead => {
                     if membership_active(&inputs.membership) {
                         allow(
                             action,
@@ -339,7 +346,7 @@ fn decide_base(
                 );
             }
             match action {
-                DecideAction::ProjectRead => allow(
+                DecideAction::ProjectRead | DecideAction::IssueRead => allow(
                     action,
                     "allow_company_agent",
                     "Allowed by standard same-company agent visibility.",
@@ -513,6 +520,7 @@ fn action_phrase(action: DecideAction) -> &'static str {
     match action {
         DecideAction::ProjectRead => "view this project",
         DecideAction::SkillConfigUpdate => "change skills",
+        DecideAction::IssueRead => "view this issue",
     }
 }
 
@@ -1052,6 +1060,48 @@ mod tests {
             agent_company_id: Some(COMPANY.to_owned()),
             ..AuthorizationInputs::default()
         }
+    }
+
+    #[test]
+    fn issue_read_board_and_agent_arms() {
+        // Board: viewer+active allows (role-blind status
+        // check, run-identity D10); missing membership denies.
+        let board = board_actor(BoardSource::Session);
+        let viewer_inputs = AuthorizationInputs {
+            membership: membership("active", Some("viewer")),
+            ..AuthorizationInputs::default()
+        };
+        let decision = decide(
+            &board,
+            DecideAction::IssueRead,
+            &company_resource(),
+            &viewer_inputs,
+        );
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, "allow_simple_company_member");
+        assert_eq!(decision.action, "issue:read");
+        let denied = decide(
+            &board,
+            DecideAction::IssueRead,
+            &company_resource(),
+            &AuthorizationInputs::default(),
+        );
+        assert!(!denied.allowed);
+        assert_eq!(denied.reason, "deny_missing_membership");
+        // Agent: same-company base allows (no person attached).
+        let agent = DecideActor::Agent {
+            agent_id: "agent-1".to_owned(),
+            company_id: Uuid::parse_str(COMPANY).expect("COMPANY uuid"),
+            on_behalf_of_user_id: None,
+        };
+        let decision = decide(
+            &agent,
+            DecideAction::IssueRead,
+            &company_resource(),
+            &agent_inputs(),
+        );
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, "allow_company_agent");
     }
 
     #[test]
