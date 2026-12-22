@@ -171,3 +171,4 @@ sequence: revoked grant / former member / unbound profile /
 former-member read; seed now carries catalog entry +
 default-allow binding + user grant). Existing CI lane
 `--lib routes_mcp_skills` covers the same tests.
+CI run 51023197120 on 9d298c3: success (step 1 complete).

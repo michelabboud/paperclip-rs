@@ -2612,3 +2612,511 @@ fn run_identity_context_interaction_stamp_and_company_scope() {
         );
     });
 }
+
+// -- run-identity step 3 S1: decide + enqueue seed --------------------
+
+async fn identity_user(store: &Store, email: &str) -> Uuid {
+    store
+        .create_user(email, email, None)
+        .await
+        .expect("create user")
+        .id
+}
+
+async fn identity_member(
+    store: &Store,
+    company_id: Uuid,
+    user_id: Uuid,
+    role: &str,
+    status: &str,
+    created_at: &str,
+) {
+    sqlx::query(
+        "INSERT INTO company_memberships \
+         (id, company_id, principal_type, principal_id, status, membership_role, created_at, updated_at) \
+         VALUES (?, ?, 'user', ?, ?, ?, ?, ?)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(company_id.to_string())
+    .bind(user_id.to_string())
+    .bind(status)
+    .bind(role)
+    .bind(created_at)
+    .bind(created_at)
+    .execute(store.pool())
+    .await
+    .expect("insert membership");
+}
+
+async fn identity_seed(store: &Store, run_id: Uuid) -> Option<String> {
+    let row = sqlx::query("SELECT responsible_user_id FROM heartbeat_runs WHERE id = ?")
+        .bind(run_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .expect("run row");
+    row.try_get::<Option<String>, _>("responsible_user_id")
+        .expect("seed column")
+}
+
+#[test]
+fn run_identity_seed_manual_marker_agent_strip_and_replay() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "RI5").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let oldest = identity_user(&store, "oldest@example.com").await;
+        let manual = identity_user(&store, "manual@example.com").await;
+        identity_member(
+            &store,
+            company.id,
+            oldest,
+            "member",
+            "active",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        identity_member(
+            &store,
+            company.id,
+            manual,
+            "member",
+            "active",
+            "2026-01-02T00:00:00.000Z",
+        )
+        .await;
+
+        // Arm 1: board manual wake stamps the operator, not the
+        // oldest member; the marker stays in the stored payload.
+        let board_run = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "on_demand",
+                None,
+                &json!({ "manualUserWake": true }),
+                None,
+                Some("board"),
+                Some(&manual.to_string()),
+            )
+            .await
+            .expect("board manual enqueue");
+        assert_eq!(
+            identity_seed(&store, board_run.id).await.as_deref(),
+            Some(manual.to_string().as_str())
+        );
+        let payload_row = sqlx::query("SELECT payload FROM agent_wakeup_requests WHERE run_id = ?")
+            .bind(board_run.id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("wake row");
+        let stored: Value = serde_json::from_str(
+            &payload_row
+                .try_get::<String, _>("payload")
+                .expect("payload"),
+        )
+        .expect("payload json");
+        assert_eq!(stored["manualUserWake"], json!(true));
+
+        // Agent actor: marker stripped, no manual arm; the oldest
+        // active member fallback decides instead.
+        let agent_run = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "on_demand",
+                None,
+                &json!({ "manualUserWake": true }),
+                None,
+                Some("agent"),
+                Some(&agent.id.to_string()),
+            )
+            .await
+            .expect("agent enqueue");
+        assert_eq!(
+            identity_seed(&store, agent_run.id).await.as_deref(),
+            Some(oldest.to_string().as_str())
+        );
+        let payload_row = sqlx::query("SELECT payload FROM agent_wakeup_requests WHERE run_id = ?")
+            .bind(agent_run.id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("wake row");
+        let stored: Value = serde_json::from_str(
+            &payload_row
+                .try_get::<String, _>("payload")
+                .expect("payload"),
+        )
+        .expect("payload json");
+        assert!(
+            stored.get("manualUserWake").is_none(),
+            "agent marker stripped: {stored}"
+        );
+
+        // Manual wakes are replay-exempt; keyed non-manual replays
+        // still return the first run.
+        let first = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "on_demand",
+                None,
+                &json!({ "manualUserWake": true }),
+                Some("k-manual"),
+                Some("board"),
+                Some(&manual.to_string()),
+            )
+            .await
+            .expect("manual keyed 1");
+        let second = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "on_demand",
+                None,
+                &json!({ "manualUserWake": true }),
+                Some("k-manual"),
+                Some("board"),
+                Some(&manual.to_string()),
+            )
+            .await
+            .expect("manual keyed 2");
+        assert_ne!(first.id, second.id);
+        let plain_first = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "on_demand",
+                None,
+                &json!({}),
+                Some("k-plain"),
+                Some("board"),
+                Some(&manual.to_string()),
+            )
+            .await
+            .expect("plain keyed 1");
+        let plain_second = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "on_demand",
+                None,
+                &json!({}),
+                Some("k-plain"),
+                Some("board"),
+                Some(&manual.to_string()),
+            )
+            .await
+            .expect("plain keyed 2");
+        assert_eq!(plain_first.id, plain_second.id);
+    });
+}
+
+#[test]
+fn run_identity_seed_issue_parent_and_fallback_arms() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "RI6").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let member_old = identity_user(&store, "mold@example.com").await;
+        let owner = identity_user(&store, "owner@example.com").await;
+        let issue_resp = identity_user(&store, "iresp@example.com").await;
+        let parent_resp = identity_user(&store, "presp@example.com").await;
+        let default_resp = identity_user(&store, "def@example.com").await;
+        let outsider = identity_user(&store, "out@example.com").await;
+        identity_member(
+            &store,
+            company.id,
+            member_old,
+            "member",
+            "active",
+            "2025-12-31T00:00:00.000Z",
+        )
+        .await;
+        identity_member(
+            &store,
+            company.id,
+            owner,
+            "owner",
+            "active",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        identity_member(
+            &store,
+            company.id,
+            issue_resp,
+            "member",
+            "active",
+            "2026-01-02T00:00:00.000Z",
+        )
+        .await;
+        identity_member(
+            &store,
+            company.id,
+            parent_resp,
+            "member",
+            "active",
+            "2026-01-03T00:00:00.000Z",
+        )
+        .await;
+        identity_member(
+            &store,
+            company.id,
+            default_resp,
+            "member",
+            "active",
+            "2026-01-04T00:00:00.000Z",
+        )
+        .await;
+
+        let parent = make_issue(&store, company.id, "Parent", Some(agent.id)).await;
+        let child = make_issue(&store, company.id, "Child", Some(agent.id)).await;
+        sqlx::query("UPDATE issues SET parent_id = ?, responsible_user_id = ? WHERE id = ?")
+            .bind(parent.id.to_string())
+            .bind(parent_resp.to_string())
+            .bind(child.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("parent link");
+        sqlx::query("UPDATE issues SET responsible_user_id = ? WHERE id = ?")
+            .bind(parent_resp.to_string())
+            .bind(parent.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("parent responsible");
+
+        // Arm 7: child has no responsible -> parent's.
+        let run1 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(child.id),
+                "on_demand",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue child");
+        assert_eq!(
+            identity_seed(&store, run1.id).await.as_deref(),
+            Some(parent_resp.to_string().as_str())
+        );
+
+        // Arm 6: issue responsible wins once set.
+        sqlx::query("UPDATE issues SET responsible_user_id = ? WHERE id = ?")
+            .bind(issue_resp.to_string())
+            .bind(child.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("child responsible");
+        let run2 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(child.id),
+                "on_demand",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue child 2");
+        assert_eq!(
+            identity_seed(&store, run2.id).await.as_deref(),
+            Some(issue_resp.to_string().as_str())
+        );
+
+        // D42: a responsible who is not an active member falls
+        // through to the parent arm instead of stamping.
+        sqlx::query("UPDATE issues SET responsible_user_id = ? WHERE id = ?")
+            .bind(outsider.to_string())
+            .bind(child.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("outsider responsible");
+        let run3 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(child.id),
+                "on_demand",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue child 3");
+        assert_eq!(
+            identity_seed(&store, run3.id).await.as_deref(),
+            Some(parent_resp.to_string().as_str())
+        );
+
+        // Arm 9: company default beats the oldest owner.
+        let bare = make_issue(&store, company.id, "Bare", Some(agent.id)).await;
+        sqlx::query("UPDATE companies SET default_responsible_user_id = ? WHERE id = ?")
+            .bind(default_resp.to_string())
+            .bind(company.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("company default");
+        let run4 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(bare.id),
+                "on_demand",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue bare");
+        assert_eq!(
+            identity_seed(&store, run4.id).await.as_deref(),
+            Some(default_resp.to_string().as_str())
+        );
+
+        // Arm 10: with no default, the oldest active owner wins
+        // over the older plain member.
+        sqlx::query("UPDATE companies SET default_responsible_user_id = NULL WHERE id = ?")
+            .bind(company.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("clear default");
+        let run5 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(bare.id),
+                "on_demand",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue bare 2");
+        assert_eq!(
+            identity_seed(&store, run5.id).await.as_deref(),
+            Some(owner.to_string().as_str())
+        );
+
+        // Arm 11: owner suspended -> oldest active member.
+        sqlx::query("UPDATE company_memberships SET status = 'suspended' WHERE principal_id = ?")
+            .bind(owner.to_string())
+            .execute(store.pool())
+            .await
+            .expect("suspend owner");
+        let run6 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(bare.id),
+                "on_demand",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue bare 3");
+        assert_eq!(
+            identity_seed(&store, run6.id).await.as_deref(),
+            Some(member_old.to_string().as_str())
+        );
+    });
+}
+
+#[test]
+fn run_identity_seed_no_person_and_routine_fallthrough() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "RI7").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let issue = make_issue(&store, company.id, "Lonely", Some(agent.id)).await;
+        sqlx::query("UPDATE issues SET responsible_user_id = 'local-board' WHERE id = ?")
+            .bind(issue.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("sentinel responsible");
+
+        // D1 sentinel + no memberships anywhere: seed stays NULL.
+        let run1 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(issue.id),
+                "on_demand",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue lonely");
+        assert_eq!(identity_seed(&store, run1.id).await, None);
+
+        // D32: a routine wake has no routine arm in step 3; it
+        // decides via the remaining arms (here: oldest member)
+        // and creates NO identity row at enqueue (D31).
+        let sole = identity_user(&store, "sole@example.com").await;
+        identity_member(
+            &store,
+            company.id,
+            sole,
+            "member",
+            "active",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        sqlx::query("UPDATE issues SET responsible_user_id = NULL WHERE id = ?")
+            .bind(issue.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("clear responsible");
+        let routine_id = Uuid::now_v7();
+        let run2 = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(issue.id),
+                "routine",
+                None,
+                &json!({ "routineId": routine_id.to_string() }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue routine wake");
+        assert_eq!(
+            identity_seed(&store, run2.id).await.as_deref(),
+            Some(sole.to_string().as_str())
+        );
+        assert!(
+            store
+                .list_run_identity_contexts(company.id, &run2.id.to_string())
+                .await
+                .expect("list after seed")
+                .is_empty()
+        );
+    });
+}

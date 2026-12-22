@@ -570,6 +570,23 @@ fn run_identity_context_from_row(row: &sqlx::any::AnyRow) -> StoreResult<RunIden
     })
 }
 
+/// Run-identity step-3 decide result (D41): a validated person
+/// plus the dispatch-row cause, an explicit-null stop (retry arm,
+/// D33), or no candidate at all.
+enum DecideOutcome {
+    // The cause is read by the claim capture in step 3 S2.
+    #[allow(dead_code)]
+    Person(String, &'static str),
+    ExplicitNull,
+    None,
+}
+
+/// Step-1 D1 ids that never name a person (blank / "unknown" /
+/// "local-board"); the decide fn never stamps them.
+fn identity_stampable(id: &str) -> bool {
+    !(id.trim().is_empty() || id == "unknown" || id == "local-board")
+}
+
 pub type StoreResult<T> = Result<T, StoreError>;
 
 fn fmt_time(value: OffsetDateTime) -> String {
@@ -11744,7 +11761,14 @@ impl Store {
             actor_type,
             actor_id,
         } = *request;
-        if let Some(key) = idempotency_key {
+        // Run-identity step 3 (D29): a server-stamped manual wake
+        // (board/user actor only) is exempt from idempotency
+        // replay; an agent actor's marker is stripped below.
+        let manual_marker = payload.get("manualUserWake").and_then(Value::as_bool) == Some(true)
+            && actor_type != Some("agent");
+        if let Some(key) = idempotency_key
+            && !manual_marker
+        {
             let run = sqlx::query_scalar::<_, String>(
                 "SELECT r.id FROM agent_wakeup_requests w JOIN heartbeat_runs r ON r.id = w.run_id AND r.company_id = w.company_id \
                  WHERE w.company_id = ? AND w.idempotency_key = ? ORDER BY w.requested_at DESC, w.id DESC LIMIT 1",
@@ -11859,6 +11883,10 @@ impl Store {
             map.remove("paperclipSecrets");
             map.remove("treeHoldInteraction");
             map.remove("activeTreeHold");
+            // D29: an agent actor can never carry the manual marker.
+            if actor_type == Some("agent") {
+                map.remove("manualUserWake");
+            }
             // Unverified input never carries queue-owned projections;
             // verified wakes get them rewritten below.
             if queue_comment.is_none() {
@@ -11882,17 +11910,41 @@ impl Store {
         .bind(&encoded)
         .bind(actor_type)
         .bind(actor_id)
-        .bind(idempotency_key)
+        // D29: manual wakes own their receipts (TS coalesce
+        // exemption); persist a NULL key so the table's
+        // (company, idempotency_key) unique index never collides.
+        .bind(if manual_marker { None } else { idempotency_key })
         .bind(run_id.to_string())
         .bind(&stamp)
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *conn)
         .await?;
+        // Run-identity step 3 (D31/D43): seed the run's person
+        // (column only; identity rows are appended at claim).
+        let seed_comment_ids: Vec<Uuid> = queue_comment
+            .as_ref()
+            .map(|comment| vec![comment.id])
+            .unwrap_or_default();
+        let seed = match Self::decide_run_responsible_on(
+            conn,
+            company_id,
+            &run_id.to_string(),
+            issue_id,
+            actor_type,
+            actor_id,
+            manual_marker,
+            &seed_comment_ids,
+        )
+        .await?
+        {
+            DecideOutcome::Person(person, _) => Some(person),
+            DecideOutcome::ExplicitNull | DecideOutcome::None => None,
+        };
         sqlx::query(
             "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, invocation_source, \
-             trigger_detail, status, wakeup_request_id, context_snapshot, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             trigger_detail, status, wakeup_request_id, context_snapshot, created_at, updated_at, responsible_user_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(run_id.to_string())
         .bind(company_id.to_string())
@@ -11906,6 +11958,7 @@ impl Store {
         .bind(&encoded)
         .bind(&stamp)
         .bind(&stamp)
+        .bind(seed.as_deref())
         .execute(&mut *conn)
         .await?;
         if let (Some(comment), Some(iid)) = (&queue_comment, issue_id) {
@@ -14063,7 +14116,221 @@ impl Store {
     //
     // Immutable per-run attribution revisions (TS append/activate,
     // server/src/services/run-identity.ts:153-196). Step 3 decides
-    // the person and calls these; step 2 has no production writers.
+    // the person (seed at enqueue, rows at claim/checkout).
+
+    /// Step-1 D1 candidate that is also an active company member
+    /// right now (step-3 D42 stamp-time check via the shared
+    /// ACTIVE_USER_COMPANY_ROLE loader query).
+    async fn identity_valid_candidate(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        candidate: Option<&str>,
+    ) -> StoreResult<Option<String>> {
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        if !identity_stampable(candidate) {
+            return Ok(None);
+        }
+        let active: Option<Option<String>> = sqlx::query_scalar(ACTIVE_USER_COMPANY_ROLE)
+            .bind(company_id.to_string())
+            .bind(candidate)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(active.is_some().then(|| candidate.to_owned()))
+    }
+
+    /// Predecessor person for the retry arm (D33): the active
+    /// context's responsible when one exists, else the run-column
+    /// projection of an uninitialized predecessor (TS
+    /// uninitializedRetryUserId).
+    async fn identity_predecessor_person(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        predecessor_id: &str,
+    ) -> StoreResult<Option<String>> {
+        let row = sqlx::query(
+            "SELECT responsible_user_id, active_identity_context_id \
+             FROM heartbeat_runs WHERE id = ? AND company_id = ?",
+        )
+        .bind(predecessor_id)
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if let Some(ctx) = opt_text(&row, "active_identity_context_id")? {
+            let person: Option<String> = sqlx::query_scalar(
+                "SELECT responsible_user_id FROM run_identity_contexts \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(ctx)
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+            return Ok(person);
+        }
+        opt_text(&row, "responsible_user_id")
+    }
+
+    /// Run-identity step 3 (D41/D42): decide a run's person in
+    /// upstream's order — hand starter, last wake-comment author,
+    /// retry predecessor, (routine: step 4), existing run value,
+    /// issue then parent responsible, requested actor, company
+    /// default, oldest active owner, oldest active member. Every
+    /// candidate must be an active member now and survive the D1
+    /// no-person ids. `wake_comment_ids` are the comments that
+    /// woke this run (enqueue: the verified comment being
+    /// admitted; claim: the run's queued entries). Reads only.
+    #[allow(clippy::too_many_arguments)]
+    async fn decide_run_responsible_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        run_id: &str,
+        issue_id: Option<Uuid>,
+        actor_type: Option<&str>,
+        actor_id: Option<&str>,
+        manual_marker: bool,
+        wake_comment_ids: &[Uuid],
+    ) -> StoreResult<DecideOutcome> {
+        // Arm 1: the person who started the run by hand (D29).
+        if manual_marker
+            && matches!(actor_type, Some("board" | "user"))
+            && let Some(person) = Self::identity_valid_candidate(conn, company_id, actor_id).await?
+        {
+            return Ok(DecideOutcome::Person(person, "manual_user_wake"));
+        }
+        // Arm 2: last person who commented among the wake comments.
+        for comment_id in wake_comment_ids.iter().rev() {
+            let author: Option<String> = sqlx::query_scalar(
+                "SELECT author_user_id FROM issue_comments \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(comment_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+            if let Some(person) =
+                Self::identity_valid_candidate(conn, company_id, author.as_deref()).await?
+            {
+                return Ok(DecideOutcome::Person(person, "queued_comment_interrupt"));
+            }
+        }
+        // Run-row reads shared by arms 3 and 5 (absent at enqueue).
+        let run_row = sqlx::query(
+            "SELECT retry_of_run_id, responsible_user_id FROM heartbeat_runs \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(run_id)
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(row) = &run_row {
+            // Arm 3: the run it retries/continues (D33). A verbatim
+            // predecessor person who left falls through (D42); a
+            // NULL/D1 predecessor is an explicit-null stop.
+            if let Some(predecessor) = opt_text(row, "retry_of_run_id")? {
+                let person =
+                    Self::identity_predecessor_person(conn, company_id, &predecessor).await?;
+                match person {
+                    Some(p) => {
+                        if let Some(valid) =
+                            Self::identity_valid_candidate(conn, company_id, Some(&p)).await?
+                        {
+                            return Ok(DecideOutcome::Person(valid, "dispatch"));
+                        }
+                        if !identity_stampable(&p) {
+                            return Ok(DecideOutcome::ExplicitNull);
+                        }
+                    }
+                    None => return Ok(DecideOutcome::ExplicitNull),
+                }
+            }
+            // Arm 5: existing run value wins over the generic tail
+            // (fill-only; generic arms never overwrite it).
+            if let Some(person) = Self::identity_valid_candidate(
+                conn,
+                company_id,
+                opt_text(row, "responsible_user_id")?.as_deref(),
+            )
+            .await?
+            {
+                return Ok(DecideOutcome::Person(person, "dispatch"));
+            }
+        }
+        // Arms 6-7: the run issue's responsible, then its parent's.
+        if let Some(iid) = issue_id {
+            let mut current = Some(iid);
+            for _ in 0..2 {
+                let Some(iid) = current else { break };
+                let row = sqlx::query(
+                    "SELECT responsible_user_id, parent_id FROM issues \
+                     WHERE id = ? AND company_id = ?",
+                )
+                .bind(iid.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some(row) = row else { break };
+                if let Some(person) = Self::identity_valid_candidate(
+                    conn,
+                    company_id,
+                    opt_text(&row, "responsible_user_id")?.as_deref(),
+                )
+                .await?
+                {
+                    return Ok(DecideOutcome::Person(person, "dispatch"));
+                }
+                current = opt_text(&row, "parent_id")?.and_then(|p| Uuid::parse_str(&p).ok());
+            }
+        }
+        // Arm 8: the requested actor when the run has no issue.
+        if issue_id.is_none()
+            && matches!(actor_type, Some("board" | "user"))
+            && let Some(person) = Self::identity_valid_candidate(conn, company_id, actor_id).await?
+        {
+            return Ok(DecideOutcome::Person(person, "dispatch"));
+        }
+        // Arm 9: the company's default person.
+        let default_person: Option<String> =
+            sqlx::query_scalar("SELECT default_responsible_user_id FROM companies WHERE id = ?")
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten();
+        if let Some(person) =
+            Self::identity_valid_candidate(conn, company_id, default_person.as_deref()).await?
+        {
+            return Ok(DecideOutcome::Person(person, "dispatch"));
+        }
+        // Arms 10-11: oldest active owner, then oldest active member.
+        for owner_only in [true, false] {
+            let sql = if owner_only {
+                "SELECT principal_id FROM company_memberships \
+                 WHERE company_id = ? AND principal_type = 'user' AND status = 'active' \
+                 AND membership_role = 'owner' \
+                 ORDER BY created_at ASC, principal_id ASC LIMIT 1"
+            } else {
+                "SELECT principal_id FROM company_memberships \
+                 WHERE company_id = ? AND principal_type = 'user' AND status = 'active' \
+                 ORDER BY created_at ASC, principal_id ASC LIMIT 1"
+            };
+            let candidate: Option<String> = sqlx::query_scalar(sql)
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten();
+            if let Some(person) =
+                Self::identity_valid_candidate(conn, company_id, candidate.as_deref()).await?
+            {
+                return Ok(DecideOutcome::Person(person, "dispatch"));
+            }
+        }
+        Ok(DecideOutcome::None)
+    }
 
     /// Append one identity revision for a run (TS `append`):
     /// dedupes on (run_id, correlation_id) returning the existing
@@ -14084,6 +14351,41 @@ impl Store {
         github_json: Option<&str>,
     ) -> StoreResult<RunIdentityContextRow> {
         let mut tx = self.begin_tree_write(company_id).await?;
+        let out = Self::insert_run_identity_context_on(
+            &mut tx,
+            company_id,
+            run_id,
+            responsible_user_id,
+            message_id,
+            parent_context_id,
+            cause,
+            correlation_id,
+            status,
+            github_json,
+        )
+        .await;
+        if out.is_ok() {
+            tx.commit().await?;
+        }
+        out
+    }
+
+    /// Conn-scoped core of `insert_run_identity_context` for the
+    /// claim/checkout capture transactions (step 3, D31); the
+    /// caller owns commit/rollback.
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_run_identity_context_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        run_id: &str,
+        responsible_user_id: Option<&str>,
+        message_id: Option<&str>,
+        parent_context_id: Option<&str>,
+        cause: &str,
+        correlation_id: &str,
+        status: &str,
+        github_json: Option<&str>,
+    ) -> StoreResult<RunIdentityContextRow> {
         let select = format!(
             "SELECT {RUN_IDENTITY_CONTEXT_COLUMNS} FROM run_identity_contexts \
              WHERE run_id = ? AND correlation_id = ?"
@@ -14091,19 +14393,17 @@ impl Store {
         let existing = sqlx::query(sqlx::AssertSqlSafe(select.as_str()))
             .bind(run_id)
             .bind(correlation_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
         if let Some(row) = existing {
-            let out = run_identity_context_from_row(&row)?;
-            tx.commit().await?;
-            return Ok(out);
+            return run_identity_context_from_row(&row);
         }
         let max_row = sqlx::query(
             "SELECT COALESCE(MAX(revision), 0) AS max_revision \
              FROM run_identity_contexts WHERE run_id = ?",
         )
         .bind(run_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
         let max_revision: i64 = max_row.try_get("max_revision")?;
         let id = new_id();
@@ -14132,7 +14432,7 @@ impl Store {
         .bind(accepted_at)
         .bind(github_json)
         .bind(&stamp)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         if status == "accepted" {
             sqlx::query(
@@ -14145,7 +14445,7 @@ impl Store {
             .bind(&stamp)
             .bind(run_id)
             .bind(company_id.to_string())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
         let created = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -14153,11 +14453,9 @@ impl Store {
              WHERE id = ?"
         )))
         .bind(id.to_string())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
-        let out = run_identity_context_from_row(&created)?;
-        tx.commit().await?;
-        Ok(out)
+        run_identity_context_from_row(&created)
     }
 
     pub async fn get_run_identity_context(
