@@ -645,6 +645,29 @@ fn env_key_skipped(key: &str) -> bool {
         || key == "PAPERCLIP_RUN_ID"
 }
 
+/// Low-trust boundary allowlist from a retained execution policy
+/// (run-identity D7): `Some` only when the snapshot carries a
+/// `low_trust_review` boundary; the list is then exhaustive
+/// (absent key = empty = no binding allowed).
+fn low_trust_bindings_from_policy(policy: Option<&Value>) -> Option<Vec<Uuid>> {
+    let boundary = policy?.get("authorizationPolicy")?.get("trustBoundary")?;
+    if boundary.get("mode").and_then(Value::as_str) != Some("low_trust_review") {
+        return None;
+    }
+    let ids = boundary
+        .get("allowedSecretBindingIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .filter_map(|s| Uuid::parse_str(s).ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(ids)
+}
+
 /// Heartbeat declarations guard (Phase 23 E2, guard-only):
 /// resolve agent `env` entries of shape
 /// `{type:"user_secret_ref", key, version?, required?,
@@ -672,6 +695,7 @@ async fn resolve_user_secret_env(
     agent_id: Uuid,
     run_id: Uuid,
     responsible_user_id: Option<&str>,
+    low_trust_allowed_bindings: Option<&[Uuid]>,
     env_config: &Value,
     out: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
@@ -760,6 +784,28 @@ async fn resolve_user_secret_env(
                 return Err($message);
             }};
         }
+        // Fatal failure: records its event and fails the run even
+        // for optional refs (run-identity D7 low-trust allowlist).
+        macro_rules! fail_fatal {
+            ($code:expr, $message:expr) => {{
+                record_guard_access_event(
+                    store,
+                    company_id,
+                    agent_id,
+                    run_id,
+                    responsible_user_id,
+                    definition_id,
+                    secret_id,
+                    secret_version,
+                    &provider_name,
+                    &config_path,
+                    "failure",
+                    Some($code),
+                )
+                .await;
+                return Err($message);
+            }};
+        }
         // Step 1–2: definition by key, then active.
         let definition = match store
             .get_user_secret_definition_by_key(company_id, &key)
@@ -806,6 +852,44 @@ async fn resolve_user_secret_env(
                 "Responsible user is required for user secret resolution".to_owned()
             )
         };
+        // Step 3b (run-identity D6): the responsible person must
+        // hold an active membership at use time; left/archived or
+        // unparseable ids read as absent and reuse the missing
+        // class (fail-closed).
+        let responsible_active = match Uuid::parse_str(responsible) {
+            Ok(user_id) => match store
+                .get_active_user_company_role(company_id, user_id)
+                .await
+            {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(err) => {
+                    record_guard_access_event(
+                        store,
+                        company_id,
+                        agent_id,
+                        run_id,
+                        responsible_user_id,
+                        definition_id,
+                        secret_id,
+                        secret_version,
+                        &provider_name,
+                        &config_path,
+                        "failure",
+                        Some("provider_error"),
+                    )
+                    .await;
+                    return Err(err.to_string());
+                }
+            },
+            Err(_) => false,
+        };
+        if !responsible_active {
+            fail!(
+                "responsible_user_missing",
+                "Responsible user is required for user secret resolution".to_owned()
+            )
+        }
         // Step 4: declaration for the exact tuple.
         let declaration = match store
             .get_user_secret_declaration(
@@ -842,6 +926,20 @@ async fn resolve_user_secret_env(
                 "binding_missing",
                 format!("User secret is not declared for agent:{agent_id} at env.{env_key}")
             );
+        }
+        // Step 4b (run-identity D7): under a low-trust boundary the
+        // declaration id must be allowlisted; fatal even when the
+        // ref is optional.
+        if let Some(allowed) = low_trust_allowed_bindings {
+            let declaration_id = declaration.as_ref().map(|row| row.id);
+            if !matches!(declaration_id, Some(id) if allowed.contains(&id)) {
+                fail_fatal!(
+                    "binding_not_allowed",
+                    format!(
+                        "Low-trust boundary does not allow secret binding for env key {env_key}"
+                    )
+                )
+            }
         }
         // Step 5: owner value.
         let secret = match store
@@ -1185,7 +1283,7 @@ async fn prepare_heartbeat_execution(
     // from server sources and overwrite the snapshot policy for
     // low-trust runs before budget/checkout/adapter/token. Denied
     // settles Failed and the adapter never executes.
-    match crate::services::trust_preset::resolve_and_retain_run_trust_preset(
+    let retain_outcome = match crate::services::trust_preset::resolve_and_retain_run_trust_preset(
         store,
         run.company_id,
         agent_id,
@@ -1193,7 +1291,7 @@ async fn prepare_heartbeat_execution(
     )
     .await
     {
-        Ok(_) => {}
+        Ok(outcome) => outcome,
         Err(
             err @ (crate::services::trust_preset::RetainError::Denied { .. }
             | crate::services::trust_preset::RetainError::Conflict(_)),
@@ -1220,7 +1318,12 @@ async fn prepare_heartbeat_execution(
         Err(crate::services::trust_preset::RetainError::Store(err)) => {
             return Err(ServiceError::Store(err));
         }
-    }
+    };
+
+    // Run-identity D7: a retained low-trust boundary constrains
+    // which user-secret declarations this run may resolve.
+    let low_trust_allowed_bindings =
+        low_trust_bindings_from_policy(retain_outcome.execution_policy.as_ref());
 
     // Budget admission, company axis only (Phase 1; no policy scopes yet).
     let company = store.get_company(run.company_id).await?;
@@ -1410,6 +1513,7 @@ async fn prepare_heartbeat_execution(
         agent_id,
         run.id,
         responsible_raw.as_deref(),
+        low_trust_allowed_bindings.as_deref(),
         &env_config,
         &mut ctx.env,
     )
@@ -2669,6 +2773,20 @@ mod tests {
             .id
     }
 
+    /// Seed a real user with an active company membership and
+    /// return its id string (run-identity D6 seeding).
+    async fn guard_responsible(store: &Store, company_id: Uuid) -> String {
+        let user = store
+            .create_user("Guard User", "guard-user@example.com", None)
+            .await
+            .expect("seed responsible user");
+        store
+            .ensure_membership(company_id, "user", &user.id.to_string(), Some("member"))
+            .await
+            .expect("seed responsible membership");
+        user.id.to_string()
+    }
+
     async fn guard_declare(
         store: &Store,
         company_id: Uuid,
@@ -2770,6 +2888,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &env_config,
             &mut out,
         )
@@ -2783,12 +2902,13 @@ mod tests {
     #[tokio::test]
     async fn guard_t2_declared_ref_resolves_with_success_event() {
         let (store, company_id, agent_id) = seeded(json!({})).await;
+        let responsible = guard_responsible(&store, company_id).await;
         let provider = guard_provider();
         let definition_id = guard_definition(&store, company_id, "api_key", "active").await;
         let ciphertext = provider
             .encrypt(&company_id.to_string(), "s3cr3t-value")
             .expect("encrypt");
-        guard_value_raw(&store, company_id, definition_id, "user-1", ciphertext).await;
+        guard_value_raw(&store, company_id, definition_id, &responsible, ciphertext).await;
         guard_declare(&store, company_id, agent_id, definition_id, "env.MY_KEY").await;
         let run_id = guard_run_id(&store, company_id, agent_id).await;
         let env_config = json!({ "MY_KEY": user_ref("api_key") });
@@ -2799,7 +2919,8 @@ mod tests {
             company_id,
             agent_id,
             run_id,
-            Some("user-1"),
+            Some(responsible.as_str()),
+            None,
             &env_config,
             &mut out,
         )
@@ -2815,18 +2936,19 @@ mod tests {
         assert_eq!(events[0]["configPath"], "env.MY_KEY");
         assert_eq!(events[0]["heartbeatRunId"], run_id.to_string());
         assert_eq!(events[0]["actorType"], "agent");
-        assert_eq!(events[0]["responsibleUserId"], "user-1");
+        assert_eq!(events[0]["responsibleUserId"], responsible.as_str());
     }
 
     #[tokio::test]
     async fn guard_t3_undeclared_required_fails_binding_missing() {
         let (store, company_id, agent_id) = seeded(json!({})).await;
+        let responsible = guard_responsible(&store, company_id).await;
         let provider = guard_provider();
         let definition_id = guard_definition(&store, company_id, "api_key", "active").await;
         let ciphertext = provider
             .encrypt(&company_id.to_string(), "s3cr3t-value")
             .expect("encrypt");
-        guard_value_raw(&store, company_id, definition_id, "user-1", ciphertext).await;
+        guard_value_raw(&store, company_id, definition_id, &responsible, ciphertext).await;
         let run_id = guard_run_id(&store, company_id, agent_id).await;
         let env_config = json!({ "MY_KEY": user_ref("api_key") });
         let mut out = BTreeMap::new();
@@ -2836,7 +2958,8 @@ mod tests {
             company_id,
             agent_id,
             run_id,
-            Some("user-1"),
+            Some(responsible.as_str()),
+            None,
             &env_config,
             &mut out,
         )
@@ -2856,6 +2979,7 @@ mod tests {
     #[tokio::test]
     async fn guard_t4_undeclared_optional_refs_omit() {
         let (store, company_id, agent_id) = seeded(json!({})).await;
+        let responsible = guard_responsible(&store, company_id).await;
         let provider = guard_provider();
         guard_definition(&store, company_id, "api_key", "active").await;
         let run_id = guard_run_id(&store, company_id, agent_id).await;
@@ -2870,7 +2994,8 @@ mod tests {
             company_id,
             agent_id,
             run_id,
-            Some("user-1"),
+            Some(responsible.as_str()),
+            None,
             &env_config,
             &mut out,
         )
@@ -2901,6 +3026,7 @@ mod tests {
             agent_id,
             run_id,
             None,
+            None,
             &required_env,
             &mut out,
         )
@@ -2926,6 +3052,7 @@ mod tests {
             agent_id,
             run_id,
             None,
+            None,
             &optional_env,
             &mut out,
         )
@@ -2950,6 +3077,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &missing_env,
             &mut out,
         )
@@ -2965,6 +3093,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &inactive_env,
             &mut out,
         )
@@ -2982,6 +3111,7 @@ mod tests {
             agent_id,
             run_id,
             Some("user-1"),
+            None,
             &optional_env,
             &mut out,
         )
@@ -3008,6 +3138,7 @@ mod tests {
     #[tokio::test]
     async fn guard_t7_value_version_provider_and_decrypt_failures() {
         let (store, company_id, agent_id) = seeded(json!({})).await;
+        let responsible = guard_responsible(&store, company_id).await;
         let provider = guard_provider();
         let definition_id = guard_definition(&store, company_id, "api_key", "active").await;
         let run_id = guard_run_id(&store, company_id, agent_id).await;
@@ -3021,7 +3152,8 @@ mod tests {
             company_id,
             agent_id,
             run_id,
-            Some("user-1"),
+            Some(responsible.as_str()),
+            None,
             &env_config,
             &mut out,
         )
@@ -3032,7 +3164,7 @@ mod tests {
         let ciphertext = provider
             .encrypt(&company_id.to_string(), "s3cr3t-value")
             .expect("encrypt");
-        guard_value_raw(&store, company_id, definition_id, "user-1", ciphertext).await;
+        guard_value_raw(&store, company_id, definition_id, &responsible, ciphertext).await;
         let pinned_env = json!({
             "MY_KEY": { "type": "user_secret_ref", "key": "api_key", "version": "v3" },
         });
@@ -3042,7 +3174,8 @@ mod tests {
             company_id,
             agent_id,
             run_id,
-            Some("user-1"),
+            Some(responsible.as_str()),
+            None,
             &pinned_env,
             &mut out,
         )
@@ -3056,7 +3189,8 @@ mod tests {
             company_id,
             agent_id,
             run_id,
-            Some("user-1"),
+            Some(responsible.as_str()),
+            None,
             &env_config,
             &mut out,
         )
@@ -3083,7 +3217,8 @@ mod tests {
             company_id,
             agent_id,
             run_id,
-            Some("user-1"),
+            Some(responsible.as_str()),
+            None,
             &optional_env,
             &mut out,
         )
@@ -3111,6 +3246,7 @@ mod tests {
     #[tokio::test]
     async fn guard_t8_declaration_tuple_must_match_exactly() {
         let (store, company_id, agent_id) = seeded(json!({})).await;
+        let responsible = guard_responsible(&store, company_id).await;
         let provider = guard_provider();
         let definition_id = guard_definition(&store, company_id, "api_key", "active").await;
         let other_agent = Uuid::now_v7();
@@ -3125,7 +3261,8 @@ mod tests {
             company_id,
             agent_id,
             run_id,
-            Some("user-1"),
+            Some(responsible.as_str()),
+            None,
             &env_config,
             &mut out,
         )
@@ -3167,11 +3304,12 @@ mod tests {
         // Required + undeclared: adapter never executes, run is
         // settled Failed with the guard message, run_once errs.
         let (store, company_id, agent_id) = seeded(env_binding(json!({}))).await;
+        let responsible = guard_responsible(&store, company_id).await;
         let definition_id = guard_definition(&store, company_id, "api_key", "active").await;
         let ciphertext = provider
             .encrypt(&company_id.to_string(), "s3cr3t-value")
             .expect("encrypt");
-        guard_value_raw(&store, company_id, definition_id, "user-1", ciphertext).await;
+        guard_value_raw(&store, company_id, definition_id, &responsible, ciphertext).await;
         let run = wake(
             &store,
             company_id,
@@ -3185,7 +3323,8 @@ mod tests {
         )
         .await
         .expect("wake");
-        sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = 'user-1' WHERE id = ?")
+        sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = ? WHERE id = ?")
+            .bind(responsible.as_str())
             .bind(run.id.to_string())
             .execute(store.pool())
             .await
@@ -3208,11 +3347,12 @@ mod tests {
 
         // Optional + undeclared: adapter executes.
         let (store, company_id, agent_id) = seeded(env_binding(json!({ "required": false }))).await;
+        let responsible = guard_responsible(&store, company_id).await;
         let definition_id = guard_definition(&store, company_id, "api_key", "active").await;
         let ciphertext = provider
             .encrypt(&company_id.to_string(), "s3cr3t-value")
             .expect("encrypt");
-        guard_value_raw(&store, company_id, definition_id, "user-1", ciphertext).await;
+        guard_value_raw(&store, company_id, definition_id, &responsible, ciphertext).await;
         let run = wake(
             &store,
             company_id,
@@ -3226,7 +3366,8 @@ mod tests {
         )
         .await
         .expect("wake");
-        sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = 'user-1' WHERE id = ?")
+        sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = ? WHERE id = ?")
+            .bind(responsible.as_str())
             .bind(run.id.to_string())
             .execute(store.pool())
             .await
@@ -3238,5 +3379,126 @@ mod tests {
         assert_eq!(outcome.run.status, HeartbeatRunStatus::Succeeded);
         assert!(marker.exists(), "adapter must execute when ref optional");
         let _ = std::fs::remove_file(&marker);
+    }
+
+    #[tokio::test]
+    async fn guard_t10_inactive_responsible_reads_as_missing() {
+        let (store, company_id, agent_id) = seeded(json!({})).await;
+        let provider = guard_provider();
+        // A real user with NO membership: left/absent at use time
+        // (run-identity D6) reads as responsible_user_missing.
+        let user = store
+            .create_user("Left User", "left-user@example.com", None)
+            .await
+            .expect("seed user without membership");
+        let responsible = user.id.to_string();
+        guard_definition(&store, company_id, "api_key", "active").await;
+        let run_id = guard_run_id(&store, company_id, agent_id).await;
+        let required_env = json!({ "MY_KEY": user_ref("api_key") });
+        let mut out = BTreeMap::new();
+        let err = resolve_user_secret_env(
+            &store,
+            Some(&provider),
+            company_id,
+            agent_id,
+            run_id,
+            Some(responsible.as_str()),
+            None,
+            &required_env,
+            &mut out,
+        )
+        .await
+        .expect_err("inactive responsible fails required ref");
+        assert_eq!(
+            err,
+            "Responsible user is required for user secret resolution"
+        );
+        let optional_env = json!({
+            "MY_KEY": { "type": "user_secret_ref", "key": "api_key", "required": false },
+        });
+        resolve_user_secret_env(
+            &store,
+            Some(&provider),
+            company_id,
+            agent_id,
+            run_id,
+            Some(responsible.as_str()),
+            None,
+            &optional_env,
+            &mut out,
+        )
+        .await
+        .expect("inactive responsible omits optional ref");
+        assert!(!out.contains_key("MY_KEY"));
+        let events = guard_events(&store, run_id).await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(
+            events
+                .iter()
+                .all(|e| e["errorCode"] == "responsible_user_missing"),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_t11_low_trust_allowlist_fatal_even_optional() {
+        let (store, company_id, agent_id) = seeded(json!({})).await;
+        let responsible = guard_responsible(&store, company_id).await;
+        let provider = guard_provider();
+        let definition_id = guard_definition(&store, company_id, "api_key", "active").await;
+        let ciphertext = provider
+            .encrypt(&company_id.to_string(), "s3cr3t-value")
+            .expect("encrypt");
+        guard_value_raw(&store, company_id, definition_id, &responsible, ciphertext).await;
+        guard_declare(&store, company_id, agent_id, definition_id, "env.MY_KEY").await;
+        let declaration = store
+            .get_user_secret_declaration(
+                company_id,
+                definition_id,
+                "agent",
+                &agent_id.to_string(),
+                "env.MY_KEY",
+            )
+            .await
+            .expect("load declaration")
+            .expect("declaration exists");
+        let run_id = guard_run_id(&store, company_id, agent_id).await;
+        let optional_env = json!({
+            "MY_KEY": { "type": "user_secret_ref", "key": "api_key", "required": false },
+        });
+        let mut out = BTreeMap::new();
+        let err = resolve_user_secret_env(
+            &store,
+            Some(&provider),
+            company_id,
+            agent_id,
+            run_id,
+            Some(responsible.as_str()),
+            Some(&[]),
+            &optional_env,
+            &mut out,
+        )
+        .await
+        .expect_err("disallowed binding fails even when optional");
+        assert!(err.contains("does not allow"), "{err}");
+        resolve_user_secret_env(
+            &store,
+            Some(&provider),
+            company_id,
+            agent_id,
+            run_id,
+            Some(responsible.as_str()),
+            Some(&[declaration.id]),
+            &optional_env,
+            &mut out,
+        )
+        .await
+        .expect("allowlisted binding resolves");
+        assert_eq!(out.get("MY_KEY").map(String::as_str), Some("s3cr3t-value"));
+        let events = guard_events(&store, run_id).await;
+        assert_eq!(
+            events.first().expect("event")["errorCode"],
+            "binding_not_allowed"
+        );
     }
 }

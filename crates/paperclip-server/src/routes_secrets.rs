@@ -4189,6 +4189,21 @@ async fn create_binding_proposal_handler(
             // answers the same 404 as a company-binding
             // miss, never an oracle.
             None => {
+                // Run-identity D8: the fallback person must hold
+                // an active membership at use time; any miss
+                // answers the same 404 as an undeclared binding.
+                let fallback_active = match Uuid::parse_str(&ctx.actor.responsible_user_id) {
+                    Ok(user_id) => state
+                        .store
+                        .get_active_user_company_role(company_id, user_id)
+                        .await
+                        .map_err(ApiError::from)?
+                        .is_some(),
+                    Err(_) => false,
+                };
+                if !fallback_active {
+                    return Err(ApiError::not_found("Source secret binding not found"));
+                }
                 let declaration_secret_id = state
                     .store
                     .find_user_secret_declaration_source_secret_id(

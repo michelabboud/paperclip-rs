@@ -76,4 +76,12 @@ S1: D1 filters at 4 projection sites + http_actor pin test;
 `--lib authorization` 28 green. S2: migration 0106 (nullable
 responsible_user_id) + phase13 (106); CAS/insert stamps Option;
 approve/reject agent→NULL (D3/D4), claim fallback+kept
-delegation (D5); flipped join tests 3/3 green.
+delegation (D5); flipped join tests 3/3 green. S3 (D6–D9):
+active-membership check in `resolve_user_secret_env` reusing
+`responsible_user_missing` (fail-closed on unparseable ids);
+low-trust declaration allowlist threaded from the retained
+preset outcome, fatal even when optional
+(`binding_not_allowed`); proposal fallback person passes the
+active check before the declaration join (miss = same 404).
+Checks: guard_t 12 (new t10 inactive-reads-missing, t11
+allowlist), `--lib user_secret` 1, phase17 15 green.
