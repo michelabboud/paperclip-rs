@@ -54,6 +54,7 @@ pub mod routes_llms;
 pub mod routes_mcp3;
 pub mod routes_mcp4;
 pub mod routes_mcp5;
+pub mod routes_mcp_skills;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
 pub mod routes_plugin_registry;
@@ -393,6 +394,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_interactions::routes())
         .merge(routes_connection_intents::board_routes())
         .merge(routes_public_mcp::management_routes())
+        .merge(routes_mcp_skills::routes())
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_tool_gallery::routes())
@@ -2605,6 +2607,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/mcp/connections/{id}",
         &["delete"],
         "Revoke an assistant connection",
+    ),
+    (
+        "/api/companies/{companyId}/mcp-skills",
+        &["get"],
+        "List MCP connection skills for review (board)",
+    ),
+    (
+        "/api/companies/{companyId}/mcp-skills/{skillId}/content",
+        &["get"],
+        "Read a reviewed MCP skill's SKILL.md (board)",
+    ),
+    (
+        "/api/companies/{companyId}/mcp-skills/{skillId}/approve",
+        &["post"],
+        "Approve an MCP connection skill manifest (board)",
+    ),
+    (
+        "/api/companies/{companyId}/mcp-skills/{skillId}/decline",
+        &["post"],
+        "Decline an MCP connection skill (board)",
+    ),
+    (
+        "/api/agents/me/mcp-skills/{skillId}/files",
+        &["get"],
+        "Read an approved MCP skill file (active agent run)",
     ),
     (
         "/api/tool-connections/{id}/stored-content",

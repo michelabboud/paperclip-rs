@@ -458,6 +458,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0099_public_mcp_oauth",
         include_str!("../migrations/0099_public_mcp_oauth.sql"),
     ),
+    (
+        "0100_tool_mcp_skills",
+        include_str!("../migrations/0100_tool_mcp_skills.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -35083,6 +35087,345 @@ impl Store {
         Ok(result.rows_affected())
     }
 
+    // -- MCP connection skills (W3-29, migration 0100) -------------------
+
+    /// Insert one discovered MCP skill row (id assigned here).
+    /// On a (company, connection, skill_uri) conflict the insert is
+    /// skipped (TS onConflictDoNothing) and the existing row returned;
+    /// the bool reports whether this call inserted (TS audits
+    /// `discovered` only in that case).
+    pub async fn insert_tool_mcp_skill(
+        &self,
+        new: &NewToolMcpSkill,
+    ) -> StoreResult<(ToolMcpSkillRow, bool)> {
+        let id = Uuid::now_v7();
+        let inserted = sqlx::query(
+            "INSERT INTO tool_mcp_skills (id, company_id, connection_id, skill_uri, \
+             name, description, frontmatter, manifest, manifest_digest, status, \
+             status_reason, approved_manifest_digest, allowed_tools_approved, \
+             reviewed_at, reviewed_by_user_id, last_seen_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(company_id, connection_id, skill_uri) DO NOTHING",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(new.connection_id.to_string())
+        .bind(&new.skill_uri)
+        .bind(&new.name)
+        .bind(&new.description)
+        .bind(&new.frontmatter)
+        .bind(&new.manifest)
+        .bind(&new.manifest_digest)
+        .bind(&new.status)
+        .bind(&new.status_reason)
+        .bind(&new.approved_manifest_digest)
+        .bind(i64::from(new.allowed_tools_approved))
+        .bind(&new.reviewed_at)
+        .bind(&new.reviewed_by_user_id)
+        .bind(&new.last_seen_at)
+        .bind(&new.created_at)
+        .bind(&new.updated_at)
+        .execute(&self.pool)
+        .await?;
+        let row = self
+            .get_tool_mcp_skill_by_uri(new.company_id, new.connection_id, &new.skill_uri)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("tool mcp skill just inserted".to_owned()))?;
+        Ok((row, inserted.rows_affected() == 1))
+    }
+
+    pub async fn get_tool_mcp_skill(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+    ) -> StoreResult<Option<ToolMcpSkillRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_SKILL_COLUMNS} FROM tool_mcp_skills \
+             WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_mcp_skill_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_tool_mcp_skill_by_uri(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        skill_uri: &str,
+    ) -> StoreResult<Option<ToolMcpSkillRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_SKILL_COLUMNS} FROM tool_mcp_skills \
+             WHERE company_id = ? AND connection_id = ? AND skill_uri = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(skill_uri)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_mcp_skill_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Board list rows with their application name (TS inner-join:
+    /// skills whose connection/application vanished drop out),
+    /// ordered by connection name, skill name, skill URI.
+    pub async fn list_tool_mcp_skills(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<(ToolMcpSkillRow, String)>> {
+        let rows = sqlx::query(
+            "SELECT s.id, s.company_id, s.connection_id, s.skill_uri, s.name, \
+             s.description, s.frontmatter, s.manifest, s.manifest_digest, \
+             s.status, s.status_reason, s.approved_manifest_digest, \
+             s.allowed_tools_approved, s.reviewed_at, s.reviewed_by_user_id, \
+             s.last_seen_at, s.created_at, s.updated_at, \
+             CASE WHEN c.name <> '' THEN c.name ELSE a.name END AS app_name \
+             FROM tool_mcp_skills s \
+             JOIN tool_connections c \
+               ON c.id = s.connection_id AND c.company_id = s.company_id \
+             JOIN tool_applications a \
+               ON a.id = c.application_id AND a.company_id = s.company_id \
+             WHERE s.company_id = ? \
+             ORDER BY c.name, s.name, s.skill_uri",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push((tool_mcp_skill_from(row)?, text(row, "app_name")?));
+        }
+        Ok(out)
+    }
+
+    /// Unchanged-listing path: only lastSeenAt advances.
+    pub async fn bump_tool_mcp_skill_last_seen(
+        &self,
+        skill_id: Uuid,
+        seen_at: &str,
+    ) -> StoreResult<()> {
+        sqlx::query("UPDATE tool_mcp_skills SET last_seen_at = ? WHERE id = ?")
+            .bind(seen_at)
+            .bind(skill_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Full-field update used by applyEntry's changed/invalid/dynamic
+    /// branches and the mark* helpers (caller computes every field).
+    pub async fn update_tool_mcp_skill_fields(
+        &self,
+        skill_id: Uuid,
+        fields: &ToolMcpSkillFields,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE tool_mcp_skills SET name = ?, description = ?, frontmatter = ?, \
+             manifest = ?, manifest_digest = ?, status = ?, status_reason = ?, \
+             approved_manifest_digest = ?, allowed_tools_approved = ?, \
+             reviewed_at = ?, reviewed_by_user_id = ?, last_seen_at = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&fields.name)
+        .bind(&fields.description)
+        .bind(&fields.frontmatter)
+        .bind(&fields.manifest)
+        .bind(&fields.manifest_digest)
+        .bind(&fields.status)
+        .bind(&fields.status_reason)
+        .bind(&fields.approved_manifest_digest)
+        .bind(i64::from(fields.allowed_tools_approved))
+        .bind(&fields.reviewed_at)
+        .bind(&fields.reviewed_by_user_id)
+        .bind(&fields.last_seen_at)
+        .bind(&fields.updated_at)
+        .bind(skill_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Approve CAS (TS mcp-skills approve :277-283): the row must still
+    /// carry the reviewed manifest digest and a reviewable status.
+    /// TS additionally predicates on frontmatter jsonb equality against
+    /// the re-fetched row inside approve(), which is tautological (plan
+    /// D8) and therefore not repeated here. False ⇒ 409 upstream.
+    pub async fn approve_tool_mcp_skill_cas(
+        &self,
+        skill_id: Uuid,
+        manifest_digest: &str,
+        allowed_tools_approved: bool,
+        reviewed_at: &str,
+        reviewed_by_user_id: &str,
+        updated_at: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE tool_mcp_skills \
+             SET status = 'approved', status_reason = NULL, \
+                 approved_manifest_digest = ?, allowed_tools_approved = ?, \
+                 reviewed_at = ?, reviewed_by_user_id = ?, updated_at = ? \
+             WHERE id = ? AND manifest_digest = ? \
+               AND status IN ('pending_review', 'declined', 'approved')",
+        )
+        .bind(manifest_digest)
+        .bind(i64::from(allowed_tools_approved))
+        .bind(reviewed_at)
+        .bind(reviewed_by_user_id)
+        .bind(updated_at)
+        .bind(skill_id.to_string())
+        .bind(manifest_digest)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Decline CAS (TS mcp-skills decline :290-293): unavailable rows
+    /// cannot be declined (false ⇒ 404 upstream).
+    pub async fn decline_tool_mcp_skill_cas(
+        &self,
+        skill_id: Uuid,
+        reviewed_at: &str,
+        reviewed_by_user_id: &str,
+        updated_at: &str,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE tool_mcp_skills \
+             SET status = 'declined', status_reason = NULL, \
+                 approved_manifest_digest = NULL, allowed_tools_approved = 0, \
+                 reviewed_at = ?, reviewed_by_user_id = ?, updated_at = ? \
+             WHERE id = ? AND status != 'unavailable'",
+        )
+        .bind(reviewed_at)
+        .bind(reviewed_by_user_id)
+        .bind(updated_at)
+        .bind(skill_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Usable approved set (TS approvedForConnections :300): status
+    /// approved AND approvedManifestDigest = manifestDigest, ordered by
+    /// connectionId, skillUri.
+    pub async fn list_approved_tool_mcp_skills(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<ToolMcpSkillRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_SKILL_COLUMNS} FROM tool_mcp_skills \
+             WHERE company_id = ? AND status = 'approved' \
+               AND approved_manifest_digest = manifest_digest \
+             ORDER BY connection_id, skill_uri"
+        )))
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(tool_mcp_skill_from(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Single indexed probe (TS hasApproved): any usable approved skill
+    /// on this connection.
+    pub async fn has_approved_tool_mcp_skill(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+    ) -> StoreResult<bool> {
+        let found = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM tool_mcp_skills \
+             WHERE company_id = ? AND connection_id = ? AND status = 'approved' \
+               AND approved_manifest_digest = manifest_digest LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Company-wide probe (TS hasApproved :311): any approved skill
+    /// row at all, digest binding not required.
+    pub async fn any_approved_tool_mcp_skill(&self, company_id: Uuid) -> StoreResult<bool> {
+        let found = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM tool_mcp_skills \
+             WHERE company_id = ? AND status = 'approved' LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Verified-bytes cache lookup (TS cachedFile): keyed by
+    /// (company, connection, fileUri, digest); caller re-verifies
+    /// size+SHA-256 on every read.
+    pub async fn get_tool_mcp_skill_file(
+        &self,
+        company_id: Uuid,
+        connection_id: Uuid,
+        file_uri: &str,
+        digest: &str,
+    ) -> StoreResult<Option<ToolMcpSkillFileRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_MCP_SKILL_FILE_COLUMNS} FROM tool_mcp_skill_files \
+             WHERE company_id = ? AND connection_id = ? AND file_uri = ? AND digest = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .bind(file_uri)
+        .bind(digest)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(tool_mcp_skill_file_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Cache write (TS cacheFile): rows are immutable once written;
+    /// conflict on the digest key keeps the first row.
+    pub async fn insert_tool_mcp_skill_file(
+        &self,
+        new: &NewToolMcpSkillFile,
+    ) -> StoreResult<ToolMcpSkillFileRow> {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tool_mcp_skill_files (id, company_id, connection_id, \
+             file_uri, digest, size, content_base64, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(company_id, connection_id, file_uri, digest) DO NOTHING",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(new.connection_id.to_string())
+        .bind(&new.file_uri)
+        .bind(&new.digest)
+        .bind(new.size)
+        .bind(&new.content_base64)
+        .bind(&new.created_at)
+        .execute(&self.pool)
+        .await?;
+        self.get_tool_mcp_skill_file(
+            new.company_id,
+            new.connection_id,
+            &new.file_uri,
+            &new.digest,
+        )
+        .await?
+        .ok_or_else(|| StoreError::NotFound("tool mcp skill file just inserted".to_owned()))
+    }
+
     /// Run row slice for loadRunContext (company-fenced;
     /// absent/cross-company ⇒ None).
     pub async fn get_run_context(
@@ -53597,6 +53940,141 @@ fn mcp_oauth_device_request_from(row: &sqlx::any::AnyRow) -> StoreResult<McpOAut
             .map_err(|err| StoreError::InvalidData("interval_seconds".into(), err.to_string()))?,
         next_poll_at: text(row, "next_poll_at")?,
         expires_at: text(row, "expires_at")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One `tool_mcp_skills` row (W3-29, migration 0100).
+/// frontmatter/manifest stay JSON text verbatim; status vocabulary is
+/// TS constants only (no DB CHECK, mirroring TS).
+#[derive(Debug, Clone)]
+pub struct ToolMcpSkillRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub skill_uri: String,
+    pub name: String,
+    pub description: String,
+    pub frontmatter: String,
+    pub manifest: Option<String>,
+    pub manifest_digest: Option<String>,
+    pub status: String,
+    pub status_reason: Option<String>,
+    pub approved_manifest_digest: Option<String>,
+    pub allowed_tools_approved: bool,
+    pub reviewed_at: Option<String>,
+    pub reviewed_by_user_id: Option<String>,
+    pub last_seen_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Insert params for `insert_tool_mcp_skill` (id assigned by the op).
+#[derive(Debug, Clone)]
+pub struct NewToolMcpSkill {
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub skill_uri: String,
+    pub name: String,
+    pub description: String,
+    pub frontmatter: String,
+    pub manifest: Option<String>,
+    pub manifest_digest: Option<String>,
+    pub status: String,
+    pub status_reason: Option<String>,
+    pub approved_manifest_digest: Option<String>,
+    pub allowed_tools_approved: bool,
+    pub reviewed_at: Option<String>,
+    pub reviewed_by_user_id: Option<String>,
+    pub last_seen_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Full-field update params for `update_tool_mcp_skill_fields`.
+#[derive(Debug, Clone)]
+pub struct ToolMcpSkillFields {
+    pub name: String,
+    pub description: String,
+    pub frontmatter: String,
+    pub manifest: Option<String>,
+    pub manifest_digest: Option<String>,
+    pub status: String,
+    pub status_reason: Option<String>,
+    pub approved_manifest_digest: Option<String>,
+    pub allowed_tools_approved: bool,
+    pub reviewed_at: Option<String>,
+    pub reviewed_by_user_id: Option<String>,
+    pub last_seen_at: String,
+    pub updated_at: String,
+}
+
+const TOOL_MCP_SKILL_COLUMNS: &str = "id, company_id, connection_id, skill_uri, \
+    name, description, frontmatter, manifest, manifest_digest, status, \
+    status_reason, approved_manifest_digest, allowed_tools_approved, \
+    reviewed_at, reviewed_by_user_id, last_seen_at, created_at, updated_at";
+
+fn tool_mcp_skill_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolMcpSkillRow> {
+    Ok(ToolMcpSkillRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        connection_id: parse_uuid("connection_id", &text(row, "connection_id")?)?,
+        skill_uri: text(row, "skill_uri")?,
+        name: text(row, "name")?,
+        description: text(row, "description")?,
+        frontmatter: text(row, "frontmatter")?,
+        manifest: opt_text(row, "manifest")?,
+        manifest_digest: opt_text(row, "manifest_digest")?,
+        status: text(row, "status")?,
+        status_reason: opt_text(row, "status_reason")?,
+        approved_manifest_digest: opt_text(row, "approved_manifest_digest")?,
+        allowed_tools_approved: int(row, "allowed_tools_approved")? != 0,
+        reviewed_at: opt_text(row, "reviewed_at")?,
+        reviewed_by_user_id: opt_text(row, "reviewed_by_user_id")?,
+        last_seen_at: text(row, "last_seen_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// One `tool_mcp_skill_files` row (W3-29): verified bytes cache,
+/// immutable once written; no FK to tool_mcp_skills (TS parity).
+#[derive(Debug, Clone)]
+pub struct ToolMcpSkillFileRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub file_uri: String,
+    pub digest: String,
+    pub size: i64,
+    pub content_base64: String,
+    pub created_at: String,
+}
+
+/// Insert params for `insert_tool_mcp_skill_file` (id assigned by the op).
+#[derive(Debug, Clone)]
+pub struct NewToolMcpSkillFile {
+    pub company_id: Uuid,
+    pub connection_id: Uuid,
+    pub file_uri: String,
+    pub digest: String,
+    pub size: i64,
+    pub content_base64: String,
+    pub created_at: String,
+}
+
+const TOOL_MCP_SKILL_FILE_COLUMNS: &str =
+    "id, company_id, connection_id, file_uri, digest, size, content_base64, created_at";
+
+fn tool_mcp_skill_file_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolMcpSkillFileRow> {
+    Ok(ToolMcpSkillFileRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        connection_id: parse_uuid("connection_id", &text(row, "connection_id")?)?,
+        file_uri: text(row, "file_uri")?,
+        digest: text(row, "digest")?,
+        size: int(row, "size")?,
+        content_base64: text(row, "content_base64")?,
         created_at: text(row, "created_at")?,
     })
 }
