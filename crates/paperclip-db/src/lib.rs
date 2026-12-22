@@ -486,6 +486,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0106_agent_api_key_responsible_nullable",
         include_str!("../migrations/0106_agent_api_key_responsible_nullable.sql"),
     ),
+    (
+        "0107_run_identity_contexts",
+        include_str!("../migrations/0107_run_identity_contexts.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -521,6 +525,49 @@ pub enum StoreError {
     /// skill. The route embeds them in the upstream-wording 422.
     #[error("skill in use by agents: {0:?}")]
     SkillInUse(Vec<String>),
+}
+
+/// One immutable run-identity attribution revision (run-identity
+/// step 2, D20). Mirrors TS `runIdentityContexts` /
+/// `$inferSelect`: company FK only, every other link bare TEXT so
+/// attribution survives run deletion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunIdentityContextRow {
+    pub id: String,
+    pub company_id: String,
+    pub run_id: String,
+    pub revision: i64,
+    pub responsible_user_id: Option<String>,
+    pub message_id: Option<String>,
+    pub parent_context_id: Option<String>,
+    pub cause: String,
+    pub correlation_id: String,
+    pub status: String,
+    pub accepted_at: Option<String>,
+    pub github: Option<String>,
+    pub created_at: String,
+}
+
+const RUN_IDENTITY_CONTEXT_COLUMNS: &str = "id, company_id, run_id, revision, \
+    responsible_user_id, message_id, parent_context_id, cause, correlation_id, \
+    status, accepted_at, github, created_at";
+
+fn run_identity_context_from_row(row: &sqlx::any::AnyRow) -> StoreResult<RunIdentityContextRow> {
+    Ok(RunIdentityContextRow {
+        id: text(row, "id")?,
+        company_id: text(row, "company_id")?,
+        run_id: text(row, "run_id")?,
+        revision: row.try_get("revision")?,
+        responsible_user_id: opt_text(row, "responsible_user_id")?,
+        message_id: opt_text(row, "message_id")?,
+        parent_context_id: opt_text(row, "parent_context_id")?,
+        cause: text(row, "cause")?,
+        correlation_id: text(row, "correlation_id")?,
+        status: text(row, "status")?,
+        accepted_at: opt_text(row, "accepted_at")?,
+        github: opt_text(row, "github")?,
+        created_at: text(row, "created_at")?,
+    })
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -14009,6 +14056,235 @@ impl Store {
             .bind(key_id.to_string())
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    // -- run identity contexts (run-identity step 2, D20-D28) ------
+    //
+    // Immutable per-run attribution revisions (TS append/activate,
+    // server/src/services/run-identity.ts:153-196). Step 3 decides
+    // the person and calls these; step 2 has no production writers.
+
+    /// Append one identity revision for a run (TS `append`):
+    /// dedupes on (run_id, correlation_id) returning the existing
+    /// row unchanged; revision is max+1; `accepted_at` is NULL iff
+    /// status is 'pending'; a newly inserted 'accepted' row also
+    /// activates (stamps the run) in the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_run_identity_context(
+        &self,
+        company_id: Uuid,
+        run_id: &str,
+        responsible_user_id: Option<&str>,
+        message_id: Option<&str>,
+        parent_context_id: Option<&str>,
+        cause: &str,
+        correlation_id: &str,
+        status: &str,
+        github_json: Option<&str>,
+    ) -> StoreResult<RunIdentityContextRow> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let select = format!(
+            "SELECT {RUN_IDENTITY_CONTEXT_COLUMNS} FROM run_identity_contexts \
+             WHERE run_id = ? AND correlation_id = ?"
+        );
+        let existing = sqlx::query(sqlx::AssertSqlSafe(select.as_str()))
+            .bind(run_id)
+            .bind(correlation_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(row) = existing {
+            let out = run_identity_context_from_row(&row)?;
+            tx.commit().await?;
+            return Ok(out);
+        }
+        let max_row = sqlx::query(
+            "SELECT COALESCE(MAX(revision), 0) AS max_revision \
+             FROM run_identity_contexts WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let max_revision: i64 = max_row.try_get("max_revision")?;
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let accepted_at = if status == "pending" {
+            None
+        } else {
+            Some(stamp.as_str())
+        };
+        sqlx::query(
+            "INSERT INTO run_identity_contexts (id, company_id, run_id, revision, \
+             responsible_user_id, message_id, parent_context_id, cause, \
+             correlation_id, status, accepted_at, github, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(run_id)
+        .bind(max_revision + 1)
+        .bind(responsible_user_id)
+        .bind(message_id)
+        .bind(parent_context_id)
+        .bind(cause)
+        .bind(correlation_id)
+        .bind(status)
+        .bind(accepted_at)
+        .bind(github_json)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        if status == "accepted" {
+            sqlx::query(
+                "UPDATE heartbeat_runs SET responsible_user_id = ?, \
+                 active_identity_context_id = ?, updated_at = ? \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(responsible_user_id)
+            .bind(id.to_string())
+            .bind(&stamp)
+            .bind(run_id)
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        let created = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RUN_IDENTITY_CONTEXT_COLUMNS} FROM run_identity_contexts \
+             WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let out = run_identity_context_from_row(&created)?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    pub async fn get_run_identity_context(
+        &self,
+        company_id: Uuid,
+        context_id: &str,
+    ) -> StoreResult<Option<RunIdentityContextRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RUN_IDENTITY_CONTEXT_COLUMNS} FROM run_identity_contexts \
+             WHERE id = ? AND company_id = ?"
+        )))
+        .bind(context_id)
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| run_identity_context_from_row(&r)).transpose()
+    }
+
+    /// All revisions of one run, oldest first.
+    pub async fn list_run_identity_contexts(
+        &self,
+        company_id: Uuid,
+        run_id: &str,
+    ) -> StoreResult<Vec<RunIdentityContextRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RUN_IDENTITY_CONTEXT_COLUMNS} FROM run_identity_contexts \
+             WHERE run_id = ? AND company_id = ? ORDER BY revision ASC"
+        )))
+        .bind(run_id)
+        .bind(company_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(run_identity_context_from_row).collect()
+    }
+
+    /// The run's current revision, via its `active_identity_context_id`
+    /// pointer (TS `activate` stamp target).
+    pub async fn get_active_run_identity_context(
+        &self,
+        company_id: Uuid,
+        run_id: &str,
+    ) -> StoreResult<Option<RunIdentityContextRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(
+            "SELECT c.id, c.company_id, c.run_id, c.revision, \
+             c.responsible_user_id, c.message_id, c.parent_context_id, \
+             c.cause, c.correlation_id, c.status, c.accepted_at, c.github, \
+             c.created_at FROM heartbeat_runs r \
+             JOIN run_identity_contexts c \
+               ON c.id = r.active_identity_context_id \
+             WHERE r.id = ? AND r.company_id = ? AND c.company_id = ?",
+        ))
+        .bind(run_id)
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| run_identity_context_from_row(&r)).transpose()
+    }
+
+    /// Stamp a context as its run's active identity (TS `activate`
+    /// run update, run-identity.ts:190-196): writes the projection
+    /// `responsible_user_id` and the active pointer, scoped to the
+    /// run's company. The context must be a row of this run
+    /// (step-3 caller invariant); unknown run/context is NotFound.
+    /// The TS milestone-notify side effect and the
+    /// issues.continuation stamp are step-3 concerns (D26/D28).
+    pub async fn activate_run_identity_context(
+        &self,
+        company_id: Uuid,
+        run_id: &str,
+        context_id: &str,
+        responsible_user_id: Option<&str>,
+    ) -> StoreResult<()> {
+        let found = sqlx::query(
+            "SELECT 1 FROM run_identity_contexts \
+             WHERE id = ? AND run_id = ? AND company_id = ?",
+        )
+        .bind(context_id)
+        .bind(run_id)
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        if found.is_none() {
+            return Err(StoreError::NotFound(format!(
+                "run identity context {context_id}"
+            )));
+        }
+        let result = sqlx::query(
+            "UPDATE heartbeat_runs SET responsible_user_id = ?, \
+             active_identity_context_id = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(responsible_user_id)
+        .bind(context_id)
+        .bind(fmt_time(now()))
+        .bind(run_id)
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("run {run_id}")));
+        }
+        Ok(())
+    }
+
+    /// Point an interaction at the identity context it was created
+    /// under (TS `issue_thread_interactions.source_identity_context_id`).
+    pub async fn set_interaction_source_identity(
+        &self,
+        company_id: Uuid,
+        interaction_id: &str,
+        context_id: &str,
+    ) -> StoreResult<()> {
+        let result = sqlx::query(
+            "UPDATE issue_thread_interactions \
+             SET source_identity_context_id = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(context_id)
+        .bind(interaction_id)
+        .bind(company_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!(
+                "issue thread interaction {interaction_id}"
+            )));
+        }
         Ok(())
     }
 

@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 106);
+        assert_eq!(versions.len(), 107);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -352,6 +352,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[103], "0104_company_onboarding_seeds");
         assert_eq!(versions[104], "0105_agent_setup_progress");
         assert_eq!(versions[105], "0106_agent_api_key_responsible_nullable");
+        assert_eq!(versions[106], "0107_run_identity_contexts");
     });
 }
 
@@ -2338,6 +2339,276 @@ fn resolve_blocker_effect_subset_stale_missing_and_replay() {
         assert!(
             matches!(missing_decision, StoreError::NotFound(_)),
             "{missing_decision:?}"
+        );
+    });
+}
+
+// -- run-identity step 2: identity contexts ----------------------------
+
+#[test]
+fn run_identity_context_append_dedupes_revisions_and_activates() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "RI1").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let run_id = seed_run(&store, company.id, agent.id, None, STAMP)
+            .await
+            .to_string();
+
+        let first = store
+            .insert_run_identity_context(
+                company.id,
+                &run_id,
+                Some("user-1"),
+                None,
+                None,
+                "manual_user_wake",
+                "dispatch",
+                "accepted",
+                None,
+            )
+            .await
+            .expect("insert first");
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.status, "accepted");
+        assert!(first.accepted_at.is_some());
+        assert_eq!(first.responsible_user_id.as_deref(), Some("user-1"));
+
+        // Dedupe: same (run, correlation) returns the existing row
+        // unchanged (no re-activation, no new revision).
+        let replay = store
+            .insert_run_identity_context(
+                company.id,
+                &run_id,
+                Some("user-2"),
+                None,
+                None,
+                "manual_user_wake",
+                "dispatch",
+                "accepted",
+                None,
+            )
+            .await
+            .expect("dedupe replay");
+        assert_eq!(replay.id, first.id);
+        assert_eq!(replay.responsible_user_id.as_deref(), Some("user-1"));
+
+        // Second correlation: revision 2, run re-stamped.
+        let second = store
+            .insert_run_identity_context(
+                company.id,
+                &run_id,
+                Some("user-2"),
+                Some("11111111-1111-1111-1111-111111111111"),
+                Some(&first.id),
+                "queued_comment_interrupt",
+                "message:22222222-2222-2222-2222-222222222222",
+                "accepted",
+                None,
+            )
+            .await
+            .expect("insert second");
+        assert_eq!(second.revision, 2);
+
+        let listed = store
+            .list_run_identity_contexts(company.id, &run_id)
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, first.id);
+        assert_eq!(listed[1].id, second.id);
+
+        let active = store
+            .get_active_run_identity_context(company.id, &run_id)
+            .await
+            .expect("active")
+            .expect("active row");
+        assert_eq!(active.id, second.id);
+
+        // Projection stamp on the run row itself.
+        let run_row = sqlx::query(
+            "SELECT responsible_user_id, active_identity_context_id \
+             FROM heartbeat_runs WHERE id = ?",
+        )
+        .bind(&run_id)
+        .fetch_one(store.pool())
+        .await
+        .expect("run row");
+        assert_eq!(
+            run_row
+                .try_get::<Option<String>, _>("responsible_user_id")
+                .expect("responsible"),
+            Some("user-2".to_owned())
+        );
+        assert_eq!(
+            run_row
+                .try_get::<Option<String>, _>("active_identity_context_id")
+                .expect("active pointer"),
+            Some(second.id.clone())
+        );
+
+        let fetched = store
+            .get_run_identity_context(company.id, &first.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(fetched.correlation_id, "dispatch");
+        assert!(
+            store
+                .get_run_identity_context(company.id, "no-such-context")
+                .await
+                .expect("get missing")
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn run_identity_context_pending_never_activates() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "RI2").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let run_id = seed_run(&store, company.id, agent.id, None, STAMP)
+            .await
+            .to_string();
+
+        let pending = store
+            .insert_run_identity_context(
+                company.id,
+                &run_id,
+                Some("user-1"),
+                None,
+                None,
+                "steering",
+                "steering:1",
+                "pending",
+                None,
+            )
+            .await
+            .expect("insert pending");
+        assert_eq!(pending.revision, 1);
+        assert_eq!(pending.accepted_at, None);
+        assert!(
+            store
+                .get_active_run_identity_context(company.id, &run_id)
+                .await
+                .expect("active")
+                .is_none()
+        );
+
+        // Manual activation stamps the run (step-3 entry point).
+        store
+            .activate_run_identity_context(company.id, &run_id, &pending.id, Some("user-1"))
+            .await
+            .expect("activate");
+        let active = store
+            .get_active_run_identity_context(company.id, &run_id)
+            .await
+            .expect("active")
+            .expect("active row");
+        assert_eq!(active.id, pending.id);
+
+        // Unknown run / context are NotFound.
+        let missing_run: StoreError = store
+            .activate_run_identity_context(company.id, "no-such-run", &pending.id, Some("user-1"))
+            .await
+            .expect_err("missing run");
+        assert!(
+            matches!(missing_run, StoreError::NotFound(_)),
+            "{missing_run:?}"
+        );
+        let missing_ctx: StoreError = store
+            .activate_run_identity_context(company.id, &run_id, "no-such-context", None)
+            .await
+            .expect_err("missing context");
+        assert!(
+            matches!(missing_ctx, StoreError::NotFound(_)),
+            "{missing_ctx:?}"
+        );
+    });
+}
+
+#[test]
+fn run_identity_context_interaction_stamp_and_company_scope() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "RI3").await;
+        let other = make_company(&store, "RI4").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let issue = make_issue(&store, company.id, "Linked", Some(agent.id)).await;
+        let run_id = seed_run(&store, company.id, agent.id, Some(issue.id), STAMP)
+            .await
+            .to_string();
+        let ctx = store
+            .insert_run_identity_context(
+                company.id,
+                &run_id,
+                Some("user-1"),
+                None,
+                None,
+                "manual_user_wake",
+                "dispatch",
+                "accepted",
+                None,
+            )
+            .await
+            .expect("insert");
+        let interaction_id = seed_interaction(
+            &store,
+            company.id,
+            issue.id,
+            "request_item_verdicts",
+            "pending",
+            &json!({ "version": 1 }),
+        )
+        .await;
+        store
+            .set_interaction_source_identity(company.id, &interaction_id.to_string(), &ctx.id)
+            .await
+            .expect("stamp interaction");
+        let row = sqlx::query(
+            "SELECT source_identity_context_id FROM issue_thread_interactions \
+             WHERE id = ?",
+        )
+        .bind(interaction_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .expect("interaction row");
+        assert_eq!(
+            row.try_get::<Option<String>, _>("source_identity_context_id")
+                .expect("source identity"),
+            Some(ctx.id.clone())
+        );
+        let missing: StoreError = store
+            .set_interaction_source_identity(company.id, "no-such-interaction", &ctx.id)
+            .await
+            .expect_err("missing interaction");
+        assert!(matches!(missing, StoreError::NotFound(_)), "{missing:?}");
+
+        // Company scope: another company sees none of these rows
+        // (the company FK itself is declared CASCADE in 0107, D20;
+        // 0001-era children lack cascade so no delete leg here).
+        assert!(
+            store
+                .get_run_identity_context(other.id, &ctx.id)
+                .await
+                .expect("cross-company get")
+                .is_none()
+        );
+        assert!(
+            store
+                .list_run_identity_contexts(other.id, &run_id)
+                .await
+                .expect("cross-company list")
+                .is_empty()
+        );
+        assert!(
+            store
+                .get_active_run_identity_context(other.id, &run_id)
+                .await
+                .expect("cross-company active")
+                .is_none()
         );
     });
 }
