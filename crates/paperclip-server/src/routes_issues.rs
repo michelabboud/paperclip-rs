@@ -328,6 +328,7 @@ struct CommentBody {
     body: Option<String>,
     client_request_id: Option<String>,
     run_id: Option<String>,
+    on_behalf_of_user_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1048,20 +1049,19 @@ fn conversation_readable(actor: &Actor, issue: &Issue) -> bool {
     }
 }
 
-/// The one `issue:read` rule (run-identity step 1, D10) for
-/// comment reads: fresh-loaded `issue:read` decide (board
-/// active membership / agent same-company, both with the
-/// responsible-user intersection at use time), the
-/// `project:read` privacy decide when the issue carries a
-/// project, and the personal-conversation owner clause.
-/// Callers map `false` to their concealed 404; the trust
-/// exposure deny keeps its own shape.
-pub(crate) async fn issue_read_allowed(
+/// Fresh-loaded decide inputs for one actor against one
+/// issue (shared by the D10 read rule and the D11/D12 write
+/// gates so each request loads authorization inputs once).
+struct IssueReadInputs {
+    inputs: paperclip_db::AuthorizationInputs,
+    decide_actor: crate::services::authorization::DecideActor,
+}
+
+async fn load_issue_read_inputs(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
-) -> Result<bool, ApiError> {
-    use crate::services::authorization::{DecideAction, DecideResource, decide, http_actor};
+) -> Result<Option<IssueReadInputs>, ApiError> {
     let company_id = issue.company_id;
     let (principal_type, principal_id, responsible) = match actor {
         Actor::Board { user_id, .. } => {
@@ -1081,7 +1081,7 @@ pub(crate) async fn issue_read_allowed(
             agent_id.to_string(),
             d1_person(responsible_user_id),
         ),
-        Actor::None => return Ok(false),
+        Actor::None => return Ok(None),
     };
     let inputs = state
         .store
@@ -1094,31 +1094,98 @@ pub(crate) async fn issue_read_allowed(
         )
         .await
         .map_err(ApiError::from)?;
-    let decide_actor = http_actor(actor);
+    Ok(Some(IssueReadInputs {
+        inputs,
+        decide_actor: crate::services::authorization::http_actor(actor),
+    }))
+}
+
+/// The D10 read decision over pre-loaded inputs: `issue:read`
+/// decide (board active membership / agent same-company, both
+/// with the responsible-user intersection at use time), the
+/// `project:read` privacy decide when the issue carries a
+/// project, and the personal-conversation owner clause.
+fn issue_read_decision(loaded: &IssueReadInputs, actor: &Actor, issue: &Issue) -> bool {
+    use crate::services::authorization::{DecideAction, DecideResource, decide};
+    let company_id = issue.company_id;
     let read = decide(
-        &decide_actor,
+        &loaded.decide_actor,
         DecideAction::IssueRead,
         &DecideResource::Company { company_id },
-        &inputs,
+        &loaded.inputs,
     );
     if !read.allowed {
-        return Ok(false);
+        return false;
     }
     if issue.project_id.is_some() {
         let privacy = decide(
-            &decide_actor,
+            &loaded.decide_actor,
             DecideAction::ProjectRead,
             &DecideResource::Project {
                 company_id,
                 project_id: issue.project_id,
             },
-            &inputs,
+            &loaded.inputs,
         );
         if !privacy.allowed {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(conversation_readable(actor, issue))
+    conversation_readable(actor, issue)
+}
+
+/// The one `issue:read` rule (run-identity step 1, D10) for
+/// comment reads. Callers map `false` to their concealed
+/// 404; the trust exposure deny keeps its own shape.
+pub(crate) async fn issue_read_allowed(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<bool, ApiError> {
+    let Some(loaded) = load_issue_read_inputs(state, actor, issue).await? else {
+        return Ok(false);
+    };
+    Ok(issue_read_decision(&loaded, actor, issue))
+}
+
+/// Verdict of the D11/D12 write gate over the D10 read rule:
+/// read denies conceal as 404 at the route, write denies
+/// answer 403 with the decision explanation.
+pub(crate) enum IssueWriteGate {
+    Allowed,
+    ReadDenied,
+    WriteDenied(String),
+}
+
+/// One-load write gate (run-identity step 1, D11/D12): the
+/// D10 read rule first, then the `issue:comment` /
+/// `issue:mutate` decide over the same loaded inputs.
+pub(crate) async fn issue_write_gate(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    action: crate::services::authorization::DecideAction,
+) -> Result<IssueWriteGate, ApiError> {
+    use crate::services::authorization::{DecideResource, decide};
+    let Some(loaded) = load_issue_read_inputs(state, actor, issue).await? else {
+        return Ok(IssueWriteGate::ReadDenied);
+    };
+    if !issue_read_decision(&loaded, actor, issue) {
+        return Ok(IssueWriteGate::ReadDenied);
+    }
+    let decision = decide(
+        &loaded.decide_actor,
+        action,
+        &DecideResource::Company {
+            company_id: issue.company_id,
+        },
+        &loaded.inputs,
+    );
+    if decision.allowed {
+        Ok(IssueWriteGate::Allowed)
+    } else {
+        Ok(IssueWriteGate::WriteDenied(decision.explanation))
+    }
 }
 
 async fn list_comments(
@@ -1159,6 +1226,85 @@ async fn create_comment(
     // the validated actor run; body `runId` is parsed for shape
     // compatibility but ignored for storage and trust.
     let _body_run_id = parse_opt_uuid(&body.run_id, "runId")?;
+    // Run-identity D11 board conversation arm: on a
+    // conversation issue a board caller must be the
+    // conversation owner; mismatch is an explicit 403
+    // before every other gate (TS create branch).
+    if matches!(actor, Actor::Board { .. }) && issue.conversation_agent_id.is_some() {
+        let owner = issue.conversation_user_id.as_deref().map(str::trim);
+        if owner != Some(board_user_id(&actor).as_str()) {
+            return Err(ApiError::forbidden(
+                "Only the conversation owner can send messages or start a new session",
+            ));
+        }
+    }
+    // Run-identity D11 attribution spoof (agent only): any
+    // body `onBehalfOfUserId` is rejected 422 with an audit
+    // row before the write gates; board bodies ignore it.
+    if let Actor::Agent {
+        agent_id, run_id, ..
+    } = &actor
+        && let Some(requested) = body.on_behalf_of_user_id.as_deref()
+    {
+        let requested = requested.trim();
+        if requested.is_empty() {
+            return Err(validation("onBehalfOfUserId must not be empty"));
+        }
+        state
+            .store
+            .log_activity(
+                issue.company_id,
+                "agent",
+                &agent_id.to_string(),
+                "issue.attribution_spoof_rejected",
+                "issue",
+                &issue.id.to_string(),
+                Some(*agent_id),
+                *run_id,
+                &json!({
+                    "identifier": issue.identifier,
+                    "surface": "issue.comment.create",
+                    "field": "onBehalfOfUserId",
+                    "requestedValue": requested,
+                    "derivedFrom": "authenticated_actor",
+                }),
+            )
+            .await
+            .map_err(ApiError::from)?;
+        return Err(ApiError::detailed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Responsible user cannot be chosen by the caller \
+                 (Server-derived attribution). `onBehalfOfUserId` is derived \
+                 from the authenticated actor, never from the request body \u{2014} \
+                 an agent cannot pick the human whose authority it rides. \
+                 The attempt was recorded in the audit log. \
+                 Who can act: this agent itself: the write is allowed, \
+                 only the chosen attribution is not. \
+                 Try this: Remove `onBehalfOfUserId` from the request and \
+                 retry; the server fills in the responsible user from your run.",
+            "issue_write_attribution_spoof_rejected",
+            json!({
+                "code": "issue_write_attribution_spoof_rejected",
+                "boundary": "Server-derived attribution",
+                "whoCanAct": "this agent itself: the write is allowed, only the chosen attribution is not.",
+                "sanctionedPath": "Remove `onBehalfOfUserId` from the request and retry; the server fills in the responsible user from your run.",
+            }),
+        ));
+    }
+    // Run-identity D11: read rule (404 conceal) then the
+    // `issue:comment` decide (403), before trust and insert.
+    match issue_write_gate(
+        &state,
+        &actor,
+        &issue,
+        crate::services::authorization::DecideAction::IssueComment,
+    )
+    .await?
+    {
+        IssueWriteGate::Allowed => {}
+        IssueWriteGate::ReadDenied => return Err(ApiError::not_found("issue not found")),
+        IssueWriteGate::WriteDenied(message) => return Err(ApiError::forbidden(message)),
+    }
     let write_trust = crate::services::trust_preset::resolve_document_write_source_trust(
         &state.store,
         &crate::services::trust_preset::IssueTrustContext {
@@ -1291,6 +1437,21 @@ async fn delete_comment(
     let id = path_uuid(&id)?;
     let comment_id = path_uuid(&comment_id)?;
     let issue = load_issue(&state, &actor, id).await?;
+    // Run-identity D12: read + `issue:mutate` gate before the
+    // comment lookup and author test (existence oracle
+    // closed); the board arm below stays unconditional (O7).
+    match issue_write_gate(
+        &state,
+        &actor,
+        &issue,
+        crate::services::authorization::DecideAction::IssueMutate,
+    )
+    .await?
+    {
+        IssueWriteGate::Allowed => {}
+        IssueWriteGate::ReadDenied => return Err(ApiError::not_found("issue not found")),
+        IssueWriteGate::WriteDenied(message) => return Err(ApiError::forbidden(message)),
+    }
     let comments = state
         .store
         .list_comments(issue.id)

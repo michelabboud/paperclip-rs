@@ -338,7 +338,12 @@ async fn checkout_conflict_release_and_recheckout() {
 #[tokio::test]
 async fn comment_client_request_id_replay_is_409() {
     let (state, store) = setup().await;
-    let (agent_id, company_id) = seed_agent(&store, "PAP", "agent-key").await;
+    // Member-backed responsible (D11 write gate; see the
+    // get-comment fixture note).
+    let company = store.create_company("PAP", "PAP").await.expect("company");
+    let owner = seed_member(&store, company.id, "replay-owner@example.com").await;
+    let agent_id = seed_agent_for(&store, company.id, "agent-key", &owner.to_string()).await;
+    let company_id = company.id;
     let (id, _) = create_issue_via_api(state.clone(), "agent-key", company_id, agent_id).await;
     let uri = format!("/api/issues/{id}/comments");
     let payload = json!({ "body": "hello", "clientRequestId": "req-1" });
@@ -914,7 +919,11 @@ async fn issue_cost_summary_and_exclude_root_loud() {
 #[tokio::test]
 async fn reference_sync_hooks_title_comment_and_delete() {
     let (state, store) = setup().await;
-    let (agent_id, company_id) = seed_agent(&store, "PAP", "agent-key").await;
+    // Member-backed responsible (D11/D12 write gates).
+    let company = store.create_company("PAP", "PAP").await.expect("company");
+    let owner = seed_member(&store, company.id, "refsync-owner@example.com").await;
+    let agent_id = seed_agent_for(&store, company.id, "agent-key", &owner.to_string()).await;
+    let company_id = company.id;
     // PAP-1 via store (identifier assigned by company prefix sequence).
     let first = store
         .create_issue(
@@ -2483,4 +2492,232 @@ async fn issue_read_left_responsible_denied_unknown_person_allowed() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+async fn send_session_json(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "localhost")
+        .header("cookie", format!("pc_session={token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            49152,
+        )));
+    let response = router.oneshot(request).await.expect("oneshot");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn comment_spoof_422_with_audit_and_board_ignored() {
+    let (state, store) = setup().await;
+    let company = store.create_company("PAP", "PAP").await.expect("company");
+    let owner = seed_member(&store, company.id, "spoof-owner@example.com").await;
+    let agent_a = seed_agent_for(&store, company.id, "agent-a", &owner.to_string()).await;
+    let (id, _) = create_issue_via_api(state.clone(), "agent-a", company.id, agent_a).await;
+
+    // Agent body attribution is a spoof: coded 422, no row,
+    // one audit entry (run-identity D11).
+    let (status, body) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/comments"),
+        Some("agent-a"),
+        Some(json!({ "body": "hi", "onBehalfOfUserId": "someone-else" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "issue_write_attribution_spoof_rejected");
+    assert_eq!(
+        body["details"]["code"],
+        "issue_write_attribution_spoof_rejected"
+    );
+    let stored = store
+        .list_comments(Uuid::parse_str(&id).expect("issue id"))
+        .await
+        .expect("list comments");
+    assert!(stored.is_empty(), "{stored:?}");
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activity_log \
+         WHERE action = 'issue.attribution_spoof_rejected'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .expect("audit count");
+    assert_eq!(audit_count, 1);
+    let details: String = sqlx::query_scalar(
+        "SELECT details FROM activity_log \
+         WHERE action = 'issue.attribution_spoof_rejected'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .expect("audit details");
+    assert!(details.contains("issue.comment.create"), "{details}");
+    assert!(details.contains("someone-else"), "{details}");
+
+    // Board bodies ignore the field (agent-only check).
+    session_token(&store, owner, "session-owner").await;
+    let (status, body) = send_session_json(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/comments"),
+        "session-owner",
+        json!({ "body": "board hi", "onBehalfOfUserId": "someone-else" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn comment_create_board_conversation_owner_equality_403() {
+    let (state, store) = setup().await;
+    let company = store.create_company("PAP", "PAP").await.expect("company");
+    let owner = seed_member(&store, company.id, "conv-owner@example.com").await;
+    let other = seed_member(&store, company.id, "conv-other@example.com").await;
+    let agent_a = seed_agent_for(&store, company.id, "agent-a", &owner.to_string()).await;
+    let (id, _) = create_issue_via_api(state.clone(), "agent-a", company.id, agent_a).await;
+    mark_conversation(&store, &id, agent_a, &owner.to_string()).await;
+    session_token(&store, owner, "session-owner").await;
+    session_token(&store, other, "session-other").await;
+
+    // Non-owner board: explicit 403 before the read gate.
+    let (status, body) = send_session_json(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/comments"),
+        "session-other",
+        json!({ "body": "intruder" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"],
+        "Only the conversation owner can send messages or start a new session"
+    );
+
+    // Owner board posts.
+    let (status, body) = send_session_json(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/comments"),
+        "session-owner",
+        json!({ "body": "owner reply" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn comment_delete_gate_before_author_and_board_arm_frozen() {
+    let (state, store) = setup().await;
+    let company = store.create_company("PAP", "PAP").await.expect("company");
+    let owner = seed_member(&store, company.id, "del-owner@example.com").await;
+    let other = seed_member(&store, company.id, "del-other@example.com").await;
+    let agent_a = seed_agent_for(&store, company.id, "agent-a", &owner.to_string()).await;
+    let _agent_b = seed_agent_for(&store, company.id, "agent-b", &other.to_string()).await;
+    let (id, _) = create_issue_via_api(state.clone(), "agent-a", company.id, agent_a).await;
+    let mut comment_ids = Vec::new();
+    for text in ["first", "second"] {
+        let (status, comment) = send(
+            router(state.clone()),
+            "POST",
+            &format!("/api/issues/{id}/comments"),
+            Some("agent-a"),
+            Some(json!({ "body": text })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{comment}");
+        comment_ids.push(comment["id"].as_str().expect("comment id").to_owned());
+    }
+    session_token(&store, other, "session-other").await;
+
+    // Plain issue, non-author agent: gate passes, author
+    // test denies 403.
+    let (status, body) = send(
+        router(state.clone()),
+        "DELETE",
+        &format!("/api/issues/{id}/comments/{}", comment_ids[0]),
+        Some("agent-b"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"],
+        "only the comment author or board may delete this comment"
+    );
+
+    // Frozen board arm: any board deletes any author's
+    // comment on a plain issue.
+    let (status, _) = send_session(
+        router(state.clone()),
+        "DELETE",
+        &format!("/api/issues/{id}/comments/{}", comment_ids[0]),
+        "session-other",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Conversation issue: the D12 gate denies before the
+    // author test (404 concealment, oracle closed).
+    mark_conversation(&store, &id, agent_a, &owner.to_string()).await;
+    let (status, body) = send(
+        router(state.clone()),
+        "DELETE",
+        &format!("/api/issues/{id}/comments/{}", comment_ids[1]),
+        Some("agent-b"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn comment_create_unknown_responsible_allowed_cross_company_404() {
+    let (state, store) = setup().await;
+    let company = store.create_company("PAP", "PAP").await.expect("company");
+    let owner = seed_member(&store, company.id, "unk-owner@example.com").await;
+    let agent_ok = seed_agent_for(&store, company.id, "agent-ok", &owner.to_string()).await;
+    let _agent_unk = seed_agent_for(&store, company.id, "agent-unk", "unknown").await;
+    let (_foreign_agent, _foreign_company) = seed_agent(&store, "FOR", "foreign-key").await;
+    let (id, _) = create_issue_via_api(state.clone(), "agent-ok", company.id, agent_ok).await;
+
+    // D1: `"unknown"` responsible is no person; the agent
+    // write bases stand.
+    let (status, body) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/comments"),
+        Some("agent-unk"),
+        Some(json!({ "body": "hello from no-person agent" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Cross-company create conceals as 404 at load_issue.
+    let (status, body) = send(
+        router(state.clone()),
+        "POST",
+        &format!("/api/issues/{id}/comments"),
+        Some("foreign-key"),
+        Some(json!({ "body": "cross company" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }

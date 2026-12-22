@@ -33,6 +33,8 @@ struct Seed {
     agent_low: Uuid,
     agent_std: Uuid,
     agent_denied: Uuid,
+    resp_low: String,
+    resp_std: String,
     issue: Uuid,
     run_low: Uuid,
     token_low: String,
@@ -43,8 +45,25 @@ async fn make_agent(
     company: Uuid,
     name: &str,
     key: &str,
-    responsible: &str,
-) -> Uuid {
+    label: &str,
+) -> (Uuid, String) {
+    // Run-identity D10/D11 fixture: the responsible person
+    // is a real active member (the loader only recognizes
+    // UUID responsible ids). Returns (agent id, responsible
+    // user id string) for the attribution pins.
+    let user = store
+        .create_user(
+            name,
+            &format!("{label}-{}@example.com", Uuid::new_v4()),
+            None,
+        )
+        .await
+        .expect("responsible user");
+    store
+        .ensure_membership(company, "user", &user.id.to_string(), Some("member"))
+        .await
+        .expect("responsible membership");
+    let responsible = user.id.to_string();
     let agent = store
         .create_agent(
             company,
@@ -58,10 +77,10 @@ async fn make_agent(
         .await
         .expect("agent");
     store
-        .insert_agent_key(agent.id, company, "t", &hash_agent_key(key), responsible)
+        .insert_agent_key(agent.id, company, "t", &hash_agent_key(key), &responsible)
         .await
         .expect("agent key");
-    agent.id
+    (agent.id, responsible)
 }
 
 async fn set_permissions(store: &Store, agent: Uuid, permissions: Value) {
@@ -115,10 +134,12 @@ async fn setup() -> (axum::Router, Store, Seed) {
         .await
         .expect("project")
         .id;
-    let agent_low = make_agent(&store, company.id, "Low", "key-low", "owner-low").await;
+    let (agent_low, resp_low) = make_agent(&store, company.id, "Low", "key-low", "owner-low").await;
     set_permissions(&store, agent_low, low_permissions(company.id, project)).await;
-    let agent_std = make_agent(&store, company.id, "Worker", "key-std", "owner-std").await;
-    let agent_denied = make_agent(&store, company.id, "Denied", "key-denied", "owner-denied").await;
+    let (agent_std, resp_std) =
+        make_agent(&store, company.id, "Worker", "key-std", "owner-std").await;
+    let (agent_denied, _resp_denied) =
+        make_agent(&store, company.id, "Denied", "key-denied", "owner-denied").await;
     set_permissions(
         &store,
         agent_denied,
@@ -178,6 +199,8 @@ async fn setup() -> (axum::Router, Store, Seed) {
             agent_low,
             agent_std,
             agent_denied,
+            resp_low,
+            resp_std,
             issue,
             run_low,
             token_low,
@@ -468,7 +491,11 @@ async fn agent_and_board_comment_attribution() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["authorType"], json!("agent"), "{created}");
-    assert_eq!(created["onBehalfOfUserId"], json!("owner-std"), "{created}");
+    assert_eq!(
+        created["onBehalfOfUserId"],
+        json!(seed.resp_std),
+        "{created}"
+    );
     assert_eq!(created["createdByRunId"], Value::Null, "{created}");
     assert_eq!(
         created["conversationSessionGeneration"],
@@ -509,7 +536,7 @@ async fn agent_and_board_comment_attribution() {
         .find(|row| row["body"] == json!("agent note"))
         .expect("agent row");
     assert_eq!(agent_row["authorType"], json!("agent"));
-    assert_eq!(agent_row["onBehalfOfUserId"], json!("owner-std"));
+    assert_eq!(agent_row["onBehalfOfUserId"], json!(seed.resp_std));
     let board_row = stored
         .iter()
         .find(|row| row["body"] == json!("board note"))
@@ -609,18 +636,25 @@ async fn recent_conversation_branch_windows() {
     assert_eq!(body["hasMore"], json!(false));
 }
 
-/// Conversation participant gate (Phase 18 review MEDIUM):
-/// the conversation agent and the conversation user read the
-/// transcript; any other same-company agent answers loud 404
-/// while board still reads. Without the gate the
-/// non-participant requests below would return 200 with the
-/// full transcript.
+/// Conversation owner clause (run-identity D10, replacing
+/// the Phase-18 participant gate): the conversation agent
+/// acting for the owner person reads the transcript; any
+/// other same-company agent — and any non-owner board —
+/// answers concealed 404.
 #[tokio::test]
 async fn recent_conversation_non_participant_gets_404() {
     let (router, store, seed) = setup().await;
     let issue = make_issue(&store, seed.company, "ConvGate").await;
     mark_conversation(&store, &seed, issue).await;
     seed_comments(&store, &seed, issue, 2).await;
+    // D10: the conversation carries a person owner
+    // (agent_std's responsible member).
+    sqlx::query("UPDATE issues SET conversation_user_id = ? WHERE id = ?")
+        .bind(&seed.resp_std)
+        .bind(issue.to_string())
+        .execute(store.pool())
+        .await
+        .expect("set conversation owner");
     let uri = format!("/api/issues/{issue}/recent-comments");
     // Conversation agent participant (agent_std) reads.
     let (status, body) = send(router.clone(), "GET", &uri, Some("key-std"), None).await;
@@ -632,20 +666,23 @@ async fn recent_conversation_non_participant_gets_404() {
     // Same-company non-participant agent gets 404, no transcript.
     let (status, body) = send(router.clone(), "GET", &uri, Some("key-low"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    // Board still reads.
+    // Board non-owner is concealed under D10 (the Phase-18
+    // gate let any board read).
     let (status, body) = send(router.clone(), "GET", &uri, None, None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    // Conversation-user participant arm: agent_low's
-    // responsible user becomes the conversation user.
-    sqlx::query("UPDATE issues SET conversation_user_id = 'owner-low' WHERE id = ?")
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // AND semantics (D10): agent_low IS the owner person
+    // now but is not the conversation agent, so still 404
+    // (the Phase-18 OR arm used to read here).
+    sqlx::query("UPDATE issues SET conversation_user_id = ? WHERE id = ?")
+        .bind(&seed.resp_low)
         .bind(issue.to_string())
         .execute(store.pool())
         .await
         .expect("set conversation user");
     let (status, body) = send(router.clone(), "GET", &uri, Some("key-low"), None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     // An agent that is neither participant still gets 404.
-    make_agent(&store, seed.company, "Other", "key-other", "owner-other").await;
+    let _other = make_agent(&store, seed.company, "Other", "key-other", "owner-other").await;
     let (status, body) = send(router, "GET", &uri, Some("key-other"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }

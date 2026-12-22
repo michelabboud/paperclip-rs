@@ -44,14 +44,17 @@ const SKILLS_CREATE: &str = "skills:create";
 /// Suggest-changes skill permission (E34-6).
 const SKILLS_SUGGEST: &str = "skills:suggest-changes";
 
-/// The tranche actions (E34-1) plus `issue:read`
-/// (run-identity step 1, D10). Every other upstream action
-/// is out of scope this phase.
+/// The tranche actions (E34-1) plus `issue:read` /
+/// `issue:comment` / `issue:mutate` (run-identity step 1,
+/// D10–D12). Every other upstream action is out of scope
+/// this phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecideAction {
     ProjectRead,
     SkillConfigUpdate,
     IssueRead,
+    IssueComment,
+    IssueMutate,
 }
 
 impl DecideAction {
@@ -60,6 +63,8 @@ impl DecideAction {
             Self::ProjectRead => "project:read",
             Self::SkillConfigUpdate => "skill_config:update",
             Self::IssueRead => "issue:read",
+            Self::IssueComment => "issue:comment",
+            Self::IssueMutate => "issue:mutate",
         }
     }
 }
@@ -306,6 +311,42 @@ fn decide_base(
                         )
                     }
                 }
+                // Run-identity D11/D12: write bases deny
+                // viewer-role members (TS board write base);
+                // the read arms above stay role-blind. The
+                // local-implicit/instance-admin pre-arms above
+                // still apply to every action.
+                DecideAction::IssueComment | DecideAction::IssueMutate => {
+                    let role = inputs
+                        .membership
+                        .as_ref()
+                        .and_then(|membership| membership.role.as_deref());
+                    if membership_active(&inputs.membership) && role != Some("viewer") {
+                        allow(
+                            action,
+                            "allow_simple_company_member",
+                            "Allowed by standard same-company board membership visibility.",
+                            None,
+                        )
+                    } else if membership_active(&inputs.membership) {
+                        deny(
+                            action,
+                            "deny_missing_grant",
+                            format!(
+                                "This user does not have permission to {}.",
+                                action_phrase(action)
+                            ),
+                            None,
+                        )
+                    } else {
+                        deny(
+                            action,
+                            "deny_missing_membership",
+                            "This user is not an active member of this company.",
+                            None,
+                        )
+                    }
+                }
                 DecideAction::SkillConfigUpdate => protected_skill_grants(
                     action,
                     "user",
@@ -346,7 +387,10 @@ fn decide_base(
                 );
             }
             match action {
-                DecideAction::ProjectRead | DecideAction::IssueRead => allow(
+                DecideAction::ProjectRead
+                | DecideAction::IssueRead
+                | DecideAction::IssueComment
+                | DecideAction::IssueMutate => allow(
                     action,
                     "allow_company_agent",
                     "Allowed by standard same-company agent visibility.",
@@ -521,6 +565,8 @@ fn action_phrase(action: DecideAction) -> &'static str {
         DecideAction::ProjectRead => "view this project",
         DecideAction::SkillConfigUpdate => "change skills",
         DecideAction::IssueRead => "view this issue",
+        DecideAction::IssueComment => "comment on this task",
+        DecideAction::IssueMutate => "change this task",
     }
 }
 
@@ -1102,6 +1148,51 @@ mod tests {
         );
         assert!(decision.allowed);
         assert_eq!(decision.reason, "allow_company_agent");
+    }
+
+    #[test]
+    fn issue_comment_board_viewer_denied_member_and_agent_allow() {
+        let board = board_actor(BoardSource::Session);
+        let viewer_inputs = AuthorizationInputs {
+            membership: membership("active", Some("viewer")),
+            ..AuthorizationInputs::default()
+        };
+        for action in [DecideAction::IssueComment, DecideAction::IssueMutate] {
+            let denied = decide(&board, action, &company_resource(), &viewer_inputs);
+            assert!(!denied.allowed, "{action:?}");
+            assert_eq!(denied.reason, "deny_missing_grant");
+            assert_eq!(denied.action, action.as_str());
+        }
+        let member_inputs = AuthorizationInputs {
+            membership: membership("active", Some("member")),
+            ..AuthorizationInputs::default()
+        };
+        let allowed = decide(
+            &board,
+            DecideAction::IssueComment,
+            &company_resource(),
+            &member_inputs,
+        );
+        assert!(allowed.allowed);
+        assert_eq!(allowed.reason, "allow_simple_company_member");
+        // Intersection: a viewer responsible user fails the
+        // board re-decide for writes (UNAUTHORIZED code).
+        let mut inputs = agent_inputs();
+        inputs.responsible =
+            responsible_snapshot(true, membership("active", Some("viewer")), vec![]);
+        let decision = decide(
+            &agent_actor(Some(RESPONSIBLE)),
+            DecideAction::IssueComment,
+            &company_resource(),
+            &inputs,
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "deny_missing_grant");
+        assert_eq!(decision.code, Some("RESPONSIBLE_USER_UNAUTHORIZED"));
+        assert_eq!(
+            decision.explanation,
+            "The person this agent acts for does not have permission to comment on this task."
+        );
     }
 
     #[test]

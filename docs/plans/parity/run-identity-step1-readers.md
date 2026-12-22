@@ -106,4 +106,31 @@ routes_phase13_issues 13, routes_chat_foundation 11 green.
 verified identical on the untouched base — not S4, lane
 not registered for routes_chat. New CI lanes registered:
 routes_issues, routes_phase13_issues, routes_chat_foundation,
-lib routes_chat_bootstrap, lib routes_queued_comments.
+lib routes_chat_bootstrap, lib routes_queued_comments. S5
+(D11/D12): `issue:comment`/`issue:mutate` decide actions
+(board write bases deny viewer-role members; agent
+same-company bases; intersection enforces the non-viewer
+board re-decide). Create gate order: load_issue
+(cross-company 404) → board conversation-owner arm (explicit
+403) → agent-only spoof (422 coded
+`issue_write_attribution_spoof_rejected` +
+`issue.attribution_spoof_rejected` audit row; board field
+ignored) → one-load read+`issue:comment` gate (read deny
+404, write deny 403) → trust/insert. Delete: read+
+`issue:mutate` gate before lookup/author test (404/403);
+board arm stays unconditional (O7 frozen). Frozen-absent:
+TS agent write extras (assignee/locks/low-trust/mention/
+authorizing/shadow), audit `responsible_user_id` column
+(log_activity shape), adjacent writers (PATCH-comment,
+swarm, chat ingress/publications, onboarding greeting,
+decision effect, import). Checks observed: routes_issues
+27 (new spoof+audit, board-conv 403, delete-ordering,
+unknown-responsible create, cross-company create; replay/
+reference fixtures member-backed), `--lib authorization`
+30, routes_phase18_substrate 12 + source_trust 5 (fixtures
+real-member UUID responsible; Phase-18 participant test
+rewritten to D10 AND semantics), phase44_tree_control 52
+untouched green; `--test routes_chat comment` = 0 tests
+(plan check vacuous; pre-existing routes_chat failure
+unchanged). CI lanes added: routes_phase18_substrate,
+source_trust.

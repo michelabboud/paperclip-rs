@@ -23,6 +23,22 @@ struct Seed {
 }
 
 async fn make_agent(store: &paperclip_db::Store, company: Uuid, name: &str, key: &str) -> Uuid {
+    // Run-identity D10/D11 fixture: the responsible person
+    // is a real active member (the loader only recognizes
+    // UUID responsible ids).
+    let user = store
+        .create_user(
+            "User One",
+            &format!("user-one-{}@example.com", Uuid::new_v4()),
+            None,
+        )
+        .await
+        .expect("responsible user");
+    store
+        .ensure_membership(company, "user", &user.id.to_string(), Some("member"))
+        .await
+        .expect("responsible membership");
+    let responsible = user.id.to_string();
     let agent = store
         .create_agent(
             company,
@@ -30,13 +46,13 @@ async fn make_agent(store: &paperclip_db::Store, company: Uuid, name: &str, key:
             AgentRole::Engineer,
             &AdapterType::new("process").expect("adapter type"),
             &json!({}),
-            Some("user-1"),
+            Some(responsible.as_str()),
             false,
         )
         .await
         .expect("agent");
     store
-        .insert_agent_key(agent.id, company, "t", &hash_agent_key(key), "user-1")
+        .insert_agent_key(agent.id, company, "t", &hash_agent_key(key), &responsible)
         .await
         .expect("agent key");
     agent.id
