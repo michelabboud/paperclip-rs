@@ -239,6 +239,11 @@ pub(crate) async fn fence_pinned_connection(
 
 /// Canonical RFC3339 millisecond-Z stamp (the store's
 /// `fmt_time` form; lexical order equals time order).
+/// RFC3339 now stamp shared with the catalog audit route.
+pub(crate) fn fmt_rfc3339_now() -> String {
+    fmt_time(OffsetDateTime::now_utc())
+}
+
 fn fmt_time(value: OffsetDateTime) -> String {
     let fmt = time::macros::format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"

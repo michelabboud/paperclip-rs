@@ -51350,6 +51350,662 @@ impl Store {
         self.get_company_skill(company_id, id).await
     }
 
+    /// Catalog install upsert (W3-31 S1b/D1 fallback): one tx
+    /// stamping the skill row (source_type='catalog' +
+    /// provenance metadata) and a new current version carrying
+    /// the full file inventory. Input keys: key, slug, name,
+    /// description (string|null), markdown, categories (string
+    /// array), sharingScope, folderId (uuid|null|absent),
+    /// sourceLocator (string|null), metadata (object),
+    /// fileInventory (array of {path,kind,content,...}).
+    /// Returns the full skill row (existing semantics:
+    /// access_source_id untouched).
+    pub async fn install_catalog_company_skill(
+        &self,
+        company_id: Uuid,
+        input: &Value,
+    ) -> StoreResult<Value> {
+        self.get_company(company_id).await?;
+        let required_str = |key: &str| -> StoreResult<String> {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    StoreError::InvalidData(key.to_owned(), "required string".to_owned())
+                })
+        };
+        let opt_str = |key: &str| -> StoreResult<Option<String>> {
+            match input.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) => Ok(Some(text.clone())),
+                Some(_) => Err(StoreError::InvalidData(
+                    key.to_owned(),
+                    "must be a string or null".to_owned(),
+                )),
+            }
+        };
+        let key = required_str("key")?;
+        let slug = required_str("slug")?;
+        let name = required_str("name")?;
+        let markdown = required_str("markdown")?;
+        let description = opt_str("description")?;
+        let source_locator = opt_str("sourceLocator")?;
+        let sharing_scope = input
+            .get("sharingScope")
+            .and_then(Value::as_str)
+            .unwrap_or("company")
+            .to_owned();
+        let categories: Vec<String> = match input.get("categories") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            Some(_) => {
+                return Err(StoreError::InvalidData(
+                    "categories".to_owned(),
+                    "must be an array of strings".to_owned(),
+                ));
+            }
+        };
+        let metadata = match input.get("metadata") {
+            None | Some(Value::Null) => Value::Object(Default::default()),
+            Some(value) => value.clone(),
+        };
+        let inventory = match input.get("fileInventory") {
+            Some(Value::Array(items)) => Value::Array(items.clone()),
+            _ => {
+                return Err(StoreError::InvalidData(
+                    "fileInventory".to_owned(),
+                    "required array".to_owned(),
+                ));
+            }
+        };
+        let folder_id: Option<Uuid> = match input.get("folderId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(Uuid::parse_str(text).map_err(|_| {
+                StoreError::InvalidData("folderId".to_owned(), "must be a UUID".to_owned())
+            })?),
+            Some(_) => {
+                return Err(StoreError::InvalidData(
+                    "folderId".to_owned(),
+                    "must be a string or null".to_owned(),
+                ));
+            }
+        };
+        let label = input
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("Initial version")
+            .to_owned();
+        // W3-32 S3: scan import reuses this op with
+        // `sourceType: "local_path"`; catalog defaults.
+        let source_type = input
+            .get("sourceType")
+            .and_then(Value::as_str)
+            .unwrap_or("catalog")
+            .to_owned();
+        let mut tx = self.begin_write().await?;
+        let stamp = fmt_time(now());
+        let categories_json = serde_json::to_string(&Value::Array(
+            categories
+                .iter()
+                .map(|c| Value::String(c.clone()))
+                .collect(),
+        ))
+        .map_err(|e| StoreError::InvalidData("categories".to_owned(), e.to_string()))?;
+        let metadata_json = serde_json::to_string(&metadata)
+            .map_err(|e| StoreError::InvalidData("metadata".to_owned(), e.to_string()))?;
+        let existing =
+            sqlx::query("SELECT id FROM company_skills WHERE company_id = ? AND key = ?")
+                .bind(company_id.to_string())
+                .bind(&key)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let skill_id = match &existing {
+            Some(row) => {
+                let id = text(row, "id")?;
+                sqlx::query(
+                    "UPDATE company_skills SET slug = ?, name = ?, description = ?, \
+                     markdown = ?, categories_json = ?, sharing_scope = ?, \
+                     folder_id = COALESCE(?, folder_id), source_type = ?, \
+                     source_locator = ?, source_metadata_json = ?, updated_at = ? \
+                     WHERE company_id = ? AND id = ?",
+                )
+                .bind(&slug)
+                .bind(&name)
+                .bind(description.as_deref())
+                .bind(&markdown)
+                .bind(&categories_json)
+                .bind(&sharing_scope)
+                .bind(folder_id.map(|u| u.to_string()))
+                .bind(&source_type)
+                .bind(source_locator.as_deref())
+                .bind(&metadata_json)
+                .bind(&stamp)
+                .bind(company_id.to_string())
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+                id
+            }
+            None => {
+                let id = new_id().to_string();
+                sqlx::query(
+                    "INSERT INTO company_skills (id, company_id, key, slug, name, \
+                     description, markdown, categories_json, sharing_scope, folder_id, \
+                     source_type, source_locator, source_metadata_json, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(company_id.to_string())
+                .bind(&key)
+                .bind(&slug)
+                .bind(&name)
+                .bind(description.as_deref())
+                .bind(&markdown)
+                .bind(&categories_json)
+                .bind(&sharing_scope)
+                .bind(folder_id.map(|u| u.to_string()))
+                .bind(&source_type)
+                .bind(source_locator.as_deref())
+                .bind(&metadata_json)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+                id
+            }
+        };
+        let max_row = sqlx::query(
+            "SELECT COALESCE(MAX(revision_number), 0) AS n FROM company_skill_versions \
+             WHERE company_id = ? AND company_skill_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(&skill_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let revision = int(&max_row, "n")? + 1;
+        let version_id = new_id();
+        sqlx::query(
+            "INSERT INTO company_skill_versions (id, company_id, company_skill_id, \
+             revision_number, label, release_id, release_name, released_at, \
+             file_inventory_json, author_agent_id, author_user_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL, ?)",
+        )
+        .bind(version_id.to_string())
+        .bind(company_id.to_string())
+        .bind(&skill_id)
+        .bind(revision)
+        .bind(&label)
+        .bind(p10_encode(&inventory)?)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE company_skills SET current_version_id = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(version_id.to_string())
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(&skill_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let skill_uuid = parse_uuid("id", &skill_id)?;
+        self.get_company_skill(company_id, skill_uuid).await
+    }
+
+    /// One project workspace row (W3-32 S2 browse/scan):
+    /// `{id, projectId, name, cwd, sourceType}` or `None`.
+    pub async fn get_project_workspace(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+        workspace_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT id, project_id, name, cwd, source_type \
+             FROM project_workspaces \
+             WHERE company_id = ? AND project_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(project_id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(serde_json::json!({
+                "id": text(&row, "id")?,
+                "projectId": text(&row, "project_id")?,
+                "name": text(&row, "name")?,
+                "cwd": opt_text(&row, "cwd")?,
+                "sourceType": text(&row, "source_type")?,
+            }))),
+            None => Ok(None),
+        }
+    }
+
+    /// All workspace rows of one project (W3-32 S3 scan):
+    /// `{id, projectId, name, cwd, sourceType}` ordered by
+    /// creation (TS `project.workspaces` order).
+    pub async fn list_project_workspaces(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT id, project_id, name, cwd, source_type \
+             FROM project_workspaces \
+             WHERE company_id = ? AND project_id = ? \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .bind(project_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(serde_json::json!({
+                    "id": text(row, "id")?,
+                    "projectId": text(row, "project_id")?,
+                    "name": text(row, "name")?,
+                    "cwd": opt_text(row, "cwd")?,
+                    "sourceType": text(row, "source_type")?,
+                }))
+            })
+            .collect::<StoreResult<Vec<Value>>>()
+    }
+
+    /// Ensure the project skill folder (W3-32 S3, upstream
+    /// `ensureProjectFolder`): root container
+    /// `system_key='projects'` + child `project:<project_id>`
+    /// named `project_name`. Returns the child folder.
+    pub async fn ensure_project_skill_folder(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+        project_name: &str,
+    ) -> Result<FolderRow, FolderError> {
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("folders:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let conn = &mut *tx;
+        let stamp = fmt_time(now());
+        let system_key = format!("project:{project_id}");
+        let root_id = match Self::folder_by_system_key_on(conn, company_id, "projects").await? {
+            Some(root) => root.id,
+            None => {
+                let squatter = sqlx::query(
+                    "SELECT id FROM folders \
+                     WHERE company_id = ? AND kind = 'skill' AND parent_id IS NULL AND slug = 'projects'",
+                )
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some(squatter) = squatter {
+                    let squatter_id =
+                        parse_uuid("id", &text(&squatter, "id")?).map_err(FolderError::Store)?;
+                    let renamed = Self::unique_sibling_slug_on(
+                        conn,
+                        company_id,
+                        None,
+                        "projects",
+                        &squatter_id.to_string()[..8],
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE folders SET slug = ?, updated_at = ? \
+                         WHERE company_id = ? AND id = ?",
+                    )
+                    .bind(&renamed)
+                    .bind(&stamp)
+                    .bind(company_id.to_string())
+                    .bind(squatter_id.to_string())
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                let position =
+                    Self::folder_next_position_on(conn, company_id, "skill", None).await?;
+                let id = new_id();
+                match sqlx::query(
+                    "INSERT INTO folders \
+                         (id, company_id, kind, parent_id, name, slug, system_key, color, position, created_at, updated_at) \
+                     VALUES (?, ?, 'skill', NULL, 'Projects', 'projects', 'projects', NULL, ?, ?, ?)",
+                )
+                .bind(id.to_string())
+                .bind(company_id.to_string())
+                .bind(position)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *conn)
+                .await
+                {
+                    Ok(_) => id,
+                    Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => {
+                        match Self::folder_by_system_key_on(conn, company_id, "projects").await? {
+                            Some(root) => root.id,
+                            None => {
+                                return Err(FolderError::Conflict(
+                                    "Could not create Projects folder".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    Err(other) => return Err(FolderError::Store(StoreError::Database(other))),
+                }
+            }
+        };
+        let child = Self::folder_by_system_key_on(conn, company_id, &system_key).await?;
+        let child_id = match child {
+            Some(existing) => existing.id,
+            None => {
+                let base_slug = normalize_folder_slug(project_name);
+                let child_slug = Self::unique_sibling_slug_on(
+                    conn,
+                    company_id,
+                    Some(root_id),
+                    &base_slug,
+                    &base_slug,
+                )
+                .await?;
+                let position =
+                    Self::folder_next_position_on(conn, company_id, "skill", Some(root_id)).await?;
+                let id = new_id();
+                sqlx::query(
+                    "INSERT INTO folders \
+                         (id, company_id, kind, parent_id, name, slug, system_key, color, position, created_at, updated_at) \
+                     VALUES (?, ?, 'skill', ?, ?, ?, ?, NULL, ?, ?, ?)",
+                )
+                .bind(id.to_string())
+                .bind(company_id.to_string())
+                .bind(root_id.to_string())
+                .bind(project_name)
+                .bind(&child_slug)
+                .bind(&system_key)
+                .bind(position)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| match e {
+                    sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                        FolderError::Conflict("Could not create project skill folder".to_owned())
+                    }
+                    other => FolderError::Store(StoreError::Database(other)),
+                })?;
+                id
+            }
+        };
+        let view = Self::folder_view_on(conn, company_id, child_id)
+            .await?
+            .ok_or_else(|| {
+                FolderError::Store(StoreError::InvalidData(
+                    "id".to_owned(),
+                    "inserted folder missing".to_owned(),
+                ))
+            })?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    /// Metadata merge with current-version guard (W3-32 S1b,
+    /// upstream `updateSkillMetadata`): top-level JSON merge of
+    /// `patch` into `source_metadata_json`; `None` when the
+    /// version guard misses (route answers the 409 literal).
+    pub async fn merge_company_skill_metadata(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+        expected_current_version_id: Option<Uuid>,
+        patch: &Value,
+    ) -> StoreResult<Option<Value>> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT source_metadata_json, current_version_id FROM company_skills \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let stored_current = opt_text(&row, "current_version_id")?;
+        let guard_ok = match expected_current_version_id {
+            Some(expected) => stored_current.as_deref() == Some(expected.to_string().as_str()),
+            None => stored_current.is_none(),
+        };
+        if !guard_ok {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let mut metadata: Value = match opt_text(&row, "source_metadata_json")? {
+            Some(text) if !text.trim().is_empty() => {
+                serde_json::from_str(&text).unwrap_or_else(|_| Value::Object(Default::default()))
+            }
+            _ => Value::Object(Default::default()),
+        };
+        if let (Some(target), Some(patch_map)) = (metadata.as_object_mut(), patch.as_object()) {
+            for (key, value) in patch_map {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        let merged = serde_json::to_string(&metadata)
+            .map_err(|e| StoreError::InvalidData("metadata".to_owned(), e.to_string()))?;
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE company_skills SET source_metadata_json = ?, updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(&merged)
+        .bind(&stamp)
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_company_skill(company_id, skill_id).await.map(Some)
+    }
+
+    /// Skill lookup by key (W3-31-free helper for catalog
+    /// install gates): full row JSON or `None`.
+    pub async fn get_company_skill_by_key(
+        &self,
+        company_id: Uuid,
+        key: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query("SELECT id FROM company_skills WHERE company_id = ? AND key = ?")
+            .bind(company_id.to_string())
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => {
+                let id = parse_uuid("id", &text(&row, "id")?)?;
+                Ok(Some(self.get_company_skill(company_id, id).await?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Skill lookup by slug (catalog install gate): full row
+    /// JSON or `None`.
+    pub async fn get_company_skill_by_slug(
+        &self,
+        company_id: Uuid,
+        slug: &str,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query("SELECT id FROM company_skills WHERE company_id = ? AND slug = ?")
+            .bind(company_id.to_string())
+            .bind(slug)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => {
+                let id = parse_uuid("id", &text(&row, "id")?)?;
+                Ok(Some(self.get_company_skill(company_id, id).await?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Ensure the bundled category folder (W3-32 S1b, upstream
+    /// `ensureBundledCategory`): root container
+    /// `system_key='bundled'` + child `bundled:<slug>` named
+    /// `label` (renamed on drift). Returns the child folder.
+    pub async fn ensure_bundled_skill_category_folder(
+        &self,
+        company_id: Uuid,
+        label: &str,
+    ) -> Result<FolderRow, FolderError> {
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("folders:{company_id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        let conn = &mut *tx;
+        let stamp = fmt_time(now());
+        let name = label.trim().to_owned();
+        let slug = normalize_folder_slug(&name);
+        let system_key = format!("bundled:{slug}");
+        // Root container, evicting a squatted 'bundled' slug.
+        let root_id = match Self::folder_by_system_key_on(conn, company_id, "bundled").await? {
+            Some(root) => root.id,
+            None => {
+                let squatter = sqlx::query(
+                    "SELECT id FROM folders \
+                     WHERE company_id = ? AND kind = 'skill' AND parent_id IS NULL AND slug = 'bundled'",
+                )
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some(squatter) = squatter {
+                    let squatter_id =
+                        parse_uuid("id", &text(&squatter, "id")?).map_err(FolderError::Store)?;
+                    let renamed = Self::unique_sibling_slug_on(
+                        conn,
+                        company_id,
+                        None,
+                        "bundled",
+                        &squatter_id.to_string()[..8],
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE folders SET slug = ?, updated_at = ? \
+                         WHERE company_id = ? AND id = ?",
+                    )
+                    .bind(&renamed)
+                    .bind(&stamp)
+                    .bind(company_id.to_string())
+                    .bind(squatter_id.to_string())
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                let position =
+                    Self::folder_next_position_on(conn, company_id, "skill", None).await?;
+                let id = new_id();
+                match sqlx::query(
+                    "INSERT INTO folders \
+                         (id, company_id, kind, parent_id, name, slug, system_key, color, position, created_at, updated_at) \
+                     VALUES (?, ?, 'skill', NULL, 'Bundled', 'bundled', 'bundled', NULL, ?, ?, ?)",
+                )
+                .bind(id.to_string())
+                .bind(company_id.to_string())
+                .bind(position)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *conn)
+                .await
+                {
+                    Ok(_) => id,
+                    Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => {
+                        match Self::folder_by_system_key_on(conn, company_id, "bundled").await? {
+                            Some(root) => root.id,
+                            None => {
+                                return Err(FolderError::Conflict(
+                                    "Could not create Bundled folder".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    Err(other) => return Err(FolderError::Store(StoreError::Database(other))),
+                }
+            }
+        };
+        // Child category folder.
+        let child = Self::folder_by_system_key_on(conn, company_id, &system_key).await?;
+        let child_id = match child {
+            Some(existing) => {
+                if existing.name != name {
+                    sqlx::query(
+                        "UPDATE folders SET name = ?, updated_at = ? \
+                         WHERE company_id = ? AND id = ?",
+                    )
+                    .bind(&name)
+                    .bind(&stamp)
+                    .bind(company_id.to_string())
+                    .bind(existing.id.to_string())
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                existing.id
+            }
+            None => {
+                let child_slug =
+                    Self::unique_sibling_slug_on(conn, company_id, Some(root_id), &slug, &slug)
+                        .await?;
+                let position =
+                    Self::folder_next_position_on(conn, company_id, "skill", Some(root_id)).await?;
+                let id = new_id();
+                sqlx::query(
+                    "INSERT INTO folders \
+                         (id, company_id, kind, parent_id, name, slug, system_key, color, position, created_at, updated_at) \
+                     VALUES (?, ?, 'skill', ?, ?, ?, ?, NULL, ?, ?, ?)",
+                )
+                .bind(id.to_string())
+                .bind(company_id.to_string())
+                .bind(root_id.to_string())
+                .bind(&name)
+                .bind(&child_slug)
+                .bind(&system_key)
+                .bind(position)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| match e {
+                    sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                        FolderError::Conflict("Could not create bundled category folder".to_owned())
+                    }
+                    other => FolderError::Store(StoreError::Database(other)),
+                })?;
+                id
+            }
+        };
+        let view = Self::folder_view_on(conn, company_id, child_id)
+            .await?
+            .ok_or_else(|| {
+                FolderError::Store(StoreError::InvalidData(
+                    "id".to_owned(),
+                    "inserted folder missing".to_owned(),
+                ))
+            })?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
     /// Skills subset update (Phase 12 S6a): only `description`
     /// (string|null), `categories` (string array), and
     /// `sharingScope` (string) patch keys apply; absent keys

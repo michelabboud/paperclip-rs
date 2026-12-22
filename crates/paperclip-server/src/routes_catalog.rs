@@ -12,9 +12,12 @@
 //! install + catalog file reads below; projects/tasks/routines/
 //! skills materialization stays deferred loud per slug.
 //!
-//! Wiring: declared from `routes_mcp4` via `#[path]` until INT
-//! registers the crate-root module + `app()` merge +
-//! `ROUTE_CATALOG` rows (contract 2.1).
+//! Wiring: crate-root module (`lib.rs` `pub mod routes_catalog`),
+//! merged in `app()` with `ROUTE_CATALOG` rows (`routes_mcp4`
+//! re-exports it for legacy import paths).
+//! W3-32 S0 vendors the local skill bodies
+//! (`assets/skills-catalog/catalog/**`, 27 files, sha256+sizeBytes
+//! pinned); the GitHub entry's live fetch defers loud to W3-32b.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
@@ -53,6 +56,10 @@ pub fn routes() -> axum::Router<AppState> {
         )
         .route("/api/skills/catalog", get(list_skills_catalog))
         .route("/api/skills/catalog/{catalogId}", get(get_skills_catalog))
+        .route(
+            "/api/skills/catalog/{catalogId}/files",
+            get(get_skills_catalog_file),
+        )
         .route("/api/teams/catalog", get(list_teams_catalog))
         .route("/api/teams/catalog/{catalogId}", get(get_teams_catalog))
         // Phase 10 S7.3 bounded teams surface: dry preview plan +
@@ -102,7 +109,7 @@ fn company_id_or_400(raw: &str) -> Result<Uuid, Response> {
 
 // -- embedded catalogs ---------------------------------------------------------
 
-fn skills_manifest() -> Result<&'static Value, ApiError> {
+pub(crate) fn skills_manifest() -> Result<&'static Value, ApiError> {
     static MANIFEST: OnceLock<Value> = OnceLock::new();
     let value =
         MANIFEST.get_or_init(|| serde_json::from_str(SKILLS_MANIFEST).unwrap_or(Value::Null));
@@ -112,6 +119,38 @@ fn skills_manifest() -> Result<&'static Value, ApiError> {
         ));
     }
     Ok(value)
+}
+
+/// TS `getCatalogSkills` enrichment (W3-32 S0/D5): every
+/// skills-catalog entry carries the manifest package stamps.
+fn enrich_skill_entry(mut entry: Value, package_name: &str, package_version: &str) -> Value {
+    if let Some(map) = entry.as_object_mut() {
+        map.insert("packageName".to_owned(), json!(package_name));
+        map.insert("packageVersion".to_owned(), json!(package_version));
+    }
+    entry
+}
+
+fn skills_package_stamps(manifest: &Value) -> (String, String) {
+    (
+        entry_str(manifest, "packageName")
+            .unwrap_or_default()
+            .to_owned(),
+        entry_str(manifest, "packageVersion")
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+
+/// Content hash lookup shared with `routes_skills` legacy
+/// update-status (W3-32 S0: single manifest const).
+pub(crate) fn catalog_skill_content_hash(catalog_id: &str) -> Option<String> {
+    let manifest = skills_manifest().ok()?;
+    manifest_entries(manifest, "skills")
+        .iter()
+        .find(|entry| entry_str(entry, "id") == Some(catalog_id))
+        .and_then(|entry| entry_str(entry, "contentHash"))
+        .map(str::to_owned)
 }
 
 fn teams_manifest() -> Result<&'static Value, ApiError> {
@@ -126,7 +165,7 @@ fn teams_manifest() -> Result<&'static Value, ApiError> {
     Ok(value)
 }
 
-fn manifest_entries(manifest: &Value, key: &str) -> Vec<Value> {
+pub(crate) fn manifest_entries(manifest: &Value, key: &str) -> Vec<Value> {
     manifest
         .get(key)
         .and_then(Value::as_array)
@@ -215,7 +254,7 @@ fn filter_catalog(
 /// Resolve by id|key exact, else unique slug (upstream
 /// `resolveCatalogSkillReference` / team twin): ambiguous slug
 /// is a 409, unknown is 404.
-fn resolve_catalog_entry(
+pub(crate) fn resolve_catalog_entry(
     entries: &[Value],
     reference: &str,
     label: &str,
@@ -257,9 +296,15 @@ async fn list_skills_catalog(
     Query(query): Query<HashMap<String, String>>,
 ) -> JsonResult {
     require_authenticated(&actor)?;
-    let entries = manifest_entries(skills_manifest()?, "skills");
+    let manifest = skills_manifest()?;
+    let entries = manifest_entries(manifest, "skills");
+    let (package_name, package_version) = skills_package_stamps(manifest);
+    let enriched: Vec<Value> = entries
+        .into_iter()
+        .map(|entry| enrich_skill_entry(entry, &package_name, &package_version))
+        .collect();
     ok(Value::Array(filter_catalog(
-        &entries,
+        &enriched,
         &query,
         &["recommendedForRoles", "tags"],
     )))
@@ -272,9 +317,12 @@ async fn get_skills_catalog(
     Query(query): Query<HashMap<String, String>>,
 ) -> JsonResult {
     require_authenticated(&actor)?;
-    let entries = manifest_entries(skills_manifest()?, "skills");
+    let manifest = skills_manifest()?;
+    let entries = manifest_entries(manifest, "skills");
     let reference = catalog_reference(&catalog_id, &query);
-    ok(resolve_catalog_entry(&entries, reference, "skill")?)
+    let entry = resolve_catalog_entry(&entries, reference, "skill")?;
+    let (package_name, package_version) = skills_package_stamps(manifest);
+    ok(enrich_skill_entry(entry, &package_name, &package_version))
 }
 
 async fn list_teams_catalog(
@@ -879,6 +927,250 @@ const TEAM_BODY_FILES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+// Copied read-only from upstream `packages/skills-catalog/catalog`
+// (MIT, `@paperclipai/skills-catalog` 0.3.1; 27 local files).
+// The GitHub entry (`last30days`) is NOT vendored — live fetch
+// defers loud to W3-32b (plan D2).
+
+/// (skill manifest `path`, manifest file `path`, vendored body).
+const SKILL_BODY_FILES: &[(&str, &str, &str)] = &[
+    (
+        "catalog/bundled/docs/doc-maintenance",
+        "SKILL.md",
+        include_str!("../assets/skills-catalog/catalog/bundled/docs/doc-maintenance/SKILL.md"),
+    ),
+    (
+        "catalog/bundled/paperclip-operations/issue-triage",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/paperclip-operations/issue-triage/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/bundled/paperclip-operations/reflection-coach",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/paperclip-operations/reflection-coach/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/bundled/paperclip-operations/status-card-query",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/paperclip-operations/status-card-query/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/bundled/paperclip-operations/summarize-status",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/paperclip-operations/summarize-status/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/bundled/paperclip-operations/task-planning",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/paperclip-operations/task-planning/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/bundled/product/paperclip-capsules",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/paperclip-capsules/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/bundled/product/paperclip-capsules",
+        "references/generator-workflows.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/paperclip-capsules/references/generator-workflows.md"
+        ),
+    ),
+    (
+        "catalog/bundled/product/paperclip-capsules",
+        "references/hero-capsule-bank.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/paperclip-capsules/references/hero-capsule-bank.md"
+        ),
+    ),
+    (
+        "catalog/bundled/product/paperclip-capsules",
+        "references/identicon-prototyper.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/paperclip-capsules/references/identicon-prototyper.md"
+        ),
+    ),
+    (
+        "catalog/bundled/product/paperclip-capsules",
+        "references/individual-status-capsules.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/paperclip-capsules/references/individual-status-capsules.md"
+        ),
+    ),
+    (
+        "catalog/bundled/product/wireframe",
+        "SKILL.md",
+        include_str!("../assets/skills-catalog/catalog/bundled/product/wireframe/SKILL.md"),
+    ),
+    (
+        "catalog/bundled/product/wireframe",
+        "assets/site-template.html",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/wireframe/assets/site-template.html"
+        ),
+    ),
+    (
+        "catalog/bundled/product/wireframe",
+        "assets/template-mobile.svg",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/wireframe/assets/template-mobile.svg"
+        ),
+    ),
+    (
+        "catalog/bundled/product/wireframe",
+        "assets/template.svg",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/wireframe/assets/template.svg"
+        ),
+    ),
+    (
+        "catalog/bundled/product/wireframe",
+        "references/components.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/wireframe/references/components.md"
+        ),
+    ),
+    (
+        "catalog/bundled/product/wireframe",
+        "references/examples.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/wireframe/references/examples.md"
+        ),
+    ),
+    (
+        "catalog/bundled/product/wireframe",
+        "references/grid-system.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/product/wireframe/references/grid-system.md"
+        ),
+    ),
+    (
+        "catalog/bundled/quality/qa-acceptance",
+        "SKILL.md",
+        include_str!("../assets/skills-catalog/catalog/bundled/quality/qa-acceptance/SKILL.md"),
+    ),
+    (
+        "catalog/bundled/software-development/github-pr-workflow",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/bundled/software-development/github-pr-workflow/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/optional/browser/agent-browser",
+        "SKILL.md",
+        include_str!("../assets/skills-catalog/catalog/optional/browser/agent-browser/SKILL.md"),
+    ),
+    (
+        "catalog/optional/content/release-announcement",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/optional/content/release-announcement/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/optional/content/simplified-english",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/optional/content/simplified-english/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/optional/finance/ramp",
+        "SKILL.md",
+        include_str!("../assets/skills-catalog/catalog/optional/finance/ramp/SKILL.md"),
+    ),
+    (
+        "catalog/optional/product/design-critique",
+        "SKILL.md",
+        include_str!("../assets/skills-catalog/catalog/optional/product/design-critique/SKILL.md"),
+    ),
+    (
+        "catalog/optional/software-development/prepare-mcp-integration",
+        "SKILL.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/optional/software-development/prepare-mcp-integration/SKILL.md"
+        ),
+    ),
+    (
+        "catalog/optional/software-development/prepare-mcp-integration",
+        "examples/notion-mcp-research-gate.md",
+        include_str!(
+            "../assets/skills-catalog/catalog/optional/software-development/prepare-mcp-integration/examples/notion-mcp-research-gate.md"
+        ),
+    ),
+];
+
+pub(crate) fn vendored_skill_body(skill_path: &str, file_path: &str) -> Option<&'static str> {
+    SKILL_BODY_FILES
+        .iter()
+        .find(|(skill, file, _)| *skill == skill_path && *file == file_path)
+        .map(|(_, _, body)| *body)
+}
+
+pub(crate) fn verify_skill_bodies(
+    skill: &Value,
+    bodies: &dyn for<'a> Fn(&'a str, &'a str) -> Option<std::borrow::Cow<'a, str>>,
+) -> Result<(), String> {
+    verify_catalog_bodies("skill", skill, bodies)
+}
+
+fn verify_catalog_bodies(
+    label: &str,
+    entry: &Value,
+    bodies: &dyn for<'a> Fn(&'a str, &'a str) -> Option<std::borrow::Cow<'a, str>>,
+) -> Result<(), String> {
+    let entry_path = entry_str(entry, "path").unwrap_or_default();
+    if !catalog_path_is_safe(entry_path)
+        || !(entry_path.starts_with("catalog/bundled/")
+            || entry_path.starts_with("catalog/optional/"))
+    {
+        return Err(format!("catalog {label} path \"{entry_path}\" is unsafe"));
+    }
+    let files = entry
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for file in &files {
+        let file_path = entry_str(file, "path").unwrap_or_default();
+        if !catalog_path_is_safe(file_path) {
+            return Err(format!(
+                "catalog {label} file path \"{file_path}\" is unsafe"
+            ));
+        }
+        let body = bodies(entry_path, file_path)
+            .ok_or_else(|| format!("vendored catalog body missing for {entry_path}/{file_path}"))?;
+        let expected_size = file.get("sizeBytes").and_then(Value::as_i64).unwrap_or(-1);
+        if expected_size != body.len() as i64 {
+            return Err(format!(
+                "catalog body size mismatch for {entry_path}/{file_path}: manifest {expected_size}, vendored {}",
+                body.len()
+            ));
+        }
+        let expected_sha = entry_str(file, "sha256").unwrap_or_default();
+        let actual_sha = sha256_hex(&body);
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "catalog body sha256 mismatch for {entry_path}/{file_path}: manifest {expected_sha}, vendored {actual_sha}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn vendored_body(team_path: &str, file_path: &str) -> Option<&'static str> {
     TEAM_BODY_FILES
         .iter()
@@ -902,41 +1194,7 @@ fn verify_team_bodies(
     team: &Value,
     bodies: &dyn for<'a> Fn(&'a str, &'a str) -> Option<std::borrow::Cow<'a, str>>,
 ) -> Result<(), String> {
-    let team_path = entry_str(team, "path").unwrap_or_default();
-    if !catalog_path_is_safe(team_path)
-        || !(team_path.starts_with("catalog/bundled/")
-            || team_path.starts_with("catalog/optional/"))
-    {
-        return Err(format!("catalog team path \"{team_path}\" is unsafe"));
-    }
-    let files = team
-        .get("files")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for file in &files {
-        let file_path = entry_str(file, "path").unwrap_or_default();
-        if !catalog_path_is_safe(file_path) {
-            return Err(format!("catalog team file path \"{file_path}\" is unsafe"));
-        }
-        let body = bodies(team_path, file_path)
-            .ok_or_else(|| format!("vendored catalog body missing for {team_path}/{file_path}"))?;
-        let expected_size = file.get("sizeBytes").and_then(Value::as_i64).unwrap_or(-1);
-        if expected_size != body.len() as i64 {
-            return Err(format!(
-                "catalog body size mismatch for {team_path}/{file_path}: manifest {expected_size}, vendored {}",
-                body.len()
-            ));
-        }
-        let expected_sha = entry_str(file, "sha256").unwrap_or_default();
-        let actual_sha = sha256_hex(&body);
-        if actual_sha != expected_sha {
-            return Err(format!(
-                "catalog body sha256 mismatch for {team_path}/{file_path}: manifest {expected_sha}, vendored {actual_sha}"
-            ));
-        }
-    }
-    Ok(())
+    verify_catalog_bodies("team", team, bodies)
 }
 
 /// Trust gates (mirror preview errors): incompatible /
@@ -1064,6 +1322,10 @@ fn infer_catalog_language(file_path: &str) -> Option<&'static str> {
         Some("bash")
     } else if file_name.ends_with(".py") {
         Some("python")
+    } else if file_name.ends_with(".html") {
+        Some("html")
+    } else if file_name.ends_with(".css") {
+        Some("css")
     } else {
         None
     }
@@ -1244,6 +1506,80 @@ async fn get_teams_catalog_file(
         "content": body,
         "language": infer_catalog_language(&requested),
         "markdown": requested.to_lowercase().ends_with(".md"),
+    }))
+}
+
+/// `GET /api/skills/catalog/{catalogId}/files` (W3-32 S1a):
+/// TS `readCatalogSkillFile` over the vendored local bodies.
+/// The GitHub entry (`last30days`) defers loud to W3-32b with
+/// the pinned 422 below (plan D2) — never a fake 404/empty.
+/// Hash mismatch answers the TS 422 (plan D3); unsafe paths
+/// answer the membership 404 (plan D4 divergence named).
+async fn get_skills_catalog_file(
+    State(_state): State<AppState>,
+    actor: Actor,
+    Path(catalog_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> JsonResult {
+    require_authenticated(&actor)?;
+    let manifest = skills_manifest()?;
+    let entries = manifest_entries(manifest, "skills");
+    let reference = catalog_reference(&catalog_id, &query);
+    let skill = resolve_catalog_entry(&entries, reference, "skill")?;
+    let skill_id = entry_str(&skill, "id").unwrap_or_default().to_owned();
+    let requested = query
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "SKILL.md".to_owned());
+    if !catalog_path_is_safe(&requested) {
+        return Err(ApiError::not_found("Catalog skill file not found"));
+    }
+    let file = skill
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|entry| entry_str(entry, "path") == Some(requested.as_str()))
+                .cloned()
+        })
+        .ok_or_else(|| ApiError::not_found("Catalog skill file not found"))?;
+    let kind = entry_str(&file, "kind").unwrap_or_default().to_owned();
+    if kind == "asset" {
+        return Ok((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({"error": "Catalog asset previews are not supported."})),
+        ));
+    }
+    if skill.get("source").is_some() {
+        let source_type = skill
+            .get("source")
+            .and_then(|source| source.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        return Err(ApiError::validation(format!(
+            "Unsupported catalog source type: {source_type}"
+        )));
+    }
+    let skill_path = entry_str(&skill, "path").unwrap_or_default();
+    let body = vendored_skill_body(skill_path, &requested)
+        .ok_or_else(|| ApiError::internal("vendored catalog body missing"))?;
+    if sha256_hex(body) != entry_str(&file, "sha256").unwrap_or_default()
+        || body.len() as i64 != file.get("sizeBytes").and_then(Value::as_i64).unwrap_or(-1)
+    {
+        return Err(ApiError::validation(format!(
+            "Pinned catalog file hash mismatch for {skill_id}:{requested}."
+        )));
+    }
+    let lower = requested.to_lowercase();
+    ok(json!({
+        "catalogSkillId": skill_id,
+        "path": requested,
+        "kind": kind,
+        "content": body,
+        "language": infer_catalog_language(&requested),
+        "markdown": lower == "skill.md" || lower.ends_with(".md"),
     }))
 }
 
@@ -1752,6 +2088,153 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn vendored_skill_bodies_verify_against_manifest_w3_32_s0() {
+        let manifest = skills_manifest().expect("manifest");
+        let entries = manifest_entries(manifest, "skills");
+        let mut verified = 0usize;
+        for entry in &entries {
+            if entry.get("source").is_some() {
+                continue;
+            }
+            verify_skill_bodies(entry, &|skill_path, file_path| {
+                vendored_skill_body(skill_path, file_path)
+                    .map(std::borrow::Cow::Borrowed)
+                    .or_else(|| {
+                        SKILL_BODY_FILES
+                            .iter()
+                            .find(|(skill, file, _)| *skill == skill_path && *file == file_path)
+                            .map(|(_, _, body)| std::borrow::Cow::Borrowed(*body))
+                    })
+            })
+            .expect("vendored skill bodies verify");
+            verified += 1;
+        }
+        assert_eq!(
+            verified, 16,
+            "16 local skills vendored; GitHub entry deferred"
+        );
+        assert_eq!(SKILL_BODY_FILES.len(), 27);
+    }
+
+    #[test]
+    fn skill_body_tamper_is_detected_w3_32_s0() {
+        let manifest = skills_manifest().expect("manifest");
+        let entries = manifest_entries(manifest, "skills");
+        let entry = entries
+            .iter()
+            .find(|e| entry_str(e, "path") == Some("catalog/bundled/docs/doc-maintenance"))
+            .expect("entry");
+        let result = verify_skill_bodies(entry, &|skill_path, file_path| {
+            vendored_skill_body(skill_path, file_path)
+                .map(|body| std::borrow::Cow::Owned(format!("{body}tampered")))
+        });
+        assert!(result.is_err(), "tampered body must fail verification");
+    }
+
+    #[tokio::test]
+    async fn skills_list_injects_package_stamps_w3_32_s0() {
+        let (router, _store) = setup().await;
+        let req = board_request(Method::GET, "/api/skills/catalog");
+        let response = router.oneshot(req).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        let first = &body[0];
+        assert_eq!(first["packageName"], json!("@paperclipai/skills-catalog"));
+        assert_eq!(first["packageVersion"], json!("0.3.1"));
+    }
+
+    #[tokio::test]
+    async fn skills_catalog_file_reads_w3_32_s1a() {
+        let (router, _store) = setup().await;
+        // Happy path: default SKILL.md.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                "/api/skills/catalog/paperclipai:bundled:docs:doc-maintenance/files",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["catalogSkillId"],
+            json!("paperclipai:bundled:docs:doc-maintenance")
+        );
+        assert_eq!(body["path"], json!("SKILL.md"));
+        assert_eq!(body["kind"], json!("skill"));
+        assert_eq!(body["language"], json!("markdown"));
+        assert_eq!(body["markdown"], json!(true));
+        assert!(
+            body["content"].as_str().unwrap().len() > 100,
+            "vendored body served"
+        );
+
+        // Unknown file + unsafe path → membership 404 literal.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                "/api/skills/catalog/paperclipai:bundled:docs:doc-maintenance/files?path=nope.md",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Catalog skill file not found"));
+
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                "/api/skills/catalog/paperclipai:bundled:docs:doc-maintenance/files?path=..%2Fsecret.md",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Unknown skill → 404 literal.
+        let (status, body) = send(
+            router.clone(),
+            board_request(Method::GET, "/api/skills/catalog/nope/files"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], json!("Catalog skill not found"));
+
+        // Asset kind → 415 before any byte read.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                "/api/skills/catalog/paperclipai:bundled:product:wireframe/files?path=assets/template.svg",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Catalog asset previews are not supported.")
+        );
+
+        // GitHub entry defers loud (D2/W3-32b), never 404.
+        let (status, body) = send(
+            router.clone(),
+            board_request(
+                Method::GET,
+                "/api/skills/catalog/paperclipai:optional:research:last30days/files",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"],
+            json!("Unsupported catalog source type: github")
+        );
+    }
 
     async fn setup() -> (axum::Router, paperclip_db::Store) {
         let store = paperclip_db::Store::connect_memory()

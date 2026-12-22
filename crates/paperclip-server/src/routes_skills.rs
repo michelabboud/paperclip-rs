@@ -102,6 +102,31 @@ pub fn routes() -> axum::Router<AppState> {
                 .patch(patch_skill_file)
                 .delete(delete_skill_file),
         )
+        // W3-32 S1b catalog install.
+        .route(
+            "/api/companies/{cid}/skills/install-catalog",
+            post(install_catalog_skill),
+        )
+        // W3-32 S2 workspace browse.
+        .route(
+            "/api/companies/{cid}/skills/browse-project",
+            post(browse_project_workspace_route),
+        )
+        // W3-32 S3 workspace scan.
+        .route(
+            "/api/companies/{cid}/skills/scan-projects",
+            post(scan_projects_route),
+        )
+        // W3-32 S4 skill audit.
+        .route(
+            "/api/companies/{cid}/skills/{skillId}/audit",
+            post(audit_skill_route),
+        )
+        // W3-32 S5 skill reset.
+        .route(
+            "/api/companies/{cid}/skills/{skillId}/reset",
+            post(reset_skill_route),
+        )
         // W3-31 S3 tracked-source update surface.
         .route(
             "/api/companies/{cid}/skills/{skillId}/update-status",
@@ -3788,6 +3813,2508 @@ async fn import_skills(
     )
 }
 
+// ── W3-32 S1b: catalog install ──
+
+use sha2::{Digest as _, Sha256};
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256_hex(raw: &str) -> String {
+    sha256_hex_bytes(raw.as_bytes())
+}
+use crate::services::skill_audit::LocalSkillAudit;
+use crate::services::skill_scan::{
+    AuditFinding, AuditSeverity, InventoryFile, SkillAudit as _, skill_file_bytes,
+};
+
+const SKILL_AUDIT_SCAN_VERSION: &str = "skills-audit-v1";
+
+fn folder_api_error(err: paperclip_db::FolderError) -> ApiError {
+    use paperclip_db::FolderError;
+    match err {
+        FolderError::NotFound(message) => ApiError::not_found(message),
+        FolderError::Forbidden(message) => ApiError::forbidden(message),
+        FolderError::Validation(message) => ApiError::validation(message),
+        FolderError::Conflict(message) => ApiError::conflict(message),
+        FolderError::Store(store_err) => ApiError::from(store_err),
+    }
+}
+
+fn raw_json(status: StatusCode, body: Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
+fn normalize_portable(path: &str) -> String {
+    let replaced = path.replace('\\', "/");
+    let mut out = replaced.as_str();
+    while let Some(rest) = out.strip_prefix("./") {
+        out = rest;
+    }
+    out.to_owned()
+}
+
+/// TS `buildInventoryContentHash`: SKILL.md first, then path
+/// order; entries `{path, sha256}` over normalized paths.
+fn inventory_content_hash(files: &[InventoryFile]) -> String {
+    let mut entries: Vec<(String, String)> = files
+        .iter()
+        .map(|file| {
+            (
+                normalize_portable(&file.path),
+                sha256_hex_bytes(&skill_file_bytes(file)),
+            )
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        let a_skill = a.0 == "SKILL.md";
+        let b_skill = b.0 == "SKILL.md";
+        b_skill.cmp(&a_skill).then_with(|| a.0.cmp(&b.0))
+    });
+    let payload: Vec<Value> = entries
+        .iter()
+        .map(|(path, sha)| json!({"path": path, "sha256": sha}))
+        .collect();
+    format!(
+        "sha256:{}",
+        sha256_hex(&serde_json::to_string(&payload).unwrap_or_default())
+    )
+}
+
+fn finding_json(finding: &AuditFinding) -> Value {
+    json!({
+        "code": finding.code,
+        "severity": match finding.severity {
+            AuditSeverity::Error => "error",
+            AuditSeverity::Warning => "warning",
+        },
+        "message": finding.message,
+        "path": finding.path,
+    })
+}
+
+/// Assemble the TS audit result over in-memory inventory
+/// bytes (candidate or installed). `local_modifications` is
+/// computed here (hash compare) exactly like TS
+/// `auditInstalledSkillBytes`; findings then sort by
+/// `severity:code:path`.
+async fn audit_inventory(
+    skill_id: &str,
+    files: &[InventoryFile],
+    origin_hash: Option<&str>,
+) -> Value {
+    audit_inventory_expected(skill_id, files, origin_hash, None).await
+}
+
+async fn audit_inventory_expected(
+    skill_id: &str,
+    files: &[InventoryFile],
+    origin_hash: Option<&str>,
+    expected_paths: Option<&[String]>,
+) -> Value {
+    let mut findings = LocalSkillAudit.audit(files, true).await;
+    if let Some(expected) = expected_paths {
+        let actual: std::collections::HashSet<&str> =
+            files.iter().map(|f| f.path.as_str()).collect();
+        let expected_set: std::collections::HashSet<&str> =
+            expected.iter().map(String::as_str).collect();
+        for path in expected {
+            if path != "SKILL.md" && !actual.contains(path.as_str()) {
+                findings.push(AuditFinding {
+                    code: "inventory_mismatch".to_owned(),
+                    severity: AuditSeverity::Error,
+                    message: "Expected inventory file is missing on disk.".to_owned(),
+                    path: Some(path.clone()),
+                });
+            }
+        }
+        for file in files {
+            if !expected_set.contains(file.path.as_str()) {
+                findings.push(AuditFinding {
+                    code: "inventory_mismatch".to_owned(),
+                    severity: AuditSeverity::Error,
+                    message: "Installed file is not present in recorded inventory.".to_owned(),
+                    path: Some(file.path.clone()),
+                });
+            }
+        }
+    }
+    let installed_hash = inventory_content_hash(files);
+    if origin_hash.is_some_and(|origin| origin != installed_hash) {
+        findings.push(AuditFinding {
+            code: "local_modifications".to_owned(),
+            severity: AuditSeverity::Warning,
+            message: "Installed catalog bytes differ from the pinned origin hash.".to_owned(),
+            path: None,
+        });
+    }
+    findings.sort_by(|a, b| {
+        let key = |f: &AuditFinding| {
+            format!(
+                "{}:{}:{}",
+                match f.severity {
+                    AuditSeverity::Error => "error",
+                    AuditSeverity::Warning => "warning",
+                },
+                f.code,
+                f.path.as_deref().unwrap_or("")
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    let mut codes: Vec<String> = Vec::new();
+    for finding in &findings {
+        if !codes.contains(&finding.code) {
+            codes.push(finding.code.clone());
+        }
+    }
+    codes.sort();
+    let verdict = if findings.iter().any(|f| f.severity == AuditSeverity::Error) {
+        "fail"
+    } else if findings.is_empty() {
+        "pass"
+    } else {
+        "warning"
+    };
+    let scanned_at = crate::routes_skill_sources::fmt_rfc3339_now();
+    json!({
+        "skillId": skill_id,
+        "installedHash": installed_hash,
+        "originHash": origin_hash,
+        "verdict": verdict,
+        "codes": codes,
+        "findings": findings.iter().map(finding_json).collect::<Vec<Value>>(),
+        "scannedAt": scanned_at,
+        "scanVersion": SKILL_AUDIT_SCAN_VERSION,
+    })
+}
+
+fn audit_hold_reason(
+    audit: &Value,
+    existing_metadata: &Value,
+    scanned_at_fallback: &str,
+) -> (Value, Option<String>) {
+    let origin = audit.get("originHash").and_then(Value::as_str);
+    let installed = audit.get("installedHash").and_then(Value::as_str);
+    let user_modified = if origin.is_some_and(|o| Some(o) != installed) {
+        existing_metadata
+            .get("userModifiedAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| Some(scanned_at_fallback.to_owned()))
+    } else {
+        None
+    };
+    let hold = if audit.get("verdict").and_then(Value::as_str) == Some("fail") {
+        Some("audit_hard_stop".to_owned())
+    } else if user_modified.is_some() {
+        Some("local_modifications".to_owned())
+    } else {
+        None
+    };
+    let patch = json!({
+        "installedHash": audit.get("installedHash").cloned().unwrap_or(Value::Null),
+        "userModifiedAt": user_modified,
+        "updateHoldReason": hold,
+        "auditVerdict": audit.get("verdict").cloned().unwrap_or(Value::Null),
+        "auditCodes": audit.get("codes").cloned().unwrap_or(json!([])),
+        "auditScannedAt": audit.get("scannedAt").cloned().unwrap_or(Value::Null),
+        "auditScanVersion": audit.get("scanVersion").cloned().unwrap_or(Value::Null),
+    });
+    (patch, hold)
+}
+
+async fn persist_audit_metadata(
+    state: &AppState,
+    company_id: Uuid,
+    skill: &Value,
+    audit: &Value,
+) -> Result<Value, SourceEdgeError> {
+    let skill_uuid = Uuid::parse_str(skill_field(skill, "id").unwrap_or_default())
+        .map_err(|_| SourceEdgeError::Api(ApiError::not_found("Skill not found")))?;
+    let expected_version =
+        skill_field(skill, "currentVersionId").and_then(|text| Uuid::parse_str(text).ok());
+    let scanned_at = audit
+        .get("scannedAt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let (patch, _) = audit_hold_reason(audit, &skill_metadata(skill), &scanned_at);
+    let merged = state
+        .store
+        .merge_company_skill_metadata(company_id, skill_uuid, expected_version, &patch)
+        .await
+        .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?;
+    merged.ok_or_else(|| {
+        SourceEdgeError::Api(ApiError::conflict(
+            "Skill changed while its metadata was being prepared. Retry the operation.",
+        ))
+    })
+}
+
+/// Current-version inventory files for audit (DB bytes);
+/// pre-version rows fall back to the single SKILL.md entry.
+async fn skill_inventory_files(
+    state: &AppState,
+    company_id: Uuid,
+    skill: &Value,
+) -> Result<Vec<InventoryFile>, SourceEdgeError> {
+    let skill_uuid = Uuid::parse_str(skill_field(skill, "id").unwrap_or_default())
+        .map_err(|_| SourceEdgeError::Api(ApiError::not_found("Skill not found")))?;
+    if let Some(version_text) = skill_field(skill, "currentVersionId")
+        && let Ok(version_uuid) = Uuid::parse_str(version_text)
+        && let Ok(version) = state
+            .store
+            .get_skill_version(company_id, skill_uuid, version_uuid)
+            .await
+    {
+        let files = version_inventory_files(&version);
+        if let Some(files) = files {
+            return Ok(files);
+        }
+    }
+    Ok(vec![InventoryFile {
+        path: "SKILL.md".to_owned(),
+        kind: "skill".to_owned(),
+        content: skill_field(skill, "markdown").unwrap_or("").to_owned(),
+        encoding: None,
+        executable: false,
+    }])
+}
+
+fn version_inventory_files(version: &Value) -> Option<Vec<InventoryFile>> {
+    let entries = version.get("fileInventory")?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                Some(InventoryFile {
+                    path: entry.get("path")?.as_str()?.to_owned(),
+                    kind: entry
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("other")
+                        .to_owned(),
+                    content: entry
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    encoding: entry
+                        .get("encoding")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    executable: entry
+                        .get("executable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn normalize_category_list(values: &[Value]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for value in values {
+        let Some(text) = value.as_str() else { continue };
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            continue;
+        }
+        let key = normalized.to_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(normalized);
+    }
+    out
+}
+
+fn bundled_folder_label(category: &str) -> String {
+    category
+        .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+fn bundled_category_for_key(key: &str, metadata: &Value) -> Option<String> {
+    let parts: Vec<&str> = key.split('/').collect();
+    if parts.len() > 2 && parts[0] == "paperclipai" && parts[1] == "bundled" && !parts[2].is_empty()
+    {
+        return Some(parts[2].to_owned());
+    }
+    if metadata.get("sourceKind").and_then(Value::as_str) == Some("paperclip_bundled") {
+        return Some("paperclip-core".to_owned());
+    }
+    None
+}
+
+async fn install_catalog_skill(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    body: Option<Json<Value>>,
+) -> Result<Response, SourceEdgeError> {
+    let body_value = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let catalog_ref_raw = body_value
+        .get("catalogSkillId")
+        .ok_or_else(|| SourceEdgeError::Api(ApiError::validation("catalogSkillId is required")))?
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            SourceEdgeError::Api(ApiError::validation(
+                "catalogSkillId must be a non-empty string",
+            ))
+        })?
+        .to_owned();
+    let force = match body_value.get("force") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(SourceEdgeError::Api(ApiError::validation(
+                "force must be a boolean",
+            )));
+        }
+    };
+    let requested_slug = match body_value.get("slug") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(_) => {
+            return Err(SourceEdgeError::Api(ApiError::validation(
+                "slug must be a non-empty string",
+            )));
+        }
+    };
+    let company_id = match company_id_or_400(&cid) {
+        Ok(id) => id,
+        Err(response) => return Ok(response),
+    };
+    actor.require_company(company_id)?;
+    assert_can_mutate_company_skills(
+        &state,
+        &actor,
+        company_id,
+        "skills.install",
+        &json!({"sourceType": "catalog", "sourceLocator": catalog_ref_raw}),
+    )
+    .await
+    .map_err(SourceEdgeError::Raw)?;
+    let manifest = crate::routes_catalog::skills_manifest()?;
+    let entries = crate::routes_catalog::manifest_entries(manifest, "skills");
+    let catalog_skill =
+        crate::routes_catalog::resolve_catalog_entry(&entries, &catalog_ref_raw, "skill")?;
+    let catalog_id = catalog_skill
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if catalog_skill.get("compatibility").and_then(Value::as_str) != Some("compatible") {
+        return Err(SourceEdgeError::Api(ApiError::validation(format!(
+            "Catalog skill {catalog_id} is not compatible."
+        ))));
+    }
+    let entry_slug = catalog_skill
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let slug = normalize_agent_url_key(requested_slug.as_deref().unwrap_or(entry_slug))
+        .ok_or_else(|| {
+            SourceEdgeError::Api(ApiError::validation("Catalog skill slug is invalid."))
+        })?;
+    let catalog_key = catalog_skill
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let existing_by_key = state
+        .store
+        .get_company_skill_by_key(company_id, &catalog_key)
+        .await
+        .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?;
+    let existing_by_slug = state
+        .store
+        .get_company_skill_by_slug(company_id, &slug)
+        .await
+        .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?;
+    let existing_by_key_id = existing_by_key
+        .as_ref()
+        .and_then(|skill| skill_field(skill, "id").map(str::to_owned));
+    if let Some(conflict_skill) = &existing_by_slug
+        && existing_by_key_id.as_deref() != skill_field(conflict_skill, "id")
+    {
+        let conflict_key = skill_field(conflict_skill, "key").unwrap_or_default();
+        return Err(SourceEdgeError::Api(ApiError::conflict(format!(
+            "Skill slug \"{slug}\" is already used by {conflict_key}."
+        ))));
+    }
+    let mut unchanged_result: Option<Value> = None;
+    if let Some(existing) = &existing_by_key {
+        let metadata = skill_metadata(existing);
+        let existing_catalog_id = metadata
+            .get("catalogId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let same_catalog = skill_field(existing, "sourceType") == Some("catalog")
+            && existing_catalog_id.as_deref() == Some(catalog_id.as_str());
+        let catalog_managed = skill_field(existing, "sourceType") == Some("catalog");
+        if !same_catalog && (!catalog_managed || !force) {
+            let locator = skill_field(existing, "sourceLocator")
+                .map(str::to_owned)
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| skill_field(existing, "slug").unwrap_or_default().to_owned());
+            return Err(SourceEdgeError::Api(ApiError::conflict(format!(
+                "Skill key \"{catalog_key}\" is already used by {locator}."
+            ))));
+        }
+        let origin_match = metadata.get("originHash").and_then(Value::as_str)
+            == catalog_skill.get("contentHash").and_then(Value::as_str);
+        if same_catalog && skill_field(existing, "slug") == Some(slug.as_str()) && origin_match {
+            let files = skill_inventory_files(&state, company_id, existing).await?;
+            let audit = audit_inventory(
+                skill_field(existing, "id").unwrap_or_default(),
+                &files,
+                metadata.get("originHash").and_then(Value::as_str),
+            )
+            .await;
+            let content_hash = catalog_skill
+                .get("contentHash")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let audited = persist_audit_metadata(&state, company_id, existing, &audit).await?;
+            if audit.get("installedHash").and_then(Value::as_str) == Some(content_hash)
+                && audit.get("verdict").and_then(Value::as_str) != Some("fail")
+            {
+                let warnings: Vec<Value> = audit
+                    .get("findings")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|f| f.get("message").cloned().unwrap_or(Value::Null))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                unchanged_result = Some(json!({
+                    "action": "unchanged",
+                    "skill": audited,
+                    "catalogSkill": catalog_skill.clone(),
+                    "warnings": warnings,
+                }));
+            } else if !force {
+                let hold = if audit.get("verdict").and_then(Value::as_str) == Some("fail") {
+                    "audit_hard_stop"
+                } else {
+                    "local_modifications"
+                };
+                let message = if hold == "audit_hard_stop" {
+                    "Catalog skill has hard-stop audit findings; rerun with --force to replace it."
+                } else {
+                    "Catalog skill has local modifications; rerun with --force to replace it."
+                };
+                return Err(SourceEdgeError::Raw(raw_json(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"error": message, "updateHoldReason": hold, "audit": audit}),
+                )));
+            }
+        }
+    }
+    if let Some(result) = unchanged_result {
+        let skill = result.get("skill").cloned().unwrap_or(Value::Null);
+        log_catalog_activity(
+            &state,
+            &actor,
+            company_id,
+            &result_action(&result),
+            &skill,
+            &catalog_skill,
+            0,
+        )
+        .await;
+        return Ok(Json(result).into_response());
+    }
+    if catalog_skill.get("source").is_some() {
+        let source_type = catalog_skill
+            .get("source")
+            .and_then(|source| source.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        return Err(SourceEdgeError::Api(ApiError::validation(format!(
+            "Unsupported catalog source type: {source_type}"
+        ))));
+    }
+    crate::routes_catalog::verify_skill_bodies(&catalog_skill, &|skill_path, file_path| {
+        crate::routes_catalog::vendored_skill_body(skill_path, file_path)
+            .map(std::borrow::Cow::Borrowed)
+    })
+    .map_err(|msg| SourceEdgeError::Api(ApiError::internal(msg)))?;
+    let skill_path = catalog_skill
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let manifest_files = catalog_skill
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut candidate_files: Vec<InventoryFile> = Vec::new();
+    for file in &manifest_files {
+        let file_path = file
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let body = crate::routes_catalog::vendored_skill_body(&skill_path, &file_path).ok_or_else(
+            || SourceEdgeError::Api(ApiError::internal("vendored catalog body missing")),
+        )?;
+        candidate_files.push(InventoryFile {
+            path: file_path,
+            kind: file
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("other")
+                .to_owned(),
+            content: body.to_owned(),
+            encoding: None,
+            executable: false,
+        });
+    }
+    let candidate_audit = audit_inventory(
+        &Uuid::new_v4().to_string(),
+        &candidate_files,
+        catalog_skill.get("contentHash").and_then(Value::as_str),
+    )
+    .await;
+    if candidate_audit.get("verdict").and_then(Value::as_str) == Some("fail") {
+        return Err(SourceEdgeError::Raw(raw_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "Catalog install is blocked by hard-stop audit findings.",
+                "updateHoldReason": "audit_hard_stop",
+                "audit": candidate_audit,
+            }),
+        )));
+    }
+    let warnings: Vec<Value> = candidate_audit
+        .get("findings")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|f| f.get("message").cloned().unwrap_or(Value::Null))
+                .collect()
+        })
+        .unwrap_or_default();
+    let markdown = candidate_files
+        .iter()
+        .find(|file| file.path == "SKILL.md")
+        .map(|file| file.content.clone())
+        .ok_or_else(|| {
+            SourceEdgeError::Api(ApiError::internal("catalog skill missing SKILL.md"))
+        })?;
+    // Provenance metadata (TS buildCatalogSkillMetadata +
+    // audit stamps; originPackageSnapshotId omitted loud → W3-32c).
+    let (package_name, package_version) = (
+        manifest
+            .get("packageName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        manifest
+            .get("packageVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    let content_hash = catalog_skill
+        .get("contentHash")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut metadata = existing_by_key
+        .as_ref()
+        .map(skill_metadata)
+        .unwrap_or_else(|| json!({}));
+    if let Some(map) = metadata.as_object_mut() {
+        map.insert("skillKey".to_owned(), json!(catalog_key));
+        map.insert("sourceKind".to_owned(), json!("catalog"));
+        map.insert("catalogId".to_owned(), json!(catalog_id));
+        map.insert("catalogKey".to_owned(), json!(catalog_key));
+        map.insert(
+            "catalogKind".to_owned(),
+            json!(catalog_skill.get("kind").cloned().unwrap_or(Value::Null)),
+        );
+        map.insert(
+            "catalogCategory".to_owned(),
+            json!(
+                catalog_skill
+                    .get("category")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            ),
+        );
+        map.insert("catalogPath".to_owned(), json!(skill_path));
+        map.insert(
+            "catalogSource".to_owned(),
+            catalog_skill.get("source").cloned().unwrap_or(Value::Null),
+        );
+        map.insert("packageName".to_owned(), json!(package_name));
+        map.insert("packageVersion".to_owned(), json!(package_version.clone()));
+        map.insert("originHash".to_owned(), json!(content_hash));
+        map.insert("originVersion".to_owned(), json!(package_version));
+        map.insert("originSnapshotLocator".to_owned(), Value::Null);
+        map.insert(
+            "installedHash".to_owned(),
+            candidate_audit
+                .get("installedHash")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        map.insert(
+            "auditVerdict".to_owned(),
+            candidate_audit
+                .get("verdict")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        map.insert(
+            "auditCodes".to_owned(),
+            candidate_audit.get("codes").cloned().unwrap_or(json!([])),
+        );
+        map.insert(
+            "auditScannedAt".to_owned(),
+            candidate_audit
+                .get("scannedAt")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        map.insert(
+            "auditScanVersion".to_owned(),
+            json!(SKILL_AUDIT_SCAN_VERSION),
+        );
+        map.insert("userModifiedAt".to_owned(), Value::Null);
+        map.insert("updateHoldReason".to_owned(), Value::Null);
+    }
+    let mut category_values: Vec<Value> = Vec::new();
+    if let Some(category) = catalog_skill.get("category") {
+        category_values.push(category.clone());
+    }
+    if let Some(tags) = catalog_skill.get("tags").and_then(Value::as_array) {
+        category_values.extend(tags.iter().cloned());
+    }
+    let categories = normalize_category_list(&category_values);
+    let folder_id: Option<Uuid> = match bundled_category_for_key(&catalog_key, &metadata) {
+        Some(category) => {
+            let label = bundled_folder_label(&category);
+            let folder = state
+                .store
+                .ensure_bundled_skill_category_folder(company_id, &label)
+                .await
+                .map_err(|e| SourceEdgeError::Api(folder_api_error(e)))?;
+            Some(folder.id)
+        }
+        None => existing_by_key
+            .as_ref()
+            .and_then(|skill| skill_field(skill, "folderId"))
+            .and_then(|text| Uuid::parse_str(text).ok()),
+    };
+    let is_create = existing_by_key.is_none();
+    let inventory_json: Vec<Value> = candidate_files
+        .iter()
+        .map(|file| {
+            json!({
+                "path": file.path,
+                "kind": file.kind,
+                "content": file.content,
+            })
+        })
+        .collect();
+    let source_locator = catalog_skill
+        .get("source")
+        .and_then(|source| source.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let saved = state
+        .store
+        .install_catalog_company_skill(
+            company_id,
+            &json!({
+                "key": catalog_key,
+                "slug": slug,
+                "name": catalog_skill.get("name").cloned().unwrap_or(Value::Null),
+                "description": catalog_skill.get("description").cloned().unwrap_or(Value::Null),
+                "markdown": markdown,
+                "categories": categories,
+                "sharingScope": existing_by_key
+                    .as_ref()
+                    .and_then(|skill| skill_field(skill, "sharingScope"))
+                    .unwrap_or("company"),
+                "folderId": folder_id,
+                "sourceLocator": source_locator,
+                "metadata": metadata,
+                "fileInventory": inventory_json,
+                "label": if is_create { "Initial version" } else { "Catalog update" },
+            }),
+        )
+        .await
+        .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?;
+    let action = if is_create { "created" } else { "updated" };
+    log_catalog_activity(
+        &state,
+        &actor,
+        company_id,
+        action,
+        &saved,
+        &catalog_skill,
+        warnings.len(),
+    )
+    .await;
+    let status = if is_create {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(json!({
+            "action": action,
+            "skill": saved,
+            "catalogSkill": catalog_skill,
+            "warnings": warnings,
+        })),
+    )
+        .into_response())
+}
+
+fn result_action(result: &Value) -> String {
+    result
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("unchanged")
+        .to_owned()
+}
+
+async fn log_catalog_activity(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    action: &str,
+    skill: &Value,
+    catalog_skill: &Value,
+    warning_count: usize,
+) {
+    let (actor_type, actor_id) = match actor {
+        Actor::Board { user_id, .. } if !user_id.is_nil() => {
+            ("user".to_owned(), user_id.to_string())
+        }
+        Actor::Board { .. } => ("user".to_owned(), "local-board".to_owned()),
+        Actor::Agent { agent_id, .. } => ("agent".to_owned(), agent_id.to_string()),
+        Actor::None => ("user".to_owned(), "local-board".to_owned()),
+    };
+    let _ = state
+        .store
+        .log_activity(
+            company_id,
+            &actor_type,
+            &actor_id,
+            if action == "created" {
+                "company.skill_catalog_installed"
+            } else {
+                "company.skill_catalog_updated"
+            },
+            "company_skill",
+            skill_field(skill, "id").unwrap_or_default(),
+            None,
+            None,
+            &json!({
+                "action": action,
+                "catalogId": catalog_skill.get("id").cloned().unwrap_or(Value::Null),
+                "catalogKey": skill_field(skill, "key").unwrap_or_default(),
+                "slug": skill_field(skill, "slug").unwrap_or_default(),
+                "originHash": catalog_skill.get("contentHash").cloned().unwrap_or(Value::Null),
+                "warningCount": warning_count,
+            }),
+        )
+        .await;
+}
+
+// ── W3-32 S2: browse-project ──
+
+/// TS `normalizeProjectScanSelectionPath`: trim, backslashes
+/// to slashes, reject absolute/drive/`..`/`.` segments.
+pub(crate) fn normalize_project_scan_selection_path(value: &str) -> Option<String> {
+    let trimmed = value.trim().replace('\\', "/");
+    if trimmed == "." {
+        return Some(".".to_owned());
+    }
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[1] == b':'
+            && trimmed.as_bytes()[2] == b'/'
+            && trimmed.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let segments: Vec<&str> = trimmed.split('/').filter(|part| !part.is_empty()).collect();
+    if segments.is_empty() || segments.iter().any(|part| *part == "." || *part == "..") {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+fn has_exact_skill_file(directory: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_name() == "SKILL.md"
+            && entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_file() || kind.is_symlink())
+    })
+}
+
+async fn browse_project_workspace_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    body: Option<Json<Value>>,
+) -> Result<Response, SourceEdgeError> {
+    let body_value = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let parse_guid = |key: &str| -> Result<Uuid, SourceEdgeError> {
+        body_value
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|text| Uuid::parse_str(text).ok())
+            .ok_or_else(|| {
+                SourceEdgeError::Api(ApiError::validation(format!("{key} must be a UUID")))
+            })
+    };
+    let project_uuid = parse_guid("projectId")?;
+    let workspace_uuid = parse_guid("workspaceId")?;
+    let requested_path = match body_value.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(SourceEdgeError::Api(ApiError::validation(
+                "path must be a string",
+            )));
+        }
+    };
+    let company_id = match company_id_or_400(&cid) {
+        Ok(id) => id,
+        Err(response) => return Ok(response),
+    };
+    actor.require_company(company_id)?;
+    assert_can_mutate_company_skills(
+        &state,
+        &actor,
+        company_id,
+        "skills.import",
+        &json!({"sourceType": "workspace"}),
+    )
+    .await
+    .map_err(SourceEdgeError::Raw)?;
+    let project = state
+        .store
+        .get_project(project_uuid)
+        .await
+        .map_err(|e| SourceEdgeError::Api(ApiError::from(e)));
+    let project = match project {
+        Ok(project) if project.company_id == company_id => project,
+        _ => {
+            return Err(SourceEdgeError::Api(ApiError::not_found(
+                "Project not found",
+            )));
+        }
+    };
+    let workspace = state
+        .store
+        .get_project_workspace(company_id, project_uuid, workspace_uuid)
+        .await
+        .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?
+        .ok_or_else(|| SourceEdgeError::Api(ApiError::not_found("Project workspace not found")))?;
+    let workspace_name = workspace
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let cwd = workspace.get("cwd").and_then(Value::as_str).unwrap_or("");
+    if cwd.trim().is_empty()
+        || workspace.get("sourceType").and_then(Value::as_str) == Some("remote_managed")
+    {
+        return Err(SourceEdgeError::Api(ApiError::validation(
+            "Project workspace is not available for local browsing.",
+        )));
+    }
+    let normalized = match requested_path.as_deref() {
+        Some(text) if !text.trim().is_empty() => normalize_project_scan_selection_path(text)
+            .ok_or_else(|| {
+                SourceEdgeError::Api(ApiError::validation("Project workspace path is invalid."))
+            })?,
+        _ => ".".to_owned(),
+    };
+    let workspace_root = std::fs::canonicalize(cwd).map_err(|_| {
+        SourceEdgeError::Api(ApiError::validation(
+            "Project workspace is not available locally.",
+        ))
+    })?;
+    let target = std::fs::canonicalize(workspace_root.join(&normalized)).map_err(|_| {
+        SourceEdgeError::Api(ApiError::not_found("Project workspace folder not found"))
+    })?;
+    if !target.starts_with(&workspace_root) {
+        return Err(SourceEdgeError::Api(ApiError::forbidden(
+            "Project workspace path is outside the workspace.",
+        )));
+    }
+    if !target.is_dir() {
+        return Err(SourceEdgeError::Api(ApiError::validation(
+            "Project workspace path must be a folder.",
+        )));
+    }
+    let read_dir = std::fs::read_dir(&target).map_err(|e| {
+        SourceEdgeError::Api(ApiError::internal(format!(
+            "could not read workspace folder: {e}"
+        )))
+    })?;
+    let mut visible: Vec<(String, bool)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if kind.is_symlink() || name == ".git" || name == "node_modules" {
+            continue;
+        }
+        if kind.is_dir() {
+            visible.push((name, true));
+        } else if kind.is_file() {
+            visible.push((name, false));
+        }
+    }
+    let truncated = visible.len() > 250;
+    let mut entries: Vec<Value> = Vec::new();
+    for (name, is_dir) in visible.into_iter().take(250) {
+        let entry_path = if normalized == "." {
+            name.clone()
+        } else {
+            format!("{normalized}/{name}")
+        };
+        let is_skill = if is_dir {
+            has_exact_skill_file(&target.join(&name))
+        } else {
+            name == "SKILL.md"
+        };
+        entries.push(json!({
+            "name": name,
+            "path": entry_path,
+            "kind": if is_dir { "directory" } else { "file" },
+            "isSkill": is_skill,
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let kind_rank = |v: &Value| {
+            if v.get("kind").and_then(Value::as_str) == Some("directory") {
+                0
+            } else {
+                1
+            }
+        };
+        kind_rank(a).cmp(&kind_rank(b)).then_with(|| {
+            a.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
+        })
+    });
+    let parent_path = if normalized == "." {
+        Value::Null
+    } else {
+        match normalized.rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => json!(parent),
+            _ => json!("."),
+        }
+    };
+    Ok(Json(json!({
+        "projectId": project.id.to_string(),
+        "workspaceId": workspace_uuid.to_string(),
+        "workspaceName": workspace_name,
+        "path": normalized,
+        "parentPath": parent_path,
+        "entries": entries,
+        "truncated": truncated,
+    }))
+    .into_response())
+}
+
+// ── W3-32 S3: scan-projects ──
+
+const PROJECT_SCAN_DIRECTORY_ROOTS: &[&str] = &[
+    "skills",
+    "skills/.curated",
+    "skills/.experimental",
+    "skills/.system",
+    ".agents/skills",
+    ".agent/skills",
+    ".augment/skills",
+    ".claude/skills",
+    ".codex/skills",
+    ".codebuddy/skills",
+    ".commandcode/skills",
+    ".continue/skills",
+    ".cursor/skills",
+    ".cortex/skills",
+    ".crush/skills",
+    ".factory/skills",
+    ".goose/skills",
+    ".gemini/skills",
+    ".junie/skills",
+    ".iflow/skills",
+    ".kilocode/skills",
+    ".kiro/skills",
+    ".kode/skills",
+    ".mcpjam/skills",
+    ".vibe/skills",
+    ".mux/skills",
+    ".openhands/skills",
+    ".opencode/skills",
+    ".pi/skills",
+    ".qoder/skills",
+    ".qwen/skills",
+    ".roo/skills",
+    ".trae/skills",
+    ".windsurf/skills",
+    ".zencoder/skills",
+    ".neovate/skills",
+    ".pochi/skills",
+    ".adal/skills",
+];
+
+struct ScanTarget {
+    project_id: Uuid,
+    project_name: String,
+    workspace_id: Uuid,
+    workspace_name: String,
+    workspace_cwd: String,
+}
+
+struct DiscoveredDir {
+    skill_dir: std::path::PathBuf,
+    directory_root: String,
+    relative_path: String,
+    inventory_mode: &'static str,
+}
+
+fn accepted_dir(skill: &Value) -> Option<String> {
+    let source_type = skill_field(skill, "sourceType")?;
+    if source_type != "local_path" && source_type != "catalog" {
+        return None;
+    }
+    let locator = skill_field(skill, "sourceLocator")?;
+    if locator.is_empty() {
+        return None;
+    }
+    let resolved = absolute_lexical(locator);
+    let text = resolved.to_string_lossy().into_owned();
+    let base = text.rsplit('/').next().unwrap_or_default();
+    if base.eq_ignore_ascii_case("skill.md") {
+        Some(
+            text.rsplit_once('/')
+                .map(|(dir, _)| dir.to_owned())
+                .unwrap_or_else(|| "/".to_owned()),
+        )
+    } else {
+        Some(text)
+    }
+}
+
+fn discover_skill_directories(
+    workspace_root: &std::path::Path,
+    explicit_paths: &[String],
+) -> Vec<DiscoveredDir> {
+    let mut found: Vec<DiscoveredDir> = Vec::new();
+    let mut upsert = |dir: DiscoveredDir| {
+        if let Some(existing) = found.iter_mut().find(|e| e.skill_dir == dir.skill_dir) {
+            *existing = dir;
+        } else {
+            found.push(dir);
+        }
+    };
+    let root_skill = workspace_root.join("SKILL.md");
+    if root_skill.is_file() {
+        upsert(DiscoveredDir {
+            skill_dir: workspace_root.to_path_buf(),
+            directory_root: ".".to_owned(),
+            relative_path: ".".to_owned(),
+            inventory_mode: "project_root",
+        });
+    }
+    for explicit in explicit_paths {
+        let lower = explicit.to_lowercase();
+        let relative = if lower.ends_with("/skill.md") {
+            match explicit.rsplit_once('/') {
+                Some((dir, _)) => dir.to_owned(),
+                None => ".".to_owned(),
+            }
+        } else if lower == "skill.md" {
+            ".".to_owned()
+        } else {
+            explicit.clone()
+        };
+        let Ok(absolute) = std::fs::canonicalize(workspace_root.join(&relative)) else {
+            continue;
+        };
+        if !absolute.starts_with(workspace_root) {
+            continue;
+        }
+        if !absolute.join("SKILL.md").is_file() {
+            continue;
+        }
+        let mode = if relative == "." {
+            "project_root"
+        } else {
+            "full"
+        };
+        let directory_root = if relative == "." {
+            ".".to_owned()
+        } else {
+            relative
+                .rsplit_once('/')
+                .map(|(dir, _)| dir.to_owned())
+                .filter(|dir| !dir.is_empty())
+                .unwrap_or_else(|| ".".to_owned())
+        };
+        upsert(DiscoveredDir {
+            skill_dir: absolute,
+            directory_root,
+            relative_path: relative,
+            inventory_mode: mode,
+        });
+    }
+    for root_rel in PROJECT_SCAN_DIRECTORY_ROOTS {
+        let absolute_root = workspace_root.join(root_rel);
+        if !absolute_root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&absolute_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let absolute = entry.path();
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir())
+                || (entry.file_type().is_ok_and(|kind| kind.is_symlink()) && absolute.is_dir());
+            if !is_dir || !absolute.join("SKILL.md").is_file() {
+                continue;
+            }
+            let relative = absolute
+                .strip_prefix(workspace_root)
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            upsert(DiscoveredDir {
+                skill_dir: absolute,
+                directory_root: (*root_rel).to_owned(),
+                relative_path: relative,
+                inventory_mode: "full",
+            });
+        }
+    }
+    found.sort_by(|a, b| a.skill_dir.cmp(&b.skill_dir));
+    found
+}
+
+fn assert_no_symlinks_tree(current: &std::path::Path) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(current).map_err(|e| format!("could not read {current:?}: {e}"))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" || name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type().ok();
+        if kind.is_some_and(|k| k.is_symlink()) {
+            return Err(format!(
+                "Project skill candidate contains a symbolic link at {}.",
+                path.display()
+            ));
+        }
+        if kind.is_some_and(|k| k.is_dir()) {
+            assert_no_symlinks_tree(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_project_skill_import_path(
+    skill_dir: &std::path::Path,
+    workspace_root: &std::path::Path,
+    inventory_mode: &str,
+) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(workspace_root).map_err(|e| e.to_string())?;
+    let canonical_dir = std::fs::canonicalize(skill_dir).map_err(|e| e.to_string())?;
+    if !canonical_dir.starts_with(&canonical_root) {
+        return Err(format!(
+            "Project skill candidate {} resolves outside workspace root {}.",
+            skill_dir.display(),
+            workspace_root.display()
+        ));
+    }
+    // Lexical segment symlink check when lexically contained.
+    if skill_dir.starts_with(workspace_root) {
+        let relative = skill_dir.strip_prefix(workspace_root).unwrap_or(skill_dir);
+        let mut current = workspace_root.to_path_buf();
+        for segment in relative.components() {
+            current.push(segment.as_os_str());
+            if let Ok(meta) = std::fs::symlink_metadata(&current)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "Project skill candidate contains a symbolic link at {}.",
+                    current.display()
+                ));
+            }
+        }
+    }
+    let skill_file = skill_dir.join("SKILL.md");
+    let skill_meta = std::fs::symlink_metadata(&skill_file)
+        .map_err(|_| format!("No SKILL.md file was found in {}.", skill_dir.display()))?;
+    if skill_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Project skill candidate contains a symbolic link at {}.",
+            skill_file.display()
+        ));
+    }
+    if !skill_meta.is_file() {
+        return Err(format!(
+            "No SKILL.md file was found in {}.",
+            skill_dir.display()
+        ));
+    }
+    let canonical_file = std::fs::canonicalize(&skill_file).map_err(|e| e.to_string())?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err(format!(
+            "Project skill file {} resolves outside workspace root {}.",
+            skill_file.display(),
+            workspace_root.display()
+        ));
+    }
+    if inventory_mode == "full" {
+        return assert_no_symlinks_tree(skill_dir);
+    }
+    for sub in ["references", "scripts", "assets"] {
+        let subdir = skill_dir.join(sub);
+        let Ok(meta) = std::fs::symlink_metadata(&subdir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Project skill candidate contains a symbolic link at {}.",
+                subdir.display()
+            ));
+        }
+        if meta.is_dir() {
+            assert_no_symlinks_tree(&subdir)?;
+        }
+    }
+    Ok(())
+}
+
+fn project_skill_import_failure_reason(message: &str) -> String {
+    if message.contains("symbolic link") {
+        "Skipped because symbolic links can point outside the project workspace. Replace the link with a real file or directory to import this skill.".to_owned()
+    } else if message.contains("outside workspace root") {
+        "Project skill candidate resolves outside the workspace.".to_owned()
+    } else if message.contains("No SKILL.md file") {
+        "Project skill candidate does not contain a readable SKILL.md file.".to_owned()
+    } else {
+        "Project skill candidate could not be read.".to_owned()
+    }
+}
+
+fn walk_local_files(root: &std::path::Path, current: &std::path::Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" || name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            walk_local_files(root, &path, out);
+        } else if kind.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(normalize_portable(&rel.to_string_lossy()));
+        }
+    }
+}
+
+fn collect_local_inventory(
+    skill_dir: &std::path::Path,
+    mode: &str,
+) -> Result<Vec<InventoryFile>, String> {
+    let skill_file = skill_dir.join("SKILL.md");
+    if !skill_file.is_file() {
+        return Err(format!(
+            "No SKILL.md file was found in {}.",
+            skill_dir.display()
+        ));
+    }
+    let mut paths: Vec<String> = vec!["SKILL.md".to_owned()];
+    if mode == "full" {
+        let mut discovered = Vec::new();
+        walk_local_files(skill_dir, skill_dir, &mut discovered);
+        for rel in discovered {
+            if !paths.contains(&rel) {
+                paths.push(rel);
+            }
+        }
+    } else {
+        for sub in ["references", "scripts", "assets"] {
+            let dir = skill_dir.join(sub);
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut discovered = Vec::new();
+            walk_local_files(skill_dir, &dir, &mut discovered);
+            for rel in discovered {
+                if !paths.contains(&rel) {
+                    paths.push(rel);
+                }
+            }
+        }
+    }
+    paths.sort();
+    let mut files = Vec::new();
+    for rel in paths {
+        let content = std::fs::read(skill_dir.join(&rel))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .map_err(|e| e.to_string())?;
+        files.push(InventoryFile {
+            kind: crate::services::skill_scan::classify_inventory_kind(&rel),
+            path: rel,
+            content,
+            encoding: None,
+            executable: false,
+        });
+    }
+    Ok(files)
+}
+
+struct ScanSelection {
+    workspace_id: Uuid,
+    path: String,
+    slug: Option<String>,
+}
+
+async fn scan_projects_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    body: Option<Json<Value>>,
+) -> Result<Response, SourceEdgeError> {
+    let body_value = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let parse_guids = |key: &str| -> Result<Vec<Uuid>, SourceEdgeError> {
+        match body_value.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .and_then(|text| Uuid::parse_str(text).ok())
+                        .ok_or_else(|| {
+                            SourceEdgeError::Api(ApiError::validation(format!(
+                                "{key} must contain UUIDs"
+                            )))
+                        })
+                })
+                .collect(),
+            Some(_) => Err(SourceEdgeError::Api(ApiError::validation(format!(
+                "{key} must be an array"
+            )))),
+        }
+    };
+    let project_ids = parse_guids("projectIds")?;
+    let workspace_ids = parse_guids("workspaceIds")?;
+    let mode = match body_value.get("mode") {
+        None | Some(Value::Null) => "import".to_owned(),
+        Some(Value::String(text)) if text == "import" || text == "preview" => text.clone(),
+        Some(_) => {
+            return Err(SourceEdgeError::Api(ApiError::validation(
+                "mode must be import or preview",
+            )));
+        }
+    };
+    let mut selections: Vec<ScanSelection> = Vec::new();
+    let mut invalid_selections: Vec<Value> = Vec::new();
+    if let Some(items) = body_value.get("selection").and_then(Value::as_array) {
+        for item in items {
+            let workspace_id = item
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .and_then(|text| Uuid::parse_str(text).ok());
+            let raw_path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let slug_raw = item.get("slug").and_then(Value::as_str).map(str::to_owned);
+            let (Some(wid), Some(normalized)) = (
+                workspace_id,
+                normalize_project_scan_selection_path(&raw_path),
+            ) else {
+                invalid_selections.push(item.clone());
+                continue;
+            };
+            let slug = match slug_raw.as_deref() {
+                None => None,
+                Some(text) => match normalize_agent_url_key(text) {
+                    Some(normalized_slug) => Some(normalized_slug),
+                    None => {
+                        invalid_selections.push(item.clone());
+                        continue;
+                    }
+                },
+            };
+            selections.push(ScanSelection {
+                workspace_id: wid,
+                path: normalized,
+                slug,
+            });
+        }
+    }
+    let selective_import = mode == "import" && body_value.get("selection").is_some();
+    let company_id = match company_id_or_400(&cid) {
+        Ok(id) => id,
+        Err(response) => return Ok(response),
+    };
+    actor.require_company(company_id)?;
+    assert_can_mutate_company_skills(
+        &state,
+        &actor,
+        company_id,
+        "skills.import",
+        &json!({"sourceType": "workspace"}),
+    )
+    .await
+    .map_err(SourceEdgeError::Raw)?;
+
+    // Project rows (found subset when filtered, list otherwise).
+    let mut project_rows: Vec<(Uuid, String)> = Vec::new();
+    if !project_ids.is_empty() {
+        for pid in &project_ids {
+            if let Ok(project) = state.store.get_project(*pid).await
+                && project.company_id == company_id
+            {
+                project_rows.push((project.id, project.name));
+            }
+        }
+    } else {
+        project_rows = state
+            .store
+            .list_projects(company_id)
+            .await
+            .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?
+            .into_iter()
+            .map(|project| (project.id, project.name))
+            .collect();
+    }
+    let workspace_filter: std::collections::HashSet<Uuid> = workspace_ids.iter().copied().collect();
+    let selected_workspace_ids: std::collections::HashSet<Uuid> =
+        selections.iter().map(|s| s.workspace_id).collect();
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut targets: Vec<ScanTarget> = Vec::new();
+    let mut contexts: std::collections::HashMap<Uuid, (Uuid, String, String)> =
+        std::collections::HashMap::new();
+    for (project_id, project_name) in &project_rows {
+        let workspaces = state
+            .store
+            .list_project_workspaces(company_id, *project_id)
+            .await
+            .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?;
+        for workspace in &workspaces {
+            let wid = Uuid::parse_str(workspace["id"].as_str().unwrap_or_default())
+                .unwrap_or_else(|_| Uuid::nil());
+            let wname = workspace["name"].as_str().unwrap_or_default().to_owned();
+            contexts.insert(wid, (*project_id, project_name.clone(), wname.clone()));
+            if !workspace_filter.is_empty() && !workspace_filter.contains(&wid) {
+                continue;
+            }
+            if selective_import && !selected_workspace_ids.contains(&wid) {
+                continue;
+            }
+            let cwd = workspace["cwd"].as_str().unwrap_or_default().to_owned();
+            if cwd.trim().is_empty() {
+                let reason = format!(
+                    "Skipped {} / {}: no local workspace path is configured.",
+                    project_name, wname
+                );
+                warnings.push(reason.clone());
+                skipped.push(json!({
+                    "projectId": project_id.to_string(),
+                    "projectName": project_name,
+                    "workspaceId": wid.to_string(),
+                    "workspaceName": wname,
+                    "path": Value::Null,
+                    "reason": reason,
+                }));
+                continue;
+            }
+            if !std::path::Path::new(&cwd).is_dir() {
+                let reason = format!(
+                    "Skipped {} / {}: local workspace path is not available at {}.",
+                    project_name, wname, cwd
+                );
+                warnings.push(reason.clone());
+                skipped.push(json!({
+                    "projectId": project_id.to_string(),
+                    "projectName": project_name,
+                    "workspaceId": wid.to_string(),
+                    "workspaceName": wname,
+                    "path": cwd,
+                    "reason": reason,
+                }));
+                continue;
+            }
+            targets.push(ScanTarget {
+                project_id: *project_id,
+                project_name: project_name.clone(),
+                workspace_id: wid,
+                workspace_name: wname,
+                workspace_cwd: cwd,
+            });
+        }
+    }
+
+    let mut accepted: Vec<Value> = state
+        .store
+        .list_company_skills(company_id, None)
+        .await
+        .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?;
+    let mut conflicts: Vec<Value> = Vec::new();
+    let mut candidates: Vec<Value> = Vec::new();
+    let mut imported: Vec<Value> = Vec::new();
+    let mut updated: Vec<Value> = Vec::new();
+    let mut discovered = 0usize;
+    let mut scanned_project_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut rediscovered: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for target in &targets {
+        scanned_project_ids.insert(target.project_id);
+        let Ok(workspace_root) = std::fs::canonicalize(&target.workspace_cwd) else {
+            continue;
+        };
+        let explicit: Vec<String> = selections
+            .iter()
+            .filter(|s| s.workspace_id == target.workspace_id)
+            .map(|s| s.path.clone())
+            .collect();
+        let directories = discover_skill_directories(&workspace_root, &explicit);
+        for directory in &directories {
+            discovered += 1;
+            let selection_key = format!("{}\u{0}{}", target.workspace_id, directory.relative_path);
+            let matched_selection = selections.iter().find(|s| {
+                s.workspace_id == target.workspace_id && s.path == directory.relative_path
+            });
+            let selected = !selective_import || matched_selection.is_some();
+            if matched_selection.is_some() {
+                rediscovered.insert(selection_key.clone());
+            }
+            if selective_import && !selected {
+                continue;
+            }
+            let skill_dir_text = directory.skill_dir.to_string_lossy().into_owned();
+            let read_result = validate_project_skill_import_path(
+                &directory.skill_dir,
+                &workspace_root,
+                directory.inventory_mode,
+            )
+            .and_then(|()| collect_local_inventory(&directory.skill_dir, directory.inventory_mode));
+            let files = match read_result {
+                Ok(files) => files,
+                Err(message) => {
+                    let reason = project_skill_import_failure_reason(&message);
+                    let base = directory
+                        .skill_dir
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    candidates.push(json!({
+                        "slug": base,
+                        "name": base,
+                        "description": Value::Null,
+                        "workspaceId": target.workspace_id.to_string(),
+                        "workspaceName": target.workspace_name,
+                        "projectId": target.project_id.to_string(),
+                        "projectName": target.project_name,
+                        "directoryRoot": directory.directory_root,
+                        "relativePath": directory.relative_path,
+                        "status": "skipped",
+                        "reason": reason,
+                    }));
+                    continue;
+                }
+            };
+            let markdown = files
+                .iter()
+                .find(|f| f.path == "SKILL.md")
+                .map(|f| f.content.clone())
+                .unwrap_or_default();
+            let fallback = directory
+                .skill_dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut candidate = build_local_candidate(&markdown, &fallback, &directory.skill_dir);
+            // Scan metadata overrides (sourceKind project_scan +
+            // project/workspace context, TS options.metadata).
+            let mut scan_meta: Value =
+                serde_json::from_str(&candidate.metadata_json).unwrap_or_else(|_| json!({}));
+            if let Some(map) = scan_meta.as_object_mut() {
+                map.insert("sourceKind".to_owned(), json!("project_scan"));
+                map.insert("projectId".to_owned(), json!(target.project_id.to_string()));
+                map.insert("projectName".to_owned(), json!(target.project_name.clone()));
+                map.insert(
+                    "workspaceId".to_owned(),
+                    json!(target.workspace_id.to_string()),
+                );
+                map.insert(
+                    "workspaceName".to_owned(),
+                    json!(target.workspace_name.clone()),
+                );
+                map.insert(
+                    "workspaceCwd".to_owned(),
+                    json!(target.workspace_cwd.clone()),
+                );
+            }
+            if let Some(rename) = matched_selection.and_then(|s| s.slug.as_deref()) {
+                let renamed_key =
+                    format!("local/{}/{}", sha256_hex_first10(&skill_dir_text), rename);
+                candidate.key = renamed_key.clone();
+                candidate.slug = rename.to_owned();
+                if let Some(map) = scan_meta.as_object_mut() {
+                    map.insert("skillKey".to_owned(), json!(renamed_key));
+                }
+            }
+            candidate.metadata_json = scan_meta.to_string();
+            candidate.locator = skill_dir_text.clone();
+            let normalized_source_dir = skill_dir_text.clone();
+
+            // Rename applies before existing-by-key lookup (TS).
+            let existing_by_source = accepted
+                .iter()
+                .find(|skill| {
+                    accepted_dir(skill).as_deref() == Some(normalized_source_dir.as_str())
+                })
+                .cloned();
+            if let Some(existing) = &existing_by_source {
+                candidates.push(json!({
+                    "slug": candidate.slug,
+                    "name": candidate.name,
+                    "description": candidate.description,
+                    "workspaceId": target.workspace_id.to_string(),
+                    "workspaceName": target.workspace_name,
+                    "projectId": target.project_id.to_string(),
+                    "projectName": target.project_name,
+                    "directoryRoot": directory.directory_root,
+                    "relativePath": directory.relative_path,
+                    "status": "already_imported",
+                    "existingSkillId": skill_field(existing, "id").unwrap_or_default(),
+                    "reason": "This skill is already installed from the same path.",
+                }));
+                if mode == "import" && selected {
+                    candidate.key = skill_field(existing, "key").unwrap_or_default().to_owned();
+                    candidate.slug = skill_field(existing, "slug").unwrap_or_default().to_owned();
+                    let persisted = persist_scan_skill(
+                        &state,
+                        &actor,
+                        company_id,
+                        target,
+                        &candidate,
+                        &files,
+                        Some(existing.clone()),
+                    )
+                    .await?;
+                    updated.push(persisted.clone());
+                    upsert_accepted(&mut accepted, persisted);
+                }
+                continue;
+            }
+            let bundled_existing = accepted
+                .iter()
+                .find(|skill| {
+                    skill_field(skill, "slug") == Some(candidate.slug.as_str())
+                        && (skill_field(skill, "key")
+                            .is_some_and(|key| key.starts_with("paperclipai/paperclip/"))
+                            || skill_metadata(skill)
+                                .get("sourceKind")
+                                .and_then(Value::as_str)
+                                == Some("paperclip_bundled"))
+                })
+                .cloned();
+            if let Some(existing) = &bundled_existing {
+                candidates.push(json!({
+                    "slug": candidate.slug,
+                    "name": candidate.name,
+                    "description": candidate.description,
+                    "workspaceId": target.workspace_id.to_string(),
+                    "workspaceName": target.workspace_name,
+                    "projectId": target.project_id.to_string(),
+                    "projectName": target.project_name,
+                    "directoryRoot": directory.directory_root,
+                    "relativePath": directory.relative_path,
+                    "status": "already_imported",
+                    "existingSkillId": skill_field(existing, "id").unwrap_or_default(),
+                    "reason": "This skill is already available as a built-in.",
+                }));
+                continue;
+            }
+            let existing_by_key = accepted
+                .iter()
+                .find(|skill| skill_field(skill, "key") == Some(candidate.key.as_str()))
+                .cloned();
+            if let Some(existing) = &existing_by_key {
+                let reason = format!(
+                    "Skill key {} already points at {}.",
+                    candidate.key,
+                    skill_field(existing, "sourceLocator")
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or("another source")
+                );
+                conflicts.push(json!({
+                    "slug": candidate.slug,
+                    "key": candidate.key,
+                    "projectId": target.project_id.to_string(),
+                    "projectName": target.project_name,
+                    "workspaceId": target.workspace_id.to_string(),
+                    "workspaceName": target.workspace_name,
+                    "path": skill_dir_text,
+                    "existingSkillId": skill_field(existing, "id").unwrap_or_default(),
+                    "existingSkillKey": skill_field(existing, "key").unwrap_or_default(),
+                    "existingSourceLocator": skill_field(existing, "sourceLocator"),
+                    "reason": reason.clone(),
+                }));
+                candidates.push(json!({
+                    "slug": candidate.slug,
+                    "name": candidate.name,
+                    "description": candidate.description,
+                    "workspaceId": target.workspace_id.to_string(),
+                    "workspaceName": target.workspace_name,
+                    "projectId": target.project_id.to_string(),
+                    "projectName": target.project_name,
+                    "directoryRoot": directory.directory_root,
+                    "relativePath": directory.relative_path,
+                    "status": "conflict",
+                    "existingSkillId": skill_field(existing, "id").unwrap_or_default(),
+                    "reason": reason,
+                }));
+                continue;
+            }
+            let slug_conflict = accepted
+                .iter()
+                .find(|skill| {
+                    skill_field(skill, "slug") == Some(candidate.slug.as_str())
+                        && accepted_dir(skill).as_deref() != Some(normalized_source_dir.as_str())
+                })
+                .cloned();
+            if let Some(existing) = &slug_conflict {
+                let reason = format!(
+                    "Slug {} is already in use by {}.",
+                    candidate.slug,
+                    skill_field(existing, "sourceLocator")
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| skill_field(existing, "key").unwrap_or_default())
+                );
+                conflicts.push(json!({
+                    "slug": candidate.slug,
+                    "key": candidate.key,
+                    "projectId": target.project_id.to_string(),
+                    "projectName": target.project_name,
+                    "workspaceId": target.workspace_id.to_string(),
+                    "workspaceName": target.workspace_name,
+                    "path": skill_dir_text,
+                    "existingSkillId": skill_field(existing, "id").unwrap_or_default(),
+                    "existingSkillKey": skill_field(existing, "key").unwrap_or_default(),
+                    "existingSourceLocator": skill_field(existing, "sourceLocator"),
+                    "reason": reason.clone(),
+                }));
+                candidates.push(json!({
+                    "slug": candidate.slug,
+                    "name": candidate.name,
+                    "description": candidate.description,
+                    "workspaceId": target.workspace_id.to_string(),
+                    "workspaceName": target.workspace_name,
+                    "projectId": target.project_id.to_string(),
+                    "projectName": target.project_name,
+                    "directoryRoot": directory.directory_root,
+                    "relativePath": directory.relative_path,
+                    "status": "conflict",
+                    "existingSkillId": skill_field(existing, "id").unwrap_or_default(),
+                    "reason": reason,
+                }));
+                continue;
+            }
+            let mut candidate_json = json!({
+                "slug": candidate.slug,
+                "name": candidate.name,
+                "description": candidate.description,
+                "workspaceId": target.workspace_id.to_string(),
+                "workspaceName": target.workspace_name,
+                "projectId": target.project_id.to_string(),
+                "projectName": target.project_name,
+                "directoryRoot": directory.directory_root,
+                "relativePath": directory.relative_path,
+                "status": if selected { "new" } else { "skipped" },
+            });
+            if !selected {
+                candidate_json["reason"] = json!("Not selected for import.");
+            }
+            candidates.push(candidate_json);
+            if mode == "import" && selected {
+                let persisted = persist_scan_skill(
+                    &state, &actor, company_id, target, &candidate, &files, None,
+                )
+                .await?;
+                imported.push(persisted.clone());
+                upsert_accepted(&mut accepted, persisted);
+            }
+        }
+    }
+
+    if selective_import {
+        let mut unmatched: Vec<Value> = invalid_selections.clone();
+        for selection in &selections {
+            let key = format!("{}\u{0}{}", selection.workspace_id, selection.path);
+            if rediscovered.contains(&key) {
+                continue;
+            }
+            let context = contexts.get(&selection.workspace_id);
+            let reason = format!(
+                "Skipped selection {}:{}: the path was not rediscovered in the project workspace scan.",
+                selection.workspace_id, selection.path
+            );
+            warnings.push(reason.clone());
+            skipped.push(json!({
+                "projectId": context.map(|c| c.0.to_string()),
+                "projectName": context.map(|c| c.1.clone()),
+                "workspaceId": selection.workspace_id.to_string(),
+                "workspaceName": context.map(|c| c.2.clone()),
+                "path": selection.path,
+                "reason": reason,
+            }));
+        }
+        let _ = &mut unmatched;
+    }
+
+    let result = json!({
+        "scannedProjects": scanned_project_ids.len(),
+        "scannedWorkspaces": targets.len(),
+        "discovered": discovered,
+        "imported": imported,
+        "updated": updated,
+        "skipped": skipped,
+        "conflicts": conflicts,
+        "candidates": candidates,
+        "warnings": warnings,
+    });
+    let (actor_type, actor_id) = match &actor {
+        Actor::Board { user_id, .. } if !user_id.is_nil() => {
+            ("user".to_owned(), user_id.to_string())
+        }
+        Actor::Board { .. } => ("user".to_owned(), "local-board".to_owned()),
+        Actor::Agent { agent_id, .. } => ("agent".to_owned(), agent_id.to_string()),
+        Actor::None => ("user".to_owned(), "local-board".to_owned()),
+    };
+    let _ = state
+        .store
+        .log_activity(
+            company_id,
+            &actor_type,
+            &actor_id,
+            "company.skills_scanned",
+            "company",
+            &company_id.to_string(),
+            None,
+            None,
+            &json!({
+                "mode": mode,
+                "scannedProjects": result["scannedProjects"],
+                "scannedWorkspaces": result["scannedWorkspaces"],
+                "discovered": result["discovered"],
+                "candidateCount": result["candidates"].as_array().map(|v| v.len()).unwrap_or(0),
+                "importedCount": result["imported"].as_array().map(|v| v.len()).unwrap_or(0),
+                "updatedCount": result["updated"].as_array().map(|v| v.len()).unwrap_or(0),
+                "conflictCount": result["conflicts"].as_array().map(|v| v.len()).unwrap_or(0),
+                "warningCount": result["warnings"].as_array().map(|v| v.len()).unwrap_or(0),
+            }),
+        )
+        .await;
+    Ok(Json(result).into_response())
+}
+
+fn upsert_accepted(accepted: &mut Vec<Value>, persisted: Value) {
+    let id = skill_field(&persisted, "id").map(str::to_owned);
+    let key = skill_field(&persisted, "key").map(str::to_owned);
+    if let Some(slot) = accepted.iter_mut().find(|skill| {
+        (id.is_some() && skill_field(skill, "id") == id.as_deref())
+            || (key.is_some() && skill_field(skill, "key") == key.as_deref())
+    }) {
+        *slot = persisted;
+    } else {
+        accepted.push(persisted);
+    }
+}
+
+async fn persist_scan_skill(
+    state: &AppState,
+    _actor: &Actor,
+    company_id: Uuid,
+    target: &ScanTarget,
+    candidate: &LocalSkillCandidate,
+    files: &[InventoryFile],
+    existing: Option<Value>,
+) -> Result<Value, SourceEdgeError> {
+    if candidate.key.starts_with(RESERVED_IMPORTED_KEY_PREFIX) {
+        return Err(SourceEdgeError::Api(ApiError::validation(format!(
+            "Reserved Paperclip skill key \"{}\" cannot be imported from unbundled sources.",
+            candidate.key
+        ))));
+    }
+    let folder_id: Option<Uuid> = if existing.is_none() {
+        match state
+            .store
+            .ensure_project_skill_folder(company_id, target.project_id, &target.project_name)
+            .await
+        {
+            Ok(folder) => Some(folder.id),
+            Err(err) => {
+                return Err(SourceEdgeError::Api(folder_api_error(err)));
+            }
+        }
+    } else {
+        existing
+            .as_ref()
+            .and_then(|skill| skill_field(skill, "folderId"))
+            .and_then(|text| Uuid::parse_str(text).ok())
+    };
+    let inventory_json: Vec<Value> = files
+        .iter()
+        .map(|file| {
+            json!({
+                "path": file.path,
+                "kind": file.kind,
+                "content": file.content,
+            })
+        })
+        .collect();
+    let metadata: Value =
+        serde_json::from_str(&candidate.metadata_json).unwrap_or_else(|_| json!({}));
+    state
+        .store
+        .install_catalog_company_skill(
+            company_id,
+            &json!({
+                "key": candidate.key,
+                "slug": candidate.slug,
+                "name": candidate.name,
+                "description": candidate.description,
+                "markdown": candidate.markdown,
+                "categories": [],
+                "sharingScope": existing
+                    .as_ref()
+                    .and_then(|skill| skill_field(skill, "sharingScope"))
+                    .unwrap_or("company"),
+                "folderId": folder_id,
+                "sourceType": "local_path",
+                "sourceLocator": candidate.locator,
+                "metadata": metadata,
+                "fileInventory": inventory_json,
+                "label": if existing.is_some() { "Imported update" } else { "Initial version" },
+            }),
+        )
+        .await
+        .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))
+}
+
+// ── W3-32 S4: skill audit ──
+
+async fn audit_skill_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, skill_raw)): Path<(String, String)>,
+) -> Result<Response, SourceEdgeError> {
+    let company_id = match company_id_or_400(&cid) {
+        Ok(id) => id,
+        Err(response) => return Ok(response),
+    };
+    actor.require_company(company_id)?;
+    let skill = load_skill_optional(&state, company_id, &skill_raw).await?;
+    let mut resource = json!({"skillId": skill_raw});
+    if let Some(existing) = &skill {
+        if let Some(key) = skill_field(existing, "key") {
+            resource["skillKey"] = json!(key);
+        }
+        if let Some(source_type) = skill_field(existing, "sourceType") {
+            resource["sourceType"] = json!(source_type);
+        }
+        if let Some(locator) = skill_field(existing, "sourceLocator") {
+            resource["sourceLocator"] = json!(locator);
+        }
+    }
+    assert_can_mutate_company_skills(&state, &actor, company_id, "skills.test", &resource)
+        .await
+        .map_err(SourceEdgeError::Raw)?;
+    let Some(skill) = skill else {
+        return Ok(raw_json(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Skill not found"}),
+        ));
+    };
+    let skill_id = skill_field(&skill, "id").unwrap_or_default().to_owned();
+    let metadata = skill_metadata(&skill);
+    let origin_hash = metadata
+        .get("originHash")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let source_type = skill_field(&skill, "sourceType").unwrap_or("").to_owned();
+    let has_version = skill_field(&skill, "currentVersionId").is_some();
+    let version_arm = has_version
+        && (source_type != "local_path"
+            || metadata
+                .get("skillSourceId")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+            || metadata.get("sourceKind").and_then(Value::as_str) == Some("paperclip_bundled"));
+    let audit: Value = if version_arm {
+        let files = skill_inventory_files(&state, company_id, &skill).await?;
+        audit_inventory(&skill_id, &files, origin_hash.as_deref()).await
+    } else if source_type == "catalog" || source_type == "local_path" {
+        match accepted_dir(&skill) {
+            Some(dir_text) if std::path::Path::new(&dir_text).is_dir() => {
+                let dir = std::path::PathBuf::from(&dir_text);
+                let files = collect_local_inventory(&dir, "full").unwrap_or_default();
+                let expected: Option<Vec<String>> = {
+                    let version_files = skill_inventory_files(&state, company_id, &skill).await?;
+                    let from_version: Vec<String> =
+                        version_files.iter().map(|f| f.path.clone()).collect();
+                    if from_version.is_empty() {
+                        None
+                    } else {
+                        Some(from_version)
+                    }
+                };
+                audit_inventory_expected(
+                    &skill_id,
+                    &files,
+                    origin_hash.as_deref(),
+                    expected.as_deref(),
+                )
+                .await
+            }
+            _ => json!({
+                "skillId": skill_id,
+                "installedHash": Value::Null,
+                "originHash": origin_hash,
+                "verdict": "fail",
+                "codes": ["origin_unavailable"],
+                "findings": [{
+                    "code": "origin_unavailable",
+                    "severity": "error",
+                    "message": "Skill files are not available on disk for audit.",
+                    "path": Value::Null,
+                }],
+                "scannedAt": crate::routes_skill_sources::fmt_rfc3339_now(),
+                "scanVersion": SKILL_AUDIT_SCAN_VERSION,
+            }),
+        }
+    } else {
+        return Err(SourceEdgeError::Api(ApiError::validation(
+            "Only local-path and catalog-managed company skills support audit.",
+        )));
+    };
+    persist_audit_metadata(&state, company_id, &skill, &audit).await?;
+    let (actor_type, actor_id) = match &actor {
+        Actor::Board { user_id, .. } if !user_id.is_nil() => {
+            ("user".to_owned(), user_id.to_string())
+        }
+        Actor::Board { .. } => ("user".to_owned(), "local-board".to_owned()),
+        Actor::Agent { agent_id, .. } => ("agent".to_owned(), agent_id.to_string()),
+        Actor::None => ("user".to_owned(), "local-board".to_owned()),
+    };
+    let _ = state
+        .store
+        .log_activity(
+            company_id,
+            &actor_type,
+            &actor_id,
+            "company.skill_audited",
+            "company_skill",
+            &skill_raw,
+            None,
+            None,
+            &json!({
+                "verdict": audit.get("verdict").cloned().unwrap_or(Value::Null),
+                "codes": audit.get("codes").cloned().unwrap_or(json!([])),
+                "installedHash": audit.get("installedHash").cloned().unwrap_or(Value::Null),
+                "originHash": audit.get("originHash").cloned().unwrap_or(Value::Null),
+                "scanVersion": audit.get("scanVersion").cloned().unwrap_or(Value::Null),
+            }),
+        )
+        .await;
+    Ok(Json(audit).into_response())
+}
+
+// ── W3-32 S5: skill reset ──
+
+async fn reset_skill_route(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, skill_raw)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Result<Response, SourceEdgeError> {
+    let body_value = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let force = match body_value.get("force") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(SourceEdgeError::Api(ApiError::validation(
+                "force must be a boolean",
+            )));
+        }
+    };
+    let expected_version: Option<Option<String>> = match body_value.get("expectedVersionId") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) => Some(Some(
+            Uuid::parse_str(text)
+                .map_err(|_| {
+                    SourceEdgeError::Api(ApiError::validation("expectedVersionId must be a UUID"))
+                })?
+                .to_string(),
+        )),
+        Some(_) => {
+            return Err(SourceEdgeError::Api(ApiError::validation(
+                "expectedVersionId must be a UUID",
+            )));
+        }
+    };
+    let company_id = match company_id_or_400(&cid) {
+        Ok(id) => id,
+        Err(response) => return Ok(response),
+    };
+    actor.require_company(company_id)?;
+    let skill = load_skill_optional(&state, company_id, &skill_raw).await?;
+    let mut resource = json!({"skillId": skill_raw});
+    if let Some(existing) = &skill {
+        if let Some(key) = skill_field(existing, "key") {
+            resource["skillKey"] = json!(key);
+        }
+        if let Some(source_type) = skill_field(existing, "sourceType") {
+            resource["sourceType"] = json!(source_type);
+        }
+        if let Some(locator) = skill_field(existing, "sourceLocator") {
+            resource["sourceLocator"] = json!(locator);
+        }
+    }
+    assert_can_mutate_company_skills(&state, &actor, company_id, "skills.reset", &resource)
+        .await
+        .map_err(SourceEdgeError::Raw)?;
+    let Some(skill) = skill else {
+        return Ok(raw_json(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Skill not found"}),
+        ));
+    };
+    if skill_field(&skill, "sourceType") != Some("catalog") {
+        return Err(SourceEdgeError::Api(ApiError::validation(
+            "Only catalog-managed company skills support reset.",
+        )));
+    }
+    if let Some(expected) = &expected_version
+        && expected.as_deref() != skill_field(&skill, "currentVersionId")
+    {
+        return Err(SourceEdgeError::Api(ApiError::conflict(
+            "Skill version changed. Read the current version before retrying.",
+        )));
+    }
+    let metadata = skill_metadata(&skill);
+    let origin_hash = metadata
+        .get("originHash")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if metadata
+        .get("originVersionId")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.is_empty())
+    {
+        // Managed-content origin read is the deferred
+        // substrate (W3-32c); loud pinned 409 (plan D8).
+        return Err(SourceEdgeError::Raw(raw_json(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "Pinned catalog origin bytes are unavailable; run skills update explicitly instead.",
+                "updateHoldReason": "origin_unavailable",
+            }),
+        )));
+    }
+    let Some(origin_hash) = origin_hash else {
+        return Err(SourceEdgeError::Raw(raw_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "Catalog skill origin metadata is incomplete.",
+                "updateHoldReason": "origin_unavailable",
+            }),
+        )));
+    };
+    let skill_id = skill_field(&skill, "id").unwrap_or_default().to_owned();
+    // Pre-audit + persist (TS pinned arm order).
+    let current_files = skill_inventory_files(&state, company_id, &skill).await?;
+    let pre_audit = audit_inventory(&skill_id, &current_files, Some(&origin_hash)).await;
+    persist_audit_metadata(&state, company_id, &skill, &pre_audit).await?;
+    if pre_audit.get("installedHash").and_then(Value::as_str) != Some(origin_hash.as_str())
+        && !force
+    {
+        return Err(SourceEdgeError::Raw(raw_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "Skill reset would discard local modifications; rerun with --force after confirming reset.",
+                "updateHoldReason": "local_modifications",
+                "audit": pre_audit,
+            }),
+        )));
+    }
+    // Origin bytes: vendored catalog bodies when the
+    // manifest contentHash still pins the origin (W3-32c
+    // owns the FS snapshot materialization path).
+    let catalog_id = metadata
+        .get("catalogId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let manifest = crate::routes_catalog::skills_manifest()?;
+    let entries = crate::routes_catalog::manifest_entries(manifest, "skills");
+    let origin_entry = entries
+        .iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(catalog_id.as_str()))
+        .cloned();
+    let origin_entry = match origin_entry {
+        Some(entry)
+            if entry.get("contentHash").and_then(Value::as_str) == Some(origin_hash.as_str())
+                && entry.get("source").is_none() =>
+        {
+            entry
+        }
+        _ => {
+            return Err(SourceEdgeError::Raw(raw_json(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "Pinned catalog origin bytes are unavailable; run skills update explicitly instead.",
+                    "updateHoldReason": "origin_unavailable",
+                }),
+            )));
+        }
+    };
+    let skill_path = origin_entry
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut origin_files: Vec<InventoryFile> = Vec::new();
+    for file in origin_entry
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let file_path = file
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let body = crate::routes_catalog::vendored_skill_body(&skill_path, &file_path).ok_or_else(
+            || SourceEdgeError::Api(ApiError::internal("vendored catalog body missing")),
+        )?;
+        origin_files.push(InventoryFile {
+            path: file_path,
+            kind: file
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("other")
+                .to_owned(),
+            content: body.to_owned(),
+            encoding: None,
+            executable: false,
+        });
+    }
+    let origin_audit = audit_inventory(&skill_id, &origin_files, Some(&origin_hash)).await;
+    if origin_audit.get("installedHash").and_then(Value::as_str) != Some(origin_hash.as_str())
+        || origin_audit.get("verdict").and_then(Value::as_str) == Some("fail")
+    {
+        let hold = if origin_audit.get("verdict").and_then(Value::as_str) == Some("fail") {
+            "audit_hard_stop"
+        } else {
+            "origin_unavailable"
+        };
+        return Err(SourceEdgeError::Raw(raw_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "Pinned catalog origin failed audit and cannot be restored.",
+                "updateHoldReason": hold,
+                "audit": origin_audit,
+            }),
+        )));
+    }
+    let markdown = origin_files
+        .iter()
+        .find(|file| file.path == "SKILL.md")
+        .map(|file| file.content.clone())
+        .ok_or_else(|| {
+            SourceEdgeError::Api(ApiError::internal("catalog skill missing SKILL.md"))
+        })?;
+    let mut restored_metadata = metadata.clone();
+    if let Some(map) = restored_metadata.as_object_mut() {
+        map.insert("originSnapshotLocator".to_owned(), Value::Null);
+        map.insert("installedHash".to_owned(), json!(origin_hash));
+        map.insert("userModifiedAt".to_owned(), Value::Null);
+        map.insert("updateHoldReason".to_owned(), Value::Null);
+        map.insert("auditVerdict".to_owned(), json!("pass"));
+        map.insert("auditCodes".to_owned(), json!([]));
+        map.insert(
+            "auditScannedAt".to_owned(),
+            json!(crate::routes_skill_sources::fmt_rfc3339_now()),
+        );
+        map.insert(
+            "auditScanVersion".to_owned(),
+            json!(SKILL_AUDIT_SCAN_VERSION),
+        );
+    }
+    let inventory_json: Vec<Value> = origin_files
+        .iter()
+        .map(|file| {
+            json!({
+                "path": file.path,
+                "kind": file.kind,
+                "content": file.content,
+            })
+        })
+        .collect();
+    let categories: Vec<Value> = skill
+        .get("categories")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let saved = state
+        .store
+        .install_catalog_company_skill(
+            company_id,
+            &json!({
+                "key": skill_field(&skill, "key").unwrap_or_default(),
+                "slug": skill_field(&skill, "slug").unwrap_or_default(),
+                "name": skill_field(&skill, "name").unwrap_or_default(),
+                "description": skill.get("description").cloned().unwrap_or(Value::Null),
+                "markdown": markdown,
+                "categories": categories,
+                "sharingScope": skill_field(&skill, "sharingScope").unwrap_or("company"),
+                "folderId": skill_field(&skill, "folderId")
+                    .and_then(|text| Uuid::parse_str(text).ok()),
+                "sourceType": "catalog",
+                "sourceLocator": skill.get("sourceLocator").cloned().unwrap_or(Value::Null),
+                "metadata": restored_metadata,
+                "fileInventory": inventory_json,
+                "label": "Reset to installed catalog origin",
+            }),
+        )
+        .await
+        .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?;
+    // Post-audit (TS: fail → persist + 422).
+    let post_audit = audit_inventory(&skill_id, &origin_files, Some(&origin_hash)).await;
+    if post_audit.get("installedHash").and_then(Value::as_str) != Some(origin_hash.as_str())
+        || post_audit.get("verdict").and_then(Value::as_str) == Some("fail")
+    {
+        let _ = persist_audit_metadata(&state, company_id, &saved, &post_audit).await;
+        let hold = if post_audit.get("verdict").and_then(Value::as_str) == Some("fail") {
+            "audit_hard_stop"
+        } else {
+            "origin_unavailable"
+        };
+        return Err(SourceEdgeError::Raw(raw_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "Catalog reset did not restore a passing pinned origin.",
+                "updateHoldReason": hold,
+                "audit": post_audit,
+            }),
+        )));
+    }
+    let saved = persist_audit_metadata(&state, company_id, &saved, &post_audit).await?;
+    let (actor_type, actor_id) = match &actor {
+        Actor::Board { user_id, .. } if !user_id.is_nil() => {
+            ("user".to_owned(), user_id.to_string())
+        }
+        Actor::Board { .. } => ("user".to_owned(), "local-board".to_owned()),
+        Actor::Agent { agent_id, .. } => ("agent".to_owned(), agent_id.to_string()),
+        Actor::None => ("user".to_owned(), "local-board".to_owned()),
+    };
+    let _ = state
+        .store
+        .log_activity(
+            company_id,
+            &actor_type,
+            &actor_id,
+            "company.skill_reset",
+            "company_skill",
+            &skill_raw,
+            None,
+            None,
+            &json!({
+                "slug": skill_field(&skill, "slug").unwrap_or_default(),
+                "previousOriginHash": metadata.get("originHash").cloned().unwrap_or(Value::Null),
+                "previousOriginVersion": metadata.get("originVersion").cloned().unwrap_or(Value::Null),
+                "newOriginHash": saved
+                    .get("metadata")
+                    .and_then(|m| m.get("originHash"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                "newOriginVersion": saved
+                    .get("metadata")
+                    .and_then(|m| m.get("originVersion"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                "driftDetected": metadata.get("userModifiedAt").is_some_and(|v| !v.is_null()),
+                "force": force,
+                "auditVerdict": saved
+                    .get("metadata")
+                    .and_then(|m| m.get("auditVerdict"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            }),
+        )
+        .await;
+    Ok(Json(saved).into_response())
+}
+
 // ── W3-31 S3: update-status / update-diff / install-update ──
 
 use crate::routes_skill_sources::{
@@ -3798,8 +6325,6 @@ use crate::services::skill_update_diff::{
     PackageSnapshot, diff_skill_package_files, package_snapshot,
 };
 use paperclip_db::CompanySkillSourceDetailRow;
-
-const SKILLS_CATALOG_MANIFEST: &str = include_str!("../assets/skills-catalog.json");
 
 fn skill_field<'a>(skill: &'a Value, key: &str) -> Option<&'a str> {
     skill.get(key).and_then(Value::as_str)
@@ -3940,18 +6465,7 @@ fn with_status_meta(mut body: Value, skill: &Value) -> Value {
 }
 
 fn catalog_content_hash(catalog_id: &str) -> Option<String> {
-    use std::sync::OnceLock;
-    static MANIFEST: OnceLock<Value> = OnceLock::new();
-    let manifest = MANIFEST
-        .get_or_init(|| serde_json::from_str(SKILLS_CATALOG_MANIFEST).unwrap_or(Value::Null));
-    manifest
-        .get("skills")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(catalog_id))
-        .and_then(|entry| entry.get("contentHash"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    crate::routes_catalog::catalog_skill_content_hash(catalog_id)
 }
 
 async fn legacy_update_status(

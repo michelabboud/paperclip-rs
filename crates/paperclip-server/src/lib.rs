@@ -2503,6 +2503,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Diff a tracked skill against its latest upstream revision",
     ),
     (
+        "/api/skills/catalog/{catalogId}/files",
+        &["get"],
+        "Read one file of a shipped catalog skill",
+    ),
+    (
+        "/api/companies/{cid}/skills/install-catalog",
+        &["post"],
+        "Install a shipped catalog skill into the company",
+    ),
+    (
+        "/api/companies/{cid}/skills/browse-project",
+        &["post"],
+        "Browse a project workspace folder for local skills",
+    ),
+    (
+        "/api/companies/{cid}/skills/scan-projects",
+        &["post"],
+        "Scan project workspaces for local skills and optionally import them",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/audit",
+        &["post"],
+        "Audit a local-path or catalog-managed skill and persist the result",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/reset",
+        &["post"],
+        "Reset a catalog-managed skill to its pinned origin",
+    ),
+    (
         "/api/companies/{cid}/skills/{skillId}/install-update",
         &["post"],
         "Install the latest upstream update of a tracked skill",
