@@ -57,6 +57,7 @@ pub mod routes_mcp4;
 pub mod routes_mcp5;
 pub mod routes_mcp_app_views;
 pub mod routes_mcp_skills;
+pub mod routes_onboarding_chat;
 pub mod routes_onboarding_seed;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
@@ -414,6 +415,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
         .merge(routes_agent_setup_progress::routes())
+        .merge(routes_onboarding_chat::routes())
         .merge(routes_onboarding_seed::routes())
         .merge(routes_prompt_injection_prevention::routes())
         .merge(routes_skill_test_fixtures::routes())
@@ -3052,6 +3054,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agent-setup-progress/{id}/finish",
         &["post"],
         "Finish the agent setup checklist",
+    ),
+    (
+        "/api/companies/{cid}/chats/{agentRef}/onboarding",
+        &["post"],
+        "Open the onboarding chat with an agent",
+    ),
+    (
+        "/api/companies/{cid}/chats/{agentRef}/onboarding/greeting",
+        &["post"],
+        "Prepare the onboarding greeting",
     ),
     (
         "/api/companies/{cid}/onboarding-seed",

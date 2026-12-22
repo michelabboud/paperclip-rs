@@ -10545,6 +10545,288 @@ impl Store {
         Ok(total)
     }
 
+    /// The onboarding conversation for one (company, agent, user)
+    /// triple (W4-33), if it exists.
+    pub async fn get_onboarding_conversation(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        user_id: &str,
+    ) -> StoreResult<Option<Issue>> {
+        let row = sqlx::query(
+            "SELECT id FROM issues WHERE company_id = ? \
+             AND conversation_agent_id = ? AND conversation_user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => {
+                let id = parse_uuid("id", &text(&row, "id")?)?;
+                Ok(Some(self.get_issue(id).await?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Find-or-create the onboarding chat conversation (W4-33):
+    /// exact (company, agent, user) triple; a hit returns as-is
+    /// with no writes or seed read. On create, the description is
+    /// the seed-context JSON (`organization`, company-level
+    /// `goals`, `initialIdea`/`initialDetails` from the W4-34
+    /// seed row, explicit nulls when absent) and one
+    /// `issue.conversation_opened` activity lands in the same tx.
+    /// Chats are unnumbered (`issue_number`/`identifier` NULL).
+    pub async fn ensure_onboarding_chat(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        agent_name: &str,
+        user_id: &str,
+    ) -> StoreResult<Issue> {
+        let mut tx = self.begin_write().await?;
+        let existing = sqlx::query(
+            "SELECT id FROM issues WHERE company_id = ? \
+             AND conversation_agent_id = ? AND conversation_user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing {
+            let id = parse_uuid("id", &text(&row, "id")?)?;
+            let issue = Self::get_issue_on(&mut *tx, id).await?;
+            tx.commit().await?;
+            return Ok(issue);
+        }
+
+        let organization: Option<String> = {
+            let row = sqlx::query("SELECT name FROM companies WHERE id = ?")
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+            match row {
+                Some(row) => opt_text(&row, "name")?,
+                None => None,
+            }
+        };
+        let goal_rows = sqlx::query(
+            "SELECT title, description FROM goals \
+             WHERE company_id = ? AND level = 'company' \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut goals = Vec::with_capacity(goal_rows.len());
+        for goal in &goal_rows {
+            goals.push(serde_json::json!({
+                "title": text(goal, "title")?,
+                "description": opt_text(goal, "description")?,
+            }));
+        }
+        let seed = Self::get_onboarding_seed_on(&mut tx, company_id).await?;
+        let (initial_idea, initial_details) = match &seed {
+            Some(row) => (row.first_task_title.clone(), row.first_task_details.clone()),
+            None => (None, None),
+        };
+        let description = serde_json::json!({
+            "organization": organization,
+            "goals": goals,
+            "initialIdea": initial_idea,
+            "initialDetails": initial_details,
+        })
+        .to_string();
+
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let inserted = sqlx::query(
+            "INSERT INTO issues \
+             (id, company_id, title, description, status, scope, visibility, \
+              origin_kind, assignee_agent_id, created_by_user_id, \
+              conversation_agent_id, conversation_user_id, conversation_state, \
+              conversation_session_generation, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'in_review', 'chat', 'private', \
+                     'onboarding_chat', ?, ?, ?, ?, 'waiting', 0, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(format!("Chat with {agent_name}"))
+        .bind(&description)
+        .bind(agent_id.to_string())
+        .bind(user_id)
+        .bind(agent_id.to_string())
+        .bind(user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await;
+        if let Err(sqlx::Error::Database(ref db_err)) = inserted
+            && db_err.is_unique_violation()
+        {
+            // Concurrent creator won the identity index; the
+            // winner's row is the answer (drop tx = rollback).
+            drop(tx);
+            if let Some(issue) = self
+                .get_onboarding_conversation(company_id, agent_id, user_id)
+                .await?
+            {
+                return Ok(issue);
+            }
+            return Err(StoreError::Conflict(
+                "onboarding conversation identity contention".to_owned(),
+            ));
+        }
+        inserted?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            user_id,
+            "issue.conversation_opened",
+            "issue",
+            &id.to_string(),
+            None,
+            None,
+            &serde_json::json!({ "agentId": agent_id, "onboarding": true }),
+        )
+        .await?;
+        let issue = Self::get_issue_on(&mut *tx, id).await?;
+        tx.commit().await?;
+        Ok(issue)
+    }
+
+    /// Prepare the onboarding greeting (W4-33): when the
+    /// predicate holds (onboarding origin, generation 0, zero
+    /// live comments) this writes exactly one system welcome
+    /// comment plus the human-only welcome-choice interaction in
+    /// one transaction and returns `true`; otherwise `false` with
+    /// zero writes. Never enqueues a wakeup (W4-33b owns that).
+    pub async fn prepare_onboarding_greeting(
+        &self,
+        issue_id: Uuid,
+        agent_name: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT company_id, origin_kind, conversation_agent_id, \
+                    conversation_user_id, conversation_session_generation \
+             FROM issues WHERE id = ?",
+        )
+        .bind(issue_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound("issue".to_owned()))?;
+        let company_id = parse_uuid("company_id", &text(&row, "company_id")?)?;
+        let origin_kind = opt_text(&row, "origin_kind")?;
+        let conversation_agent_id = opt_uuid(&row, "conversation_agent_id")?;
+        let conversation_user_id = opt_text(&row, "conversation_user_id")?;
+        let generation = int(&row, "conversation_session_generation")?;
+        let comment_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM issue_comments \
+             WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let needed = conversation_agent_id.is_some()
+            && origin_kind.as_deref() == Some("onboarding_chat")
+            && generation == 0
+            && comment_count == 0;
+        if !needed {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let agent_id = conversation_agent_id.expect("predicate checked");
+        let stamp = fmt_time(now());
+        let comment_id = new_id();
+        let body = format!("Welcome to Paperclip! I’m {agent_name}, your first agent teammate.");
+        let metadata = serde_json::json!({
+            "version": 1,
+            "sections": [],
+            "onboardingWelcomeAgentId": agent_id,
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO issue_comments \
+             (id, company_id, issue_id, author_agent_id, author_user_id, \
+              author_type, created_by_run_id, body, metadata, created_at, updated_at) \
+             VALUES (?, ?, ?, NULL, NULL, 'system', NULL, ?, ?, ?, ?)",
+        )
+        .bind(comment_id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(&body)
+        .bind(&metadata)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "system",
+            "onboarding",
+            "issue.comment_added",
+            "issue",
+            &issue_id.to_string(),
+            None,
+            None,
+            &serde_json::json!({ "commentId": comment_id }),
+        )
+        .await?;
+
+        let interaction_id = new_id();
+        sqlx::query(
+            "INSERT INTO issue_thread_interactions \
+             (id, company_id, issue_id, kind, status, continuation_policy, \
+              requested_resolver_policy, effective_resolver_policy, \
+              resolver_policy_provenance, effective_resolver_policy_source, \
+              idempotency_key, origin_comment_ids, source_comment_id, \
+              source_run_id, title, summary, created_by_agent_id, \
+              addressee_agent_id, addressee_user_id, created_by_user_id, \
+              payload, created_at, updated_at) \
+             VALUES (?, ?, ?, 'ask_user_questions', 'pending', 'wake_assignee', \
+                     'human_only', 'human_only', 'explicit', 'requested', \
+                     ?, '[]', ?, NULL, ?, NULL, NULL, NULL, ?, NULL, ?, ?, ?)",
+        )
+        .bind(interaction_id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(format!("onboarding-welcome-choice:{issue_id}"))
+        .bind(comment_id.to_string())
+        .bind("Choose a starting point")
+        .bind(conversation_user_id.as_deref())
+        .bind(onboarding_welcome_payload().to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "system",
+            "onboarding",
+            "issue.thread_interaction_created",
+            "issue",
+            &issue_id.to_string(),
+            None,
+            None,
+            &serde_json::json!({
+                "interactionId": interaction_id,
+                "interactionKind": "ask_user_questions",
+                "interactionStatus": "pending",
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Sync declared jobs into `plugin_jobs` (W3-39; TS
     /// `syncJobDeclarations`, plugin-job-store.ts:145-209):
     /// unknown plugin -> NotFound (TS `Plugin not found: {id}`);
@@ -17267,6 +17549,63 @@ fn has_built_in_agent_marker(metadata: Option<&str>) -> bool {
                 .all(|entry| entry.as_str().is_some_and(|s| !s.trim().is_empty()))
         });
     key_ok && feature_keys_ok
+}
+
+/// TS `onboardingWelcomeQuestionPayload()` (question-set.ts:54-76
+/// projected through `:11-51`): the fixed two-question welcome
+/// choice stored on the greeting interaction.
+fn onboarding_welcome_payload() -> Value {
+    let help_text = "If you choose the goals interview, I’ll use your signup name and email to look for public information about your work.";
+    let options = serde_json::json!([
+        {"id": "interview", "label": "Interview me about my goals"},
+        {"id": "show_capabilities", "label": "Tell me what Paperclip can do"},
+        {"id": "do_task", "label": "Help me accomplish a task"},
+    ]);
+    serde_json::json!({
+        "version": 1,
+        "submitLabel": "Continue",
+        "questionSet": {
+            "schema": "paperclip.question_set.v1",
+            "submitLabel": "Continue",
+            "questions": [
+                {
+                    "id": "what_next",
+                    "prompt": "What would you like to do first?",
+                    "helpText": help_text,
+                    "answerMode": "single_select",
+                    "required": true,
+                    "options": options,
+                },
+                {
+                    "id": "task_description",
+                    "prompt": "Describe the task you want help with",
+                    "answerMode": "text",
+                    "required": false,
+                },
+            ],
+        },
+        "questions": [
+            {
+                "id": "what_next",
+                "prompt": "What would you like to do first?",
+                "helpText": help_text,
+                "selectionMode": "single",
+                "required": true,
+                "allowOther": false,
+                "options": options,
+            },
+            {
+                "id": "task_description",
+                "prompt": "Describe the task you want help with",
+                "selectionMode": "single",
+                "required": false,
+                "allowOther": true,
+                "options": [
+                    {"id": "paperclip_text_answer", "label": "Type an answer", "freeText": true}
+                ],
+            },
+        ],
+    })
 }
 
 fn prompt_injection_prevention_from(
