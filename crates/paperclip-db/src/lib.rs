@@ -478,6 +478,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0104_company_onboarding_seeds",
         include_str!("../migrations/0104_company_onboarding_seeds.sql"),
     ),
+    (
+        "0105_agent_setup_progress",
+        include_str!("../migrations/0105_agent_setup_progress.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -10165,6 +10169,382 @@ impl Store {
         })
     }
 
+    /// Agent setup progress read by id (W4-24).
+    pub async fn get_agent_setup_progress(
+        &self,
+        id: Uuid,
+    ) -> StoreResult<Option<AgentSetupProgressRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {AGENT_SETUP_PROGRESS_COLUMNS} FROM agent_setup_progress WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(agent_setup_progress_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn get_agent_setup_progress_on(
+        conn: &mut sqlx::AnyConnection,
+        id: Uuid,
+    ) -> StoreResult<Option<AgentSetupProgressRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {AGENT_SETUP_PROGRESS_COLUMNS} FROM agent_setup_progress WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(agent_setup_progress_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Create a setup-progress handoff (W4-24): per-create cleanup
+    /// of same-company rows expired >24h ago (max 100), then insert
+    /// with app-stamped `waiting`/`expires_at = now + 6h`. The
+    /// caller stores only the token hash. Activity
+    /// `agent_setup_progress.created` is written in the same tx.
+    pub async fn create_agent_setup_progress(
+        &self,
+        company_id: Uuid,
+        purpose: &str,
+        subject_id: Option<&str>,
+        token_hash: &str,
+        created_by_user_id: Option<&str>,
+        actor_id: &str,
+    ) -> StoreResult<AgentSetupProgressRow> {
+        let mut tx = self.begin_write().await?;
+        let cutoff = fmt_time(now() - time::Duration::days(1));
+        let stale = sqlx::query(
+            "SELECT id FROM agent_setup_progress \
+             WHERE company_id = ? AND expires_at < ? \
+             ORDER BY expires_at ASC, id ASC LIMIT 100",
+        )
+        .bind(company_id.to_string())
+        .bind(&cutoff)
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in &stale {
+            let id = text(row, "id")?;
+            sqlx::query("DELETE FROM agent_setup_progress WHERE id = ?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let stamp = fmt_time(now());
+        let expires_at = fmt_time(now() + time::Duration::hours(6));
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO agent_setup_progress \
+             (id, company_id, purpose, subject_id, token_hash, status, items, \
+              summary, update_count, created_by_user_id, expires_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'waiting', '[]', NULL, 0, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .bind(purpose)
+        .bind(subject_id)
+        .bind(token_hash)
+        .bind(created_by_user_id)
+        .bind(&expires_at)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_id,
+            "agent_setup_progress.created",
+            "agent_setup_progress",
+            &id.to_string(),
+            None,
+            None,
+            &serde_json::json!({ "purpose": purpose, "subjectId": subject_id }),
+        )
+        .await?;
+        tx.commit().await?;
+        match self.get_agent_setup_progress(id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound("agent setup progress".to_owned())),
+        }
+    }
+
+    /// CAS save shared by the three agent writes (W4-24): updates
+    /// items/status/summary only when `update_count` still equals
+    /// the caller's observed value. `None` = lost the race (or the
+    /// row vanished). Activity is written by the caller wrappers
+    /// inside the same transaction shape.
+    async fn cas_save_agent_setup_progress(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        id: Uuid,
+        expected_update_count: i64,
+        items_json: &str,
+        status: &str,
+        summary: Option<Option<&str>>,
+    ) -> StoreResult<bool> {
+        let stamp = fmt_time(now());
+        let summary_sql = if summary.is_some() {
+            ", summary = ?"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "UPDATE agent_setup_progress SET items = ?, status = ?{summary_sql}, \
+             update_count = update_count + 1, updated_at = ? \
+             WHERE id = ? AND update_count = ?"
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(items_json)
+            .bind(status);
+        if let Some(value) = summary {
+            query = query.bind(value);
+        }
+        let result = query
+            .bind(&stamp)
+            .bind(id.to_string())
+            .bind(expected_update_count)
+            .execute(&mut **tx)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Replace the whole checklist (W4-24): full-array replacement,
+    /// summary reset to null, derived status `in_progress`.
+    /// Returns `None` when the CAS loses. First set (prior items
+    /// empty) logs `agent_setup_progress.started`, later sets log
+    /// `agent_setup_progress.checklist_replaced`.
+    pub async fn set_agent_setup_checklist(
+        &self,
+        id: Uuid,
+        expected_update_count: i64,
+        items_json: &str,
+        item_count: usize,
+    ) -> StoreResult<Option<AgentSetupProgressRow>> {
+        let mut tx = self.begin_write().await?;
+        let current = Self::get_agent_setup_progress_on(&mut tx, id).await?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        if current.update_count != expected_update_count {
+            return Ok(None);
+        }
+        let first_set = serde_json::from_str::<Value>(&current.items_json)
+            .map(|value| value.as_array().is_some_and(|arr| arr.is_empty()))
+            .unwrap_or(true);
+        let saved = Self::cas_save_agent_setup_progress(
+            &mut tx,
+            id,
+            expected_update_count,
+            items_json,
+            "in_progress",
+            Some(None),
+        )
+        .await?;
+        if !saved {
+            return Ok(None);
+        }
+        let action = if first_set {
+            "agent_setup_progress.started"
+        } else {
+            "agent_setup_progress.checklist_replaced"
+        };
+        self.log_activity_on(
+            &mut tx,
+            current.company_id,
+            "system",
+            "agent-setup",
+            action,
+            "agent_setup_progress",
+            &id.to_string(),
+            None,
+            None,
+            &serde_json::json!({ "purpose": current.purpose, "itemCount": item_count }),
+        )
+        .await?;
+        tx.commit().await?;
+        self.get_agent_setup_progress(id).await
+    }
+
+    /// Merge one item by key (W4-24): `detail` None keeps, Some(None)
+    /// clears, Some(Some(s)) replaces. Unknown key →
+    /// `StoreError::NotFound`; stale count → `StoreError::Conflict`.
+    pub async fn update_agent_setup_item(
+        &self,
+        id: Uuid,
+        expected_update_count: i64,
+        key: &str,
+        status: &str,
+        detail: Option<Option<String>>,
+    ) -> StoreResult<AgentSetupProgressRow> {
+        let mut tx = self.begin_write().await?;
+        let current = Self::get_agent_setup_progress_on(&mut tx, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("agent setup progress".to_owned()))?;
+        if current.update_count != expected_update_count {
+            return Err(StoreError::Conflict(
+                "agent_setup_progress_conflict".to_owned(),
+            ));
+        }
+        let mut items = serde_json::from_str::<Value>(&current.items_json)
+            .ok()
+            .and_then(|value| match value {
+                Value::Array(arr) => Some(arr),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let Some(item) = items
+            .iter_mut()
+            .find(|item| item.get("key").and_then(Value::as_str) == Some(key))
+        else {
+            return Err(StoreError::NotFound(key.to_owned()));
+        };
+        item["status"] = Value::String(status.to_owned());
+        if let Some(detail) = &detail {
+            item["detail"] = match detail {
+                Some(text) => Value::String(text.clone()),
+                None => Value::Null,
+            };
+        }
+        let items_json = Value::Array(items).to_string();
+        let saved = Self::cas_save_agent_setup_progress(
+            &mut tx,
+            id,
+            expected_update_count,
+            &items_json,
+            "in_progress",
+            None,
+        )
+        .await?;
+        if !saved {
+            return Err(StoreError::Conflict(
+                "agent_setup_progress_conflict".to_owned(),
+            ));
+        }
+        self.log_activity_on(
+            &mut tx,
+            current.company_id,
+            "system",
+            "agent-setup",
+            "agent_setup_progress.item_updated",
+            "agent_setup_progress",
+            &id.to_string(),
+            None,
+            None,
+            &serde_json::json!({
+                "purpose": current.purpose, "key": key, "status": status
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        match self.get_agent_setup_progress(id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound("agent setup progress".to_owned())),
+        }
+    }
+
+    /// Finish the checklist (W4-24): one-shot verdict. `done`
+    /// forces every item to `done`; `failed` keeps items verbatim.
+    /// Empty + `done` is `InvalidData` (route maps it to the TS
+    /// 422 before calling). CAS loss → `StoreError::Conflict`.
+    pub async fn finish_agent_setup_progress(
+        &self,
+        id: Uuid,
+        expected_update_count: i64,
+        finish_status: &str,
+        summary: Option<String>,
+    ) -> StoreResult<AgentSetupProgressRow> {
+        let mut tx = self.begin_write().await?;
+        let current = Self::get_agent_setup_progress_on(&mut tx, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("agent setup progress".to_owned()))?;
+        if current.update_count != expected_update_count {
+            return Err(StoreError::Conflict(
+                "agent_setup_progress_conflict".to_owned(),
+            ));
+        }
+        let mut items = serde_json::from_str::<Value>(&current.items_json)
+            .ok()
+            .and_then(|value| match value {
+                Value::Array(arr) => Some(arr),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if items.is_empty() && finish_status == "done" {
+            return Err(StoreError::InvalidData(
+                "agent_setup_progress_empty".to_owned(),
+                finish_status.to_owned(),
+            ));
+        }
+        if finish_status == "done" {
+            for item in &mut items {
+                item["status"] = Value::String("done".to_owned());
+            }
+        }
+        let items_json = Value::Array(items).to_string();
+        let saved = Self::cas_save_agent_setup_progress(
+            &mut tx,
+            id,
+            expected_update_count,
+            &items_json,
+            finish_status,
+            Some(summary.as_deref()),
+        )
+        .await?;
+        if !saved {
+            return Err(StoreError::Conflict(
+                "agent_setup_progress_conflict".to_owned(),
+            ));
+        }
+        self.log_activity_on(
+            &mut tx,
+            current.company_id,
+            "system",
+            "agent-setup",
+            "agent_setup_progress.finished",
+            "agent_setup_progress",
+            &id.to_string(),
+            None,
+            None,
+            &serde_json::json!({
+                "purpose": current.purpose, "status": finish_status
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        match self.get_agent_setup_progress(id).await? {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound("agent setup progress".to_owned())),
+        }
+    }
+
+    /// Startup sweep (W4-24): delete rows expired >24h ago in
+    /// batches of 1000, at most 50 batches per call.
+    pub async fn sweep_expired_agent_setup_progress(&self) -> StoreResult<u64> {
+        let cutoff = fmt_time(now() - time::Duration::days(1));
+        let mut total: u64 = 0;
+        for _ in 0..50 {
+            let result = sqlx::query(
+                "DELETE FROM agent_setup_progress WHERE id IN \
+                 (SELECT id FROM agent_setup_progress WHERE expires_at < ? \
+                  ORDER BY expires_at ASC, id ASC LIMIT 1000)",
+            )
+            .bind(&cutoff)
+            .execute(&self.pool)
+            .await?;
+            let deleted = result.rows_affected();
+            total += deleted;
+            if deleted < 1000 {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     /// Sync declared jobs into `plugin_jobs` (W3-39; TS
     /// `syncJobDeclarations`, plugin-job-store.ts:145-209):
     /// unknown plugin -> NotFound (TS `Plugin not found: {id}`);
@@ -15781,6 +16161,26 @@ pub struct OnboardingSeedOutcome {
     pub issue_id: Option<Uuid>,
 }
 
+/// One `agent_setup_progress` row (W4-24, 0105): a board-created
+/// handoff checklist an outside agent updates via bearer token.
+/// Only the token's SHA-256 hex is stored.
+#[derive(Debug, Clone)]
+pub struct AgentSetupProgressRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub purpose: String,
+    pub subject_id: Option<String>,
+    pub token_hash: String,
+    pub status: String,
+    pub items_json: String,
+    pub summary: Option<String>,
+    pub update_count: i64,
+    pub created_by_user_id: Option<String>,
+    pub expires_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// One `plugin_company_settings` row (W3-36, 0082).
 #[derive(Debug, Clone)]
 pub struct PluginCompanySettingsRow {
@@ -16781,6 +17181,28 @@ fn onboarding_seed_from(row: &sqlx::any::AnyRow) -> StoreResult<CompanyOnboardin
         agent_id: opt_uuid(row, "agent_id")?,
         issue_id: opt_uuid(row, "issue_id")?,
         applied_at: text(row, "applied_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+const AGENT_SETUP_PROGRESS_COLUMNS: &str = "id, company_id, purpose, subject_id, \
+    token_hash, status, items, summary, update_count, created_by_user_id, \
+    expires_at, created_at, updated_at";
+
+fn agent_setup_progress_from(row: &sqlx::any::AnyRow) -> StoreResult<AgentSetupProgressRow> {
+    Ok(AgentSetupProgressRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        purpose: text(row, "purpose")?,
+        subject_id: opt_text(row, "subject_id")?,
+        token_hash: text(row, "token_hash")?,
+        status: text(row, "status")?,
+        items_json: text(row, "items")?,
+        summary: opt_text(row, "summary")?,
+        update_count: int(row, "update_count")?,
+        created_by_user_id: opt_text(row, "created_by_user_id")?,
+        expires_at: text(row, "expires_at")?,
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })

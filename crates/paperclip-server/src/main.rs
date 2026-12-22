@@ -57,6 +57,17 @@ async fn main() -> Result<()> {
     let store = paperclip_db::Store::connect(&config.database_url)
         .await
         .context("connect database")?;
+    // Agent setup progress startup sweep (W4-24): delete handoffs
+    // expired >24h ago; failure is logged, never boot-blocking.
+    match store.sweep_expired_agent_setup_progress().await {
+        Ok(swept) if swept > 0 => {
+            tracing::info!(swept, "agent setup progress startup sweep complete");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(%err, "agent setup progress startup sweep failed");
+        }
+    }
     let bind = config.bind_addr().context("resolve bind address")?;
     tracing::info!(
         bind = %bind,

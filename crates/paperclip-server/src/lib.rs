@@ -22,6 +22,7 @@ pub mod routes_adapters;
 pub mod routes_agent_interactions;
 pub mod routes_agent_permission_grants;
 pub mod routes_agent_project_access;
+pub mod routes_agent_setup_progress;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
 pub mod routes_billing_invoices;
@@ -412,6 +413,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
+        .merge(routes_agent_setup_progress::routes())
         .merge(routes_onboarding_seed::routes())
         .merge(routes_prompt_injection_prevention::routes())
         .merge(routes_skill_test_fixtures::routes())
@@ -650,6 +652,33 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             }
             if *method == Method::POST && path == "/api/tool-gateway/tools/call" {
                 return true;
+            }
+            // Agent setup progress (W4-24): the three agent writes
+            // self-authenticate with the per-row `pcsp_` bearer
+            // token (hash compare in-handler; malformed ids answer
+            // the handler's own 404), so these shape-exact forms
+            // are exempt from the actor middleware; the host guard
+            // still applies. Board create stays authenticated.
+            if *method == Method::PUT
+                && let Some(rest) = path.strip_prefix("/api/agent-setup-progress/")
+                && let Some(id) = rest.strip_suffix("/checklist")
+            {
+                return !id.is_empty() && !id.contains('/');
+            }
+            if *method == Method::POST
+                && let Some(rest) = path.strip_prefix("/api/agent-setup-progress/")
+                && let Some((id, key)) = rest.split_once("/items/")
+            {
+                return !id.is_empty()
+                    && !id.contains('/')
+                    && !key.is_empty()
+                    && !key.contains('/');
+            }
+            if *method == Method::POST
+                && let Some(rest) = path.strip_prefix("/api/agent-setup-progress/")
+                && let Some(id) = rest.strip_suffix("/finish")
+            {
+                return !id.is_empty() && !id.contains('/');
             }
             let Some(rest) = path.strip_prefix("/api/board-claim/") else {
                 return false;
@@ -3005,6 +3034,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Update or delete a skill test input",
     ),
     (
+        "/api/companies/{cid}/agent-setup-progress",
+        &["post"],
+        "Create an agent setup progress handoff",
+    ),
+    (
+        "/api/agent-setup-progress/{id}/checklist",
+        &["put"],
+        "Set the agent setup checklist",
+    ),
+    (
+        "/api/agent-setup-progress/{id}/items/{key}",
+        &["post"],
+        "Update one agent setup checklist item",
+    ),
+    (
+        "/api/agent-setup-progress/{id}/finish",
+        &["post"],
+        "Finish the agent setup checklist",
+    ),
+    (
         "/api/companies/{cid}/onboarding-seed",
         &["post"],
         "Apply the onboarding seed",
@@ -3628,6 +3677,55 @@ mod tests {
             &format!("/api/cli-auth/challenges/{uuid}/approve")
         ));
         assert!(!is_auth_exempt(&Method::GET, "/api/cli-auth/me"));
+    }
+
+    // W4-24 agent setup progress shapes: the three token writes
+    // are exempt (handler self-authenticates); board create and
+    // wrong-method/wrong-shape forms stay authenticated.
+    #[test]
+    fn w4_24_agent_setup_progress_shapes_are_auth_exempt() {
+        let id = "3f6b2a1e-8c4d-4e5f-9a0b-1c2d3e4f5a6b";
+        assert!(is_auth_exempt(
+            &Method::PUT,
+            &format!("/api/agent-setup-progress/{id}/checklist")
+        ));
+        assert!(is_auth_exempt(
+            &Method::POST,
+            &format!("/api/agent-setup-progress/{id}/items/aws-creds")
+        ));
+        assert!(is_auth_exempt(
+            &Method::POST,
+            &format!("/api/agent-setup-progress/{id}/finish")
+        ));
+        // Malformed ids still reach the handler (its own 404).
+        assert!(is_auth_exempt(
+            &Method::PUT,
+            "/api/agent-setup-progress/nope/checklist"
+        ));
+        assert!(!is_auth_exempt(
+            &Method::POST,
+            &format!("/api/companies/{id}/agent-setup-progress")
+        ));
+        assert!(!is_auth_exempt(
+            &Method::GET,
+            &format!("/api/agent-setup-progress/{id}/checklist")
+        ));
+        assert!(!is_auth_exempt(
+            &Method::POST,
+            &format!("/api/agent-setup-progress/{id}/checklist")
+        ));
+        assert!(!is_auth_exempt(
+            &Method::PUT,
+            &format!("/api/agent-setup-progress/{id}/finish")
+        ));
+        assert!(!is_auth_exempt(
+            &Method::POST,
+            &format!("/api/agent-setup-progress/{id}/items/a/b")
+        ));
+        assert!(!is_auth_exempt(
+            &Method::POST,
+            &format!("/api/agent-setup-progress/{id}/items/")
+        ));
     }
 
     // Phase 23 security fix: the identity-link preview carries
