@@ -56,6 +56,7 @@ pub mod routes_mcp4;
 pub mod routes_mcp5;
 pub mod routes_mcp_app_views;
 pub mod routes_mcp_skills;
+pub mod routes_onboarding_seed;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
 pub mod routes_plugin_registry;
@@ -411,6 +412,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
+        .merge(routes_onboarding_seed::routes())
         .merge(routes_prompt_injection_prevention::routes())
         .merge(routes_skill_test_fixtures::routes())
         .merge(routes_skill_test_runs::routes())
@@ -3001,6 +3003,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/skills/{skillId}/test-inputs/{inputId}",
         &["patch", "delete"],
         "Update or delete a skill test input",
+    ),
+    (
+        "/api/companies/{cid}/onboarding-seed",
+        &["post"],
+        "Apply the onboarding seed",
     ),
     (
         "/api/companies/{cid}/prompt-injection-prevention",

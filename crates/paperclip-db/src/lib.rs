@@ -474,6 +474,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0103_prompt_injection_prevention",
         include_str!("../migrations/0103_prompt_injection_prevention.sql"),
     ),
+    (
+        "0104_company_onboarding_seeds",
+        include_str!("../migrations/0104_company_onboarding_seeds.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -9841,6 +9845,326 @@ impl Store {
         }
     }
 
+    /// Onboarding seed row read (W4-34). No row = seed never applied.
+    pub async fn get_company_onboarding_seed(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Option<CompanyOnboardingSeedRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {ONBOARDING_SEED_COLUMNS} FROM company_onboarding_seeds \
+             WHERE company_id = ?"
+        )))
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(onboarding_seed_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn get_onboarding_seed_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+    ) -> StoreResult<Option<CompanyOnboardingSeedRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {ONBOARDING_SEED_COLUMNS} FROM company_onboarding_seeds \
+             WHERE company_id = ?"
+        )))
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(onboarding_seed_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Phase A of the onboarding seed (W4-34): prepare the CEO
+    /// agent in its own committed transaction BEFORE the content
+    /// transaction, so a Phase-B failure leaves a reusable agent
+    /// ("Hire first… a retry reuses the committed agent"). Same
+    /// revision short-circuits to the recorded agent id. With a
+    /// name: update the resolved target in place, or create the
+    /// `ceo`/`claude_local` agent. Without a name: adopt the
+    /// resolved target unchanged (possibly `None`).
+    pub async fn prepare_onboarding_seed_agent(
+        &self,
+        company_id: Uuid,
+        revision: &str,
+        agent_name: Option<&str>,
+        agent_role: Option<&str>,
+    ) -> StoreResult<Option<Uuid>> {
+        let mut tx = self.begin_write().await?;
+        let existing = Self::get_onboarding_seed_on(&mut tx, company_id).await?;
+        if let Some(row) = &existing
+            && row.revision == revision
+        {
+            let agent_id = row.agent_id;
+            tx.commit().await?;
+            return Ok(agent_id);
+        }
+        let recorded = existing.as_ref().and_then(|row| row.agent_id);
+        let target = Self::resolve_onboarding_seed_agent_on(&mut tx, company_id, recorded).await?;
+        let name = trim_or_none(agent_name);
+        let role = trim_or_none(agent_role);
+        let agent_id = match (name, target) {
+            (Some(name), Some(id)) => {
+                Self::update_agent_on(
+                    &mut tx,
+                    id,
+                    AgentUpdate {
+                        name: Some(name),
+                        title: Some(role),
+                        ..AgentUpdate::default()
+                    },
+                )
+                .await?;
+                Some(id)
+            }
+            (Some(name), None) => {
+                let id = new_id();
+                Self::create_agent_on(
+                    &mut tx,
+                    id,
+                    company_id,
+                    &name,
+                    &AgentRole::Ceo,
+                    &AdapterType::new("claude_local").map_err(|_| {
+                        StoreError::InvalidData(
+                            "adapter_type".to_owned(),
+                            "claude_local".to_owned(),
+                        )
+                    })?,
+                    &serde_json::json!({}),
+                    Some("system"),
+                    false,
+                )
+                .await?;
+                if role.is_some() {
+                    Self::update_agent_on(
+                        &mut tx,
+                        id,
+                        AgentUpdate {
+                            title: Some(role),
+                            ..AgentUpdate::default()
+                        },
+                    )
+                    .await?;
+                }
+                Some(id)
+            }
+            (None, target) => target,
+        };
+        tx.commit().await?;
+        Ok(agent_id)
+    }
+
+    /// TS `resolveTargetAgentId`: the recorded seed agent if it is
+    /// still in-company, else the first non-terminated `ceo`
+    /// agent without a built-in marker in metadata.
+    async fn resolve_onboarding_seed_agent_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        recorded: Option<Uuid>,
+    ) -> StoreResult<Option<Uuid>> {
+        if let Some(id) = recorded {
+            let row = sqlx::query("SELECT id FROM agents WHERE id = ? AND company_id = ?")
+                .bind(id.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+            if row.is_some() {
+                return Ok(Some(id));
+            }
+        }
+        let rows = sqlx::query(
+            "SELECT id, metadata FROM agents \
+             WHERE company_id = ? AND role = 'ceo' AND status <> 'terminated' \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(company_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &rows {
+            let metadata = opt_text(row, "metadata")?;
+            if !has_built_in_agent_marker(metadata.as_deref()) {
+                return Ok(Some(parse_uuid("id", &text(row, "id")?)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Phase B of the onboarding seed (W4-34): one content
+    /// transaction — mission goal (reuse recorded → default
+    /// company goal → create `company`/`active`), seed-row upsert
+    /// LAST, and the `company.onboarding_seed_applied` activity
+    /// inside the same transaction. Exact-revision replay is a
+    /// zero-write no-op (`changed: false`, stored ids verbatim).
+    /// `issueId` is preserved from the stored row; firstTask never
+    /// creates issues or projects.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_onboarding_seed(
+        &self,
+        company_id: Uuid,
+        revision: &str,
+        mission: Option<&str>,
+        agent_name: Option<&str>,
+        agent_role: Option<&str>,
+        first_task_title: Option<&str>,
+        first_task_details: Option<&str>,
+        prepared_agent_id: Option<Uuid>,
+        actor_id: &str,
+    ) -> StoreResult<OnboardingSeedOutcome> {
+        let mut tx = self.begin_write().await?;
+        let existing = Self::get_onboarding_seed_on(&mut tx, company_id).await?;
+        if let Some(row) = &existing
+            && row.revision == revision
+        {
+            let outcome = OnboardingSeedOutcome {
+                changed: false,
+                goal_id: row.goal_id,
+                agent_id: row.agent_id,
+                issue_id: row.issue_id,
+            };
+            tx.commit().await?;
+            return Ok(outcome);
+        }
+        let mission = trim_or_none(mission);
+        let agent_name = trim_or_none(agent_name);
+        let agent_role = trim_or_none(agent_role);
+        let first_task_title = trim_or_none(first_task_title);
+        let first_task_details = trim_or_none(first_task_details);
+
+        let mut goal_id = existing.as_ref().and_then(|row| row.goal_id);
+        if let Some(mission_text) = &mission {
+            let (title, description) = parse_seed_mission(mission_text);
+            let recorded = goal_id;
+            let still_exists = match recorded {
+                Some(id) => {
+                    let row = sqlx::query("SELECT id FROM goals WHERE id = ? AND company_id = ?")
+                        .bind(id.to_string())
+                        .bind(company_id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    row.is_some()
+                }
+                None => false,
+            };
+            let target = if still_exists {
+                recorded
+            } else {
+                let row = sqlx::query(
+                    "SELECT id FROM goals WHERE company_id = ? \
+                     ORDER BY created_at ASC, id ASC LIMIT 1",
+                )
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+                match row {
+                    Some(row) => Some(parse_uuid("id", &text(&row, "id")?)?),
+                    None => None,
+                }
+            };
+            let stamp = fmt_time(now());
+            goal_id = Some(match target {
+                Some(id) => {
+                    sqlx::query(
+                        "UPDATE goals SET title = ?, description = ?, updated_at = ? \
+                         WHERE id = ?",
+                    )
+                    .bind(&title)
+                    .bind(description.as_deref())
+                    .bind(&stamp)
+                    .bind(id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                    id
+                }
+                None => {
+                    let id = new_id();
+                    sqlx::query(
+                        "INSERT INTO goals \
+                         (id, company_id, title, description, level, status, \
+                          parent_id, owner_agent_id, created_at, updated_at) \
+                         VALUES (?, ?, ?, ?, 'company', 'active', NULL, NULL, ?, ?)",
+                    )
+                    .bind(id.to_string())
+                    .bind(company_id.to_string())
+                    .bind(&title)
+                    .bind(description.as_deref())
+                    .bind(&stamp)
+                    .bind(&stamp)
+                    .execute(&mut *tx)
+                    .await?;
+                    id
+                }
+            });
+        }
+
+        let agent_id = prepared_agent_id;
+        let issue_id = existing.as_ref().and_then(|row| row.issue_id);
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO company_onboarding_seeds \
+             (id, company_id, revision, mission, agent_name, agent_role, \
+              first_task_title, first_task_details, goal_id, agent_id, issue_id, \
+              applied_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id) DO UPDATE SET \
+               revision = excluded.revision, mission = excluded.mission, \
+               agent_name = excluded.agent_name, agent_role = excluded.agent_role, \
+               first_task_title = excluded.first_task_title, \
+               first_task_details = excluded.first_task_details, \
+               goal_id = excluded.goal_id, agent_id = excluded.agent_id, \
+               issue_id = excluded.issue_id, applied_at = excluded.applied_at, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(revision)
+        .bind(mission.as_deref())
+        .bind(agent_name.as_deref())
+        .bind(agent_role.as_deref())
+        .bind(first_task_title.as_deref())
+        .bind(first_task_details.as_deref())
+        .bind(goal_id.map(|id| id.to_string()))
+        .bind(agent_id.map(|id| id.to_string()))
+        .bind(issue_id.map(|id| id.to_string()))
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            "user",
+            actor_id,
+            "company.onboarding_seed_applied",
+            "company",
+            &company_id.to_string(),
+            None,
+            None,
+            &serde_json::json!({
+                "revision": revision,
+                "goalId": goal_id,
+                "agentId": agent_id,
+                "issueId": issue_id,
+            }),
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(OnboardingSeedOutcome {
+            changed: true,
+            goal_id,
+            agent_id,
+            issue_id,
+        })
+    }
+
     /// Sync declared jobs into `plugin_jobs` (W3-39; TS
     /// `syncJobDeclarations`, plugin-job-store.ts:145-209):
     /// unknown plugin -> NotFound (TS `Plugin not found: {id}`);
@@ -15426,6 +15750,37 @@ pub struct PromptInjectionPreventionRow {
     pub updated_at: String,
 }
 
+/// One `company_onboarding_seeds` row (W4-34, 0104): the last
+/// applied onboarding-seed revision per company plus trimmed
+/// snapshot content and goal/agent/issue back-references.
+#[derive(Debug, Clone)]
+pub struct CompanyOnboardingSeedRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub revision: String,
+    pub mission: Option<String>,
+    pub agent_name: Option<String>,
+    pub agent_role: Option<String>,
+    pub first_task_title: Option<String>,
+    pub first_task_details: Option<String>,
+    pub goal_id: Option<Uuid>,
+    pub agent_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub applied_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Outcome of `apply_onboarding_seed` (W4-34): `changed` is false
+/// only on an exact-revision replay (zero writes).
+#[derive(Debug, Clone)]
+pub struct OnboardingSeedOutcome {
+    pub changed: bool,
+    pub goal_id: Option<Uuid>,
+    pub agent_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+}
+
 /// One `plugin_company_settings` row (W3-36, 0082).
 #[derive(Debug, Clone)]
 pub struct PluginCompanySettingsRow {
@@ -16406,6 +16761,90 @@ fn plugin_row_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginRow> {
         installed_at: text(row, "installed_at")?,
         updated_at: text(row, "updated_at")?,
     })
+}
+
+const ONBOARDING_SEED_COLUMNS: &str = "id, company_id, revision, mission, agent_name, \
+    agent_role, first_task_title, first_task_details, goal_id, agent_id, issue_id, \
+    applied_at, created_at, updated_at";
+
+fn onboarding_seed_from(row: &sqlx::any::AnyRow) -> StoreResult<CompanyOnboardingSeedRow> {
+    Ok(CompanyOnboardingSeedRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        revision: text(row, "revision")?,
+        mission: opt_text(row, "mission")?,
+        agent_name: opt_text(row, "agent_name")?,
+        agent_role: opt_text(row, "agent_role")?,
+        first_task_title: opt_text(row, "first_task_title")?,
+        first_task_details: opt_text(row, "first_task_details")?,
+        goal_id: opt_uuid(row, "goal_id")?,
+        agent_id: opt_uuid(row, "agent_id")?,
+        issue_id: opt_uuid(row, "issue_id")?,
+        applied_at: text(row, "applied_at")?,
+        created_at: text(row, "created_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+/// TS `trim() || null` snapshot shaping for seed text fields.
+fn trim_or_none(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|trimmed| !trimmed.is_empty())
+        .map(str::to_owned)
+}
+
+/// TS `parseSeedMission`: first line is the goal title, the trimmed
+/// remainder the description (`null` when empty).
+fn parse_seed_mission(raw: &str) -> (String, Option<String>) {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    let mut lines = trimmed.split('\n');
+    let title = lines.next().unwrap_or("").trim().to_owned();
+    let rest = lines.collect::<Vec<_>>().join("\n");
+    let rest = rest.trim();
+    (
+        title,
+        if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_owned())
+        },
+    )
+}
+
+/// TS `readBuiltInAgentMarker`: `metadata.paperclipBuiltInAgent` is
+/// a plain object with a non-blank string `key` and `featureKeys`
+/// an array whose entries are all non-blank strings.
+fn has_built_in_agent_marker(metadata: Option<&str>) -> bool {
+    let Some(text) = metadata else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let Some(marker) = value.get("paperclipBuiltInAgent") else {
+        return false;
+    };
+    if !marker.is_object() {
+        return false;
+    }
+    let key_ok = marker
+        .get("key")
+        .and_then(Value::as_str)
+        .is_some_and(|key| !key.trim().is_empty());
+    let feature_keys_ok = marker
+        .get("featureKeys")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .all(|entry| entry.as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
+    key_ok && feature_keys_ok
 }
 
 fn prompt_injection_prevention_from(
