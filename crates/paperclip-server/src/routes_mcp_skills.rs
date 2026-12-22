@@ -8,11 +8,17 @@
 //!
 //! Deferred loudly (plan D1/D12/D15, W3-29b): live `resources/read`
 //! fetch on cache miss (named 501 `mcp_transport_unsupported` below),
-//! viewer/agent grant resolution (`resolveConnectionGrant`,
-//! `usableConnectionsForAgent` — the enabled+active connection check
-//! here is the whole usable gate until then), and the `skills/get`
+//! and the `skills/get`
 //! refresh after verification failure (frontmatter mismatch marks the
 //! skill unavailable/verification_failed directly). TS error texts for
+//! Run-identity D18 landed the usable both-check on the agent
+//! files read (`skill_read_usable` below: policy-visible AND
+//! grant-resolving). Frozen absent: plugin-availability leg,
+//! GitHub identity branch (D19), autonomous delegation leg,
+//! interaction creation (allowInteraction=false upstream),
+//! wrapper personal-owner check (no createdBy in agent-run
+//! sessions), and the board-review grant leg.
+//!
 //! platform denials pass through the house authorization port; zod
 //! validation issue text is approximated (status + error pinned).
 
@@ -407,6 +413,186 @@ async fn content_handler(
     }
 }
 
+/// Run-identity D18 usable both-check for the agent skill
+/// read (TS `usableConnectionsForAgent` +
+/// `resolveConnectionGrant`, `tool-gateway.ts:6761,5404`):
+/// the skill's connection must be visible under this
+/// agent's tool policy AND its grant must resolve for the
+/// run's acting person. Deny is the caller's concealed 404.
+async fn skill_read_usable(
+    state: &AppState,
+    company_id: Uuid,
+    agent_id: Uuid,
+    run_id: Uuid,
+    run: &paperclip_db::RunContextRow,
+    connection: &paperclip_db::ToolConnectionRow,
+) -> Result<bool, ApiError> {
+    use crate::routes_tool_profiles::{DecideInput, DecideRunContext, decide_tool_access};
+    // Policy leg: any descriptor of this connection the
+    // agent tool policy allows (or marks require_approval).
+    let descriptors = crate::routes_tool_gateways::build_descriptors(state, company_id).await?;
+    let mut visible = false;
+    for descriptor in descriptors
+        .iter()
+        .filter(|descriptor| descriptor.connection_id == Some(connection.id))
+    {
+        let input = DecideInput {
+            company_id,
+            actor_type: "agent".to_owned(),
+            actor_id: agent_id.to_string(),
+            agent_id: Some(agent_id.to_string()),
+            run: Some(DecideRunContext {
+                heartbeat_run_id: Some(run_id.to_string()),
+                originating_agent_id: Some(agent_id.to_string()),
+                issue_id: run.issue_id.map(|id| id.to_string()),
+                project_id: None,
+                routine_id: None,
+                gateway_id: None,
+                gateway_token_id: None,
+                gateway_public_id: None,
+                client_name: None,
+            }),
+            application_id: descriptor.application_id.map(|id| id.to_string()),
+            connection_id: descriptor.connection_id.map(|id| id.to_string()),
+            catalog_entry_id: Some(descriptor.catalog_entry_id.to_string()),
+            provider_type: Some(descriptor.provider_type.clone()),
+            application_key: descriptor.application_key.clone(),
+            upstream_tool_name: Some(descriptor.upstream_tool_name.clone()),
+            risk_level: Some(descriptor.risk.clone()),
+            tool_name: descriptor.name.clone(),
+            arguments: json!({}),
+            side_effecting: descriptor.risk != "read",
+            consume_rate_limit: false,
+        };
+        let outcome = decide_tool_access(&state.store, &input)
+            .await
+            .map_err(ApiError::from)?;
+        let allowed = outcome
+            .decision
+            .get("allowed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let kind = outcome
+            .decision
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if allowed || kind == "require_approval" {
+            visible = true;
+            break;
+        }
+    }
+    if !visible {
+        return Ok(false);
+    }
+    // Grant leg (`resolveConnectionGrantForSession` with
+    // allowInteraction=false; plugin/GitHub/delegation legs
+    // frozen-absent, see module header).
+    let acting = run
+        .responsible_user_id
+        .as_deref()
+        .and_then(crate::routes_issues::d1_person);
+    let acting_active = match acting.as_deref() {
+        Some(id) => match Uuid::parse_str(id) {
+            Ok(user_id) => state
+                .store
+                .get_active_user_company_role(company_id, user_id)
+                .await?
+                .is_some(),
+            Err(_) => false,
+        },
+        None => false,
+    };
+    let grants = state
+        .store
+        .list_tool_connection_grants(company_id, connection.id)
+        .await?;
+    match connection.credential_policy.as_str() {
+        "per_agent" => {
+            let agent_grants: Vec<&paperclip_db::ConnectionGrantRow> = grants
+                .iter()
+                .filter(|grant| grant.status == "active" && grant.kind == "agent")
+                .collect();
+            if agent_grants.is_empty() {
+                return Ok(false);
+            }
+            if agent_grants
+                .iter()
+                .any(|grant| grant.subject_agent_id.as_deref() == Some(&agent_id.to_string()))
+            {
+                return Ok(true);
+            }
+            let ids: Vec<String> = agent_grants.iter().map(|grant| grant.id.clone()).collect();
+            let delegations = state
+                .store
+                .list_connection_grant_delegations(company_id, &ids)
+                .await?;
+            Ok(delegations
+                .iter()
+                .any(|row| row.agent_id == agent_id.to_string()))
+        }
+        "shared" => {
+            skill_read_org_usable(state, company_id, &grants, acting.as_deref(), acting_active)
+                .await
+        }
+        _ => {
+            // User leg first (TS `findUserGrant`): an acting
+            // person must be an active member; inactive throws
+            // upstream, which surfaces here as not usable.
+            if let Some(acting_id) = acting.as_deref() {
+                if !acting_active {
+                    return Ok(false);
+                }
+                if grants.iter().any(|grant| {
+                    grant.status == "active"
+                        && grant.kind == "user"
+                        && grant.subject_user_id.as_deref() == Some(acting_id)
+                }) {
+                    return Ok(true);
+                }
+            }
+            if connection.credential_policy == "per_user" {
+                return Ok(false);
+            }
+            skill_read_org_usable(state, company_id, &grants, acting.as_deref(), acting_active)
+                .await
+        }
+    }
+}
+
+/// Organization grant leg (`findOrganizationGrant`): the
+/// active default org grant, with the audience rule (an
+/// empty member list admits any acting person; a non-empty
+/// list must include the acting person, who must also be an
+/// active member).
+async fn skill_read_org_usable(
+    state: &AppState,
+    company_id: Uuid,
+    grants: &[paperclip_db::ConnectionGrantRow],
+    acting: Option<&str>,
+    acting_active: bool,
+) -> Result<bool, ApiError> {
+    let Some(grant) = grants
+        .iter()
+        .find(|grant| grant.status == "active" && grant.kind == "organization" && grant.is_default)
+    else {
+        return Ok(false);
+    };
+    if acting.is_some() && !acting_active {
+        return Ok(false);
+    }
+    let members = state
+        .store
+        .list_connection_grant_members(company_id, std::slice::from_ref(&grant.id))
+        .await?;
+    let member_ids: Vec<&str> = members
+        .iter()
+        .filter(|member| member.subject_type == "user")
+        .map(|member| member.subject_id.as_str())
+        .collect();
+    Ok(member_ids.is_empty() || acting.is_some_and(|id| member_ids.contains(&id)))
+}
+
 fn header_run_id(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-paperclip-run-id")
@@ -499,14 +685,14 @@ async fn files_handler(
     {
         return Ok(not_found());
     }
-    let connection_ok = state
+    let Some(connection) = state
         .store
         .get_tool_connection_in_company(company_id, row.connection_id)
         .await?
-        .is_some_and(|connection| connection.enabled && connection.status == "active");
-    if !connection_ok {
+        .filter(|connection| connection.enabled && connection.status == "active")
+    else {
         return Ok(not_found());
-    }
+    };
     let Some(run) = state.store.get_run_context(company_id, run_id).await? else {
         return Ok(run_context_error(
             "Run does not belong to company",
@@ -521,6 +707,12 @@ async fn files_handler(
     }
     if run.status != "running" {
         return Ok(run_context_error("Run is not active", "run_inactive"));
+    }
+    // Run-identity D18 usable both-check (TS
+    // `usableConnectionsForAgent`): policy-visible AND
+    // grant-resolving; deny conceals as the same 404.
+    if !skill_read_usable(&state, company_id, agent_id, run_id, &run, &connection).await? {
+        return Ok(not_found());
     }
 
     let manifest = row
@@ -685,6 +877,72 @@ mod tests {
             )
             .await
             .expect("agent");
+        // Run-identity D18 usable substrate: a catalog entry +
+        // default-allow agent profile binding (policy leg) and
+        // an active per-user grant for the run responsible
+        // (grant leg; the connection is `per_user`).
+        sqlx::query(
+            "INSERT INTO tool_catalog_entries (id, company_id, application_id, connection_id, name, tool_name, description, input_schema, risk_level, version_hash, first_seen_at, last_seen_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'skill_tool', 'skill_tool', 'Skill tool', '{}', 'read', 'vh', ?, ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(company.to_string())
+        .bind(app.id.to_string())
+        .bind(conn.id.to_string())
+        .bind(AT)
+        .bind(AT)
+        .bind(AT)
+        .bind(AT)
+        .execute(state.store.pool())
+        .await
+        .expect("catalog entry");
+        let profile = state
+            .store
+            .create_tool_profile(
+                company,
+                &paperclip_db::NewToolProfile {
+                    profile_key: format!("skill-read-{}", Uuid::now_v7().simple()),
+                    name: "Skill read allow".to_owned(),
+                    description: None,
+                    status: "active".to_owned(),
+                    default_action: "allow".to_owned(),
+                    metadata: json!({}),
+                    entries: vec![],
+                },
+            )
+            .await
+            .expect("profile");
+        state
+            .store
+            .create_profile_binding(
+                company,
+                profile.id,
+                "agent",
+                &agent.id.to_string(),
+                0,
+                &json!({}),
+                None,
+                None,
+            )
+            .await
+            .expect("profile binding");
+        state
+            .store
+            .insert_connection_grant(
+                company,
+                conn.id,
+                "user",
+                Some(&user.id.to_string()),
+                None,
+                "{}",
+                "[]",
+                false,
+                Some(&user.id.to_string()),
+                None,
+                AT,
+            )
+            .await
+            .expect("user grant");
         let run = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, \
@@ -1569,6 +1827,189 @@ mod tests {
                 "path {path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn agent_files_usable_both_check_denies() {
+        let state = local_state().await;
+        let seed = seed(&state, "Skills Fixture").await;
+        let row = approved_cached_skill(&state, &seed).await;
+        let skill = row.id.to_string();
+        // Baseline: both legs resolve.
+        let (status, _, _) = files_call(
+            &state,
+            agent_actor(&seed, Some(seed.run)),
+            &skill,
+            Some("SKILL.md"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Grant leg: revoked user grant conceals as 404.
+        sqlx::query("UPDATE connection_grants SET status = 'revoked' WHERE company_id = ?")
+            .bind(seed.company.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("revoke grant");
+        let (status, _, _) = files_call(
+            &state,
+            agent_actor(&seed, Some(seed.run)),
+            &skill,
+            Some("SKILL.md"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        sqlx::query("UPDATE connection_grants SET status = 'active' WHERE company_id = ?")
+            .bind(seed.company.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("restore grant");
+
+        // Grant leg: responsible left the company (TS
+        // `grant_owner_membership_inactive` throw -> skip).
+        sqlx::query(
+            "UPDATE company_memberships SET status = 'former' \
+             WHERE company_id = ? AND principal_id = ?",
+        )
+        .bind(seed.company.to_string())
+        .bind(seed.user.to_string())
+        .execute(state.store.pool())
+        .await
+        .expect("former membership");
+        let (status, _, _) = files_call(
+            &state,
+            agent_actor(&seed, Some(seed.run)),
+            &skill,
+            Some("SKILL.md"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        sqlx::query(
+            "UPDATE company_memberships SET status = 'active' \
+             WHERE company_id = ? AND principal_id = ?",
+        )
+        .bind(seed.company.to_string())
+        .bind(seed.user.to_string())
+        .execute(state.store.pool())
+        .await
+        .expect("restore membership");
+
+        // Policy leg: no binding targets this agent any more.
+        sqlx::query(
+            "UPDATE tool_profile_bindings SET target_id = '00000000-0000-0000-0000-000000000000' \
+             WHERE company_id = ? AND target_type = 'agent'",
+        )
+        .bind(seed.company.to_string())
+        .execute(state.store.pool())
+        .await
+        .expect("unbind profile");
+        let (status, _, _) = files_call(
+            &state,
+            agent_actor(&seed, Some(seed.run)),
+            &skill,
+            Some("SKILL.md"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        sqlx::query(
+            "UPDATE tool_profile_bindings SET target_id = ? \
+             WHERE company_id = ? AND target_type = 'agent'",
+        )
+        .bind(seed.agent.to_string())
+        .bind(seed.company.to_string())
+        .execute(state.store.pool())
+        .await
+        .expect("restore binding");
+
+        // Grant leg: `unknown` responsible is no person (D1);
+        // a per_user connection then cannot resolve.
+        sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = 'unknown' WHERE id = ?")
+            .bind(seed.run.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("unknown responsible");
+        let (status, _, _) = files_call(
+            &state,
+            agent_actor(&seed, Some(seed.run)),
+            &skill,
+            Some("SKILL.md"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn agent_files_per_agent_grant_exemption() {
+        let state = local_state().await;
+        let seed = seed(&state, "Skills Fixture").await;
+        let row = approved_cached_skill(&state, &seed).await;
+        let skill = row.id.to_string();
+
+        // Revoke the user grant and switch the connection to
+        // per_agent: no agent grant yet -> concealed 404.
+        sqlx::query("UPDATE connection_grants SET status = 'revoked' WHERE company_id = ?")
+            .bind(seed.company.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("revoke user grant");
+        sqlx::query("UPDATE tool_connections SET credential_policy = 'per_agent' WHERE id = ?")
+            .bind(seed.connection.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("per_agent policy");
+        let (status, _, _) = files_call(
+            &state,
+            agent_actor(&seed, Some(seed.run)),
+            &skill,
+            Some("SKILL.md"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Active agent grant resolves with no person leg at
+        // all (TS per-agent exemption): even a former-member
+        // responsible still reads.
+        state
+            .store
+            .insert_connection_grant(
+                seed.company,
+                seed.connection,
+                "agent",
+                None,
+                Some(&seed.agent.to_string()),
+                "{}",
+                "[]",
+                false,
+                None,
+                None,
+                AT,
+            )
+            .await
+            .expect("agent grant");
+        sqlx::query(
+            "UPDATE company_memberships SET status = 'former' \
+             WHERE company_id = ? AND principal_id = ?",
+        )
+        .bind(seed.company.to_string())
+        .bind(seed.user.to_string())
+        .execute(state.store.pool())
+        .await
+        .expect("former membership");
+        let (status, _, _) = files_call(
+            &state,
+            agent_actor(&seed, Some(seed.run)),
+            &skill,
+            Some("SKILL.md"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

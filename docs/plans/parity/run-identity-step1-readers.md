@@ -149,4 +149,25 @@ Checks observed: `--lib authorization setup_identity` 33
 http_actor `local-board` case, 2 setup_identity pins),
 routes_skills_import 36, phase42_worker 20 green. CI lanes
 added: routes_skills_import, phase42_worker, lib
-authorization, lib setup_identity.
+authorization, lib setup_identity. S7 (D18): agent MCP
+skill files read now runs the usable both-check
+(`skill_read_usable`): policy leg (any descriptor of the
+skill's connection allowed or require_approval under the
+agent's tool policy via `build_descriptors` +
+`decide_tool_access`) AND grant leg
+(`per_agent` active agent grant incl. delegation rows;
+`shared` default-org audience rule; `per_user`/other
+active-member + active user grant, with TS
+inactive-throws-as-deny). Acting person = the run row's
+responsible, D1-filtered; any deny conceals as the existing
+404 `mcp_skill_not_found`. Frozen absent: plugin
+availability, GitHub identity branch (D19), autonomous
+delegation leg, interaction creation, wrapper
+personal-owner check, board-review grant leg; catalog/
+authoring surfaces untouched (already board-pinned).
+Checks observed: `--lib mcp_skill` 11 (new both-check deny
+sequence: revoked grant / former member / unbound profile /
+`unknown` responsible; per-agent exemption incl.
+former-member read; seed now carries catalog entry +
+default-allow binding + user grant). Existing CI lane
+`--lib routes_mcp_skills` covers the same tests.
