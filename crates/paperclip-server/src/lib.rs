@@ -64,6 +64,7 @@ pub mod routes_plugins;
 pub mod routes_portability;
 pub mod routes_primary_agent;
 pub mod routes_project_side_panels;
+pub mod routes_prompt_injection_prevention;
 pub mod routes_public_mcp;
 pub mod routes_queued_comments;
 pub mod routes_recent_tasks;
@@ -410,6 +411,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_access_handoff::routes())
         .merge(routes_tool_profiles::routes())
         .merge(routes_tool_connection_read_views::routes())
+        .merge(routes_prompt_injection_prevention::routes())
         .merge(routes_skill_test_fixtures::routes())
         .merge(routes_skill_test_runs::routes())
         .merge(routes_skill_test_reads::routes())
@@ -2999,6 +3001,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/skills/{skillId}/test-inputs/{inputId}",
         &["patch", "delete"],
         "Update or delete a skill test input",
+    ),
+    (
+        "/api/companies/{cid}/prompt-injection-prevention",
+        &["get", "put"],
+        "Get or update prompt injection prevention settings",
+    ),
+    (
+        "/api/companies/{cid}/prompt-injection-prevention/models",
+        &["get"],
+        "List OpenRouter models for prompt injection prevention",
+    ),
+    (
+        "/api/companies/{cid}/prompt-injection-prevention/test",
+        &["post"],
+        "Run the prompt injection prevention settings test",
     ),
     (
         "/api/companies/{cid}/skill-test-run-templates",

@@ -470,6 +470,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0102_skill_repository_snapshots",
         include_str!("../migrations/0102_skill_repository_snapshots.sql"),
     ),
+    (
+        "0103_prompt_injection_prevention",
+        include_str!("../migrations/0103_prompt_injection_prevention.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -9778,6 +9782,65 @@ impl Store {
         }
     }
 
+    /// Prompt-injection prevention settings read (W3-42). No row =
+    /// TS defaults (disabled, default model); callers synthesize.
+    pub async fn get_prompt_injection_prevention_settings(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Option<PromptInjectionPreventionRow>> {
+        let row = sqlx::query(
+            "SELECT company_id, connection_id, grant_id, enabled, model, updated_at \
+             FROM company_prompt_injection_prevention WHERE company_id = ?",
+        )
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(prompt_injection_prevention_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Prompt-injection prevention settings full-replace upsert
+    /// (W3-42). Every column is overwritten together (TS
+    /// onConflictDoUpdate semantics); updated_at is app-stamped.
+    pub async fn upsert_prompt_injection_prevention_settings(
+        &self,
+        company_id: Uuid,
+        connection_id: Option<Uuid>,
+        grant_id: Option<Uuid>,
+        enabled: bool,
+        model: &str,
+    ) -> StoreResult<PromptInjectionPreventionRow> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO company_prompt_injection_prevention \
+             (company_id, connection_id, grant_id, enabled, model, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (company_id) DO UPDATE SET \
+               connection_id = excluded.connection_id, grant_id = excluded.grant_id, \
+               enabled = excluded.enabled, model = excluded.model, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.map(|id| id.to_string()))
+        .bind(grant_id.map(|id| id.to_string()))
+        .bind(if enabled { 1 } else { 0 })
+        .bind(model)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        match self
+            .get_prompt_injection_prevention_settings(company_id)
+            .await?
+        {
+            Some(row) => Ok(row),
+            None => Err(StoreError::NotFound(
+                "prompt injection prevention settings".to_owned(),
+            )),
+        }
+    }
+
     /// Sync declared jobs into `plugin_jobs` (W3-39; TS
     /// `syncJobDeclarations`, plugin-job-store.ts:145-209):
     /// unknown plugin -> NotFound (TS `Plugin not found: {id}`);
@@ -15351,6 +15414,18 @@ pub struct NewPlugin {
     pub package_path: Option<String>,
 }
 
+/// One `company_prompt_injection_prevention` row (W3-42, 0103).
+/// Singleton per company; absent row means TS defaults.
+#[derive(Debug, Clone)]
+pub struct PromptInjectionPreventionRow {
+    pub company_id: Uuid,
+    pub connection_id: Option<Uuid>,
+    pub grant_id: Option<Uuid>,
+    pub enabled: bool,
+    pub model: String,
+    pub updated_at: String,
+}
+
 /// One `plugin_company_settings` row (W3-36, 0082).
 #[derive(Debug, Clone)]
 pub struct PluginCompanySettingsRow {
@@ -16329,6 +16404,19 @@ fn plugin_row_from(row: &sqlx::any::AnyRow) -> StoreResult<PluginRow> {
         package_path: opt_text(row, "package_path")?,
         last_error: opt_text(row, "last_error")?,
         installed_at: text(row, "installed_at")?,
+        updated_at: text(row, "updated_at")?,
+    })
+}
+
+fn prompt_injection_prevention_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<PromptInjectionPreventionRow> {
+    Ok(PromptInjectionPreventionRow {
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        connection_id: opt_uuid(row, "connection_id")?,
+        grant_id: opt_uuid(row, "grant_id")?,
+        enabled: int(row, "enabled")? != 0,
+        model: text(row, "model")?,
         updated_at: text(row, "updated_at")?,
     })
 }

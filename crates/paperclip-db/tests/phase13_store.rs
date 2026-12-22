@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 102);
+        assert_eq!(versions.len(), 103);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -348,6 +348,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[99], "0100_tool_mcp_skills");
         assert_eq!(versions[100], "0101_tool_mcp_app_views");
         assert_eq!(versions[101], "0102_skill_repository_snapshots");
+        assert_eq!(versions[102], "0103_prompt_injection_prevention");
     });
 }
 
