@@ -3120,3 +3120,335 @@ fn run_identity_seed_no_person_and_routine_fallthrough() {
         );
     });
 }
+
+// -- run-identity step 3 S2: claim/checkout capture -------------------
+
+#[test]
+fn run_identity_claim_captures_dispatch_and_message_rows() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "RI8").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let issue_resp = identity_user(&store, "iresp2@example.com").await;
+        let commenter = identity_user(&store, "commenter@example.com").await;
+        identity_member(
+            &store,
+            company.id,
+            issue_resp,
+            "member",
+            "active",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        identity_member(
+            &store,
+            company.id,
+            commenter,
+            "member",
+            "active",
+            "2026-01-02T00:00:00.000Z",
+        )
+        .await;
+        let issue = make_issue(&store, company.id, "Arms", Some(agent.id)).await;
+        sqlx::query("UPDATE issues SET responsible_user_id = ? WHERE id = ?")
+            .bind(issue_resp.to_string())
+            .bind(issue.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("issue responsible");
+
+        let enqueued = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                Some(issue.id),
+                "on_demand",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue");
+        // Seed only at enqueue (arm 6); no rows until claim (D31).
+        assert_eq!(
+            identity_seed(&store, enqueued.id).await.as_deref(),
+            Some(issue_resp.to_string().as_str())
+        );
+        assert!(
+            store
+                .list_run_identity_contexts(company.id, &enqueued.id.to_string())
+                .await
+                .expect("list pre-claim")
+                .is_empty()
+        );
+
+        // A verified-style wake comment joins the run's queue.
+        let comment_id = seed_comment(
+            &store,
+            company.id,
+            issue.id,
+            None,
+            Some(&commenter.to_string()),
+            "please look",
+            STAMP,
+        )
+        .await;
+        let wake_row = sqlx::query("SELECT wakeup_request_id FROM heartbeat_runs WHERE id = ?")
+            .bind(enqueued.id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .expect("run row");
+        let wake_id: String = wake_row.try_get("wakeup_request_id").expect("wake id");
+        sqlx::query(
+            "INSERT INTO queued_comments (company_id, issue_id, queue_id, comment_id, position, created_at) \
+             VALUES (?, ?, ?, ?, 0, ?)",
+        )
+        .bind(company.id.to_string())
+        .bind(issue.id.to_string())
+        .bind(&wake_id)
+        .bind(comment_id.to_string())
+        .bind(STAMP)
+        .execute(store.pool())
+        .await
+        .expect("queue row");
+
+        let claimed = store
+            .claim_next_run(agent.id)
+            .await
+            .expect("claim")
+            .expect("claimed run");
+        assert_eq!(claimed.id, enqueued.id);
+
+        // Arm 2 beats the seed (arm 5/6): dispatch = last commenter,
+        // then the per-comment instruction row (TS initialize).
+        let contexts = store
+            .list_run_identity_contexts(company.id, &enqueued.id.to_string())
+            .await
+            .expect("list");
+        assert_eq!(contexts.len(), 2);
+        assert_eq!(contexts[0].cause, "queued_comment_interrupt");
+        assert_eq!(contexts[0].correlation_id, "dispatch");
+        assert_eq!(contexts[0].revision, 1);
+        assert_eq!(
+            contexts[0].responsible_user_id.as_deref(),
+            Some(commenter.to_string().as_str())
+        );
+        assert_eq!(contexts[1].cause, "instruction");
+        assert_eq!(contexts[1].correlation_id, format!("message:{comment_id}"));
+        assert_eq!(
+            contexts[1].message_id.as_deref(),
+            Some(comment_id.to_string().as_str())
+        );
+        assert_eq!(
+            contexts[1].parent_context_id.as_deref(),
+            Some(contexts[0].id.as_str())
+        );
+        assert_eq!(
+            contexts[1].responsible_user_id.as_deref(),
+            Some(commenter.to_string().as_str())
+        );
+
+        // Last accepted append ends active and stamps the run.
+        let active = store
+            .get_active_run_identity_context(company.id, &enqueued.id.to_string())
+            .await
+            .expect("active")
+            .expect("active row");
+        assert_eq!(active.id, contexts[1].id);
+        assert_eq!(
+            identity_seed(&store, enqueued.id).await.as_deref(),
+            Some(commenter.to_string().as_str())
+        );
+    });
+}
+
+#[test]
+fn run_identity_claim_manual_cause_and_pre0107_queued_run() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "RI9").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let operator = identity_user(&store, "operator@example.com").await;
+        let issue_resp = identity_user(&store, "iresp3@example.com").await;
+        identity_member(
+            &store,
+            company.id,
+            operator,
+            "member",
+            "active",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        identity_member(
+            &store,
+            company.id,
+            issue_resp,
+            "member",
+            "active",
+            "2026-01-02T00:00:00.000Z",
+        )
+        .await;
+
+        // Manual wake: dispatch cause is manual_user_wake (arm 1).
+        let manual_run = store
+            .enqueue_wakeup(
+                company.id,
+                agent.id,
+                None,
+                "on_demand",
+                None,
+                &json!({ "manualUserWake": true }),
+                None,
+                Some("board"),
+                Some(&operator.to_string()),
+            )
+            .await
+            .expect("manual enqueue");
+        store
+            .claim_next_run(agent.id)
+            .await
+            .expect("claim manual")
+            .expect("claimed");
+        let contexts = store
+            .list_run_identity_contexts(company.id, &manual_run.id.to_string())
+            .await
+            .expect("list");
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].cause, "manual_user_wake");
+        assert_eq!(
+            contexts[0].responsible_user_id.as_deref(),
+            Some(operator.to_string().as_str())
+        );
+
+        // Pre-0107 queued run (raw INSERT, no wake row, NULL
+        // responsible): first claim captures rev 1 (D34).
+        let issue = make_issue(&store, company.id, "Legacy", Some(agent.id)).await;
+        sqlx::query("UPDATE issues SET responsible_user_id = ? WHERE id = ?")
+            .bind(issue_resp.to_string())
+            .bind(issue.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("issue responsible");
+        let legacy_id = Uuid::now_v7();
+        let legacy_wake = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, status, run_id, requested_at, created_at, updated_at) \
+             VALUES (?, ?, ?, 'on_demand', 'queued', ?, ?, ?, ?)",
+        )
+        .bind(legacy_wake.to_string())
+        .bind(company.id.to_string())
+        .bind(agent.id.to_string())
+        .bind(legacy_id.to_string())
+        .bind(STAMP)
+        .bind(STAMP)
+        .bind(STAMP)
+        .execute(store.pool())
+        .await
+        .expect("legacy wake row");
+        sqlx::query(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, wakeup_request_id, context_snapshot, created_at, updated_at) \
+             VALUES (?, ?, ?, 'issue', ?, 'queued', ?, '{}', ?, ?)",
+        )
+        .bind(legacy_id.to_string())
+        .bind(company.id.to_string())
+        .bind(agent.id.to_string())
+        .bind(issue.id.to_string())
+        .bind(legacy_wake.to_string())
+        .bind(STAMP)
+        .bind(STAMP)
+        .execute(store.pool())
+        .await
+        .expect("legacy queued run");
+        store
+            .claim_next_run(agent.id)
+            .await
+            .expect("claim legacy")
+            .expect("claimed legacy");
+        let contexts = store
+            .list_run_identity_contexts(company.id, &legacy_id.to_string())
+            .await
+            .expect("list legacy");
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].revision, 1);
+        assert_eq!(contexts[0].cause, "dispatch");
+        assert_eq!(
+            contexts[0].responsible_user_id.as_deref(),
+            Some(issue_resp.to_string().as_str())
+        );
+    });
+}
+
+#[test]
+fn run_identity_checkout_captures_and_replay_stays_single() {
+    run(async {
+        let store = Store::connect_memory().await.expect("memory");
+        let company = make_company(&store, "R10").await;
+        let agent = make_agent(&store, company.id, "Worker").await;
+        let issue_resp = identity_user(&store, "iresp4@example.com").await;
+        identity_member(
+            &store,
+            company.id,
+            issue_resp,
+            "member",
+            "active",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        let issue = make_issue(&store, company.id, "Checkout", Some(agent.id)).await;
+        sqlx::query("UPDATE issues SET responsible_user_id = ? WHERE id = ?")
+            .bind(issue_resp.to_string())
+            .bind(issue.id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("issue responsible");
+
+        let (run, _issue) = store
+            .enqueue_and_checkout(
+                company.id,
+                agent.id,
+                issue.id,
+                "checkout",
+                None,
+                &json!({}),
+                Some("k-co"),
+                None,
+                None,
+            )
+            .await
+            .expect("checkout enqueue");
+        let contexts = store
+            .list_run_identity_contexts(company.id, &run.id.to_string())
+            .await
+            .expect("list");
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(
+            contexts[0].responsible_user_id.as_deref(),
+            Some(issue_resp.to_string().as_str())
+        );
+
+        // Keyed replay returns the same run; capture stays a
+        // single-revision no-op (active row exists, D31).
+        let (replayed, _issue) = store
+            .enqueue_and_checkout(
+                company.id,
+                agent.id,
+                issue.id,
+                "checkout",
+                None,
+                &json!({}),
+                Some("k-co"),
+                None,
+                None,
+            )
+            .await
+            .expect("checkout replay");
+        assert_eq!(replayed.id, run.id);
+        let contexts = store
+            .list_run_identity_contexts(company.id, &run.id.to_string())
+            .await
+            .expect("list after replay");
+        assert_eq!(contexts.len(), 1);
+    });
+}

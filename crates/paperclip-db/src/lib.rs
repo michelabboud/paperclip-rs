@@ -574,8 +574,6 @@ fn run_identity_context_from_row(row: &sqlx::any::AnyRow) -> StoreResult<RunIden
 /// plus the dispatch-row cause, an explicit-null stop (retry arm,
 /// D33), or no candidate at all.
 enum DecideOutcome {
-    // The cause is read by the claim capture in step 3 S2.
-    #[allow(dead_code)]
     Person(String, &'static str),
     ExplicitNull,
     None,
@@ -12034,6 +12032,7 @@ impl Store {
                     StoreError::Conflict(format!("run {} could not be flipped to running", run.id))
                 })?
         };
+        Self::capture_run_identity_on(&mut tx, company_id, running.id, Some(issue_id)).await?;
         tx.commit().await?;
         Ok((running, issue))
     }
@@ -12232,6 +12231,7 @@ impl Store {
                 Self::start_queued_run(&mut tx, run.id, HeartbeatRunStatus::Queued).await?
             {
                 claimed.issue_id = issue_id;
+                Self::capture_run_identity_on(&mut tx, company_id, claimed.id, issue_id).await?;
                 tx.commit().await?;
                 return Ok(Some(claimed));
             }
@@ -14330,6 +14330,144 @@ impl Store {
             }
         }
         Ok(DecideOutcome::None)
+    }
+
+    /// Run-identity step 3 (D31) claim/checkout capture: append
+    /// the accepted dispatch row plus one instruction row per
+    /// wake comment (TS initialize at preparation), inside the
+    /// caller's start transaction. No-op when the run already has
+    /// an active identity (TS idempotent early-return) or no
+    /// longer exists. Message rows carry the operator under a
+    /// manual wake (TS operatorIdentity ?? author), else the
+    /// comment author verbatim (null authors skipped); every
+    /// accepted append re-activates, so the last row ends active.
+    async fn capture_run_identity_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        run_id: Uuid,
+        issue_id_hint: Option<Uuid>,
+    ) -> StoreResult<Option<RunIdentityContextRow>> {
+        let run_row = sqlx::query(
+            "SELECT issue_id, wakeup_request_id, active_identity_context_id \
+             FROM heartbeat_runs WHERE id = ? AND company_id = ?",
+        )
+        .bind(run_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(run_row) = run_row else {
+            return Ok(None);
+        };
+        if opt_text(&run_row, "active_identity_context_id")?.is_some() {
+            return Ok(None);
+        }
+        let column_issue = opt_text(&run_row, "issue_id")?.and_then(|v| Uuid::parse_str(&v).ok());
+        let issue_id = issue_id_hint.or(column_issue);
+        let wake_id = opt_text(&run_row, "wakeup_request_id")?;
+        let (actor_type, actor_id, manual_marker) = match &wake_id {
+            Some(wid) => {
+                let wake = sqlx::query(
+                    "SELECT requested_by_actor_type, requested_by_actor_id, payload \
+                     FROM agent_wakeup_requests WHERE id = ? AND company_id = ?",
+                )
+                .bind(wid)
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+                match wake {
+                    Some(wake) => {
+                        let atype = opt_text(&wake, "requested_by_actor_type")?;
+                        let marker = opt_text(&wake, "payload")?
+                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                            .and_then(|v| v.get("manualUserWake").and_then(Value::as_bool))
+                            == Some(true)
+                            && atype.as_deref() != Some("agent");
+                        (atype, opt_text(&wake, "requested_by_actor_id")?, marker)
+                    }
+                    None => (None, None, false),
+                }
+            }
+            None => (None, None, false),
+        };
+        let comment_ids: Vec<Uuid> = match &wake_id {
+            Some(wid) => {
+                let rows = sqlx::query_scalar::<_, String>(
+                    "SELECT comment_id FROM queued_comments \
+                     WHERE company_id = ? AND queue_id = ? \
+                     ORDER BY position ASC, comment_id ASC",
+                )
+                .bind(company_id.to_string())
+                .bind(wid)
+                .fetch_all(&mut *conn)
+                .await?;
+                rows.iter()
+                    .filter_map(|r| Uuid::parse_str(r).ok())
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let (person, cause, manual) = match Self::decide_run_responsible_on(
+            conn,
+            company_id,
+            &run_id.to_string(),
+            issue_id,
+            actor_type.as_deref(),
+            actor_id.as_deref(),
+            manual_marker,
+            &comment_ids,
+        )
+        .await?
+        {
+            DecideOutcome::Person(p, cause) => {
+                let manual = cause == "manual_user_wake";
+                (Some(p), cause, manual)
+            }
+            DecideOutcome::ExplicitNull | DecideOutcome::None => (None, "dispatch", false),
+        };
+        let dispatch = Self::insert_run_identity_context_on(
+            conn,
+            company_id,
+            &run_id.to_string(),
+            person.as_deref(),
+            None,
+            None,
+            cause,
+            "dispatch",
+            "accepted",
+            None,
+        )
+        .await?;
+        for comment_id in &comment_ids {
+            let author: Option<String> = sqlx::query_scalar(
+                "SELECT author_user_id FROM issue_comments \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(comment_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+            let Some(author) = author else { continue };
+            let responsible = if manual {
+                person.clone().unwrap_or(author)
+            } else {
+                author
+            };
+            Self::insert_run_identity_context_on(
+                conn,
+                company_id,
+                &run_id.to_string(),
+                Some(&responsible),
+                Some(&comment_id.to_string()),
+                Some(&dispatch.id),
+                "instruction",
+                &format!("message:{comment_id}"),
+                "accepted",
+                None,
+            )
+            .await?;
+        }
+        Ok(Some(dispatch))
     }
 
     /// Append one identity revision for a run (TS `append`):

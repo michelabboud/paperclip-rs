@@ -167,3 +167,15 @@ record (51023197120) with S1 landing.
   CI-green record appended (51023197120 success on 9d298c3).
   Step-2 CI 51027205522 still in flight at this landing; its
   tree is an ancestor of this commit.
+- S2: `capture_run_identity_on` (dispatch + per-comment
+  instruction rows, operator-carries-message-rows under manual,
+  active-row no-op) wired into claim tx (after start_queued_run)
+  and checkout tx (enqueue_and_checkout). Tests: 3 new phase13
+  (claim dispatch+message rows with arm2 beating seed, manual
+  cause + pre-0107 queued run first-claim capture, checkout
+  capture + keyed replay stays single-revision). Heartbeat flip
+  census resolved with NO edits: seeded() fixture has no
+  memberships so decide stays NULL and the token "unknown"
+  assert (:2437) survives; guard_t9 explicit UPDATE preserved.
+  Check: phase13_store 21 passed, `--lib heartbeat` 41 passed
+  (new CI lane registered). Step-2 CI 51027205522: success.

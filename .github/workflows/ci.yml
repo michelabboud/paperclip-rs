@@ -87,3 +87,4 @@ jobs:
           cargo test -j 8 -p paperclip-server --test phase42_worker
           cargo test -j 8 -p paperclip-server --lib authorization
           cargo test -j 8 -p paperclip-server --lib setup_identity
+          cargo test -j 8 -p paperclip-server --lib heartbeat
