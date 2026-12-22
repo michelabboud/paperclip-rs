@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use axum::http::StatusCode;
 use paperclip_db::{
     PublishActor, PublishCandidateInput, PublishSkillSourceScanInput, PublishSourceStamp,
     PublishSourceTarget, SKILL_SOURCE_BINDING_CHANGED, Store, StoreError,
@@ -104,8 +105,32 @@ pub fn scan_api_error(err: ScanError) -> ApiError {
     match err {
         ScanError::Unprocessable(msg) => ApiError::validation(msg),
         ScanError::RepositoryPackageExceeds(msg) => ApiError::validation(msg),
-        ScanError::TooManyRequests { .. } => {
-            ApiError::too_many_requests("GitHub skill scan is rate limited. Try again later.")
+        ScanError::TooManyRequests {
+            msg,
+            code,
+            retry_after_seconds,
+        } => ApiError::Detailed {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: msg,
+            code,
+            details: json!({"retryAfterSeconds": retry_after_seconds}),
+        },
+        ScanError::Http {
+            status,
+            code,
+            message,
+            retry_after_ms,
+        } => {
+            let mut details = json!({"status": status});
+            if let Some(ms) = retry_after_ms {
+                details["retryAfterMs"] = json!(ms);
+            }
+            ApiError::Detailed {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                message,
+                code,
+                details,
+            }
         }
         ScanError::NotFound(_) => ApiError::validation("GitHub resource not found (404)"),
         ScanError::Provider(_) => ApiError::internal("GitHub skill source reading failed."),
@@ -1472,11 +1497,6 @@ mod tests {
             ScanError::NotFound(private.to_owned()),
             ScanError::Provider(private.to_owned()),
             ScanError::InvalidPath(private.to_owned()),
-            ScanError::TooManyRequests {
-                msg: private.to_owned(),
-                code: "limited".to_owned(),
-                retry_after_seconds: 60,
-            },
         ] {
             let mapped = scan_api_error(err);
             // Internal ApiError messages are logged by IntoResponse.
@@ -1485,6 +1505,68 @@ mod tests {
                 .await
                 .expect("error body");
             assert!(!String::from_utf8_lossy(&bytes).contains(private));
+        }
+    }
+
+    #[test]
+    fn scan_error_http_and_limited_detailed_matrix_w3_31_s4() {
+        use crate::services::skill_github_auth::{is_fallthrough, is_refreshable};
+
+        let http = |status: u16| ScanError::Http {
+            status,
+            code: "skill_source_github_read_failed".to_owned(),
+            message: "msg".to_owned(),
+            retry_after_ms: None,
+        };
+        // Post-start fallthrough: 401/403/404 only.
+        assert!(is_fallthrough(&http(401)));
+        assert!(is_fallthrough(&http(403)));
+        assert!(is_fallthrough(&http(404)));
+        assert!(!is_fallthrough(&http(422)));
+        assert!(!is_fallthrough(&http(429)));
+        assert!(!is_fallthrough(&http(500)));
+        // Forced refresh: 401 only.
+        assert!(is_refreshable(&http(401)));
+        assert!(!is_refreshable(&http(403)));
+        assert!(!is_refreshable(&http(404)));
+
+        match scan_api_error(ScanError::Http {
+            status: 429,
+            code: "skill_source_github_rate_limited".to_owned(),
+            message: "limited".to_owned(),
+            retry_after_ms: Some(30_000),
+        }) {
+            ApiError::Detailed {
+                status,
+                message,
+                code,
+                details,
+            } => {
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                assert_eq!(message, "limited");
+                assert_eq!(code, "skill_source_github_rate_limited");
+                assert_eq!(details["status"], json!(429));
+                assert_eq!(details["retryAfterMs"], json!(30_000));
+            }
+            other => panic!("expected Detailed, got {other:?}"),
+        }
+        match scan_api_error(ScanError::TooManyRequests {
+            msg: "scan limited".to_owned(),
+            code: "skill_source_scan_limited".to_owned(),
+            retry_after_seconds: 60,
+        }) {
+            ApiError::Detailed {
+                status,
+                message,
+                code,
+                details,
+            } => {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(message, "scan limited");
+                assert_eq!(code, "skill_source_scan_limited");
+                assert_eq!(details["retryAfterSeconds"], json!(60));
+            }
+            other => panic!("expected Detailed, got {other:?}"),
         }
     }
 

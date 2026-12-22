@@ -439,27 +439,60 @@ fn parse_http_date_ms(value: &str) -> Option<i128> {
 
 /// E40-4 status mapping (upstream `:100-114` verbatim
 /// messages). Error-response bodies are NEVER read.
+/// W3-31 S4: every arm carries the provider status +
+/// stable code (+ retry delay when limited) so the
+/// fallback loop keys on status like upstream
+/// `details.status`.
 fn status_error(status: StatusCode, encoded_path: &str, headers: &HeaderMap) -> ScanError {
+    let status_u16 = status.as_u16();
     let limited = status == StatusCode::TOO_MANY_REQUESTS
         || (status == StatusCode::FORBIDDEN
             && header_str(headers, "x-ratelimit-remaining") == Some("0"));
     if status == StatusCode::UNPROCESSABLE_ENTITY && is_commits_ref_path(encoded_path) {
-        return ScanError::Unprocessable(MSG_REF_UNAVAILABLE.to_string());
+        return ScanError::Http {
+            status: status_u16,
+            code: "skill_source_ref_unavailable".to_string(),
+            message: MSG_REF_UNAVAILABLE.to_string(),
+            retry_after_ms: None,
+        };
     }
     if limited {
-        return ScanError::TooManyRequests {
-            msg: MSG_LIMITED.to_string(),
+        let now_ms = unix_time_millis();
+        let seconds = retry_after_seconds(headers, now_ms);
+        // retryAfterMs upstream: seconds*1000 (retry-after
+        // digit form) or reset-date delta; only when > 0.
+        let retry_after_ms = i64::try_from(seconds.saturating_mul(1000))
+            .ok()
+            .filter(|v| *v > 0);
+        return ScanError::Http {
+            status: status_u16,
             code: "skill_source_github_rate_limited".to_string(),
-            retry_after_seconds: retry_after_seconds(headers, unix_time_millis()),
+            message: MSG_LIMITED.to_string(),
+            retry_after_ms,
         };
     }
     if status == StatusCode::NOT_FOUND {
-        return ScanError::NotFound(MSG_NOT_FOUND.to_string());
+        return ScanError::Http {
+            status: status_u16,
+            code: "skill_source_github_read_failed".to_string(),
+            message: MSG_NOT_FOUND.to_string(),
+            retry_after_ms: None,
+        };
     }
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return ScanError::Unprocessable(MSG_DENIED.to_string());
+        return ScanError::Http {
+            status: status_u16,
+            code: "skill_source_github_read_failed".to_string(),
+            message: MSG_DENIED.to_string(),
+            retry_after_ms: None,
+        };
     }
-    ScanError::Unprocessable(MSG_GENERIC.to_string())
+    ScanError::Http {
+        status: status_u16,
+        code: "skill_source_github_read_failed".to_string(),
+        message: MSG_GENERIC.to_string(),
+        retry_after_ms: None,
+    }
 }
 
 /// A standalone open holds its own scan permit until the

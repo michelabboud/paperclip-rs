@@ -466,6 +466,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0101_tool_mcp_app_views",
         include_str!("../migrations/0101_tool_mcp_app_views.sql"),
     ),
+    (
+        "0102_skill_repository_snapshots",
+        include_str!("../migrations/0102_skill_repository_snapshots.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -14622,7 +14626,7 @@ fn company_skill_source_from(row: &sqlx::any::AnyRow) -> StoreResult<CompanySkil
 /// `excluded_folders` stay JSON text (parsed at the route);
 /// NULL columns stay `None` (bounded divergence for
 /// 0050-seeded rows, E31-6/E31-9).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CompanySkillSourceDetailRow {
     pub id: Uuid,
     pub company_id: Uuid,
@@ -17563,6 +17567,16 @@ pub struct ClaimedSkillSourceBinding {
 /// stored JSON → `[]`); `automatic_budget_at` is the
 /// raw RFC3339 stamp (`None` = never stamped, 0051
 /// nullability divergence).
+/// Stored refresh identity (W3-31 S2 manual routes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillSourceRefreshState {
+    pub refresh_user_id: Option<String>,
+    pub refresh_agent_id: Option<String>,
+    pub refresh_local_trusted: bool,
+    pub refresh_grant_id: Option<String>,
+    pub failure_count: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimedCompanySkillSource {
     pub source_id: Uuid,
@@ -33810,6 +33824,212 @@ impl Store {
         Ok(stamped.rows_affected() == 1)
     }
 
+    /// Manual-route lease claim (W3-31 S2, upstream
+    /// `skill-sources.ts` refresh lease arm): revision-guarded
+    /// UPDATE setting lease + last_attempt where the lease is
+    /// free or expired. Returns `rows == 1`.
+    pub async fn claim_skill_source_manual_lease(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+        expected_revision: i64,
+        lease_token: &str,
+        now: &str,
+        lease_expires_at: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+        let claimed = sqlx::query(
+            "UPDATE company_skill_sources \
+             SET lease_token = ?, lease_expires_at = ?, last_attempt_at = ? \
+             WHERE company_id = ? AND id = ? AND revision = ? \
+             AND (lease_token IS NULL OR lease_expires_at IS NULL \
+                  OR lease_expires_at < ?)",
+        )
+        .bind(lease_token)
+        .bind(lease_expires_at)
+        .bind(now)
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .bind(expected_revision)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(claimed.rows_affected() == 1)
+    }
+
+    /// Selection-save setup stamp (W3-31 S2, upstream
+    /// refresh publish arm): enable + connection/refresh
+    /// identity restamp under the held lease. `connection_id`
+    /// `None` keeps the stored pin. Returns `rows == 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stamp_skill_source_selection_setup(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+        _lease_token: &str,
+        enable: bool,
+        connection_id: Option<&str>,
+        refresh_user_id: Option<&str>,
+        refresh_agent_id: Option<&str>,
+        refresh_local_trusted: bool,
+        refresh_grant_id: Option<&str>,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+        let stamped = sqlx::query(
+            "UPDATE company_skill_sources \
+             SET enabled = CASE WHEN ? = 1 THEN 1 ELSE enabled END, \
+             connection_id = COALESCE(?, connection_id), \
+             refresh_user_id = ?, refresh_agent_id = ?, \
+             refresh_local_trusted = ?, refresh_grant_id = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(i64::from(enable))
+        .bind(connection_id)
+        .bind(refresh_user_id)
+        .bind(refresh_agent_id)
+        .bind(i64::from(refresh_local_trusted))
+        .bind(refresh_grant_id)
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(stamped.rows_affected() == 1)
+    }
+
+    /// Disconnect removal (W3-31 S2, upstream
+    /// `skill-sources.ts` disconnect `remove` arm): in one
+    /// tx — deactivate project bindings, delete entries,
+    /// then projects-scope soft-remove (revision+1, kept as
+    /// the access boundary) or company-scope hard delete.
+    /// Revision-guarded; `false` when the guard misses.
+    pub async fn disconnect_company_skill_source(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+        expected_revision: i64,
+        projects_scope: bool,
+        now: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_skill_source_worker_tx(company_id).await?;
+        let guarded = sqlx::query(
+            "SELECT 1 FROM company_skill_sources \
+             WHERE company_id = ? AND id = ? AND revision = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .bind(expected_revision)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if guarded.is_none() {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE project_skill_sources \
+             SET active = 0, lease_token = NULL, lease_expires_at = NULL \
+             WHERE company_id = ? AND source_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM company_skill_source_entries \
+             WHERE company_id = ? AND source_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if projects_scope {
+            sqlx::query(
+                "UPDATE company_skill_sources \
+                 SET removed_at = ?, enabled = 0, automatic_updates = 0, \
+                 revision = revision + 1, lease_token = NULL, \
+                 lease_expires_at = NULL \
+                 WHERE company_id = ? AND id = ? AND revision = ?",
+            )
+            .bind(now)
+            .bind(company_id.to_string())
+            .bind(source_id.to_string())
+            .bind(expected_revision)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "DELETE FROM company_skill_sources \
+                 WHERE company_id = ? AND id = ? AND revision = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(source_id.to_string())
+            .bind(expected_revision)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Source entry for one skill (W3-31 S3, upstream
+    /// `sourceForSkill`): `(source_id, selection, path)` as a
+    /// JSON object, `None` when the skill has no entry.
+    pub async fn get_skill_source_entry_for_skill(
+        &self,
+        company_id: Uuid,
+        skill_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
+            "SELECT source_id, selection, path \
+             FROM company_skill_source_entries \
+             WHERE company_id = ? AND skill_id = ? \
+             ORDER BY path ASC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .bind(skill_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(serde_json::json!({
+                "sourceId": text(&row, "source_id")?,
+                "selection": text(&row, "selection")?,
+                "path": text(&row, "path")?,
+            }))),
+            None => Ok(None),
+        }
+    }
+
+    /// Refresh identity + failure count for the manual
+    /// refresh routes (W3-31 S2): the stored setup principal
+    /// the dual-authorize arm and the failure stamp read.
+    pub async fn get_skill_source_refresh_state(
+        &self,
+        company_id: Uuid,
+        source_id: Uuid,
+    ) -> StoreResult<Option<SkillSourceRefreshState>> {
+        let row = sqlx::query(
+            "SELECT refresh_user_id, refresh_agent_id, \
+             refresh_local_trusted, refresh_grant_id, failure_count \
+             FROM company_skill_sources \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(source_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(SkillSourceRefreshState {
+                refresh_user_id: opt_text(&row, "refresh_user_id")?,
+                refresh_agent_id: opt_text(&row, "refresh_agent_id")?,
+                refresh_local_trusted: int(&row, "refresh_local_trusted")? != 0,
+                refresh_grant_id: opt_text(&row, "refresh_grant_id")?,
+                failure_count: int(&row, "failure_count")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
     /// Check-commit unchanged stamp (Phase 42 E42-7
     /// op 4, upstream `skill-sources.ts:294-299`):
     /// SET `last_scan_commit=head_sha,
@@ -35688,6 +35908,106 @@ impl Store {
             finished_out.push(tool_call_progress_from(row)?);
         }
         Ok((running_out, finished_out))
+    }
+
+    // -- Skill repository snapshots (W3-31, migration 0102) ------------
+
+    /// Record one immutable repository snapshot; on a
+    /// (company, content_hash) conflict the existing row is returned
+    /// (bool reports whether this call inserted).
+    pub async fn record_skill_repository_snapshot(
+        &self,
+        new: &NewSkillRepositorySnapshot,
+    ) -> StoreResult<(SkillRepositorySnapshotRow, bool)> {
+        let id = Uuid::now_v7();
+        let inserted = sqlx::query(
+            "INSERT INTO company_skill_repository_snapshots (id, company_id, \
+             content_hash, file_inventory_json, storage_json, upload_json, \
+             restore_json, migration_at, maintenance_at, restore_retry_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(company_id, content_hash) DO NOTHING",
+        )
+        .bind(id.to_string())
+        .bind(new.company_id.to_string())
+        .bind(&new.content_hash)
+        .bind(&new.file_inventory_json)
+        .bind(&new.storage_json)
+        .bind(&new.upload_json)
+        .bind(&new.restore_json)
+        .bind(&new.migration_at)
+        .bind(&new.maintenance_at)
+        .bind(&new.restore_retry_at)
+        .bind(&new.created_at)
+        .execute(&self.pool)
+        .await?;
+        let row = self
+            .get_skill_repository_snapshot_by_hash(new.company_id, &new.content_hash)
+            .await?
+            .ok_or_else(|| {
+                StoreError::NotFound("skill repository snapshot just inserted".to_owned())
+            })?;
+        Ok((row, inserted.rows_affected() == 1))
+    }
+
+    pub async fn get_skill_repository_snapshot(
+        &self,
+        company_id: Uuid,
+        snapshot_id: Uuid,
+    ) -> StoreResult<Option<SkillRepositorySnapshotRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_REPOSITORY_SNAPSHOT_COLUMNS} FROM \
+             company_skill_repository_snapshots WHERE company_id = ? AND id = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(snapshot_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_repository_snapshot_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_skill_repository_snapshot_by_hash(
+        &self,
+        company_id: Uuid,
+        content_hash: &str,
+    ) -> StoreResult<Option<SkillRepositorySnapshotRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_REPOSITORY_SNAPSHOT_COLUMNS} FROM \
+             company_skill_repository_snapshots \
+             WHERE company_id = ? AND content_hash = ?"
+        )))
+        .bind(company_id.to_string())
+        .bind(content_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(skill_repository_snapshot_from(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Maintenance-due snapshots oldest-first (delivery-coordinator
+    /// consumption shape; the storage lane drives it).
+    pub async fn list_skill_repository_snapshots_maintenance_due(
+        &self,
+        limit: i64,
+    ) -> StoreResult<Vec<SkillRepositorySnapshotRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SKILL_REPOSITORY_SNAPSHOT_COLUMNS} FROM \
+             company_skill_repository_snapshots \
+             WHERE maintenance_at IS NOT NULL \
+             ORDER BY maintenance_at, id LIMIT ?"
+        )))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(skill_repository_snapshot_from(row)?);
+        }
+        Ok(out)
     }
 
     /// Run row slice for loadRunContext (company-fenced;
@@ -54440,6 +54760,61 @@ fn tool_call_progress_from(row: &sqlx::any::AnyRow) -> StoreResult<ToolCallProgr
         started_at: opt_text(row, "started_at")?,
         completed_at: opt_text(row, "completed_at")?,
         progress: opt_text(row, "progress")?,
+        created_at: text(row, "created_at")?,
+    })
+}
+
+/// One `company_skill_repository_snapshots` row (W3-31, migration 0102).
+/// JSON receipts stay TEXT verbatim; migration_at/maintenance_at are
+/// explicit stamps (no DB default, 0055(e) rule).
+#[derive(Debug, Clone)]
+pub struct SkillRepositorySnapshotRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub content_hash: String,
+    pub file_inventory_json: String,
+    pub storage_json: Option<String>,
+    pub upload_json: Option<String>,
+    pub restore_json: Option<String>,
+    pub migration_at: Option<String>,
+    pub maintenance_at: Option<String>,
+    pub restore_retry_at: Option<String>,
+    pub created_at: String,
+}
+
+/// Insert params for `record_skill_repository_snapshot` (id assigned).
+#[derive(Debug, Clone)]
+pub struct NewSkillRepositorySnapshot {
+    pub company_id: Uuid,
+    pub content_hash: String,
+    pub file_inventory_json: String,
+    pub storage_json: Option<String>,
+    pub upload_json: Option<String>,
+    pub restore_json: Option<String>,
+    pub migration_at: Option<String>,
+    pub maintenance_at: Option<String>,
+    pub restore_retry_at: Option<String>,
+    pub created_at: String,
+}
+
+const SKILL_REPOSITORY_SNAPSHOT_COLUMNS: &str = "id, company_id, content_hash, \
+    file_inventory_json, storage_json, upload_json, restore_json, \
+    migration_at, maintenance_at, restore_retry_at, created_at";
+
+fn skill_repository_snapshot_from(
+    row: &sqlx::any::AnyRow,
+) -> StoreResult<SkillRepositorySnapshotRow> {
+    Ok(SkillRepositorySnapshotRow {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
+        content_hash: text(row, "content_hash")?,
+        file_inventory_json: text(row, "file_inventory_json")?,
+        storage_json: opt_text(row, "storage_json")?,
+        upload_json: opt_text(row, "upload_json")?,
+        restore_json: opt_text(row, "restore_json")?,
+        migration_at: opt_text(row, "migration_at")?,
+        maintenance_at: opt_text(row, "maintenance_at")?,
+        restore_retry_at: opt_text(row, "restore_retry_at")?,
         created_at: text(row, "created_at")?,
     })
 }

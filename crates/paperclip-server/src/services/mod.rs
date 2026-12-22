@@ -22,4 +22,5 @@ pub mod skill_policy;
 pub mod skill_publish;
 pub mod skill_scan;
 pub mod skill_source_worker;
+pub mod skill_update_diff;
 pub mod trust_preset;

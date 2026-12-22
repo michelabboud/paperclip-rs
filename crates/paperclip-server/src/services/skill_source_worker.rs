@@ -69,7 +69,7 @@ use crate::services::authorization::{
 };
 use crate::services::secrets::SecretProvider;
 use crate::services::skill_github_auth::{
-    RECONNECT_MESSAGE, SkillScanFallback, is_denied, is_fallthrough, prefer_credential_candidate,
+    RECONNECT_MESSAGE, SkillScanFallback, is_fallthrough, prefer_credential_candidate,
     resolve_candidate_descriptors, scan_caller, scan_with_fallback,
 };
 use crate::services::skill_github_http::SharedGitHubDeps;
@@ -1193,8 +1193,9 @@ async fn process_source(
                 let head_resp = match probe.await {
                     Ok(value) => value,
                     Err(err) if is_fallthrough(&err) => {
-                        let retry =
-                            !refreshed && is_denied(&err) && resolved.connection_id.is_some();
+                        let retry = !refreshed
+                            && crate::services::skill_github_auth::is_refreshable(&err)
+                            && resolved.connection_id.is_some();
                         last_error = Some(err);
                         if retry {
                             refreshed = true;

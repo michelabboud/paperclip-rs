@@ -2464,8 +2464,48 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{companyId}/skill-sources/{sourceId}",
+        &["get", "patch", "delete"],
+        "Get a visible company skill source; patch saves the selection, delete disconnects it",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources/discover",
+        &["post"],
+        "Discover skills in a GitHub repository (JSON or NDJSON stream)",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources/preview",
+        &["post"],
+        "Preview one file of a discovered skill package at a pinned commit",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources/{sourceId}/branches",
         &["get"],
-        "Get a visible company skill source with its scan entries",
+        "List branches of a skill source repository",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources/repositories",
+        &["get"],
+        "List GitHub repositories reachable through company connections",
+    ),
+    (
+        "/api/companies/{companyId}/skill-sources/{sourceId}/refresh",
+        &["post"],
+        "Manually refresh a skill source from its repository",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/update-status",
+        &["get"],
+        "Check whether a tracked skill has an upstream update",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/update-diff",
+        &["get"],
+        "Diff a tracked skill against its latest upstream revision",
+    ),
+    (
+        "/api/companies/{cid}/skills/{skillId}/install-update",
+        &["post"],
+        "Install the latest upstream update of a tracked skill",
     ),
     (
         "/api/companies/{companyId}/tools/connections",

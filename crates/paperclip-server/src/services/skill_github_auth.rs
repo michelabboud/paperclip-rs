@@ -1134,6 +1134,15 @@ impl SkillScanFallback<'_> {
 /// fallback loop and the probe loops' force-retry-once.
 pub fn is_denied(err: &ScanError) -> bool {
     matches!(err, ScanError::Unprocessable(msg) if msg == MSG_DENIED)
+        || matches!(err.status(), Some(401 | 403))
+}
+
+/// W3-31 S4: forced credential refresh retry is 401-only
+/// (upstream `providerStatus(error) !== 401` gate); the
+/// legacy collapsed denied message keeps its refresh for
+/// fake-reader producers.
+pub fn is_refreshable(err: &ScanError) -> bool {
+    err.status() == Some(401) || matches!(err, ScanError::Unprocessable(msg) if msg == MSG_DENIED)
 }
 
 /// E41-8 interim predicate (faithful status-keyed form
@@ -1147,7 +1156,9 @@ pub fn is_denied(err: &ScanError) -> bool {
 /// checkCommit probe loop (`scan_with_fallback` behavior
 /// unchanged).
 pub fn is_fallthrough(err: &ScanError) -> bool {
-    matches!(err, ScanError::NotFound(_)) || is_denied(err)
+    matches!(err, ScanError::NotFound(_))
+        || matches!(err.status(), Some(401 | 403 | 404))
+        || matches!(err, ScanError::Unprocessable(msg) if msg == MSG_DENIED)
 }
 
 /// Runs the scan closure over lazy candidates in order
@@ -1197,7 +1208,8 @@ where
                     return Ok((scan, resolved.connection_id, resolved.grant_id));
                 }
                 Err(err) if is_fallthrough(&err) => {
-                    let retry = !refreshed && is_denied(&err) && resolved.connection_id.is_some();
+                    let retry =
+                        !refreshed && is_refreshable(&err) && resolved.connection_id.is_some();
                     last_error = Some(err);
                     if !retry {
                         break;

@@ -61,6 +61,15 @@ pub enum ScanError {
     /// Plain (non-422) upstream `Error('Invalid skill
     /// file path')` from `assertSkillSnapshotPath`.
     InvalidPath(String),
+    /// Provider HTTP failure with its status (W3-31 S4,
+    /// upstream `details.status`): sanitized message +
+    /// stable code + optional retry delay, verbatim table.
+    Http {
+        status: u16,
+        code: String,
+        message: String,
+        retry_after_ms: Option<i64>,
+    },
 }
 
 impl std::fmt::Display for ScanError {
@@ -72,6 +81,7 @@ impl std::fmt::Display for ScanError {
             | ScanError::Provider(m)
             | ScanError::InvalidPath(m) => write!(f, "{m}"),
             ScanError::TooManyRequests { msg, .. } => write!(f, "{msg}"),
+            ScanError::Http { message, .. } => write!(f, "{message}"),
             ScanError::Cancelled => write!(f, "The operation was cancelled."),
             ScanError::Deferred => {
                 write!(f, "GitHub skill source reading is deferred pending DL-D")
@@ -81,6 +91,20 @@ impl std::fmt::Display for ScanError {
 }
 
 impl std::error::Error for ScanError {}
+
+impl ScanError {
+    /// Provider HTTP status when carried (W3-31 S4):
+    /// `Http` verbatim; legacy variants map their implied
+    /// status (404 / 429) for the fallthrough predicates.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            ScanError::Http { status, .. } => Some(*status),
+            ScanError::NotFound(_) => Some(404),
+            ScanError::TooManyRequests { .. } => Some(429),
+            _ => None,
+        }
+    }
+}
 
 fn unprocessable(msg: &str) -> ScanError {
     ScanError::Unprocessable(msg.to_string())
