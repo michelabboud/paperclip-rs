@@ -482,6 +482,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0105_agent_setup_progress",
         include_str!("../migrations/0105_agent_setup_progress.sql"),
     ),
+    (
+        "0106_agent_api_key_responsible_nullable",
+        include_str!("../migrations/0106_agent_api_key_responsible_nullable.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -13937,6 +13941,26 @@ impl Store {
         key_hash: &str,
         responsible_user_id: &str,
     ) -> StoreResult<Uuid> {
+        self.insert_agent_key_opt(
+            agent_id,
+            company_id,
+            name,
+            key_hash,
+            Some(responsible_user_id),
+        )
+        .await
+    }
+
+    /// Like `insert_agent_key` with an optional responsible user
+    /// (run-identity step 1 D5: both-null claims store NULL).
+    pub async fn insert_agent_key_opt(
+        &self,
+        agent_id: Uuid,
+        company_id: Uuid,
+        name: &str,
+        key_hash: &str,
+        responsible_user_id: Option<&str>,
+    ) -> StoreResult<Uuid> {
         let id = new_id();
         sqlx::query(
             "INSERT INTO agent_api_keys (id, agent_id, company_id, name, key_hash, responsible_user_id, created_at) \
@@ -13971,7 +13995,9 @@ impl Store {
             Some(row) => Ok(Some((
                 parse_uuid("agent_id", &text(&row, "agent_id")?)?,
                 parse_uuid("company_id", &text(&row, "company_id")?)?,
-                text(&row, "responsible_user_id")?,
+                // Run-identity step 1 (D5): both-null claims store
+                // NULL; readers see "" (no person, no delegation).
+                opt_text(&row, "responsible_user_id")?.unwrap_or_default(),
             ))),
             None => Ok(None),
         }
@@ -20499,7 +20525,7 @@ impl Store {
         id: Uuid,
         expected_status: &str,
         new_status: &str,
-        actor_user_id: &str,
+        actor_user_id: Option<&str>,
         claim_secret_hash: Option<&str>,
         claim_secret_expires_at: Option<OffsetDateTime>,
         created_agent_id: Option<Uuid>,

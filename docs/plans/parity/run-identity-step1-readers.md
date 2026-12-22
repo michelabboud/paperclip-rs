@@ -1,0 +1,79 @@
+# Run-identity step 1 — align the readers
+
+Program: `docs/plans/2026-12-13-run-identity-plan.md` (approved
+option 1). Research: workflow 6 angles + synthesis. Step 1
+changes readers only — no migration, no run stamping.
+`heartbeat_runs.responsible_user_id` stays NULL in prod; readers
+must be correct with no person and must not over-grant once
+step 3 fills it.
+
+## Frozen decisions (summary)
+
+- **D1** Blank/`"unknown"` = no person at every step-1 reader
+  (filter at projection sites; mint/feeder unchanged).
+- **D2** Active-at-use membership via existing store ops
+  (`get_active_user_company_role`); left/archived = absent.
+- **D3/D4 (join)** Approve/reject stamps: agent → NULL;
+  board → user id or `"local-board"`. Delete run-person-as-
+  approver derivation/guard/delegation in routes_access;
+  store stamp becomes `Option`.
+- **D5 (claim)** Fallback `approvedBy ?? requestingUserId ??
+  null` (both-null stores NULL); claim delegation KEPT
+  (explicit freeze, repointed to requestingUserId).
+- **D6 (secrets injection)** Active-membership check after
+  responsible-present in `resolve_user_secret_env`; reuse
+  `responsible_user_missing` class.
+- **D7 (secrets low-trust)** Declaration allowlist fatal even
+  when optional; thread preset (retained at heartbeat.rs:1187,
+  currently discarded) + declaration id into the check.
+- **D8 (secret proposals)** Fallback person passes D2 active
+  check before join; miss = same 404.
+- **D9** No-person-read sites frozen unchanged (secret-kind
+  create, proposal approve/reject, me_owner, agent-me reads,
+  declaration sync, agent_me_context gate).
+- **D10 (comment reads)** One `issue:read` decide rule
+  (company + conversation-readable + intersection w/ current
+  membership) for list/get/recent/bootstrap; queued converged.
+  Deny = 404 concealment. Add `IssueRead` decide action.
+- **D11 (comment create)** read + `issue:comment` decide;
+  body `onBehalfOfUserId` spoof denied 422
+  `issue_write_attribution_spoof_rejected` w/ audit;
+  conversation-owner equality; mismatch 403, cross-company 404.
+- **D12 (comment delete)** read + `issue:mutate` gate before
+  author test; board arm frozen (O7).
+- **D13–D16 (skills)** Decide core unchanged except D1;
+  Gate A loads agent role into policy principal; Gate B
+  role-correct already, D1 only.
+- **D17 (skills refresh stamp)** Interim person-or-null +
+  agent id stamp (full capture = step 2).
+- **D18 (MCP skill read)** Usable both-check: person active in
+  grant audience + agent tool policy.
+- **D19** Board-only pins frozen; GitHub stays BLOCKED.
+
+Open questions O1–O10 stay open (see synthesis in git history
+of this plan's research; gates noted per step).
+
+## Steps
+
+- **S1** D1/D2 foundation (4 projection sites). Check:
+  `--lib authorization`.
+- **S2** Join D3–D5. Checks: `--test routes_access agent_approver`,
+  `join_claim`.
+- **S3** Secrets D6–D9. Checks: `--lib user_secret`,
+  `--test routes_secrets_phase17`.
+- **S4** Comment reads D10. Checks: `--test routes_chat`,
+  `routes_chat_foundation`.
+- **S5** Comment writes D11–D12. Checks: `routes_chat comment`,
+  `--test routes_issues`.
+- **S6** Skills D14–D17, D19. Checks: `--test routes_skills_import`,
+  `--lib authorization`.
+- **S7** MCP D18. Check: `--lib mcp_skill`.
+- Close-out per step batch: fmt/clippy, commit/push/dispatch CI.
+
+## Build record
+
+S1: D1 filters at 4 projection sites + http_actor pin test;
+`--lib authorization` 28 green. S2: migration 0106 (nullable
+responsible_user_id) + phase13 (106); CAS/insert stamps Option;
+approve/reject agent→NULL (D3/D4), claim fallback+kept
+delegation (D5); flipped join tests 3/3 green.

@@ -580,7 +580,8 @@ async fn run_responsible_user_id_raw(store: &Store, run_id: Uuid) -> Option<Stri
             .fetch_optional(store.pool())
             .await;
     match stored {
-        Ok(Some(Some(id))) if !id.trim().is_empty() => Some(id),
+        // Run-identity step 1 (D1): `"unknown"` is not a person.
+        Ok(Some(Some(id))) if !id.trim().is_empty() && id.trim() != "unknown" => Some(id),
         _ => None,
     }
 }

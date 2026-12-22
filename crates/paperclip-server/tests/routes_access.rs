@@ -1482,10 +1482,12 @@ async fn agent_approver_delegates_from_its_responsible_user_or_requester() {
         .await
         .unwrap();
 
-    for (approval_responsible, requester) in [
-        (&*user_id, None),
-        ("", Some(user.id)),
-        ("unknown", Some(user.id)),
+    // Run-identity step 1 (D3/D5): an agent approver stamps NULL;
+    // the claim falls back to the requesting user, else NULL.
+    for (approval_responsible, requester, expected_stamped) in [
+        (&*user_id, None, ""),
+        ("", Some(user.id), &*user_id),
+        ("unknown", Some(user.id), &*user_id),
     ] {
         let token = format!("pc_test_join_{}", Uuid::new_v4().simple());
         seed.store
@@ -1501,9 +1503,10 @@ async fn agent_approver_delegates_from_its_responsible_user_or_requester() {
         let join = pending_agent_join(&seed, requester).await;
         let (status, approved) = approve_agent_join(&seed, join, None, Some(&token)).await;
         assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["approvedByUserId"], Value::Null, "{approved}");
         let (status, claimed) = claim_agent_join(&seed, join, &approved["claimSecret"]).await;
         assert_eq!(status, StatusCode::CREATED, "{claimed}");
-        use_claimed_agent_key(&seed, &claimed, &user_id).await;
+        use_claimed_agent_key(&seed, &claimed, expected_stamped).await;
 
         let events = seed.store.list_activity(seed.company_id, 20).await.unwrap();
         let event = events
@@ -1514,7 +1517,10 @@ async fn agent_approver_delegates_from_its_responsible_user_or_requester() {
         assert_eq!(event["actorId"], approver_id);
     }
 
-    // A run token names "unknown" when its run has no responsible user.
+    // A run token names "unknown" when its run has no responsible
+    // user. Step 1 (D3): an unattributed agent approver still
+    // approves; the stamp is NULL and the claim falls back to
+    // NULL (no requesting user either).
     let token = format!("pc_test_join_{}", Uuid::new_v4().simple());
     seed.store
         .insert_agent_key(
@@ -1527,10 +1533,12 @@ async fn agent_approver_delegates_from_its_responsible_user_or_requester() {
         .await
         .unwrap();
     let join = pending_agent_join(&seed, None).await;
-    let (status, refused) = approve_agent_join(&seed, join, None, Some(&token)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-    let pending = seed.store.get_join_request(join).await.unwrap().unwrap();
-    assert_eq!(pending["status"], "pending_approval");
+    let (status, approved) = approve_agent_join(&seed, join, None, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["approvedByUserId"], Value::Null, "{approved}");
+    let (status, claimed) = claim_agent_join(&seed, join, &approved["claimSecret"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{claimed}");
+    use_claimed_agent_key(&seed, &claimed, "").await;
 }
 
 #[tokio::test]
@@ -1543,32 +1551,38 @@ async fn join_approval_rejects_unavailable_responsible_user_without_side_effects
         .unwrap();
     let session = session_for(&seed.store, admin.id).await;
     let join = pending_agent_join(&seed, None).await;
-    let (status, body) = approve_agent_join(&seed, join, Some(&session), None).await;
+    // Run-identity step 1 (D3): approving needs no delegation —
+    // the board approver is stamped; the kept claim-time
+    // delegation (D5) is what refuses the unavailable person.
+    let (status, approved) = approve_agent_join(&seed, join, Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["approvedByUserId"], admin.id.to_string());
+    assert_eq!(
+        seed.store.list_agents(seed.company_id).await.unwrap().len(),
+        3
+    );
+    let (status, body) = claim_agent_join(&seed, join, &approved["claimSecret"]).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(
         body["error"],
         "Responsible user is unavailable for this company"
     );
-    assert_eq!(
-        seed.store.list_agents(seed.company_id).await.unwrap().len(),
-        2
-    );
+    let approved_row = seed.store.get_join_request(join).await.unwrap().unwrap();
+    assert_eq!(approved_row["status"], "approved");
+    assert_eq!(approved_row["claimSecretConsumedAt"], Value::Null);
     assert!(
         seed.store
-            .list_company_members(seed.company_id, None, 20, 0)
+            .list_agent_keys(
+                approved["createdAgentId"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
             .await
             .unwrap()
             .is_empty()
     );
-    let grant_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principal_permission_grants")
-        .fetch_one(seed.store.pool())
-        .await
-        .unwrap();
-    assert_eq!(grant_count, 0);
-    let pending = seed.store.get_join_request(join).await.unwrap().unwrap();
-    assert_eq!(pending["status"], "pending_approval");
-    assert_eq!(pending["createdAgentId"], Value::Null);
-    assert_eq!(pending["claimSecretHash"], Value::Null);
 }
 
 #[tokio::test]

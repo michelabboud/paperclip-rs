@@ -62,7 +62,9 @@ fn principal(actor: &Actor) -> Option<(&'static str, String, Option<String>)> {
             ..
         } => {
             let trimmed = responsible_user_id.trim();
-            let responsible = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            // Run-identity step 1 (D1): `"unknown"` is not a person.
+            let responsible =
+                (!trimmed.is_empty() && trimmed != "unknown").then(|| trimmed.to_owned());
             Some(("agent", agent_id.to_string(), responsible))
         }
         Actor::None => None,

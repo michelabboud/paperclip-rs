@@ -104,8 +104,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{
-    Actor, BoardSource, UNKNOWN_RESPONSIBLE_USER, forbid_restricted_agent_key_manager,
-    require_agent_key_delegation, sha256_hex,
+    Actor, BoardSource, forbid_restricted_agent_key_manager, require_agent_key_delegation,
+    sha256_hex,
 };
 use crate::config::Config;
 use crate::error::ApiError;
@@ -1873,7 +1873,7 @@ async fn approve_human_join_from_invite(
             join_id,
             "pending_approval",
             "approved",
-            &approved_by,
+            Some(&approved_by),
             None,
             None,
             None,
@@ -2244,32 +2244,15 @@ async fn approve_join_request(
         approve_human_join_from_invite(&state, &invite, &join, company_id).await?
     } else {
         forbid_restricted_agent_key_manager(&actor)?;
-        let responsible = match &actor {
-            Actor::Agent {
-                responsible_user_id,
-                agent_id,
-                ..
-            } => {
-                let unattributed =
-                    matches!(responsible_user_id.trim(), "" | UNKNOWN_RESPONSIBLE_USER);
-                let responsible = if unattributed {
-                    join.get("requestingUserId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                } else {
-                    responsible_user_id
-                }
-                .trim();
-                if responsible.is_empty() || Uuid::parse_str(responsible).ok() == Some(*agent_id) {
-                    return Err(ApiError::forbidden(
-                        "Agent join approval requires a responsible user",
-                    ));
-                }
-                responsible.to_owned()
-            }
-            _ => actor_stamp(&actor),
+        // Run-identity step 1 (D3): an agent approver stamps NULL
+        // approved_by (only a board approver is recorded);
+        // the run's person is never the approver and no
+        // delegation is required to approve. Claim-time
+        // delegation (D5) still applies at key claim.
+        let stamp: Option<String> = match &actor {
+            Actor::Agent { .. } => None,
+            _ => Some(actor_stamp(&actor)),
         };
-        require_agent_key_delegation(&state.store, company_id, &responsible, &Method::POST).await?;
 
         // Agent join: hire under the active CEO, membership +
         // grants, then the approve CAS mints the claim secret.
@@ -2363,15 +2346,15 @@ async fn approve_join_request(
         let claim_secret = create_claim_secret()?;
         let claim_hash = hash_token(&claim_secret);
         let claim_expires = paperclip_domain::now() + Duration::from_secs(7 * 24 * 60 * 60);
-        // The claim reads the delegated user from the approval stamp.
-        // The activity entry below records the authenticated approver.
+        // The claim falls back approved_by ?? requesting user;
+        // the activity entry below records the authenticated approver.
         let won = state
             .store
             .update_join_request_status_cas(
                 request_uuid,
                 "pending_approval",
                 "approved",
-                &responsible,
+                stamp.as_deref(),
                 Some(&claim_hash),
                 Some(claim_expires),
                 Some(created.id),
@@ -2419,14 +2402,18 @@ async fn reject_join_request(
     if join.get("status").and_then(Value::as_str) != Some("pending_approval") {
         return Err(ApiError::conflict("Join request is not pending"));
     }
-    let stamp = actor_stamp(&actor);
+    // Run-identity step 1 (D4): agent rejecters stamp NULL.
+    let stamp: Option<String> = match &actor {
+        Actor::Agent { .. } => None,
+        _ => Some(actor_stamp(&actor)),
+    };
     let won = state
         .store
         .update_join_request_status_cas(
             request_uuid,
             "pending_approval",
             "rejected",
-            &stamp,
+            stamp.as_deref(),
             None,
             None,
             None,
@@ -2516,13 +2503,21 @@ async fn claim_join_request_api_key(
             .and_then(Value::as_str)
             .unwrap_or_default(),
     )?;
-    let responsible = join
-        .get("approvedByUserId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| join.get("requestingUserId").and_then(Value::as_str))
-        .unwrap_or("");
-    require_agent_key_delegation(&state.store, company_id, responsible, &Method::POST).await?;
+    // Run-identity step 1 (D5): approved_by ?? requesting user
+    // ?? NULL (trimmed non-empty). Claim-time delegation is
+    // KEPT for a named person; both-null claims store NULL.
+    let person = |key: &str| {
+        join.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let responsible: Option<String> =
+        person("approvedByUserId").or_else(|| person("requestingUserId"));
+    if let Some(person_id) = &responsible {
+        require_agent_key_delegation(&state.store, company_id, person_id, &Method::POST).await?;
+    }
     if !state
         .store
         .claim_join_request_cas(request_uuid, &presented_hash)
@@ -2536,12 +2531,12 @@ async fn claim_join_request_api_key(
     let key_hash = crate::auth::hash_agent_key(&raw_key);
     let key_id = state
         .store
-        .insert_agent_key(
+        .insert_agent_key_opt(
             created_agent_id,
             company_id,
             "initial-join-key",
             &key_hash,
-            responsible,
+            responsible.as_deref(),
         )
         .await?;
     log_activity_best_effort(
@@ -2554,7 +2549,7 @@ async fn claim_join_request_api_key(
         json!({
             "agentId": created_agent_id.to_string(),
             "joinRequestId": request_uuid.to_string(),
-            "responsibleUserId": responsible,
+            "responsibleUserId": responsible.as_deref(),
         }),
     )
     .await;

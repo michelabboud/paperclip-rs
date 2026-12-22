@@ -1078,7 +1078,8 @@ async fn create_comment(
             ..
         } => {
             let trimmed = responsible_user_id.trim();
-            if trimmed.is_empty() {
+            // Run-identity step 1 (D1): `"unknown"` is not a person.
+            if trimmed.is_empty() || trimmed == "unknown" {
                 None
             } else {
                 Some(trimmed)

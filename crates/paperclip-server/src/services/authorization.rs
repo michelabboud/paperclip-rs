@@ -860,8 +860,11 @@ pub fn http_actor(actor: &Actor) -> DecideActor {
         } => DecideActor::Agent {
             agent_id: agent_id.to_string(),
             company_id: *company_id,
+            // Run-identity step 1 (D1): the `"unknown"` mint
+            // sentinel is not a person (claims still carry it;
+            // no reader treats it as one).
             on_behalf_of_user_id: Some(responsible_user_id.trim())
-                .filter(|id| !id.is_empty() && *id != "local-board")
+                .filter(|id| !id.is_empty() && *id != "local-board" && *id != "unknown")
                 .map(ToOwned::to_owned),
         },
         Actor::None => DecideActor::None,
@@ -976,6 +979,40 @@ mod tests {
     fn company_resource() -> DecideResource {
         DecideResource::Company {
             company_id: company(),
+        }
+    }
+
+    // Run-identity step 1 (D1): the `"unknown"` mint sentinel is
+    // not a person at the HTTP projection.
+    #[test]
+    fn http_actor_filters_unknown_sentinel() {
+        let agent = |responsible: &str| Actor::Agent {
+            agent_id: Uuid::parse_str(AGENT).unwrap(),
+            company_id: company(),
+            responsible_user_id: responsible.to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        match http_actor(&agent("unknown")) {
+            DecideActor::Agent {
+                on_behalf_of_user_id,
+                ..
+            } => assert_eq!(on_behalf_of_user_id, None),
+            other => panic!("expected agent, got {other:?}"),
+        }
+        match http_actor(&agent("  unknown  ")) {
+            DecideActor::Agent {
+                on_behalf_of_user_id,
+                ..
+            } => assert_eq!(on_behalf_of_user_id, None),
+            other => panic!("expected agent, got {other:?}"),
+        }
+        match http_actor(&agent(RESPONSIBLE)) {
+            DecideActor::Agent {
+                on_behalf_of_user_id,
+                ..
+            } => assert_eq!(on_behalf_of_user_id.as_deref(), Some(RESPONSIBLE)),
+            other => panic!("expected agent, got {other:?}"),
         }
     }
 
