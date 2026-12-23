@@ -2066,7 +2066,7 @@ mod tests {
         assert_eq!(summary["highestSeverity"], "danger");
         let items = summary["objects"].as_array().expect("objects");
         assert_eq!(items.len(), 4);
-        let by_id: HashMap<String, Value> = items
+        let by_id: std::collections::HashMap<String, Value> = items
             .iter()
             .map(|item| (item["id"].as_str().expect("id").to_owned(), item.clone()))
             .collect();
