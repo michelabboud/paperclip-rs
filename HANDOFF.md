@@ -17,7 +17,8 @@ lane/w2-42-recovery-actions. TS original, read-only:
 ## Next frontier
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
-each plan's build record. Order: P10/P12/P16 (no plan files), W2-34
+each plan's build record. Running: P10 on lane/p10-routine-history, plan
+docs/plans/parity/p10-routine-history.md. Then P12/P16 (no plan files), W2-34
 and W2-40 partials, then the W4 cluster (w4-02/w4-03 plans exist;
 w4-30/35/36/37 need plans), deferred b/c slices, remaining wave 5
 (W5-01..19, W5-21, W5-22; W5-01, W5-07 and W5-19 have no

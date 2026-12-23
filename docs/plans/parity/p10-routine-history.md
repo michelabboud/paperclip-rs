@@ -1,0 +1,63 @@
+# P10 Routine history and trigger edits
+
+Status: running, written 2026-12-24. Dev mode as the project; webhook
+secrets put S2 and S3 on the security floor (deep review per slice).
+Owner: the coordinating Claude session, on `lane/p10-routine-history`.
+TS original: `services/routines.ts`, `services/routine-revision-writes.ts`
+and `routes/routines.ts:268`, `:564`, `:653-783`.
+
+## Threat sketch
+
+- A webhook secret reaches someone who may not manage the routine, or the
+  feed or a log. It is shown once, in the answer to whoever made it.
+- Rotating or deleting a trigger breaks or removes a company secret that
+  other things use (this port lets a trigger name an existing secret).
+- A restore puts a routine back into a project or under a task its caller
+  may not open, or hands it to an agent the caller may not assign.
+- A restore brings a webhook back with weaker signing than it has now.
+- History tells about private projects and tasks.
+
+## What is there
+
+Table `routine_revisions` (0064) and its readers: notes, and the person a
+run works for. Nothing in the product writes it. `PATCH /routines/:id`
+changes only status and folder.
+
+## Slices
+
+1. **S1 Recording.** One store function writes a revision (snapshot
+   version 1, as in TS) in the transaction of the change: creating a
+   routine, changing its status, adding a trigger, turning one off.
+   Nothing is written when the snapshot did not change; a folder is not
+   part of it. `latest_revision_id` and `created_by_run_id` columns (one
+   migration). `GET /routines/:id/revisions`, newest first, with TS's
+   limit. Existing routines get their first revision at their next change.
+2. **S2 Trigger edits.** `PATCH` and `DELETE /routine-triggers/:id`,
+   `POST .../rotate-secret`, each under a lock on the routine.
+3. **S3 Restore.** `POST /routines/:id/revisions/:revisionId/restore`,
+   with triggers rebuilt and new secrets for webhooks that were deleted.
+4. **S4 Routine fields.** The other fields of `PATCH /routines/:id`
+   (title, description, assignee, project, goal, parent, priority,
+   policies, variables, schedule, `baseRevisionId`), since a history of
+   status changes alone is of little use. Not in the wave split; noted
+   here as found while planning.
+
+## Decisions
+
+- E1 A trigger's secret is rotated or removed only when it was made for
+  that trigger. When the trigger names a company secret, rotating gives
+  the trigger a secret of its own and leaves the company's as it is.
+- E2 Restoring needs read access to the project and parent task in the
+  revision (404 as if missing). History names either only to its readers,
+  like every other routine answer.
+- E3 Permissions as in TS: managing needs the board or the routine's own
+  agent; changing who runs it, when, or whether it runs needs
+  `tasks:assign` for people. TS also lets an agent act for the person
+  responsible for a routine; that comes with S4.
+- E4 Signing mode `none` stays refused here, also in a restore.
+
+## Evidence
+
+Store and route tests for every arm above, each with its refusal, and an
+attack test per line of the threat sketch. CI runs them; new test files
+get their own line in `ci.yml`.

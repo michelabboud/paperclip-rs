@@ -1452,3 +1452,22 @@ fn a_project_is_closed_after_its_owner_has_left() {
         assert!(!w.reads(&user("ann"), bobs).await);
     });
 }
+
+#[test]
+fn a_personal_project_stays_private() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let ann = IssueCreator {
+            user_id: Some("ann".to_owned()),
+            private: true,
+            ..IssueCreator::default()
+        };
+        let task = w.issue_by(None, &ann).await;
+        let project = w.project_of(task).await.expect("project");
+        let opened = w.store.set_project_privacy(w.company, project, false, &ann);
+        let refused = opened.await.unwrap_err().to_string();
+        assert!(refused.contains("stays private"), "{refused}");
+        w.set_private(task, false, "ann").await.expect("open");
+        assert!(w.reads(&user("bob"), task).await);
+    });
+}

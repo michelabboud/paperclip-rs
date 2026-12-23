@@ -172,6 +172,7 @@ does not grant its project.
   without a project moves to its person's "My private tasks" project,
   made on first use, and leaves it when opened. The local operator, who
   has no user record, gets such a project too (TS has a real user there).
+  Different from TS, such a project cannot be opened; its tasks can.
   Assigning a private task gives lasting access until it is revoked.
   A subtask belongs to the person responsible for the task above it, so
   that person can open it even when someone else made it private.
