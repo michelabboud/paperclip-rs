@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use paperclip_db::{NewIssue, Store, StoreError};
+use paperclip_db::{IssueCreator, NewIssue, Store, StoreError};
 use paperclip_domain::{AdapterType, Agent, AgentRole, Company, GoalLevel, Issue, IssuePriority};
 use serde_json::{Value, json};
 use sqlx::Executor as _;
@@ -342,6 +342,7 @@ fn create_issue_stamped_prealloc_roundtrip_and_plain_null() {
                 prealloc,
                 Some(&stamped_stamp),
                 &new_issue("Stamped"),
+                &IssueCreator::default(),
             )
             .await
             .expect("stamped create");
@@ -352,7 +353,13 @@ fn create_issue_stamped_prealloc_roundtrip_and_plain_null() {
         // Board-style unstamped stamped-create stores NULL.
         let board_id = Uuid::now_v7();
         let board = store
-            .create_issue_stamped(company.id, board_id, None, &new_issue("Board"))
+            .create_issue_stamped(
+                company.id,
+                board_id,
+                None,
+                &new_issue("Board"),
+                &IssueCreator::default(),
+            )
             .await
             .expect("board create");
         assert_eq!(board.source_trust, None);

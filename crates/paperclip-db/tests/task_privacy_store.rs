@@ -2,10 +2,10 @@
 //! The full truth table was compared with an independent model of the
 //! TS predicate when this was written; these cases pin each arm.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use paperclip_db::resource_visibility::{ReadScope, issue_read_condition};
-use paperclip_db::{NewIssue, Store};
+use paperclip_db::{IssueCreator, NewIssue, Store};
 use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
 use serde_json::json;
 use uuid::Uuid;
@@ -50,23 +50,55 @@ impl World {
     }
 
     async fn issue_in(&self, company: Uuid, parent: Option<Uuid>, project: Option<Uuid>) -> Uuid {
-        let new = NewIssue {
-            project_id: project,
-            goal_id: None,
-            parent_id: parent,
-            title: "Task".to_owned(),
-            description: None,
-            priority: IssuePriority::Medium,
-            assignee_agent_id: None,
-            assignee_user_id: None,
-            blocked_by_issue_ids: vec![],
-        };
+        let new = new_issue(parent, project);
         let created = self.store.create_issue(company, new).await;
         created.expect("issue").id
     }
 
     async fn issue(&self, parent: Option<Uuid>, project: Option<Uuid>) -> Uuid {
         self.issue_in(self.company, parent, project).await
+    }
+
+    async fn issue_by(&self, parent: Option<Uuid>, creator: &IssueCreator) -> Uuid {
+        let id = Uuid::now_v7();
+        self.store
+            .create_issue_stamped(self.company, id, None, &new_issue(parent, None), creator)
+            .await
+            .expect("issue")
+            .id
+    }
+
+    /// A run of `company`'s, bound to a task or only naming one.
+    async fn run_for(&self, issue: Option<Uuid>, context: serde_json::Value) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, \
+             context_snapshot, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(self.company.to_string())
+        .bind(self.agent.to_string())
+        .bind(if issue.is_some() { "issue" } else { "company" })
+        .bind(issue.map(|id| id.to_string()))
+        .bind(context.to_string())
+        .bind(AT)
+        .bind(AT)
+        .execute(self.store.pool())
+        .await
+        .expect("run");
+        id
+    }
+
+    /// Visibility, privacy root and privacy parent as stored.
+    async fn row(&self, id: Uuid) -> (String, Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT visibility, privacy_root_issue_id, privacy_parent_issue_id \
+             FROM issues WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_one(self.store.pool())
+        .await
+        .expect("row")
     }
 
     /// A private task of `owner`'s.
@@ -149,6 +181,33 @@ impl World {
         }
         batch
     }
+}
+
+fn new_issue(parent: Option<Uuid>, project: Option<Uuid>) -> NewIssue {
+    NewIssue {
+        project_id: project,
+        goal_id: None,
+        parent_id: parent,
+        title: "Task".to_owned(),
+        description: None,
+        priority: IssuePriority::Medium,
+        assignee_agent_id: None,
+        assignee_user_id: None,
+        blocked_by_issue_ids: vec![],
+    }
+}
+
+/// What [`World::row`] should answer.
+fn expect(
+    visibility: &str,
+    root: Option<Uuid>,
+    parent: Option<Uuid>,
+) -> (String, Option<String>, Option<String>) {
+    (
+        visibility.to_owned(),
+        root.map(|id| id.to_string()),
+        parent.map(|id| id.to_string()),
+    )
 }
 
 fn user(id: &str) -> ReadScope {
@@ -307,33 +366,13 @@ fn new_tasks_inherit_and_broken_ancestry_stays_closed() {
         let leaf = w.issue(Some(child), None).await;
         let in_project = w.issue(None, Some(w.project("private").await)).await;
         let plain = w.issue(None, Some(w.project("open").await)).await;
-        let row = |id: Uuid| {
-            let pool = w.store.pool().clone();
-            async move {
-                sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
-                    "SELECT visibility, privacy_root_issue_id, privacy_parent_issue_id \
-                 FROM issues WHERE id = ?",
-                )
-                .bind(id.to_string())
-                .fetch_one(&pool)
-                .await
-                .expect("row")
-            }
-        };
-        let expect = |visibility: &str, root: Option<Uuid>, parent: Option<Uuid>| {
-            (
-                visibility.to_owned(),
-                root.map(|id| id.to_string()),
-                parent.map(|id| id.to_string()),
-            )
-        };
-        assert_eq!(row(child).await, expect("private", Some(top), Some(top)));
-        assert_eq!(row(leaf).await, expect("private", Some(top), Some(child)));
+        assert_eq!(w.row(child).await, expect("private", Some(top), Some(top)));
+        assert_eq!(w.row(leaf).await, expect("private", Some(top), Some(child)));
         assert_eq!(
-            row(in_project).await,
+            w.row(in_project).await,
             expect("private", Some(in_project), None)
         );
-        assert_eq!(row(plain).await, expect("open", None, None));
+        assert_eq!(w.row(plain).await, expect("open", None, None));
 
         // A cycle ends, and admits nobody new.
         w.run(
@@ -373,5 +412,244 @@ fn new_tasks_inherit_and_broken_ancestry_stays_closed() {
             let found = w.store.readable_issue_ids(w.company, &scope, &outside);
             assert!(found.await.expect("batch").is_empty(), "{scope:?}");
         }
+    });
+}
+
+#[test]
+fn existing_work_is_hidden_one_step_below_private_work_only() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        // Rows as they were before inheritance: all open, then the top
+        // was made private.
+        let top = w.issue(None, None).await;
+        let child = w.issue(Some(top), None).await;
+        let leaf = w.issue(Some(child), None).await;
+        w.run(
+            "UPDATE issues SET visibility = 'private', responsible_user_id = 'ann' WHERE id = ?",
+            &[&top.to_string()],
+        )
+        .await;
+        assert!(!w.reads(&user("bob"), top).await);
+        assert!(!w.reads(&user("bob"), child).await);
+        assert!(w.reads(&user("ann"), child).await);
+        // The walk does not pass through an open parent (as in TS).
+        assert!(w.reads(&user("bob"), leaf).await);
+        // New work is never opened up below private work, even where
+        // the parent's own row still says open.
+        let new = w.issue(Some(child), None).await;
+        assert_eq!(w.row(new).await, expect("private", Some(top), Some(child)));
+        assert!(!w.reads(&user("bob"), new).await);
+    });
+}
+
+#[test]
+fn a_task_filed_by_a_run_follows_the_task_the_run_is_for() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let source = w.private("ann").await;
+        let open = w.issue(None, None).await;
+        let filed_by = |run: Uuid| IssueCreator {
+            agent_id: Some(w.agent),
+            run_id: Some(run),
+            ..IssueCreator::default()
+        };
+        let key: String = sqlx::query_scalar("SELECT identifier FROM issues WHERE id = ?")
+            .bind(source.to_string())
+            .fetch_one(w.store.pool())
+            .await
+            .expect("identifier");
+        for run in [
+            w.run_for(Some(source), json!({})).await,
+            w.run_for(
+                None,
+                json!({ "issueId": " ", "taskId": source.to_string() }),
+            )
+            .await,
+            w.run_for(
+                None,
+                json!({ "paperclipIssue": { "id": source.to_string() } }),
+            )
+            .await,
+            w.run_for(None, json!({ "taskKey": key })).await,
+        ] {
+            let filed = w.issue_by(None, &filed_by(run)).await;
+            assert_eq!(
+                w.row(filed).await,
+                expect("private", Some(source), Some(source))
+            );
+            assert!(!w.reads(&user("bob"), filed).await);
+            assert!(w.reads(&user("ann"), filed).await);
+        }
+        // A named parent decides instead of the run.
+        let run = w.run_for(Some(source), json!({})).await;
+        let placed = w.issue_by(Some(open), &filed_by(run)).await;
+        assert_eq!(w.row(placed).await, expect("open", None, Some(open)));
+        // A run for open work, for nothing, or unknown leaves it open.
+        let from_open = w.run_for(Some(open), json!({})).await;
+        let filed = w.issue_by(None, &filed_by(from_open)).await;
+        assert_eq!(w.row(filed).await, expect("open", None, Some(open)));
+        for run in [w.run_for(None, json!({})).await, Uuid::now_v7()] {
+            let filed = w.issue_by(None, &filed_by(run)).await;
+            assert_eq!(w.row(filed).await, expect("open", None, None));
+        }
+    });
+}
+
+#[test]
+fn a_task_records_its_creator_and_the_person_it_is_for() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let person = |id: &str| Some(id.to_owned());
+        let stored = async |id: Uuid| -> (Option<String>, Option<String>, Option<String>) {
+            sqlx::query_as(
+                "SELECT created_by_user_id, created_by_agent_id, responsible_user_id \
+                 FROM issues WHERE id = ?",
+            )
+            .bind(id.to_string())
+            .fetch_one(w.store.pool())
+            .await
+            .expect("row")
+        };
+        let by_user = |id: &str| IssueCreator {
+            user_id: person(id),
+            ..IssueCreator::default()
+        };
+        let by_agent = |run: Option<Uuid>, on_behalf_of: Option<&str>| IssueCreator {
+            agent_id: Some(w.agent),
+            run_id: run,
+            responsible_user_id: on_behalf_of.map(str::to_owned),
+            ..IssueCreator::default()
+        };
+        let agent = Some(w.agent.to_string());
+
+        let own = w.issue_by(None, &by_user("ann")).await;
+        assert_eq!(stored(own).await, (person("ann"), None, person("ann")));
+        // A subtask belongs to its parent's person, not its creator.
+        let sub = w.issue_by(Some(own), &by_user("bob")).await;
+        assert_eq!(stored(sub).await, (person("bob"), None, person("ann")));
+        // An agent: the person it acts for, else its run's, else none.
+        let run = w.run_for(None, json!({})).await;
+        w.run(
+            "UPDATE heartbeat_runs SET responsible_user_id = 'cat' WHERE id = ?",
+            &[&run.to_string()],
+        )
+        .await;
+        for (creator, responsible) in [
+            (by_agent(Some(run), Some("dan")), person("dan")),
+            (by_agent(Some(run), None), person("cat")),
+            (by_agent(None, None), None),
+        ] {
+            let id = w.issue_by(None, &creator).await;
+            assert_eq!(stored(id).await, (None, agent.clone(), responsible));
+        }
+        // Placeholders are never stored as people.
+        for nobody in ["local-board", "unknown", " "] {
+            let id = w.issue_by(None, &by_user(nobody)).await;
+            assert_eq!(stored(id).await, (None, None, None));
+        }
+    });
+}
+
+#[test]
+fn imported_work_under_a_private_project_is_private_all_the_way_down() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        w.project("private").await;
+        // Listed bottom up, so order in the file cannot matter.
+        let issues = [
+            json!({ "slug": "c", "title": "C", "parent_slug": "b" }),
+            json!({ "slug": "b", "title": "B", "parent_slug": "a" }),
+            json!({ "slug": "a", "title": "A", "project_manifest_slug": "p" }),
+            json!({ "slug": "d", "title": "D" }),
+        ];
+        let out = w
+            .store
+            .import_apply_atomic(w.company, &[], &[], &[], &issues, &BTreeMap::new())
+            .await
+            .expect("import");
+        let ids: Vec<Uuid> = (0..4)
+            .map(|at| Uuid::parse_str(out["issues"][at]["id"].as_str().expect("id")).expect("uuid"))
+            .collect();
+        let (c, b, a, d) = (ids[0], ids[1], ids[2], ids[3]);
+        assert_eq!(w.row(a).await, expect("private", Some(a), None));
+        assert_eq!(w.row(b).await, expect("private", Some(a), Some(a)));
+        assert_eq!(w.row(c).await, expect("private", Some(a), Some(b)));
+        assert_eq!(w.row(d).await, expect("open", None, None));
+        for (id, readable) in [(a, false), (b, false), (c, false), (d, true)] {
+            assert_eq!(w.reads(&user("bob"), id).await, readable);
+        }
+    });
+}
+
+#[test]
+fn the_migration_links_existing_rows_and_changes_no_visibility() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let top = w.private("ann").await;
+        let child = w.issue(Some(top), None).await;
+        let alone = w.issue(None, None).await;
+        w.run(
+            "UPDATE issues SET visibility = 'open' WHERE id = ?",
+            &[&child.to_string()],
+        )
+        .await;
+        w.run(
+            "UPDATE issues SET privacy_root_issue_id = NULL, privacy_parent_issue_id = NULL",
+            &[],
+        )
+        .await;
+        let (_, backfill) = include_str!("../migrations/0109_task_privacy.sql")
+            .split_once("-- Existing children")
+            .expect("backfill");
+        let (_, statements) = backfill.split_once('\n').expect("statements");
+        for statement in statements.split_terminator(';') {
+            if !statement.trim().is_empty() {
+                w.run(statement, &[]).await;
+            }
+        }
+        assert_eq!(w.row(top).await, expect("private", Some(top), None));
+        assert_eq!(w.row(child).await, expect("open", None, Some(top)));
+        assert_eq!(w.row(alone).await, expect("open", None, None));
+    });
+}
+
+/// Rebuilding the walk for every ancestor made one batch over a deep
+/// private tree take most of a minute; a linear walk is far below the
+/// limit here, even unoptimized on a busy machine.
+#[test]
+fn a_deep_private_tree_is_read_in_one_batch_without_stalling() {
+    const DEPTH: usize = 600;
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        w.member("ann", "active").await;
+        let mut above = w.private("ann").await;
+        w.grant(above, "agent", &w.agent.to_string()).await;
+        let mut ids = BTreeSet::from([above]);
+        for _ in 1..DEPTH {
+            let id = Uuid::now_v7();
+            w.run(
+                "INSERT INTO issues (id, company_id, title, visibility, \
+                 privacy_parent_issue_id, created_at, updated_at) \
+                 VALUES (?, ?, 'Deep', 'private', ?, ?, ?)",
+                &[
+                    &id.to_string(),
+                    &w.company.to_string(),
+                    &above.to_string(),
+                    AT,
+                    AT,
+                ],
+            )
+            .await;
+            ids.insert(id);
+            above = id;
+        }
+        // More than one chunk of IDs, and both people of the pair.
+        let started = std::time::Instant::now();
+        for (scope, count) in [(agent(w.agent, Some("ann")), DEPTH), (user("bob"), 0)] {
+            let found = w.store.readable_issue_ids(w.company, &scope, &ids).await;
+            assert_eq!(found.expect("batch").len(), count);
+        }
+        assert!(started.elapsed() < LIMIT, "{:?}", started.elapsed());
     });
 }

@@ -2862,7 +2862,8 @@ mod tests {
     async fn private_rows_and_graph_data_do_not_leak() {
         let state = memory_state().await;
         let cid = seed_company(&state).await;
-        let actor = board_actor(Uuid::new_v4(), cid);
+        let person = Uuid::new_v4();
+        let actor = board_actor(person, cid);
 
         let visible = seed_issue(&state, cid, "Visible root").await;
         let hidden = seed_issue(&state, cid, "Hidden").await;
@@ -2960,7 +2961,18 @@ mod tests {
         let visible_item = &items[0];
         assert_eq!(visible_item["subtaskCount"], 0);
 
+        // Work under a private task is hidden with it; its own creator
+        // sees it, without what is above it.
         let child_query = format!("ids={child}");
+        let (status, body, _) = call_summaries(&state, actor.clone(), cid, &child_query).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!([]));
+        sql_exec(
+            &state,
+            "UPDATE issues SET created_by_user_id = ? WHERE id = ?",
+            vec![person.to_string(), child.to_string()],
+        )
+        .await;
         let (status, body, _) = call_summaries(&state, actor, cid, &child_query).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let items = body.as_array().expect("array body");

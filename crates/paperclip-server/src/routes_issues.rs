@@ -591,6 +591,7 @@ async fn create_issue_inner(
                 assignee_user_id,
                 blocked_by_issue_ids: vec![],
             },
+            &crate::services::authorization::issue_creator(actor),
         )
         .await
         .map_err(ApiError::from)?;

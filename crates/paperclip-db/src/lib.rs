@@ -1321,6 +1321,27 @@ fn constraint_conflict(e: sqlx::Error, message: String) -> StoreError {
     }
 }
 
+/// Who makes a task, from verified credentials (W2-17). People act for
+/// themselves; an agent may act for a person and inside a run. Stored
+/// as the task's creator and responsible person, which decide who may
+/// read it once it is private.
+#[derive(Debug, Clone, Default)]
+pub struct IssueCreator {
+    pub user_id: Option<String>,
+    pub agent_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub responsible_user_id: Option<String>,
+}
+
+impl IssueCreator {
+    fn user(id: Option<&str>) -> Self {
+        Self {
+            user_id: id.map(str::to_owned),
+            ..Self::default()
+        }
+    }
+}
+
 /// Fields for a new issue. The identifier is allocated from the company
 /// counter by the store; callers never choose numbers.
 ///
@@ -3438,7 +3459,7 @@ impl Store {
                             assignee_user_id: None,
                             blocked_by_issue_ids: vec![],
                         },
-                        created_by.as_deref(),
+                        &IssueCreator::user(created_by.as_deref()),
                         None,
                     )
                     .await?;
@@ -3606,6 +3627,27 @@ impl Store {
                 .bind(child_id)
                 .bind(company_id.to_string())
                 .execute(&mut *tx)
+                .await?;
+            }
+            // Nothing opens up under private work: once every link
+            // is set, take each child under its parent, top down.
+            let mut top_down: Vec<(usize, &String, &String)> = accepted_parents
+                .iter()
+                .map(|(child_id, parent_id)| {
+                    let above = std::iter::successors(Some(parent_id), |id| {
+                        accepted_parents.get(id.as_str())
+                    });
+                    (above.count(), child_id, parent_id)
+                })
+                .collect();
+            top_down.sort();
+            for (_, child_id, parent_id) in top_down {
+                resource_visibility::inherit_privacy_on(
+                    &mut tx,
+                    company_id,
+                    child_id,
+                    parse_uuid("parent_id", parent_id)?,
+                )
                 .await?;
             }
             // Step 8: blocked-by second pass (batch map only,
@@ -4038,7 +4080,7 @@ impl Store {
     /// per-company number in-tx, inserts the issue row, and inserts
     /// one `blocks` relation row `(blocker -> id)` per deduped
     /// blocker with `created_by_agent_id` NULL and
-    /// `created_by_user_id = created_by_user_id` (the decider on
+    /// `created_by_user_id` = the creator's user (the decider on
     /// the decision-effect path, `None` on the plain create path).
     /// `source_trust` (Phase 18 Z1, migration 0044) lands in
     /// the SAME INSERT when `Some` (stamp + issue are atomic);
@@ -4052,7 +4094,7 @@ impl Store {
         company_id: Uuid,
         id: Uuid,
         new: &NewIssue,
-        created_by_user_id: Option<&str>,
+        creator: &IssueCreator,
         source_trust: Option<&Value>,
     ) -> StoreResult<Uuid> {
         if new.assignee_agent_id.is_some() && new.assignee_user_id.is_some() {
@@ -4153,13 +4195,16 @@ impl Store {
         let number = int(&number_row, "issue_counter")?;
         let identifier = format_issue_identifier(&issue_prefix, number)
             .map_err(|e| StoreError::InvalidData("issue_prefix".to_owned(), e.to_string()))?;
-        let privacy_root =
-            resource_visibility::inherited_privacy_root_on(conn, company_id, id, new).await?;
+        let privacy =
+            resource_visibility::new_issue_privacy_on(conn, company_id, id, new, creator.run_id)
+                .await?;
+        let responsible = Self::new_issue_responsible_on(conn, company_id, new, creator).await?;
         sqlx::query(
             "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
              priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at, \
-             visibility, privacy_root_issue_id, privacy_parent_issue_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             visibility, privacy_root_issue_id, privacy_parent_issue_id, \
+             created_by_user_id, created_by_agent_id, responsible_user_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -4176,13 +4221,16 @@ impl Store {
         .bind(source_trust.map(p10_encode).transpose()?)
         .bind(&stamp)
         .bind(&stamp)
-        .bind(if privacy_root.is_some() {
+        .bind(if privacy.root.is_some() {
             "private"
         } else {
             "open"
         })
-        .bind(privacy_root)
-        .bind(new.parent_id.map(|u| u.to_string()))
+        .bind(privacy.root)
+        .bind(privacy.parent.map(|u| u.to_string()))
+        .bind(creator.user_id.as_deref().filter(|id| identity_stampable(id)))
+        .bind(creator.agent_id.map(|u| u.to_string()))
+        .bind(responsible)
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {
@@ -4209,13 +4257,56 @@ impl Store {
             .bind(company_id.to_string())
             .bind(blocker.to_string())
             .bind(id.to_string())
-            .bind(created_by_user_id)
+            .bind(creator.user_id.as_deref())
             .bind(&stamp)
             .bind(&stamp)
             .execute(&mut *conn)
             .await?;
         }
         Ok(id)
+    }
+
+    /// The person a new task belongs to (TS
+    /// `resolveResponsibleUserIdForIssueCreate`): the person the agent
+    /// acts for, the run's, the parent's, else the creator.
+    async fn new_issue_responsible_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        new: &NewIssue,
+        creator: &IssueCreator,
+    ) -> StoreResult<Option<String>> {
+        let person = |id: Option<String>| id.filter(|id| identity_stampable(id));
+        if let Some(id) = person(creator.responsible_user_id.clone()) {
+            return Ok(Some(id));
+        }
+        if let Some(run_id) = creator.run_id {
+            let id: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT responsible_user_id FROM heartbeat_runs WHERE id = ? AND company_id = ?",
+            )
+            .bind(run_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(id) = person(id.flatten()) {
+                return Ok(Some(id));
+            }
+        }
+        if let Some(parent) = new.parent_id {
+            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT responsible_user_id, created_by_user_id FROM issues \
+                 WHERE id = ? AND company_id = ?",
+            )
+            .bind(parent.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some((responsible, created_by)) = row
+                && let Some(id) = person(responsible).or_else(|| person(created_by))
+            {
+                return Ok(Some(id));
+            }
+        }
+        Ok(person(creator.user_id.clone()))
     }
 
     /// Create an issue (plus `blocks` relation rows for
@@ -4235,7 +4326,8 @@ impl Store {
         let id = new_id();
         let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
-        Self::create_issue_in_tx(conn, company_id, id, &new, None, None).await?;
+        Self::create_issue_in_tx(conn, company_id, id, &new, &IssueCreator::default(), None)
+            .await?;
         tx.commit().await?;
         self.get_issue(id).await
     }
@@ -4247,7 +4339,8 @@ impl Store {
     /// before the row exists, then this op stores stamp + row
     /// atomically. Signature:
     /// `create_issue_stamped(company_id, id, source_trust:
-    /// Option<&Value>, new: &NewIssue) -> StoreResult<Issue>`.
+    /// Option<&Value>, new: &NewIssue, creator: &IssueCreator)
+    /// -> StoreResult<Issue>`.
     /// `source_trust: None` stores NULL (board creators).
     /// Both-assignees is a `Conflict`; missing/cross-company
     /// references are `Conflict`; missing company is
@@ -4259,6 +4352,7 @@ impl Store {
         id: Uuid,
         source_trust: Option<&Value>,
         new: &NewIssue,
+        creator: &IssueCreator,
     ) -> StoreResult<Issue> {
         if new.assignee_agent_id.is_some() && new.assignee_user_id.is_some() {
             return Err(StoreError::Conflict(
@@ -4267,7 +4361,7 @@ impl Store {
         }
         let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
-        Self::create_issue_in_tx(conn, company_id, id, new, None, source_trust).await?;
+        Self::create_issue_in_tx(conn, company_id, id, new, creator, source_trust).await?;
         tx.commit().await?;
         self.get_issue(id).await
     }
@@ -8968,7 +9062,7 @@ impl Store {
                 assignee_user_id: None,
                 blocked_by_issue_ids: vec![],
             },
-            new.created_by_user_id.as_deref(),
+            &IssueCreator::user(new.created_by_user_id.as_deref()),
             None,
         )
         .await?;
@@ -8977,11 +9071,15 @@ impl Store {
             "UPDATE issues SET status = 'todo', work_mode = 'skill_test', \
              origin_kind = 'skill_test', origin_id = ?, origin_fingerprint = ?, \
              harness_kind = 'skill_test', \
-             visibility = COALESCE(?, visibility), updated_at = ? \
+             visibility = COALESCE(?, visibility), \
+             privacy_root_issue_id = CASE WHEN COALESCE(?, visibility) = 'private' \
+               THEN COALESCE(privacy_root_issue_id, id) ELSE privacy_root_issue_id END, \
+             updated_at = ? \
              WHERE id = ? AND company_id = ?",
         )
         .bind(new.id.to_string())
         .bind(&fingerprint)
+        .bind(new.visibility.as_deref())
         .bind(new.visibility.as_deref())
         .bind(&stamp)
         .bind(new.issue_id.to_string())
@@ -10803,9 +10901,10 @@ impl Store {
              (id, company_id, title, description, status, scope, visibility, \
               origin_kind, assignee_agent_id, created_by_user_id, \
               conversation_agent_id, conversation_user_id, conversation_state, \
-              conversation_session_generation, created_at, updated_at) \
+              conversation_session_generation, created_at, updated_at, \
+              privacy_root_issue_id, responsible_user_id) \
              VALUES (?, ?, ?, ?, 'in_review', 'chat', 'private', \
-                     'onboarding_chat', ?, ?, ?, ?, 'waiting', 0, ?, ?)",
+                     'onboarding_chat', ?, ?, ?, ?, 'waiting', 0, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -10817,6 +10916,8 @@ impl Store {
         .bind(user_id)
         .bind(&stamp)
         .bind(&stamp)
+        .bind(id.to_string())
+        .bind(user_id)
         .execute(&mut *tx)
         .await;
         if let Err(sqlx::Error::Database(ref db_err)) = inserted
@@ -15386,7 +15487,7 @@ impl Store {
         .bind(&stamp)
         .bind(linked_issue_id.map(|u| u.to_string()))
         .bind(idempotency_key)
-        .bind(responsible)
+        .bind(&responsible)
         .bind(routine_revision_id.map(|u| u.to_string()))
         .bind(&stamp)
         .bind(&stamp)
@@ -15398,6 +15499,21 @@ impl Store {
                 "a routine run for this delivery already exists".to_owned(),
             )
         })?;
+        // The task belongs to the routine's person (TS resolves it from
+        // the routine run while creating the task).
+        if let Some(issue) = linked_issue_id
+            && let Some(person) = responsible.filter(|id| identity_stampable(id))
+        {
+            sqlx::query(
+                "UPDATE issues SET responsible_user_id = ? \
+                 WHERE id = ? AND company_id = ? AND responsible_user_id IS NULL",
+            )
+            .bind(person)
+            .bind(issue.to_string())
+            .bind(company_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        }
         sqlx::query(
             "UPDATE routines SET last_triggered_at = ?, last_enqueued_at = ?, updated_at = ? WHERE id = ?",
         )
@@ -33882,7 +33998,7 @@ impl Store {
             company_id,
             new_id(),
             &new_issue,
-            Some(decided_by_user_id),
+            &IssueCreator::user(Some(decided_by_user_id)),
             None,
         )
         .await?;
@@ -62990,9 +63106,16 @@ mod phase14_unit_tests {
             };
             let mut tx = store.begin_write().await.expect("begin");
             let conn = &mut *tx;
-            let err = Store::create_issue_in_tx(conn, company.id, id, &new, Some("user-1"), None)
-                .await
-                .expect_err("self block must refuse");
+            let err = Store::create_issue_in_tx(
+                conn,
+                company.id,
+                id,
+                &new,
+                &IssueCreator::user(Some("user-1")),
+                None,
+            )
+            .await
+            .expect_err("self block must refuse");
             assert!(
                 matches!(&err, StoreError::Conflict(message) if message.contains("itself")),
                 "{err:?}"

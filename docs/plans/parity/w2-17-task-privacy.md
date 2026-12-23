@@ -68,9 +68,21 @@ does not grant its project.
 - D66 Existing rows: no visibility is changed. Every task with a
   parent gets it as privacy parent (TS 0313); a row that is private
   today gets itself as privacy root. A new task takes its parent's
-  privacy, else its project's (S1, so nothing opens up under private
-  work before S5). Deleting a task clears the root and parent links to
-  it; TS refuses to delete a root that is still referenced.
+  privacy, else that of the task its creating run was for, else its
+  project's (S1, so nothing opens up under private work before S5).
+  "Its parent's privacy" looks one step further up, as the rule does,
+  so a row that reads `open` below a private task counts as private;
+  TS checks only the parent's own row. An import sets its links
+  first and then inherits top down; TS imports set no privacy.
+  Deleting a task clears the root and parent links to it; TS refuses
+  to delete a root that is still referenced.
+- D72 A task stores its creator (person or agent) and responsible
+  person (TS order: the person the agent acts for, the run's, the
+  parent's, the creator; a routine's task takes the routine's). The
+  placeholders `local-board` and `unknown` are never stored as people.
+- D73 An agent key whose responsible label is free text, not a user,
+  reads no task: the label is a person without membership. TS does the
+  same. Such a key needs re-issuing for a real user.
 - D67 The rule lives once, in `crates/paperclip-db/src/
   resource_visibility.rs`, as a SQL condition with bound values. It is
   used by single reads, batches and lists, always before `LIMIT` and

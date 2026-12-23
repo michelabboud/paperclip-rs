@@ -31,7 +31,7 @@
 
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::{
-    AuthorizationInputs, GrantSnapshot, MembershipSnapshot, Store, WorkerBindingAuth,
+    AuthorizationInputs, GrantSnapshot, IssueCreator, MembershipSnapshot, Store, WorkerBindingAuth,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -952,6 +952,29 @@ pub fn read_scope(actor: &Actor) -> Option<ReadScope> {
             on_behalf_of: crate::routes_issues::d1_person(responsible_user_id),
         }),
         Actor::None => None,
+    }
+}
+
+/// Who a new task is recorded as made by, from the same credentials
+/// (TS `createIssue`). An agent's person is responsible, not creator.
+pub fn issue_creator(actor: &Actor) -> IssueCreator {
+    match actor {
+        Actor::Board { .. } => IssueCreator {
+            user_id: crate::routes_issues::d1_person(&crate::routes_issues::board_user_id(actor)),
+            ..IssueCreator::default()
+        },
+        Actor::Agent {
+            agent_id,
+            responsible_user_id,
+            run_id,
+            ..
+        } => IssueCreator {
+            user_id: None,
+            agent_id: Some(*agent_id),
+            run_id: *run_id,
+            responsible_user_id: crate::routes_issues::d1_person(responsible_user_id),
+        },
+        Actor::None => IssueCreator::default(),
     }
 }
 
@@ -2261,5 +2284,75 @@ mod tests {
             Err(other) => panic!("expected policy Forbidden, got {other:?}"),
             Ok(()) => panic!("expected roles-rule deny, got Ok"),
         }
+    }
+
+    /// W2-17: which privacy a request reads under, and who a task it
+    /// makes is recorded as made by.
+    #[test]
+    fn read_scope_and_creator_follow_the_credential() {
+        let person = Uuid::new_v4();
+        let company = Uuid::new_v4();
+        let board = |source, user_id, instance_admin| Actor::Board {
+            source,
+            user_id,
+            company_scope: None,
+            instance_admin,
+            memberships: vec![company],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        };
+        let member = board(BoardSource::BoardKey, person, false);
+        assert_eq!(
+            read_scope(&member),
+            Some(ReadScope::User(person.to_string()))
+        );
+        assert_eq!(
+            issue_creator(&member).user_id.as_deref(),
+            Some(person.to_string().as_str())
+        );
+        for actor in [
+            board(BoardSource::BoardKey, person, true),
+            board(BoardSource::LocalImplicit, Uuid::nil(), false),
+        ] {
+            assert_eq!(read_scope(&actor), Some(ReadScope::Unrestricted));
+        }
+        // The local board is nobody in particular.
+        let local = issue_creator(&board(BoardSource::LocalImplicit, Uuid::nil(), false));
+        assert_eq!((local.user_id, local.agent_id), (None, None));
+
+        let (agent_id, run) = (Uuid::new_v4(), Uuid::new_v4());
+        for (label, on_behalf_of) in [
+            (person.to_string(), Some(person.to_string())),
+            ("unknown".to_owned(), None),
+            ("local-board".to_owned(), None),
+            (" ".to_owned(), None),
+            // An older key's free label is a person nobody can be, so
+            // it reads nothing.
+            ("ops team".to_owned(), Some("ops team".to_owned())),
+        ] {
+            let actor = Actor::Agent {
+                agent_id,
+                company_id: company,
+                responsible_user_id: label,
+                run_id: Some(run),
+                relayed_human_user_id: None,
+            };
+            let creator = issue_creator(&actor);
+            assert_eq!(creator.responsible_user_id, on_behalf_of);
+            assert_eq!(creator.user_id, None);
+            assert_eq!(
+                (creator.agent_id, creator.run_id),
+                (Some(agent_id), Some(run))
+            );
+            assert_eq!(
+                read_scope(&actor),
+                Some(ReadScope::Agent {
+                    agent_id,
+                    on_behalf_of
+                })
+            );
+        }
+        assert_eq!(read_scope(&Actor::None), None);
     }
 }

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 
+use serde_json::Value;
 use sqlx::AnyConnection;
 use uuid::Uuid;
 
@@ -65,18 +66,22 @@ fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<
     let next_private = private_project("p");
     let node_private = private_project("r");
     let (own_row, own_node) = (own(alias), own("n"));
+    let walk = format!(
+        "WITH RECURSIVE walk (id) AS (\
+           SELECT {alias}.id \
+           UNION \
+           SELECT p.id FROM walk w JOIN issues c ON c.id = w.id \
+             JOIN issues p ON p.id = c.privacy_parent_issue_id \
+               AND p.company_id = c.company_id \
+           WHERE p.visibility <> 'open' OR {next_private})"
+    );
+    // Two walks side by side: one inside the other would be rebuilt for
+    // every ancestor, which is quadratic on a deep private tree.
     format!(
         "(({alias}.visibility = 'open' AND {alias}.privacy_parent_issue_id IS NULL \
            AND NOT {row_private}) \
          OR {own_row} \
-         OR EXISTS (\
-           WITH RECURSIVE walk (id) AS (\
-             SELECT {alias}.id \
-             UNION \
-             SELECT p.id FROM walk w JOIN issues c ON c.id = w.id \
-               JOIN issues p ON p.id = c.privacy_parent_issue_id \
-                 AND p.company_id = c.company_id \
-             WHERE p.visibility <> 'open' OR {next_private}) \
+         OR EXISTS ({walk} \
            SELECT 1 FROM walk JOIN issues n ON n.id = walk.id \
            WHERE {own_node} \
              OR EXISTS (SELECT 1 FROM issue_access_grants g \
@@ -86,9 +91,10 @@ fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<
                   JOIN projects mp ON mp.id = m.project_id AND mp.company_id = m.company_id \
                   WHERE mp.id = n.project_id AND mp.company_id = n.company_id \
                     AND mp.visibility <> 'open' \
-                    AND m.subject_type = '{kind}' AND m.subject_id = ?) \
-             OR NOT EXISTS (SELECT 1 FROM walk rw JOIN issues r ON r.id = rw.id \
-                  WHERE r.visibility <> 'open' OR {node_private})))"
+                    AND m.subject_type = '{kind}' AND m.subject_id = ?)) \
+         OR NOT EXISTS ({walk} \
+           SELECT 1 FROM walk JOIN issues r ON r.id = walk.id \
+           WHERE r.visibility <> 'open' OR {node_private}))"
     )
 }
 
@@ -147,41 +153,150 @@ pub(crate) async fn readable_issue_ids_on(
     Ok(readable)
 }
 
-/// The privacy root a new task starts under, or `None` when it is
-/// open: its parent's root when the parent is private or in a private
-/// project, else itself when its own project is private (TS
-/// `issues.ts:11000-11036`).
-pub(crate) async fn inherited_privacy_root_on(
+/// The privacy root of work placed under `parent`, or `None` when
+/// nothing private is above it. It looks one step past the parent as
+/// well, as the rule's walk does: a row can read `open` and still be
+/// hidden by the private task above it. (TS checks only the parent's
+/// own row, so such a child would be created readable to everyone.)
+pub(crate) async fn privacy_root_under(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    parent: Uuid,
+) -> StoreResult<Option<String>> {
+    let restricted = format!("(i.visibility <> 'open' OR {})", private_project("i"));
+    let above = format!("(a.visibility <> 'open' OR {})", private_project("a"));
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT CASE WHEN {restricted} THEN COALESCE(i.privacy_root_issue_id, i.id) \
+                ELSE COALESCE(a.privacy_root_issue_id, a.id) END \
+         FROM issues i LEFT JOIN issues a ON a.id = i.privacy_parent_issue_id \
+           AND a.company_id = i.company_id \
+         WHERE i.id = ? AND i.company_id = ? AND ({restricted} OR {above})"
+    )))
+    .bind(parent.to_string())
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// The task a run was started for (TS `loadRunBoundIssue`): the run's
+/// own issue, else the task its context names, by ID or identifier.
+/// Only a task of this company counts.
+async fn run_source_issue_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    run_id: Uuid,
+) -> StoreResult<Option<Uuid>> {
+    let run: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT issue_id, context_snapshot FROM heartbeat_runs WHERE id = ? AND company_id = ?",
+    )
+    .bind(run_id.to_string())
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((bound, context)) = run else {
+        return Ok(None);
+    };
+    let context: Value = context
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let named = ["/issueId", "/taskId", "/paperclipIssue/id", "/taskKey"]
+        .iter()
+        .filter_map(|path| context.pointer(path).and_then(Value::as_str))
+        .find(|value| !value.trim().is_empty());
+    let Some(reference) = bound.or_else(|| named.map(str::to_owned)) else {
+        return Ok(None);
+    };
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM issues WHERE company_id = ? AND (id = ? OR identifier = ?)",
+    )
+    .bind(company_id.to_string())
+    .bind(&reference)
+    .bind(&reference)
+    .fetch_optional(&mut *conn)
+    .await?;
+    id.map(|id| parse_uuid("id", &id)).transpose()
+}
+
+/// Where a new task's privacy comes from.
+#[derive(Debug, Default)]
+pub(crate) struct NewIssuePrivacy {
+    pub parent: Option<Uuid>,
+    /// `None` when the task is open.
+    pub root: Option<String>,
+}
+
+/// A new task follows its parent, else the task the creating run was
+/// working on; under either, or in a private project, it is private
+/// (TS `issues.ts:10998-11036`).
+pub(crate) async fn new_issue_privacy_on(
     conn: &mut AnyConnection,
     company_id: Uuid,
     id: Uuid,
     new: &NewIssue,
-) -> StoreResult<Option<String>> {
-    if let Some(parent) = new.parent_id {
-        let root: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT COALESCE(i.privacy_root_issue_id, i.id) FROM issues i \
-             WHERE i.id = ? AND i.company_id = ? AND (i.visibility <> 'open' OR {})",
-            private_project("i")
-        )))
-        .bind(parent.to_string())
-        .bind(company_id.to_string())
-        .fetch_optional(&mut *conn)
-        .await?;
-        if root.is_some() {
-            return Ok(root);
-        }
-    }
-    let Some(project) = new.project_id else {
-        return Ok(None);
+    run_id: Option<Uuid>,
+) -> StoreResult<NewIssuePrivacy> {
+    let parent = match (new.parent_id, run_id) {
+        (Some(parent), _) => Some(parent),
+        (None, Some(run_id)) => run_source_issue_on(conn, company_id, run_id).await?,
+        (None, None) => None,
     };
-    let private: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM projects WHERE id = ? AND company_id = ? AND visibility <> 'open'",
+    if let Some(above) = parent
+        && let Some(root) = privacy_root_under(conn, company_id, above).await?
+    {
+        return Ok(NewIssuePrivacy {
+            parent,
+            root: Some(root),
+        });
+    }
+    let private: Option<i64> =
+        match new.project_id {
+            None => None,
+            Some(project) => sqlx::query_scalar(
+                "SELECT 1 FROM projects WHERE id = ? AND company_id = ? AND visibility <> 'open'",
+            )
+            .bind(project.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?,
+        };
+    Ok(NewIssuePrivacy {
+        parent,
+        root: private.map(|_| id.to_string()),
+    })
+}
+
+/// Bring `issue` and everything below it under what is private above
+/// it, after its privacy parent was set. Work that was already private
+/// further down keeps its own root.
+pub(crate) async fn inherit_privacy_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    issue: &str,
+    parent: Uuid,
+) -> StoreResult<()> {
+    let Some(root) = privacy_root_under(conn, company_id, parent).await? else {
+        return Ok(());
+    };
+    sqlx::query(
+        "WITH RECURSIVE below (id) AS (\
+           SELECT i.id FROM issues i WHERE i.id = ? AND i.company_id = ? \
+           UNION \
+           SELECT c.id FROM below b JOIN issues c \
+             ON c.privacy_parent_issue_id = b.id AND c.company_id = ?) \
+         UPDATE issues SET \
+           privacy_root_issue_id = CASE WHEN id = ? OR visibility = 'open' \
+             OR privacy_root_issue_id IS NULL THEN ? ELSE privacy_root_issue_id END, \
+           visibility = 'private' \
+         WHERE id IN (SELECT id FROM below)",
     )
-    .bind(project.to_string())
+    .bind(issue.to_owned())
     .bind(company_id.to_string())
-    .fetch_optional(&mut *conn)
+    .bind(company_id.to_string())
+    .bind(issue.to_owned())
+    .bind(root)
+    .execute(&mut *conn)
     .await?;
-    Ok(private.map(|_| id.to_string()))
+    Ok(())
 }
 
 impl Store {

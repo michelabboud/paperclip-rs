@@ -1629,6 +1629,15 @@ async fn non_admin_board(f: &Fixture) -> Uuid {
     user.id
 }
 
+async fn set_creator(f: &Fixture, issue: Uuid, user: Option<Uuid>) {
+    sqlx::query("UPDATE issues SET created_by_user_id = ? WHERE id = ?")
+        .bind(user.map(|id| id.to_string()))
+        .bind(issue.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+}
+
 async fn mark_private(f: &Fixture, issue: Uuid) {
     sqlx::query("UPDATE issues SET visibility = 'private' WHERE id = ?")
         .bind(issue.to_string())
@@ -1938,7 +1947,7 @@ async fn private_moved_out_snapshot_member_is_filtered_and_blocks_release_and_re
 #[tokio::test]
 async fn state_does_not_expose_a_pause_rooted_at_an_unreadable_ancestor() {
     let f = Fixture::new(false).await;
-    non_admin_board(&f).await;
+    let user = non_admin_board(&f).await;
     let root = f.issue(None, IssueStatus::Todo, false).await;
     let child = f.issue(Some(root), IssueStatus::Todo, false).await;
     mark_private(&f, root).await;
@@ -1947,14 +1956,13 @@ async fn state_does_not_expose_a_pause_rooted_at_an_unreadable_ancestor() {
         json!({"mode": "pause", "reason": "private fixture reason"}),
     )
     .await;
-    let (status, value) = f
-        .send(
-            "GET",
-            &format!("/api/issues/{child}/tree-control/state"),
-            Some(BOARD_KEY),
-            None,
-        )
-        .await;
+    let state = format!("/api/issues/{child}/tree-control/state");
+    // Work under a private task is hidden with it.
+    let (status, _) = f.send("GET", &state, Some(BOARD_KEY), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Its own creator may open it, and still learns nothing above it.
+    set_creator(&f, child, Some(user)).await;
+    let (status, value) = f.send("GET", &state, Some(BOARD_KEY), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value, json!({"activePauseHold": {"mode": "pause"}}));
 }
@@ -1975,9 +1983,12 @@ async fn private_project_and_issue_principals_use_the_root_readability_rule() {
         .execute(f.store.pool())
         .await
         .unwrap();
-    sqlx::query("UPDATE issues SET project_id = ?, visibility = 'private', created_by_user_id = ? WHERE id = ?")
-        .bind(project.id.to_string()).bind(user.to_string()).bind(child.to_string())
-        .execute(f.store.pool()).await.unwrap();
+    sqlx::query("UPDATE issues SET project_id = ?, visibility = 'private' WHERE id = ?")
+        .bind(project.id.to_string())
+        .bind(child.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
     let child_path = format!("/api/issues/{child}/tree-control/preview");
     let root_path = format!("/api/issues/{root}/tree-control/preview");
     let body = json!({"mode": "pause"});
@@ -1993,15 +2004,23 @@ async fn private_project_and_issue_principals_use_the_root_readability_rule() {
             .0,
         StatusCode::FORBIDDEN
     );
-    f.store
-        .insert_project_access_member(f.company, project.id, "user", &user.to_string())
-        .await
-        .unwrap();
-    for path in [&child_path, &root_path] {
-        let (status, value) = f
-            .send("POST", path, Some(BOARD_KEY), Some(body.clone()))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
+    // Either is enough: having created the task, or project membership.
+    for by_membership in [false, true] {
+        if by_membership {
+            set_creator(&f, child, None).await;
+            f.store
+                .insert_project_access_member(f.company, project.id, "user", &user.to_string())
+                .await
+                .unwrap();
+        } else {
+            set_creator(&f, child, Some(user)).await;
+        }
+        for path in [&child_path, &root_path] {
+            let (status, value) = f
+                .send("POST", path, Some(BOARD_KEY), Some(body.clone()))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{by_membership}: {value}");
+        }
     }
 }
 

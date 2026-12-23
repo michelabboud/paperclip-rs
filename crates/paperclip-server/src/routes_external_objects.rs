@@ -2271,7 +2271,7 @@ mod tests {
             ],
         )
         .await;
-        let project_issue = seed_issue(&state, cid_a, "project issue", Some(agent_a)).await;
+        let project_issue = seed_issue(&state, cid_a, "project issue", Some(agent_other)).await;
         sql_exec(
             &state,
             "UPDATE issues SET project_id = ? WHERE id = ?",
@@ -2300,6 +2300,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body["error"], "Issue not found");
+        // The agent doing the task may open it without being a member.
+        let (status, _body, text) = call_list(
+            &state,
+            agent_actor(agent_other, cid_a),
+            &project_issue.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
         let (status, body, text) = call_batch(
             &state,
             board_a,
