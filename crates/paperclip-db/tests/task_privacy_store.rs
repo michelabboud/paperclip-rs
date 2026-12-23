@@ -1419,9 +1419,8 @@ fn a_project_is_closed_after_its_owner_has_left() {
             user_id: Some(id.to_owned()),
             ..IssueCreator::default()
         };
-        let made = w
-            .store
-            .create_project_by(w.company, None, "P", None, &by("ann"));
+        let ann = by("ann");
+        let made = w.store.create_project_by(w.company, None, "P", None, &ann);
         let project = made.await.expect("project").id;
         let bobs = w.issue(None, Some(project)).await;
         w.run(
