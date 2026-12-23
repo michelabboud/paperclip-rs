@@ -382,11 +382,9 @@ pub async fn hide_private_projects(
     for skill in skills {
         let hidden = skill["metadata"]["projectId"].is_string()
             && !row_uuid(&skill["metadata"], "projectId").is_some_and(|id| readable.contains(&id));
-        if hidden {
-            if let Some(metadata) = skill["metadata"].as_object_mut() {
-                for key in PROJECT_SOURCE_KEYS {
-                    metadata.remove(key);
-                }
+        if hidden && let Some(metadata) = skill["metadata"].as_object_mut() {
+            for key in PROJECT_SOURCE_KEYS {
+                metadata.remove(key);
             }
         }
         let local = skill["sourceLocator"]
